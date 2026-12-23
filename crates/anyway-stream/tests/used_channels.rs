@@ -45,9 +45,10 @@ fn a_stream_of_64_channels_takes_what_its_used_ones_do() {
     let asked = writer.channels();
     asked.set(channels(&[9, 10, 63])).unwrap();
     assert_eq!(buffer_bytes(), MARKS + 3 * CHANNEL);
-    // Kept for the next one asked for, not freed under a reader.
+    // Given back at once, with a reader there.
     asked.set(channels(&[9])).unwrap();
-    assert_eq!(buffer_bytes(), MARKS + 3 * CHANNEL);
+    assert_eq!(buffer_bytes(), MARKS + CHANNEL);
+    assert_eq!(asked.bytes(), MARKS + CHANNEL);
     asked.set(channels(&[9, 1, 2])).unwrap();
     assert_eq!(buffer_bytes(), MARKS + 3 * CHANNEL);
     asked.set(ChannelSet::ALL).unwrap();

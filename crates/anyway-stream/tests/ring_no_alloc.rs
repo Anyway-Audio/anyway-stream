@@ -83,7 +83,7 @@ fn channels_come_and_go_with_no_allocation_or_wait_where_audio_runs() {
     let read = flat_out(|| {
         let Some(head) = reader.head() else { return };
         reader.read(head.wrapping_sub(1_000), &mut out);
-        for frame in out.chunks_exact(CHANNELS) {
+        for frame in out.as_chunks::<CHANNELS>().0 {
             kept += u64::from(frame[0] == 0.5);
             silent += u64::from(frame[1] == 0.0);
         }
