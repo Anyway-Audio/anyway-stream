@@ -686,21 +686,15 @@ fn nor_in_harder_worlds() {
     hold_to_the_rule(harder_world, 1.0);
 }
 
-/// The worlds known to break the rule, of the first 3000, with what each
-/// needs beside 1.3 times the other line's largest error, µs, where the rule
-/// gives 20. The test above runs fewer than reach them.
-const BEYOND: [(u64, f64); 3] = [
-    // 67 µs, by the line through all 34.
-    (618, 24.0),
-    // 330 and 224.
-    (800, 39.0),
-    // 39 and 9.
-    (1210, 28.0),
-];
+/// The worlds that broke the rule while the refined line was trusted when it
+/// was shown right, by 3, 18 and 7 µs; what they need now beside 1.3 times the
+/// other line's largest error, µs, where the rule gives 20. The tests above
+/// run fewer worlds than reach them.
+const ONCE_BEYOND: [(u64, f64); 3] = [(618, 0.0), (800, 0.0), (1210, 5.0)];
 
 #[test]
-fn the_worlds_beyond_the_rule_are_no_further_beyond_it() {
-    for (seed, plus_us) in BEYOND {
+fn the_worlds_once_beyond_the_rule_are_well_within_it() {
+    for (seed, plus_us) in ONCE_BEYOND {
         let mut world = any_world(seed);
         world.from = 0.0;
         let o = run(&world, seed, false);

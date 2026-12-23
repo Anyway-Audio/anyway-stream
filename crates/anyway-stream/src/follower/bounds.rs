@@ -3,7 +3,7 @@
 
 //! What the packets prove of the master's time, whatever goes on: **a queue
 //! makes a packet late and never early.** So the master's time is not behind
-//! what its fastest Syncs say, a path delay added; and not ahead of what the
+//! what its Syncs say, a path delay added; and not ahead of what the
 //! fastest Delay_Reqs say, a path delay taken off.
 //!
 //! The follower moves its time from that by its line through all the Syncs
@@ -13,8 +13,8 @@
 //! master from a queue, and a wrong reading does little harm
 //! ([`Bounds::allow`]). What it stands on: the master's rate is within
 //! [`RATE_CHANGES`] of the line's, the path's least delay is the same both
-//! ways (else no follower knows better), and no more than a few of the
-//! latest Syncs are stamped wrong ([`OF_LATEST`]).
+//! ways (else no follower knows better), and not all of the latest
+//! Syncs are stamped wrong ([`LATEST`]).
 
 use std::collections::VecDeque;
 
@@ -30,9 +30,10 @@ const OF_THE_SCATTER: f64 = 0.4;
 /// master being slewed by an NTP client was seen at 179 ppm. An older packet
 /// proves less by as much.
 const RATE_CHANGES: f64 = 200e-6;
-/// Of the latest so many Syncs, the edge is that of the so many'th fastest: a
-/// Follow_Up stamped late makes its Sync look fast.
-const OF_LATEST: [(usize, usize); 2] = [(4, 3), (8, 4)];
+/// The Syncs' edge is what the slowest of the latest so many says. One
+/// stamped late by its Follow_Up looks early; with 5 % of them so, three of
+/// four were once in 8000 worlds.
+const LATEST: usize = 4;
 /// The Delay_Reqs that count, and the delays that the least is taken of.
 const REQUESTS: usize = 4;
 const DELAYS: usize = 16;
@@ -63,7 +64,7 @@ impl Bounds {
 
     pub(super) fn add_sync(&mut self, rx_ns: i64, y: i64) {
         self.syncs.push_back((rx_ns, y));
-        if self.syncs.len() > OF_LATEST[OF_LATEST.len() - 1].0 {
+        if self.syncs.len() > LATEST {
             self.syncs.pop_front();
         }
     }
@@ -73,7 +74,7 @@ impl Bounds {
     pub(super) fn add_delay(&mut self, tx_ns: i64, back_ns: i64, drift: f64) {
         // As the Syncs were, nothing taken off for their age: a delay
         // measured too long would make the edges meet too soon.
-        let Some(edge) = self.fastest_sync(tx_ns, drift, 0.0) else {
+        let Some(edge) = self.latest_syncs(tx_ns, drift, 0.0) else {
             return;
         };
         self.requests.push_back((tx_ns, back_ns));
@@ -103,23 +104,17 @@ impl Bounds {
 
     /// The edge the Syncs give at `at_ns`, the path delay not in it, if the
     /// master's rate may change by `changes`.
-    fn fastest_sync(&self, at_ns: i64, drift: f64, changes: f64) -> Option<i64> {
+    fn latest_syncs(&self, at_ns: i64, drift: f64, changes: f64) -> Option<i64> {
         let &(_, base) = self.syncs.back()?;
         let by = |&(x, y): &(i64, i64)| {
             let age = at_ns.saturating_sub(x) as f64;
             y.saturating_sub(base) as f64 + drift * age - changes * age.abs()
         };
-        let mut best: Option<f64> = None;
-        for (latest, rank) in OF_LATEST {
-            if self.syncs.len() < latest {
-                break;
-            }
-            let from = self.syncs.len() - latest;
-            let mut said: Vec<f64> = self.syncs.range(from..).map(by).collect();
-            said.sort_unstable_by(|a, b| b.total_cmp(a));
-            best = Some(best.map_or(said[rank - 1], |b| b.max(said[rank - 1])));
+        if self.syncs.len() < LATEST {
+            return None;
         }
-        Some(base.saturating_add(best? as i64))
+        let edge = self.syncs.iter().map(by).fold(f64::INFINITY, f64::min);
+        Some(base.saturating_add(edge as i64))
     }
 
     /// The master's time at `at_ns` is not behind the first and not ahead of
@@ -129,13 +124,10 @@ impl Bounds {
         let mut delays: Vec<i64> = self.delays.iter().copied().collect();
         delays.sort_unstable();
         // The least of few may be far from the least there is.
-        let spare = match delays.get(2) {
-            Some(third) => (third - delays[0]) as f64 + DELAY_SPARE_NS,
-            None => return None,
-        };
+        let spare = (delays.get(2)? - delays[0]) as f64 + DELAY_SPARE_NS;
         let one_way = this.min(last) / 2 - spare as i64;
         let behind = self
-            .fastest_sync(at_ns, drift, RATE_CHANGES)?
+            .latest_syncs(at_ns, drift, RATE_CHANGES)?
             .saturating_add(one_way);
         let ahead = self
             .requests
