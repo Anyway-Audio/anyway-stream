@@ -29,7 +29,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -513,7 +513,7 @@ evidence = [
   "test:answers_go_in_the_order_asked_and_the_data_sets_change_whole",
   "test:no_follow_up_leaves_for_a_sync_sent_before_serving_stopped",
 ]
-note = "A Sync sent just before the machine sleeps gets no Follow_Up, though one was due. Answers go in the order asked and the data sets change whole; the order between what two threads send at the same moment is not tested"
+note = "A Sync's Follow_Up is dropped when this clock is no longer the master by the time it is due, as when a better clock takes over or the machine slept in between. Answers go in the order asked and the data sets change whole; the order between what two threads send at the same moment is not tested"
 
 [[section.statement]]
 id = "9.5.2.2-a"
@@ -558,11 +558,12 @@ note = "The number sent is counted in simulation; the intervals have not been me
 id = "9.5.9-b"
 level = "shall"
 feature = "A two-step Sync has its Follow_Up, with the time it left"
-answer = "yes"
+answer = "partial"
 evidence = [
   "test:what_a_master_sends_is_well_formed",
   "test:a_slow_sync_send_still_gets_its_follow_up_with_the_software_time",
 ]
+note = "But for one whose Follow_Up falls after this clock has stopped serving: it is dropped (9.5.1-a)"
 
 [[section.statement]]
 id = "9.5.9-c"
@@ -861,11 +862,9 @@ evidence = [
 id = "I.3.2-c"
 level = "shall"
 feature = "priority1 and priority2 are 128 unless set (also I.4.2)"
-answer = "yes"
-evidence = [
-  "test:the_ieee_1588_default_profiles_serve_at_their_defaults",
-  "test:a_slave_only_clock_reports_class_255_and_never_announces",
-]
+answer = "partial"
+evidence = ["test:under_the_ieee_1588_default_profiles_the_priorities_are_128_unless_set"]
+note = "So for a clock that serves when it is the best, and for one that only follows. With `--grandmaster` and no `--priority1`, priority1 is 250"
 
 [[section.statement]]
 id = "I.3.2-d"

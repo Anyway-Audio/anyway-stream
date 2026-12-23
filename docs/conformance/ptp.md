@@ -8,11 +8,11 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 
 ## The claim
 
-- **As delivered:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 15 in force below, and 31 open requirements, and no list here of all the standard asks.
-- **Under `--conformance ptp=strict`:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 10 in force below, and 29 open requirements, and no list here of all the standard asks.
-- **Answers, as delivered:** 88 in all: 7 No, 6 Not verified, 19 Partial, 54 Yes, 2 information only.
-- **Evidence, as delivered:** 70 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 2; over 8 would leave them open.
-- **Checked for:** 0.1.0-beta.9
+- **As delivered:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 15 in force below, and 33 open requirements, and no list here of all the standard asks.
+- **Under `--conformance ptp=strict`:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 10 in force below, and 31 open requirements, and no list here of all the standard asks.
+- **Answers, as delivered:** 88 in all: 7 No, 6 Not verified, 21 Partial, 52 Yes, 2 information only.
+- **Evidence, as delivered:** 69 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 2; over 8 would leave them open.
+- **Checked for:** 0.1.0-beta.10
 - **Covers:** the PTP clock of `anyway ptp`, `anyway receive` and `anyway send`, and the library under them. It follows, and it serves on a wired link when it is the best clock.
 - **Leaves out:** `anyway ptp sys`, the programs for a card's clock (`anyway phc`), and `anyway card`, which takes no profile but the delivered one.
 - **As delivered** means with no PTP flag: AES67's media profile with our defaults. The default profiles of Annex I are chosen by flag.
@@ -60,8 +60,8 @@ Off as delivered: each departs only when its switch is used.
 
 ## Open requirements
 
-- Requirements that bind as delivered and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.4-a (no), 7.6.2.8-a (partial), 9.4-a (partial), 9.4-c (partial), 9.4-d (partial), 8.2.5.2-a (no), 8.1.4.4-a (no), 8.2-a (partial), 9.3.5-a (partial), 9.2.5-a (partial), 9.2.6.9-a (not verified), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.5.3-a (no), 9.3.2.3-b (partial), 9.3.2.4-a (no), 9.3.3-a (partial), 9.5.1-a (partial), 9.5.2.2-a (partial), 9.5.8-a (not verified), 9.5.9-a (not verified), 9.5.9-c (partial), 9.5.11-a (partial), I.3.2-e (not verified), I.3.3-a (no), I.3.4-a (not verified), I.3.4-b (not verified).
-- Requirements that bind under strict and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.4-a (no), 7.6.2.8-a (partial), 9.4-a (partial), 9.4-c (partial), 9.4-d (partial), 8.2.5.2-a (no), 8.1.4.4-a (no), 8.2-a (partial), 9.3.5-a (partial), 9.2.5-a (partial), 9.2.6.9-a (not verified), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.5.3-a (no), 9.3.3-a (partial), 9.5.1-a (partial), 9.5.2.2-a (partial), 9.5.8-a (not verified), 9.5.9-a (not verified), 9.5.9-c (partial), 9.5.11-a (partial), I.3.2-e (not verified), I.3.3-a (no), I.3.4-a (not verified), I.3.4-b (not verified).
+- Requirements that bind as delivered and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.4-a (no), 7.6.2.8-a (partial), 9.4-a (partial), 9.4-c (partial), 9.4-d (partial), 8.2.5.2-a (no), 8.1.4.4-a (no), 8.2-a (partial), 9.3.5-a (partial), 9.2.5-a (partial), 9.2.6.9-a (not verified), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.5.3-a (no), 9.3.2.3-b (partial), 9.3.2.4-a (no), 9.3.3-a (partial), 9.5.1-a (partial), 9.5.2.2-a (partial), 9.5.8-a (not verified), 9.5.9-a (not verified), 9.5.9-b (partial), 9.5.9-c (partial), 9.5.11-a (partial), I.3.2-c (partial), I.3.2-e (not verified), I.3.3-a (no), I.3.4-a (not verified), I.3.4-b (not verified).
+- Requirements that bind under strict and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.4-a (no), 7.6.2.8-a (partial), 9.4-a (partial), 9.4-c (partial), 9.4-d (partial), 8.2.5.2-a (no), 8.1.4.4-a (no), 8.2-a (partial), 9.3.5-a (partial), 9.2.5-a (partial), 9.2.6.9-a (not verified), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.5.3-a (no), 9.3.3-a (partial), 9.5.1-a (partial), 9.5.2.2-a (partial), 9.5.8-a (not verified), 9.5.9-a (not verified), 9.5.9-b (partial), 9.5.9-c (partial), 9.5.11-a (partial), I.3.2-c (partial), I.3.2-e (not verified), I.3.3-a (no), I.3.4-a (not verified), I.3.4-b (not verified).
 
 ## Identification
 
@@ -69,7 +69,7 @@ Off as delivered: each departs only when its switch is used.
 |---|---|
 | Supplier | Anyway Audio |
 | Contact | https://github.com/Anyway-Audio/anyway-stream/issues |
-| Implementation and version | Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library |
+| Implementation and version | Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library |
 | Systems | Linux (x86-64, aarch64), macOS (Apple silicon), Windows |
 | Protocol | IEEE 1588-2019 with amendments a-2023, b-2022, c-2024, d-2023 and e-2024 |
 
@@ -152,13 +152,13 @@ Off as delivered: each departs only when its switch is used.
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 9.5.1-a | Requests to send are carried out in order, and changes are made whole | shall | Partial | Partial | test `answers_go_in_the_order_asked_and_the_data_sets_change_whole`; test `no_follow_up_leaves_for_a_sync_sent_before_serving_stopped` | A Sync sent just before the machine sleeps gets no Follow_Up, though one was due. Answers go in the order asked and the data sets change whole; the order between what two threads send at the same moment is not tested |
+| 9.5.1-a | Requests to send are carried out in order, and changes are made whole | shall | Partial | Partial | test `answers_go_in_the_order_asked_and_the_data_sets_change_whole`; test `no_follow_up_leaves_for_a_sync_sent_before_serving_stopped` | A Sync's Follow_Up is dropped when this clock is no longer the master by the time it is due, as when a better clock takes over or the machine slept in between. Answers go in the order asked and the data sets change whole; the order between what two threads send at the same moment is not tested |
 | 9.5.2.2-a | Its own messages, heard again, are ignored | shall | Partial | Partial | test `our_own_announce_heard_three_times_is_no_clash` | Shown for Announces, which are also watched for a clash of identities. The code drops the others by their sender; no test sends one back |
 | 9.5.4-a | Sync, Follow_Up and Delay_Resp are taken from the master only | shall | Yes | Yes | test `ignores_other_domains_and_lesser_masters` |  |
 | 9.5.5-a | A Follow_Up is matched to its Sync by sender and number | shall | Yes | Yes | test `a_follow_up_read_before_its_sync_is_used`; test `forgeries_timed_into_the_gap_between_sync_and_follow_up_lose_nothing` |  |
 | 9.5.8-a | Announces go at the stated interval: the mean, and 9 in 10, within 30 % | shall | Not verified | Not verified |  | The rate is seen on loopback (`strict_announces_the_annex_a_values`); the spread of the intervals has not been measured |
 | 9.5.9-a | The same for Syncs | shall | Not verified | Not verified |  | The number sent is counted in simulation; the intervals have not been measured |
-| 9.5.9-b | A two-step Sync has its Follow_Up, with the time it left | shall | Yes | Yes | test `what_a_master_sends_is_well_formed`; test `a_slow_sync_send_still_gets_its_follow_up_with_the_software_time` |  |
+| 9.5.9-b | A two-step Sync has its Follow_Up, with the time it left | shall | Partial | Partial | test `what_a_master_sends_is_well_formed`; test `a_slow_sync_send_still_gets_its_follow_up_with_the_software_time` | But for one whose Follow_Up falls after this clock has stopped serving: it is dropped (9.5.1-a) |
 | 9.5.9-c | A two-step Sync has an origin time of 0, or near the truth, and a correction of 0 | shall | Partial | Partial | test `what_a_master_sends_is_well_formed` | The origin is 0; no test reads the correction |
 | 9.5.10-a | The Follow_Up goes before the next Sync | shall | Yes | Yes | test `a_follow_up_is_sent_before_the_next_sync` (CI step "PTP between two processes, on loopback") |  |
 | 9.5.11.1-a | Delay_Req only while following, and by multicast | shall | Yes | Yes | test `the_system_clock_s_follower_only_ever_sends_delay_requests` (CI step "PTP between two processes, on loopback"); CI step "PTP, RTP, SAP and IGMP over the pair" | Nothing is sent while no master is heard; where they go is read off a veth pair |
@@ -215,7 +215,7 @@ Answered for `--ptp-profile 1588-e2e` (I.3) and `1588-p2p` (I.4). Without that f
 | I.3.1-a | The profile's identifier (also I.4.1) | shall | Yes | Yes | test `the_default_profiles_identifier_follows_the_edition_spoken` |  |
 | I.3.2-a | Announce, Sync, delay and receipt timeout values at their defaults (also I.4.2) | shall | Yes | Yes | test `the_ieee_1588_default_profiles_serve_at_their_defaults` |  |
 | I.3.2-b | The whole range of each can be set (also I.4.2) | shall | Yes | Yes | test `the_ieee_1588_default_profiles_take_their_ranges_at_each_end`; test `port_intervals_are_checked_and_carried_into_the_clock`; test `port_intervals_are_taken_within_their_profiles_ranges` |  |
-| I.3.2-c | priority1 and priority2 are 128 unless set (also I.4.2) | shall | Yes | Yes | test `the_ieee_1588_default_profiles_serve_at_their_defaults`; test `a_slave_only_clock_reports_class_255_and_never_announces` |  |
+| I.3.2-c | priority1 and priority2 are 128 unless set (also I.4.2) | shall | Partial | Partial | test `under_the_ieee_1588_default_profiles_the_priorities_are_128_unless_set` | So for a clock that serves when it is the best, and for one that only follows. With `--grandmaster` and no `--priority1`, priority1 is 250 |
 | I.3.2-d | Domain 0 and sdoId 0 unless set (also I.4.2) | shall | Yes | Yes | test `every_field_sent_is_as_its_edition_asks`; test `the_ieee_1588_default_profiles_serve_at_their_defaults` |  |
 | I.3.2-e | The averaging time of the stated variance is 1 s (also I.4.2) | shall | Not verified | Not verified | code `crates/anyway-stream/src/steadiness.rs` | The code keeps one residual a second; no test names the figure |
 | I.3.3-a | The options of clauses 16 and 17 are off until asked for (also I.4.3) | shall | No | No |  | `ptp.stated-interval`. 17.8, which takes the timeouts from the interval the master states, is always on. No other is built, but the allow-list of grandmasters, which is not the standard's (`ptp.leader-allow-list`) |

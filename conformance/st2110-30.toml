@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -161,15 +161,21 @@ id = "6.2.1-e"
 level = "shall"
 feature = "A receiver holds at least 3 packet times (AES67 7.5)"
 answer = "yes"
-evidence = ["test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed"]
-note = "Tested at 125 µs on a receiver timed from the stream's packets, not on one timed by PTP"
+evidence = [
+  "ci-test:packets_20_packet_times_out_of_place_are_all_placed_when_timed_by_ptp in PTP between two processes, on loopback",
+  "test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed",
+]
+note = "At 125 µs and at 1 ms, timed by PTP; at 125 µs also timed from the stream's packets. How late a packet may come and still be heard is the link offset, which is set apart from this"
 
 [[section.statement]]
 id = "6.2.1-f"
 level = "should"
 feature = "A receiver holds 20 packet times, or 20 ms if less (AES67 7.5)"
 answer = "yes"
-evidence = ["test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed"]
+evidence = [
+  "ci-test:packets_20_packet_times_out_of_place_are_all_placed_when_timed_by_ptp in PTP between two processes, on loopback",
+  "test:packets_up_to_20_packet_times_out_of_place_at_125_us_are_all_placed",
+]
 note = "As 6.2.1-e"
 
 [[section.statement]]
@@ -181,7 +187,7 @@ evidence = [
   "test:a_late_wake_is_a_burst_or_keeps_the_limit",
   "ci:Sender timing at 125 µs",
 ]
-note = "Kept while the sending thread is woken in time. Woken late, by default it sends every packet that is due, up to 100 ms late (`aes67.late-burst` in [aes67.md](aes67.md)). Strict skips what is past the limit; the time is looked at just before a packet is made, not as it leaves"
+note = "Kept while the sending thread is woken in time. Woken late, by default it sends every packet that is due, up to 100 ms late (`aes67.late-burst` in [aes67.md](aes67.md)). Strict skips what is past the limit; the time is looked at just before a packet is made, not as it leaves. Tested at 125 µs, 1 ms and 4 ms"
 
 [[section.statement]]
 id = "6.2.1-h"

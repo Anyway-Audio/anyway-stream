@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -192,7 +192,10 @@ id = "5.5-b"
 level = "shall"
 feature = "48 kHz, sent and received"
 answer = "yes"
-evidence = ["test:am824_streams_are_sent_and_received_exact"]
+evidence = [
+  "test:am824_streams_are_sent_and_received_exact",
+  "ci-test:am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
 
 [[section.statement]]
 id = "5.5-c"
@@ -200,7 +203,11 @@ level = "may"
 feature = "44.1 and 96 kHz"
 answer = "yes"
 value = "both"
-evidence = ["test:am824_streams_are_sent_and_received_exact"]
+evidence = [
+  "test:am824_streams_are_sent_and_received_exact",
+  "ci-test:am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+]
+note = "Timed by PTP at 1 ms only"
 
 [[section.statement]]
 id = "5.5-d"
@@ -232,7 +239,7 @@ id = "5.6-a"
 level = "shall"
 feature = "A sender keeps to the timing of AES67-2018 7.5"
 answer = "partial"
-note = "As 6.2.1-g of [st2110-30.md](st2110-30.md), under strict too. The test at 125 µs sends PCM, and none sends AM824"
+note = "Kept while the sending thread is woken in time. Woken late, it sends every packet that is due, up to 100 ms late (`aes67.late-burst` in [aes67.md](aes67.md)). `--conformance strict`, `aes67=strict` and `st2110-30=strict` skip what is past the limit; `st2110-31=strict` by itself does not. The tests send PCM, and none sends AM824"
 
 [[section.statement]]
 id = "5.6-b"
@@ -325,16 +332,22 @@ id = "7-A"
 level = "shall"
 feature = "Level A: 48 kHz, 1 ms, up to 6 sequences"
 answer = "yes"
-evidence = ["test:am824_streams_are_sent_and_received_exact"]
-note = "On loopback with 2 and with 6"
+evidence = [
+  "ci-test:am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+  "test:am824_streams_are_sent_and_received_exact",
+]
+note = "On loopback with 2 and with 6, also timed by PTP"
 
 [[section.statement]]
 id = "7-AX"
 level = "may"
 feature = "Level AX: also 44.1 kHz up to 6 and 96 kHz up to 2, at 1 ms"
 answer = "partial"
-evidence = ["test:am824_streams_are_sent_and_received_exact"]
-note = "Received with the most at each rate; 2 and 4 at 44.1 kHz are not tested"
+evidence = [
+  "ci-test:am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
+  "test:am824_streams_are_sent_and_received_exact",
+]
+note = "Received with 2 and 6 at 44.1 kHz and with 2 at 96 kHz, also timed by PTP; 4 at 44.1 kHz is not tested"
 
 [[section.statement]]
 id = "7-B"

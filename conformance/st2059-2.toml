@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.9: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -72,13 +72,14 @@ note = "Clocks are compared and qualify as it says. A better master that has qua
 id = "6.3-a"
 level = "shall"
 feature = "The management mechanism of IEEE 1588-2008 15.2"
-answer = "yes"
-value = "reading; nothing can be set"
+answer = "partial"
+strict = "partial"
 evidence = [
   "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
   "test:null_management_set_and_command_are_answered_not_refused",
 ]
 departures = ["ptp.management-off", "ptp.sys-no-management"]
+note = "Management reads and sets nothing (`ptp.management-read-only` in [ptp.md](ptp.md))"
 
 [[section.statement]]
 id = "6.4-a"
