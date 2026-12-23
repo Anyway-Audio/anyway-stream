@@ -845,24 +845,32 @@ impl RingReader {
                 if channel_of(owner) != Some(channel) || from & NOT_YET != 0 {
                     continue;
                 }
-                let mut left = written;
+                // Those before `from` are its last owner's.
+                let others = (from.wrapping_sub(first) as i64).clamp(0, 64) as u32;
+                let mut left = written & u64::MAX.checked_shl(others).unwrap_or(0);
+                let slot = position.wrapping_add(start as u32) as usize & shared.mask;
+                let block = &mut out[start * channels..(start + some) * channels];
+                let run = samples.get(slot..slot + some);
+                if let Some(run) = run.filter(|_| left.count_ones() as usize == some) {
+                    // All of them, in one run: nearly every read.
+                    for (frame, sample) in block.chunks_exact_mut(channels).zip(run) {
+                        frame[channel] = f32::from_bits(sample.load(ORDER));
+                    }
+                    left = 0;
+                }
                 while left != 0 {
                     let bit = left.trailing_zeros() as usize;
                     left &= left - 1;
-                    if first.wrapping_add(bit as u64) < from {
-                        continue; // Its last owner's.
-                    }
-                    let at = position.wrapping_add((start + bit) as u32);
-                    let sample = samples[at as usize & shared.mask].load(ORDER);
-                    out[(start + bit) * channels + channel] = f32::from_bits(sample);
+                    let sample = samples[(slot + bit) & shared.mask].load(ORDER);
+                    block[bit * channels + channel] = f32::from_bits(sample);
                 }
                 #[cfg(test)]
                 step_in::here(step_in::At::Copied);
                 // Given to another channel while it was read: any of it may
                 // be that one's.
                 if lane.owner.load(ORDER) != owner {
-                    for bit in 0..some {
-                        out[(start + bit) * channels + channel] = 0.0;
+                    for frame in block.chunks_exact_mut(channels) {
+                        frame[channel] = 0.0;
                     }
                 }
             }
