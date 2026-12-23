@@ -1551,6 +1551,91 @@ impl LinkOffset {
 mod tests {
     use super::*;
 
+    /// A stream silent for `hours` that comes back, on a card that plays
+    /// what is due now: the longest block, how many blocks took over 100
+    /// ms, and how long after the first packet it sounds, in ms of the
+    /// card's time. The hours are made by moving the numbers.
+    fn back_after(rate: u32, hours: f64) -> (std::time::Duration, usize, u64) {
+        use crate::proto::pcm::Encoding;
+        use crate::receiver::{Receiver, ReceiverConfig};
+        use crate::sender::Packetizer;
+        use std::time::{Duration, Instant};
+
+        let packet = rate / 1_000;
+        let gap = (hours * 3_600.0 * f64::from(rate)) as u64 as u32;
+        // As a receive timed by PTP sizes it.
+        let config = ReceiverConfig::new(97, Encoding::L24, 1, rate, rate as usize / 2);
+        let mut receiver = Receiver::new(config);
+        let mut reader = receiver.reader();
+        let audio = vec![0.5; packet as usize];
+        let mut send = |sequence: u16, count: u32, first: u32| {
+            let mut sender = Packetizer::new(97, Encoding::L24, 1, 7, sequence);
+            for n in 0..count {
+                let mut out = Vec::new();
+                sender.packet(first.wrapping_add(n * packet), &audio, &mut out);
+                receiver.push(&out, 0, None).unwrap();
+            }
+        };
+        // The second it stopped at, `gap` before the first frame played here.
+        let now = 4_000_000_000u32;
+        send(0, 1_000, now.wrapping_sub(gap).wrapping_sub(rate));
+        let mut playout = Playout::new(1, rate, 48_000);
+        let frame = |ms: u64| now.wrapping_add((ms * u64::from(rate) / 1_000) as u32);
+        let mut out = [0.0f32; 480];
+        for block in 0..5 {
+            playout.render(&mut reader, (frame(block * 10), 0.0), &mut out);
+            assert_eq!(out, [0.0; 480]);
+        }
+        playout.accountant.began_earlier(gap);
+        // It is back, 40 ms ahead of what plays.
+        let (mut ms, mut sent) = (50u64, 0u64);
+        let (mut longest, mut slow, mut sounds) = (Duration::ZERO, 0, None);
+        while ms < 20_000 && sounds.is_none_or(|at| ms < at + 1_000) {
+            // Packets one after another from the 50th ms on, with no hole.
+            let due = (ms - 10) * u64::from(rate) / 1_000 / u64::from(packet);
+            let first = frame(50).wrapping_add(sent as u32 * packet);
+            send(
+                40_000u64.wrapping_add(sent) as u16,
+                (due - sent) as u32,
+                first,
+            );
+            sent = due;
+            let began = Instant::now();
+            playout.render(&mut reader, (frame(ms), 0.0), &mut out);
+            let took = began.elapsed();
+            longest = longest.max(took);
+            slow += usize::from(took > Duration::from_millis(100));
+            // The card goes on at what is due when the block is done.
+            ms += (took.as_millis() as u64).max(10);
+            if sounds.is_none() && out[432..].iter().all(|s| *s > 0.4) {
+                sounds = Some(ms);
+            }
+        }
+        (longest, slow, sounds.expect("it never came back") - 50)
+    }
+
+    /// However long a stream was silent, the block it comes back in is as
+    /// short as any: also past 2^31 stream frames (12.4 h at 48 kHz), from
+    /// where a run is too long to compare its ends as wrapping numbers.
+    #[test]
+    fn a_stream_back_after_hours_of_silence_costs_no_long_block() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let round = 2f64.powi(32) / f64::from(rate) / 3_600.0;
+            for part in [0.4, 0.501, 0.75, 0.999, 1.001, 1.6] {
+                let hours = part * round;
+                let (longest, slow, silent_ms) = back_after(rate, hours);
+                println!(
+                    "measured: {rate} Hz, back after {hours:.1} h: longest block {longest:?}, \
+                     {slow} over 100 ms, sounds after {silent_ms} ms"
+                );
+                if slow > 0 {
+                    // Or the machine held the test off: then not again.
+                    assert_eq!(back_after(rate, hours).1, 0, "{rate} Hz, {hours} h");
+                }
+            }
+        }
+    }
+
     /// What a whole playout gives, with its counts, against the loops of
     /// before (one sum at a time, each frame noted by itself): random
     /// audio with losses and stalls, at every rate a stream or a card runs

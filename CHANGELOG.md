@@ -13,16 +13,19 @@ under them and stay as written.
 
 ## Unreleased
 
-### Fixed: one block of playback could take seconds
+### Fixed: a stream back after half a day stopped all sound for 2 to 3 s
 
-`anyway-stream`. As a silence ends, the audio callback counts how much of it
-came late, over what the receive buffer still holds. Where the silence lay
-wholly before that, it counted over 2 billion frames instead of none: 2 to 3
-s of work in one block, with every output silent meanwhile. It happened where
-a card plays all it missed and catches up from about 1.4 s behind. The sound
-cards here skip to the present instead. It never counts more than the buffer
-holds now, whatever it is asked. In every version from 0.1.0-alpha.5 to
-0.1.0-beta.11.
+`anyway-stream`. A stream that had been silent for more than 12.4 hours at 48
+kHz (13.5 at 44.1, 6.2 at 96, 3.1 at 192), its receive session running on,
+and then came back held up the audio callback for 2 to 3 s, once, and with it
+everything else on that sound card. As a silence ends, the callback counts
+how much of it came late; it went through 2 billion frames there, and never
+goes through more than the receive buffer holds now. It did so for silences
+up to twice as long, then not, and so on in turn. Playback that ran late by
+all the buffer holds, and caught up, did it too: that takes a card that plays
+all it missed, and the cards here skip to the present. In every version from
+0.1.0-alpha.5 to 0.1.0-beta.11. Anyway Route joins a silent stream again
+every 30 s, so it does not come to this.
 
 ### Fixed: sessions that dnsmasq serves are found with `--dns-domain`
 

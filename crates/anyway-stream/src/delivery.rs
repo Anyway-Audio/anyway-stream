@@ -636,6 +636,16 @@ impl Accountant {
             .and_then(|open| open.media)
     }
 
+    /// Tests only: the run under way began `frames` stream frames earlier
+    /// than it did, so that hours of silence need not be played.
+    #[cfg(test)]
+    pub(crate) fn began_earlier(&mut self, frames: u32) {
+        let open = self.open.as_mut().expect("a run under way");
+        assert!(!open.jumped, "a run that jumped is not looked at");
+        let (from, _) = open.media.as_mut().expect("read from the stream");
+        *from = from.wrapping_sub(frames);
+    }
+
     /// `frames` device frames played as silence, the first at `local_ns`,
     /// read from stream frame `media` (`None`: not read from the stream).
     pub(crate) fn silent(&mut self, frames: u64, media: Option<u32>, local_ns: Option<i64>) {
