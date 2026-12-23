@@ -102,6 +102,10 @@ pub enum MixerCommand {
     Add(FeedId, Box<FeedState>),
     /// Fades a feed out and then retires it.
     Remove(FeedId),
+    /// Allows a feed's network this many stream frames, if that makes its
+    /// delay shorter ([`LinkOffset::lower_network`]). The delay comes down
+    /// 1 ms in 2 s, with no gap. Nothing for a feed that is not playing.
+    LowerNetwork(FeedId, u32),
 }
 
 /// A feed made ready to play: its configuration and all the memory it
@@ -367,7 +371,10 @@ impl FeedState {
                 shared.late_beyond_us.fetch_max(worst_us, Ordering::Relaxed);
             }
         }
-        let offset_us = self.link_offset.frames() as i64 * 1_000_000 / media.sample_rate as i64;
+        // What it is now, on the way to a shorter one too.
+        let left = self.playout.stats().glide_frames.round() as i64;
+        let offset = i64::from(self.link_offset.frames()) + left;
+        let offset_us = offset * 1_000_000 / media.sample_rate as i64;
         shared.offset_us.store(offset_us, Ordering::Relaxed);
         shared
             .offset_raises
@@ -615,6 +622,13 @@ impl Mixer {
                 Ok(MixerCommand::Remove(id)) => {
                     if let Some(feed) = self.feeds.iter_mut().find(|f| f.id == Some(id)) {
                         feed.removing = true;
+                    }
+                }
+                Ok(MixerCommand::LowerNetwork(id, frames)) => {
+                    if let Some(feed) = self.feeds.iter_mut().find(|f| f.id == Some(id)) {
+                        let late = feed.running_late.load(Ordering::Relaxed);
+                        let down = feed.link_offset.lower_network(frames, late);
+                        feed.playout.glide(down as i32);
                     }
                 }
                 Err(_) => break,
@@ -1382,6 +1396,38 @@ mod tests {
         clock.stream_timed.store(false, Ordering::Relaxed);
         bench.run(20);
         assert_eq!(stats.offset(), Some((retimed, raised)));
+    }
+
+    #[test]
+    fn a_feed_told_to_comes_down_slowly_without_a_gap() {
+        let mut bench = Bench::new(1);
+        let config = bench.config(1000.0, 0.5, 1, vec![Some(0)]);
+        let config = FeedConfig {
+            link_offset: LinkOffset::automatic(RATE, 480),
+            ..config
+        };
+        let feed = feed_state(config, RATE, 1).unwrap();
+        let stats = feed.stats();
+        let add = MixerCommand::Add(FeedId(1), feed);
+        bench.commands.try_send(add).unwrap();
+        bench.run(SETTLED + 20);
+        let (before, raises) = stats.offset().expect("playing");
+        let playing = bench.out[0].len() - 10 * BLOCK;
+        // 10 ms for the network to 3.
+        let lower = MixerCommand::LowerNetwork(FeedId(1), 144);
+        bench.commands.try_send(lower).unwrap();
+        let second = RATE as usize / BLOCK;
+        bench.run(7 * second);
+        let (halfway, _) = stats.offset().unwrap();
+        assert!((before - halfway - 3.5).abs() < 0.1, "{before}, {halfway}");
+        bench.run(8 * second);
+        let (after, raised) = stats.offset().unwrap();
+        assert!((before - after - 7.0).abs() < 0.1, "{before}, {after}");
+        assert_eq!(raised, raises);
+        assert_eq!(stats.resyncs.load(Ordering::Relaxed), 0);
+        let heard = &bench.out[0][playing..];
+        assert_no_gap(heard, 0, 0.49);
+        assert!(largest_step(heard) <= tone_step(1000.0, 0.5) * 1.001);
     }
 
     #[test]

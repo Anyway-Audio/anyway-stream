@@ -206,6 +206,16 @@ fn following_a_retime_allocates_nothing() {
         raises + 1,
         "not followed"
     );
+    // Told to come down again, it does so without memory either.
+    let (raised, _) = stats.offset().unwrap();
+    let made = counted(|| {
+        let lower = MixerCommand::LowerNetwork(FeedId(0), 480);
+        commands.try_send(lower).unwrap();
+        render(200);
+    });
+    assert_eq!(made, (0, 0), "coming down allocated or freed memory");
+    let (now, _) = stats.offset().unwrap();
+    assert!((raised - now - 1.0).abs() < 0.1, "{raised} ms, then {now}");
 }
 
 /// A stream at 48 kHz played on a card at 44.1 kHz (the resampler's path)

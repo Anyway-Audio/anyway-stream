@@ -31,6 +31,15 @@ with the network threads through atomics, so it never waits on them.
 Sound cards with 16-, 24- or 32-bit integer samples work as well as float
 ones (tried on one 32-bit card on Linux; 16- and 24-bit by test only).
 
+A change of the delay is a restart: the read position jumps, and that is
+heard. A delay that is longer than it need be can come down without one
+(`LinkOffset::lower_network` and `Playout::glide`): the playout reads
+0.05 % fast until it is there, 1 ms in 2 s, which shifts the pitch by
+under a cent. The loop that follows the card's clock does not see it, so
+it keeps what it has learned. The other way is not used for a delay that
+has proved too short, as audio would be missing until it had grown. No
+command asks for either yet.
+
 ## Receiving without PTP, and the media clock
 
 A stream can be received without PTP, which is what a laptop on Wi-Fi

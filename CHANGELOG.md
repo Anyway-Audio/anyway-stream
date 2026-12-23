@@ -13,6 +13,21 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: a playout delay that comes down without a gap
+
+`anyway-stream` and `anyway-stream-audio`. No default changes, and no
+command uses it yet.
+
+- `Playout::glide` changes a playout's delay by reading 0.05 % fast or
+  slow, 1 ms in 2 s: no gap, no jump, and under a cent of pitch. Until now
+  every change was a restart, which is heard. `PlayoutStats::glide_frames`
+  says how much is left.
+- `LinkOffset::lower_network` shortens an automatic link offset, but never
+  below what the card has needed and 2 ms, nor below how late packets are
+  known to run and 5 ms.
+- `MixerCommand::LowerNetwork` does both for a feed that is playing.
+- A delay that proves too short is still raised at once, with a restart.
+
 ### Changed: the sends of `anyway card` are stamped when they are sent
 
 `anyway-card-bridge` and the `anyway` command (the Mac's sound card, and
