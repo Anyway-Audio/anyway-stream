@@ -17,7 +17,7 @@ use anyway_stream::net;
 use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::sdp::{RefClock, StreamInfo};
 use anyway_stream::receive_session::{ReceiveOptions, ReceiveSession};
-use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession};
+use anyway_stream::send_session::{self, PacketSource, SendConfig, SendSession, Tone};
 
 /// As in `tests/sessions.rs`: the loopback interface if multicast works on
 /// it, the one `ANYWAY_STREAM_TEST_INTERFACE` names, or none (skipped).
@@ -726,6 +726,15 @@ fn am824_streams_are_sent_and_received_exact() {
         (44_100, 125, 60),
         (96_000, 1000, 2),
         (96_000, 125, 30),
+        // Levels AX, B, BX, C and CX with fewer than the most.
+        (48_000, 1000, 4),
+        (44_100, 1000, 2),
+        (44_100, 1000, 4),
+        (48_000, 125, 8),
+        (44_100, 125, 8),
+        (96_000, 125, 4),
+        (48_000, 125, 32),
+        (96_000, 125, 16),
     ]
     .into_iter()
     .enumerate()
@@ -1113,6 +1122,345 @@ fn every_combination_of_table_3_is_received_exact() {
             }
         });
     }
+}
+
+/// The packets of a stream as they leave, off a socket of the test's own.
+fn captured(mut config: SendConfig, wanted: usize) -> Vec<Vec<u8>> {
+    let interface = interface().expect("checked by the caller");
+    let group = config.destination.expect("given");
+    let (encoding, channels) = (config.encoding, usize::from(config.channels));
+    // A port of its own: a socket on one port hears every group joined on
+    // it, those of the other tests too.
+    config.port = 40_000 + u16::from(group.octets()[3]);
+    let mut sender = SendSession::open(interface, config, None, free_running()).expect("sent");
+    let socket = net::open_receiver(group, sender.stream().port, interface, false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut source = Pattern {
+        encoding,
+        channels,
+        next: 0,
+    };
+    let (mut heard, mut buf) = (Vec::new(), [0u8; 2048]);
+    while heard.len() < wanted {
+        while sender.send_next(&mut source).resynced {}
+        let n = socket.recv(&mut buf).expect("a packet a send");
+        heard.push(buf[..n].to_vec());
+    }
+    heard
+}
+
+/// SMPTE ST 2110-31 5.3 and 5.5: an AM824 stream's marker bit is 0, and its
+/// timestamps are the frames of the reference clock with no offset, a
+/// packet's frames apart: each is the frame its block phase is taken from.
+#[test]
+fn am824_packets_have_no_marker_and_timestamps_of_the_reference_clock() {
+    use anyway_stream::proto::am824::Subframe;
+    use anyway_stream::proto::rtp::RtpPacket;
+    if interface().is_none() {
+        return;
+    }
+    for (n, (rate, frames)) in [(48_000, 48), (48_000, 6), (44_100, 48), (96_000, 12)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut config = SendConfig::new("am824 header", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 249, 30 + n as u8));
+        config.encoding = Encoding::Am824;
+        config.sample_rate = rate;
+        config.frames_per_packet = frames;
+        let clock = MediaClock {
+            sample_rate: rate,
+            offset: 0,
+        };
+        let packets = captured(config, 100);
+        let now = clock.frame(net::system_tai_ns()) as u32;
+        let mut last: Option<u32> = None;
+        let mut starts = 0;
+        for bytes in &packets {
+            assert_eq!(bytes[1] & 0x80, 0, "the marker bit");
+            let packet = RtpPacket::parse(bytes).unwrap();
+            let timestamp = packet.header.timestamp;
+            // The last left a moment ago, the first at most 10 s.
+            assert!(
+                now.wrapping_sub(timestamp) < 10 * rate,
+                "{timestamp} at {now}"
+            );
+            if let Some(last) = last.replace(timestamp) {
+                assert_eq!(timestamp.wrapping_sub(last) % frames, 0);
+            }
+            // The media frame is counted in 64 bits, the timestamp is its
+            // low 32 (2^32 is no multiple of 192): the phase by the frame.
+            let frame = clock.frame(net::system_tai_ns());
+            let frame = frame - i64::from((frame as u32).wrapping_sub(timestamp));
+            for (k, word) in packet.payload.as_chunks::<4>().0.iter().enumerate() {
+                let at_start = (frame + (k / 2) as i64) % 192 == 0 && k % 2 == 0;
+                let subframe = Subframe::from_bytes(*word);
+                assert_eq!(subframe.block_start, at_start, "{rate} Hz, frame {frame}");
+                starts += usize::from(at_start);
+            }
+        }
+        assert!(starts > 0);
+    }
+}
+
+/// ST 2110-31 6.2: a channel order by ST 2110-30 is said for AM824 as for
+/// L24, and read back.
+#[test]
+fn a_channel_order_is_said_with_am824() {
+    use anyway_stream::proto::fmtp::ChannelOrder;
+    let Some(interface) = interface() else { return };
+    let mut config = SendConfig::new("am824 order", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 249, 40));
+    config.encoding = Encoding::Am824;
+    config.format_parameters.channel_order = Some(ChannelOrder::parse("ST").unwrap());
+    let sender = SendSession::open(interface, config, None, free_running()).unwrap();
+    let text = sender.description();
+    assert!(text.contains("channel-order=SMPTE2110.(ST)"), "{text}");
+    assert!(text.contains(" AM824/48000/2"), "{text}");
+}
+
+/// Packets of `lengths` frames taken in turn, made by the packetizer and
+/// given to the receiver in `order` (by packet): what it plays is the
+/// pattern, bit for bit, but the first `muted` frames.
+fn pushed(
+    encoding: Encoding,
+    (rate, channels): (u32, usize),
+    lengths: &[usize],
+    order: &[usize],
+    muted: usize,
+) {
+    use anyway_stream::receiver::{Receiver, ReceiverConfig};
+    use anyway_stream::sender::Packetizer;
+    let mut receiver = Receiver::new(ReceiverConfig::new(97, encoding, channels, rate, 16_384));
+    let mut packetizer = Packetizer::new(97, encoding, channels, 0x51, 0);
+    let (mut frame, mut packets) = (0usize, Vec::new());
+    let value =
+        |frame: usize, c: usize| pattern(encoding, frame as u32, c) as f32 / scale(encoding);
+    for n in 0..order.len() {
+        let frames = lengths[n % lengths.len()];
+        let audio: Vec<f32> = (0..frames * channels)
+            .map(|k| value(frame + k / channels, k % channels))
+            .collect();
+        let mut packet = Vec::new();
+        let _ = packetizer.packet_at(frame as i64, frame as u32, &audio, &mut packet);
+        packets.push(packet);
+        frame += frames;
+    }
+    for (at, &n) in order.iter().enumerate() {
+        receiver
+            .push(&packets[n], at as i64 * 125_000, None)
+            .unwrap_or_else(|e| panic!("{encoding:?} packet {n}: {e:?}"));
+    }
+    let counts = receiver.counts();
+    assert_eq!(
+        (counts.lost, counts.rejected, counts.too_late),
+        (0, 0, 0),
+        "{counts:?}"
+    );
+    let mut audio = vec![0f32; frame * channels];
+    receiver.reader().read(0, &mut audio);
+    for (at, samples) in audio.chunks_exact(channels).enumerate().skip(muted) {
+        for (c, sample) in samples.iter().enumerate() {
+            assert_eq!(*sample, value(at, c), "{encoding:?} frame {at} channel {c}");
+        }
+    }
+}
+
+/// AES67-2023 7.2 (PICS 7.2.0-2 and 7.2.0-3): a receiver is told no packet
+/// time; the length of each packet may be another, and the audio is whole.
+#[test]
+fn a_change_of_packet_time_in_a_stream_loses_nothing() {
+    let order: Vec<usize> = (0..60).collect();
+    for lengths in [&[48, 6][..], &[6, 12, 48, 16, 192]] {
+        pushed(Encoding::L24, (48_000, 2), lengths, &order, 0);
+        pushed(Encoding::L16, (48_000, 2), lengths, &order, 0);
+    }
+}
+
+/// The same through a session: a description that says 1 ms, or 125 µs, of
+/// a stream sent at the other, or says none (read as 1 ms).
+#[test]
+fn a_wrong_packet_time_in_the_description_loses_nothing() {
+    let Some(interface) = interface() else { return };
+    for (n, (sent_frames, said)) in [(6, 48), (48, 6)].into_iter().enumerate() {
+        let mut config = SendConfig::new("wrong ptime", 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 249, 50 + n as u8));
+        config.frames_per_packet = sent_frames;
+        let mut sender = SendSession::open(interface, config, None, free_running()).unwrap();
+        let mut info = sender.stream().clone();
+        info.frames_per_packet = said;
+        let receiver = ReceiveSession::start(interface, &info, None, stream_timed()).unwrap();
+        let mut source = Pattern {
+            encoding: Encoding::L24,
+            channels: 2,
+            next: 0,
+        };
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(300) {
+            sender.send_next(&mut source);
+        }
+        assert!(wait_for(|| receiver.counts().packets >= sender.sent()));
+        let counts = receiver.counts();
+        assert_eq!(
+            (counts.lost, counts.rejected, counts.timestamp_jumps),
+            (0, 0, 0),
+            "{counts:?}"
+        );
+        let mut reader = receiver.reader();
+        let head = reader.head().unwrap();
+        let mut audio = vec![0f32; 2 * 4_800];
+        reader.read(head.wrapping_sub(4_800), &mut audio);
+        let first = (audio[0] * scale(Encoding::L24)).round() as i64;
+        let n0 = (first + i64::from(offset(Encoding::L24))) as u32;
+        for (at, frame) in audio.as_chunks::<2>().0.iter().enumerate() {
+            let want = |c| pattern(Encoding::L24, n0 + at as u32, c) as f32 / scale(Encoding::L24);
+            assert_eq!(*frame, [want(0), want(1)], "frame {at}");
+        }
+    }
+}
+
+/// ST 2110-31 5.6 (AES67 7.5): AM824 packets up to 19 packet times out of
+/// their order are all placed, as PCM's are, once the stream plays (it is
+/// silent until a block of channel status in order says it is PCM).
+#[test]
+fn am824_packets_out_of_place_are_all_placed() {
+    // Three blocks of channel status in order.
+    let mut order: Vec<usize> = (0..96).collect();
+    for block in 0..20 {
+        order.extend((96 + block * 20..96 + (block + 1) * 20).rev());
+    }
+    for (rate, frames) in [(48_000, 6), (44_100, 6), (96_000, 12)] {
+        pushed(
+            Encoding::Am824,
+            (rate, 8),
+            &[frames],
+            &order,
+            2 * 192 + frames,
+        );
+    }
+}
+
+/// ST 2110-31 clause 7, levels D and DX: 80 µs packets (90 µs at 44.1 kHz)
+/// of 80 subframes, 40 at 96 kHz, are received.
+#[test]
+fn am824_at_80_us_with_the_most_channels_is_received() {
+    let order: Vec<usize> = (0..400).collect();
+    for (rate, frames, channels) in [(48_000, 4, 80), (44_100, 4, 80), (96_000, 8, 40)] {
+        pushed(
+            Encoding::Am824,
+            (rate, channels),
+            &[frames],
+            &order,
+            2 * 192 + frames,
+        );
+    }
+}
+
+/// ST 2110-10 6.2: RTCP on the network, on the stream's own port and the
+/// next, disturbs no receiver.
+#[test]
+fn rtcp_beside_and_among_the_media_is_ignored() {
+    let Some(interface) = interface() else { return };
+    let mut config = SendConfig::new("rtcp", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 249, 60));
+    config.port = 40_160;
+    let mut sender = SendSession::open(interface, config, None, free_running()).unwrap();
+    let info = sender.stream().clone();
+    let receiver = ReceiveSession::start(interface, &info, None, stream_timed()).unwrap();
+    let rtcp = net::open_sender(interface, 1, 0).unwrap();
+    // The stream's SSRC, off its first packet.
+    let listener = net::open_receiver(info.destination, info.port, interface, false).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    while sender
+        .send_next(&mut Tone::new(1000.0, -20.0, 48_000, 2))
+        .resynced
+    {}
+    let mut first = [0u8; 2048];
+    assert!(listener.recv(&mut first).unwrap() > 12);
+    let ssrc = &first[8..12];
+    // A sender report (200) with an SDES (202) after it, a receiver report
+    // (201) and a BYE (203), of the stream's own size and less, and with its
+    // SSRC wherever one could be read: only the packet type tells them from
+    // the media.
+    let report = |kind: u8, words: u16| {
+        let mut bytes = vec![0x80, kind];
+        bytes.extend(words.to_be_bytes());
+        bytes.extend(ssrc.repeat(usize::from(words)));
+        bytes
+    };
+    let compound = [report(200, 6), report(202, 3)].concat();
+    let kinds = [compound, report(201, 1), report(203, 1), report(200, 74)];
+    let mut source = Pattern {
+        encoding: Encoding::L24,
+        channels: 2,
+        next: 0,
+    };
+    let mut others = 0u64;
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(500) {
+        sender.send_next(&mut source);
+        for port in [info.port, info.port + 1] {
+            let bytes = &kinds[others as usize % kinds.len()];
+            rtcp.send_to(bytes, (info.destination, port)).unwrap();
+        }
+        others += 1;
+    }
+    assert!(wait_for(|| receiver.counts().packets >= sender.sent()));
+    let counts = receiver.counts();
+    assert_eq!(counts.packets, sender.sent(), "{counts:?}");
+    assert_eq!(
+        (
+            counts.lost,
+            counts.timestamp_jumps,
+            counts.sequence_restarts,
+            counts.ssrc_changes
+        ),
+        (0, 0, 0, 0),
+        "{counts:?}"
+    );
+    let mut reader = receiver.reader();
+    let head = reader.head().unwrap();
+    let mut audio = vec![0f32; 2 * 9_600];
+    reader.read(head.wrapping_sub(9_600), &mut audio);
+    let first = (audio[0] * scale(Encoding::L24)).round() as i64;
+    let n0 = (first + i64::from(offset(Encoding::L24))) as u32;
+    for (at, frame) in audio.as_chunks::<2>().0.iter().enumerate() {
+        let want = pattern(Encoding::L24, n0 + at as u32, 0) as f32 / scale(Encoding::L24);
+        assert_eq!(frame[0], want, "frame {at}");
+    }
+}
+
+/// ST 2110-10 6.2: each stream has a group and port of its own, and one
+/// SSRC there: two sent at once with nothing chosen share neither.
+#[test]
+fn two_streams_never_share_a_group_and_port() {
+    let Some(interface) = interface() else { return };
+    let mut seen = std::collections::HashSet::new();
+    let sessions: Vec<SendSession> = (0..32)
+        .map(|n| {
+            let config = SendConfig::new(format!("stream {n}"), 2);
+            SendSession::open(interface, config, None, free_running()).unwrap()
+        })
+        .collect();
+    for session in &sessions {
+        let stream = session.stream();
+        assert!(
+            seen.insert((stream.destination, stream.port)),
+            "{} again",
+            stream.destination
+        );
+    }
+    let mut config = SendConfig::new("one ssrc", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 249, 61));
+    let ssrcs: std::collections::HashSet<Vec<u8>> = captured(config, 200)
+        .iter()
+        .map(|packet| packet[8..12].to_vec())
+        .collect();
+    assert_eq!(ssrcs.len(), 1);
 }
 
 /// AES67-2023 7.1, Annex G.4 R3: a receiver should take 44.1 kHz L16 in

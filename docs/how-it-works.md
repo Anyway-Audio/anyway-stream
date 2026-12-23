@@ -314,6 +314,20 @@ off) the sender keeps the clause's limit instead: packets later than that
 are given up and skipped in the sequence numbers, as after a stall, and
 those still within it are sent.
 
+A packet is 1,480 bytes at most, which an interface of the usual 1,500
+takes whole. Where the interface takes less (its MTU; a VPN's is often
+1,420) `send` and `card` warn, with what would fit, and the system sends
+each packet in fragments. With `--conformance strict` (or `st2110-10=strict`,
+or `SendConfig::fragments` off) the send is refused, as SMPTE ST 2110-10
+clause 6.3 asks, and no router cuts its packets either (DF; Linux and
+Windows).
+
+On Linux the size of a stream's packets goes by its own interface alone. What
+the network says of a later link (ICMP type 3, code 4) is not believed, since
+anyone can send that: forged ones neither stop a stream nor have it sent in
+fragments (`scripts/path-mtu.sh`). AES67-2023 6.1.2 says a sender should stop
+at one; this one does not, on purpose. macOS and Windows have not been tried.
+
 The default departs from AES67-2023 clause 7.5 (`aes67.late-burst`; a sender's packets within 17
 packet times of their time, 17 ms at most), which a computer without
 real-time scheduling does not keep: on a loaded Windows desktop without
@@ -613,7 +627,7 @@ Every range J.3.2 and J.4.2 give can be configured
 | logSyncInterval | `--ptp-sync-interval` | -1 to 1 | 0 |
 | logMinDelayReqInterval | `--ptp-delay-req-interval` | 0 to 5 (J.3.2; taken under J.4 too) | 0 |
 | announceReceiptTimeout | `--ptp-announce-timeout` | 2 to 10 | 3 |
-| logMinPdelayReqInterval | `--ptp-pdelay-interval` | 0 to 5 (J.4.2; under every profile) | 0 |
+| logMinPdelayReqInterval | `--ptp-pdelay-interval` | 0 to 5 (J.4.2; under ST 2059-2 the Sync interval to 5 more, 6.5.2) | 0 (ST 2059-2: the Sync interval) |
 
 A value outside its range is refused with the reason. So is any of the
 first four under another profile, since the AES67 and ST 2059-2 modes

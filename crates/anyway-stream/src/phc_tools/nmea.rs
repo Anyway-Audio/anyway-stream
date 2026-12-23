@@ -240,6 +240,13 @@ pub fn ends_june_or_december(unix_seconds: i64) -> bool {
     d == 1 && (m == 1 || m == 7)
 }
 
+/// Whether the UTC day that `unix_seconds` is in is 30 June or 31 December:
+/// the only days a leap second is believed for, whoever says so. Every one
+/// so far was on one of them.
+pub fn day_may_leap(unix_seconds: i64) -> bool {
+    ends_june_or_december(unix_seconds.div_euclid(86_400) * 86_400 + 86_399)
+}
+
 /// The date (year, month, day) of day `z` since 1970-01-01.
 pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;

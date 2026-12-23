@@ -2312,6 +2312,7 @@ mod tests {
             outputs: outputs.to_vec(),
             session_id: None,
             late_burst: true,
+            fragments: true,
         }
     }
 
