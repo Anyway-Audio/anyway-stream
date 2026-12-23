@@ -3732,6 +3732,59 @@ mod tests {
         }
     }
 
+    /// IEEE 1588-2019 I.3.2 and I.4.2: priority1 and priority2 are 128
+    /// unless set, read back from a clock that serves by its quality under
+    /// either default profile, and from one that only follows.
+    #[test]
+    fn under_the_ieee_1588_default_profiles_the_priorities_are_128_unless_set() {
+        use ptp::management::{self, action, id, DefaultDs, Management, Tlv};
+        let read_back = |clock: ClockConfig| {
+            let mut clock = OrdinaryClock::new(clock, ClockModel::fixed(0, 0));
+            let request = management::write(&Management {
+                header: ptp::Header {
+                    message_type: ptp::MANAGEMENT,
+                    domain: 0,
+                    flags: 0,
+                    correction: 0,
+                    source: port_identity(9),
+                    sequence_id: 1,
+                    log_interval: management::LOG_INTERVAL_NONE,
+                },
+                target: PortIdentity::ALL,
+                starting_boundary_hops: 1,
+                boundary_hops: 1,
+                action: action::GET,
+                tlv: Tlv::Management {
+                    id: id::DEFAULT_DATA_SET,
+                    data: &[],
+                },
+            })
+            .unwrap();
+            let reply = clock.handle_message(&request, 0);
+            match management::parse(&reply[0].bytes).unwrap().tlv {
+                Tlv::Management { data, .. } => DefaultDs::parse(data).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        for profile in [PtpProfile::Ieee1588E2E, PtpProfile::Ieee1588P2P] {
+            for (config, slave_only) in [
+                (PtpConfig::serve_by_quality(0), false),
+                (PtpConfig::follow(0), true),
+            ] {
+                let config = PtpConfig { profile, ..config };
+                assert_eq!(profile_refusal(&config), None);
+                let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
+                let default = read_back(plan.clock);
+                assert_eq!(default.slave_only, slave_only, "{profile:?}");
+                assert_eq!(
+                    (default.priority1, default.priority2),
+                    (128, 128),
+                    "{profile:?}, slave-only {slave_only}"
+                );
+            }
+        }
+    }
+
     /// IEEE 1588-2019 7.1.4 (Table 2): the older start, from
     /// [`PtpOptions`], refuses the reserved domains too, before it opens
     /// anything.

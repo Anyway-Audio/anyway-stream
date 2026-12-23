@@ -137,7 +137,10 @@ fn version_mismatch() {
     );
     let msg = e.to_string();
     assert!(msg.contains("reinstall"), "{msg}");
-    assert!(msg.contains('2') && msg.contains('1'), "{msg}");
+    assert!(
+        msg.contains(&LAYOUT_VERSION.to_string()) && msg.contains('1'),
+        "{msg}"
+    );
 }
 
 #[test]
@@ -348,4 +351,37 @@ fn set_channels_rejects_out_of_range() {
             "{i},{o}"
         );
     }
+}
+
+#[test]
+fn revoked_memory_stops_an_owner_and_a_watcher_at_once() {
+    let p = Plugin::new("revoke");
+    card_running(&p);
+    let mut owner = Card::own_named_as(p.name(), me()).unwrap();
+    let watcher = Card::watch_named(p.name()).unwrap();
+    owner.write_input(0, &[0.0; 4]).unwrap();
+    // The plug-in made new memory for another user and withdrew this one.
+    p.region.revoke();
+    assert_eq!(owner.write_input(4, &[0.0; 4]), Err(Reconfigured));
+    let mut out = [0.0; 4];
+    assert_eq!(owner.read_output(0, &mut out), Err(Reconfigured));
+    assert_eq!(watcher.read_output(0, &mut out), Err(Reconfigured));
+    assert!(matches!(owner.reattach(), Err(AttachError::Revoked)));
+    assert!(matches!(
+        Card::watch_named(p.name()),
+        Err(AttachError::Revoked)
+    ));
+    assert!(matches!(
+        Card::own_named_as(p.name(), 7),
+        Err(AttachError::Revoked)
+    ));
+}
+
+#[test]
+fn the_new_errors_say_what_happened() {
+    assert_eq!(
+        AttachError::NotConsoleUser.to_string(),
+        "Another user is at the Mac's screen; the card goes to that user's Anyway."
+    );
+    assert!(AttachError::Revoked.to_string().contains("withdrew"));
 }

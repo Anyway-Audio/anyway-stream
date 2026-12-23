@@ -11,7 +11,32 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
-## Unreleased
+## Anyway Stream 0.1.0-beta.10 (2026-12-23)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.10; the Mac card crates `anyway-card-layout`
+0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This release requires Anyway
+Base's 0.1.0-beta.11 of its crates, or any later 0.1.
+
+Moving from 0.1.0-beta.9:
+
+- Under `--conformance strict`, a sender no longer sends a packet later
+  than 17 packet times (`aes67.late-burst`; the default is unchanged), and
+  the election weighs masters by their Announces alone. A standard made
+  strict by itself (`aes67=strict`) is taken.
+- The Mac card's memory goes to the console user's engine only: the card,
+  its plug-in and the engine must all come from this release (layout 3,
+  **Breaking** for the alpha card crates).
+- The statements for the other standards are in `docs/conformance/`.
+
+### Added: statements for six more standards
+
+- Statements for ST 2110-10:2022, ST 2110-30:2025, ST 2110-31:2022,
+  ST 2022-7:2019, IEEE 1588-2019 and ST 2059-2:2021 (as a follower), in
+  docs/conformance beside the one for AES67-2023. They are self-assessed:
+  no outside body has tested or certified anything here. A requirement
+  that only the code shows is answered "not verified", and one half kept
+  "partial", with the reason.
 
 ### Added: no fragments under strict, and the time looked at as a packet leaves
 
@@ -232,6 +257,59 @@ PipeWire's through the bridge).
   whom it did; and it measures its steadiness against the master it follows
   whatever that one's priority1.
 
+### Changed: the Mac card's memory goes to the console user's engine only
+
+`anyway-card` 0.1.0-alpha.7, `anyway-card-layout` 0.1.0-alpha.6 and the Core Audio plug-in
+0.1.1 (its `pdVr` says `0.1.1 layout 3-3`). **Breaking** (layout 3; `UNKNOWN_FOR_A_CHANGE_NS` is
+gone and `ConsoleWatch` keeps no state). Route ships with these (see its pins).
+
+- The plug-in no longer shares the card's memory under the fixed name
+  `/anyway-card`. It makes it under a new secret name (96 random bits,
+  created exclusively and checked) each time it starts, and gives that
+  name, through the new device property `pdAc`, only to programs of the
+  user at the Mac's screen, padded with a nonce each request sends, so an
+  answer is of use only to the request it was made for. When another user comes to the screen it makes
+  new memory and withdraws the old in the audio path as soon as configd's
+  notification or the next ticker wake (about 85 ms; each wake looks)
+  sees the change. However late those come, the audio path moves nothing
+  to or from memory whose user was not confirmed at the screen in the
+  last 30 s (a lease that fails closed: with no ticker, silence until a look succeeds; 30 s is far
+  above the latest wake seen, 12.3 s; the rightful user is held only if no look succeeds for 30 s;
+  a look that sees another user closes at once; an unknown answer from configd is no news and
+  closes nothing),
+  so the old engine hears the card for at most 30 s after the switch if no look comes. While audio
+  runs, the IO cycle wakes the ticker when its last look is over 100 ms old, and each late look logs
+  the IO calls held, starts and stops since the one before. The plug-in's ticker is woken
+  by a strict dispatch timer (the log says when the timer did not fire and the ticker's own
+  wait woke it), and IO starting asks it for a fresh look without waiting. Only the memory is gated: the card is
+  still an ordinary Core Audio device for every user's programs. The
+  channel counts and names take changes only from the console user's
+  programs (new `ControlError::NotConsoleUser`). The old fixed name is held
+  by a one-page object of the plug-in's, mode 0600 (an older plug-in put
+  back replaces it with its own). That object also records the name of the memory shared now,
+  written before the name is given out: when Core Audio restarts (or crashes) under a running
+  engine, the plug-in's next start withdraws that memory, so the engine sees the card changed,
+  asks again and carries on without a restart, and removes its name, so the memory (about 17 MB)
+  does not stay until the Mac restarts. `uninstall.sh` removes no shared memory and says a
+  restart of the Mac frees it; the new `anyway-card forget-memory` (by hand) removes it from the library. If the record cannot be written (another account's
+  `/anyway-card`, or the sandbox), the log says why and that after a Core Audio restart, Route must be
+  restarted. A null answer from configd is no news, whatever SCError says (it gives the same
+  status for every failed lookup); the login window answers uid 0 and closes the card at once. Choosing "Login Window..." in
+  the user menu stops the card for the user at once (the login window is another user at the
+  screen); locking the screen does not. With nobody at the screen, nobody can
+  attach or configure the card.
+- `Card::watch` and `Card::own` attach through `pdAc` and map only
+  `_coreaudiod`'s memory. New `AttachError::NotConsoleUser` (another user
+  is at the screen), `AttachError::Revoked` (the memory was withdrawn) and
+  `AttachError::AnswerNotForUs` (Core Audio answered with a value meant for
+  another request).
+  `watch_named` and `own_named` map only memory of `_coreaudiod` or of the
+  caller's own user.
+- `LAYOUT_VERSION` is 3. `SHM_NAME` is gone (`LEGACY_SHM_NAME` names the
+  old one); new `AccessName` (its `Debug` and `Display` withhold the
+  name), `wrap_name`, `unwrap_name`, `NONCE_BYTES`, `may_access`, `Region::revoke` and `OpenError::Revoked`. An
+  engine and a plug-in of different layouts refuse each other. See
+  `docs/design/card-access.md`.
 
 ## Anyway Stream 0.1.0-beta.9 (2026-12-22)
 

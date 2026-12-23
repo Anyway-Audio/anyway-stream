@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+
+# Anyway Stream's facts for SMPTE ST 2022-7:2019. docs/conformance/st2022-7.md is made
+# from this file and the departure registry: change this, then run
+#   UPDATE_STATEMENTS=1 cargo test -p anyway-stream --test conformance_statement
+#
+# The standard has no form of its own: a number is a clause's, and the
+# letter after it is ours. The features are in our own words: the standard
+# is copyrighted, so its text is never copied here. The kinds of evidence
+# are explained in aes67.toml. A requirement that only the code shows is
+# answered "unverified" here.
+standard = "st2022-7"
+form = "ST 2022-7:2019 clauses 4.10, 6 and 7, as the standard has no form of its own: each number is a clause's, and the letter after it is ours"
+scope = [
+  "**Covers:** `anyway send` with a secondary leg, `anyway receive`, and the library `anyway-stream` under them.",
+  "**Leaves out:** `anyway card` and the sound-card bridges, which send and receive one leg.",
+  "**Strict** changes nothing for this standard: no departure from it is switched.",
+  "**Tried against:** itself only, both legs on one machine's loopback. Two real networks, and any other maker's sender or receiver, are untried.",
+  "**PTP** runs on the first leg's network only.",
+]
+
+[[identification]]
+item = "Supplier"
+answer = "Anyway Audio"
+
+[[identification]]
+item = "Contact"
+answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
+
+[[identification]]
+item = "Implementation and version"
+answer = "Anyway Stream 0.1.0-beta.10: the `anyway` command and the `anyway-stream` library"
+
+[[identification]]
+item = "Systems"
+answer = "Linux (x86-64, aarch64), macOS (Apple silicon), Windows"
+
+[[identification]]
+item = "Protocol"
+answer = "SMPTE ST 2022-7:2019"
+
+[[section]]
+clause = "6"
+title = "Sending"
+
+[[section.statement]]
+id = "6-a"
+level = "shall"
+feature = "At least two streams, each with a copy of every datagram"
+answer = "yes"
+value = "two"
+evidence = [
+  "test:both_legs_carry_byte_identical_datagrams",
+  "ci-test:ten_thousand_packets_are_byte_identical_on_both_legs in PTP between two processes, on loopback",
+]
+note = "`send --secondary-interface`. A leg whose network or queue refuses a packet drops it there, counts it, and does not hold the other up"
+
+[[section.statement]]
+id = "6-b"
+level = "shall"
+feature = "The copies have the same RTP header and payload"
+answer = "yes"
+evidence = [
+  "test:both_legs_carry_byte_identical_datagrams",
+  "ci-test:ten_thousand_packets_are_byte_identical_on_both_legs in PTP between two processes, on loopback",
+]
+
+[[section.statement]]
+id = "6-c"
+level = "information"
+feature = "How the two are signalled"
+value = "one description with `a=group:DUP`, as ST 2110-10 8.5 asks (`the_announcement_is_one_dup_group_of_two_legs_sent_and_withdrawn_on_both`)"
+
+[[section]]
+clause = "4.10"
+title = "The stream put together again"
+
+[[section.statement]]
+id = "4.10-a"
+level = "shall"
+feature = "What comes out is what was sent, whichever leg each packet came by"
+answer = "yes"
+evidence = [
+  "test:alternate_packets_lost_on_each_leg_play_every_packet",
+  "test:either_leg_failing_and_coming_back_plays_every_packet",
+  "test:a_loss_on_either_leg_is_filled_from_the_other",
+]
+note = "Checked on the audio, sample by sample; the end-to-end tests let up to 5 packets of a run be read before they were stored, which a busy machine causes. The packets themselves are not sent on"
+
+[[section]]
+clause = "7"
+title = "Receiving"
+
+[[section.statement]]
+id = "7-a"
+level = "shall"
+feature = "The delay is set at the start"
+answer = "partial"
+evidence = [
+  "test:a_cut_with_the_other_leg_too_late_is_late_and_raises_no_offset",
+  "test:a_measured_need_beyond_the_allowance_is_capped_and_said_once",
+]
+note = "Timed by PTP: fixed by the class at the start and never raised. Timed from the stream's own packets: raised once, when the faster leg fails"
+
+[[section.statement]]
+id = "7-b"
+level = "shall"
+feature = "One of the classes of table 1"
+answer = "partial"
+evidence = ["test:a_leg_at_the_edge_of_class_a_fills_a_cut_of_the_other"]
+note = "Class A, as 7-A says"
+
+[[section.statement]]
+id = "7-A"
+level = "may"
+feature = "Class A: paths up to 10 ms apart"
+answer = "partial"
+evidence = [
+  "test:a_leg_at_the_edge_of_class_a_fills_a_cut_of_the_other",
+  "test:a_leg_cut_for_two_seconds_and_back_leaves_no_gap",
+]
+note = "Seamless when timed by PTP: a leg 10 ms behind fills a cut of the other. Timed from the stream's own packets (no PTP lock, or a sender that keeps its own clock), one short gap is heard when the faster leg fails"
+
+[[section.statement]]
+id = "7-B"
+level = "may"
+feature = "Class B: up to 50 ms"
+answer = "partial"
+evidence = ["test:a_leg_late_beyond_the_bound_but_within_the_ring_still_repairs"]
+note = "`--redundancy-class b`. The merging of the legs is tested 50 ms apart in simulation; no test plays a stream so"
+
+[[section.statement]]
+id = "7-C"
+level = "may"
+feature = "Class C: up to 450 ms at our bit rates"
+answer = "no"
+note = "Not built, and refused"
+
+[[section.statement]]
+id = "7-D"
+level = "may"
+feature = "Class D: up to 150 µs"
+answer = "partial"
+evidence = ["test:identical_legs_play_each_packet_once"]
+note = "Within class A, whose limits hold here too; not offered by name"
+
+[[section]]
+clause = "Annexes A and B"
+title = "Matching and monitoring (informative)"
+
+[[section.statement]]
+id = "A-a"
+level = "information"
+feature = "How copies are matched"
+value = "by SSRC, sequence number and timestamp"
+
+[[section.statement]]
+id = "B-a"
+level = "information"
+feature = "What is reported"
+value = "for each leg, the packets it missed and its state; whether the stream is protected now; the delay allowed"
