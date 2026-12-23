@@ -36,15 +36,8 @@
 # changes nothing, if /Library/Audio/Plug-Ins or its HAL folder is a
 # symbolic link.
 #
-# After Core Audio's restart it removes the shared memory the plug-in
-# left (about 17 MB, which would otherwise stay until the Mac restarts):
-# the system's python3 (/usr/bin/python3, only when a developer folder is
-# chosen, so it never asks to install anything), run as _coreaudiod (the
-# user the memory belongs to, which needs no more) from /, with the code
-# below inline, reads the plug-in's record in /anyway-card (its own,
-# mode 0600), removes the memory it names (only a name of the plug-in's
-# form) and then /anyway-card. Nothing from this folder is run or opened.
-# Without python3 it says that a restart of the Mac frees the memory.
+# It removes no shared memory: the memory the plug-in left (about 17 MB)
+# stays until the Mac restarts, and it says so.
 CDPATH=
 set -e
 HERE="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
@@ -73,49 +66,7 @@ fi
 if ! /usr/bin/killall coreaudiod; then
     echo "WARNING: Core Audio was not restarted (killall coreaudiod failed): the driver is removed but may still be loaded. Run: sudo /usr/bin/killall coreaudiod (if that does nothing: sudo /usr/bin/killall -9 coreaudiod)" >&2
 fi
-# forget-memory python begins (tests/forget_memory.sh runs this code)
-# argv: the held object's name, its owner's user name, the memory's prefix.
-FORGET_PY='
-import _posixshmem, mmap, os, pwd, re, stat, sys
-held, owner, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    fd = _posixshmem.shm_open(held, os.O_RDONLY, 0)
-except FileNotFoundError:
-    print("the plug-in left no shared memory")
-    sys.exit(0)
-try:
-    st = os.fstat(fd)
-    if st.st_uid != pwd.getpwnam(owner).pw_uid or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size < 64:
-        print("not removing " + held + ": it is not the plug-in\x27s (owner, mode or size)")
-        sys.exit(1)
-    m = mmap.mmap(fd, 64, prot=mmap.PROT_READ)
-    record = m[:64]
-    m.close()
-finally:
-    os.close(fd)
-name = None
-if record[:8] == b"AWCNAME1" and record[8] <= 31:
-    text = record[9:9 + record[8]]
-    if re.fullmatch(re.escape(prefix.encode()) + rb"[A-Za-z0-9_-]{16}", text):
-        name = text.decode("ascii")
-if name is not None:
-    try:
-        _posixshmem.shm_unlink(name)
-        print("removed the shared memory the plug-in left")
-    except FileNotFoundError:
-        print("the memory the plug-in recorded was already gone")
-else:
-    print("the plug-in recorded no memory of its own form")
-_posixshmem.shm_unlink(held)
-'
-# forget-memory python ends
-if /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x /usr/bin/python3 ]; then
-    if ! (cd / && /usr/bin/sudo -u _coreaudiod /usr/bin/python3 -I -c "$FORGET_PY" /anyway-card _coreaudiod /anyway-card.); then
-        echo "WARNING: the card's shared memory was not removed; a restart of the Mac frees it" >&2
-    fi
-else
-    echo "the card's shared memory (about 17 MB) stays until the Mac restarts: no python3 here to remove it"
-fi
+echo "the card's shared memory (about 17 MB) stays until the Mac restarts"
 if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then
     if [ -f "$PUTBACK_SH" ] && [ ! -L "$PUTBACK_SH" ]; then
         echo "left $SAVED (the driver install.sh replaced) in place; to install it again: sudo /bin/sh $PUTBACK_SH; to remove it and that file: sudo /bin/rm -rf $SAVED $PUTBACK_SH"

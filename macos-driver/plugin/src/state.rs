@@ -241,14 +241,21 @@ fn make_shared(inputs: u32, outputs: u32) -> Result<(shm::Made, Region), String>
         return Err(format!("the header did not read back: {e:?}"));
     }
     // Before the name is given to anyone: a later start finds it here.
-    if !shm::record(&legacy_name(), made.name.as_str()) {
-        access::log(
-            "could not record the memory's name in the object holding the old fixed name; \
-             a restart of Core Audio leaves this memory until the Mac restarts",
-        );
+    if let Err(why) = shm::record(&legacy_name(), made.name.as_str()) {
+        access::log(&format!(
+            "could not record the memory's name in the object holding the old fixed name {}: \
+             {why}; {UNRECORDED}",
+            legacy_name()
+        ));
     }
     Ok((made, region))
 }
+
+/// What an unrecorded name means, said wherever the record cannot be
+/// written (another account's object, the sandbox refusing it): a restart
+/// of Core Audio leaves the engine on memory nothing withdraws.
+const UNRECORDED: &str = "after a Core Audio restart, Route must be restarted, \
+     and this memory stays until the Mac restarts";
 
 fn region_prefix() -> String {
     let n = REGION_PREFIX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1143,8 +1150,6 @@ pub fn snapshot(addr: &Addr) -> Snapshot {
     }
 }
 
-/// Back to the state before the first Initialize: the ticker stopped (and
-/// joined, before the region goes), the clock forgotten, the region let go,
 /// Tests: as if the plug-in's process ended (a crash, or Core Audio
 /// killed): all its state goes, nothing is withdrawn, unlinked or written
 /// to the shared memory, which stays as the process left it. The mapping
@@ -1170,6 +1175,8 @@ pub fn forget() {
     set_status("");
 }
 
+/// Back to the state before the first Initialize: the ticker stopped (and
+/// joined, before the region goes), the clock forgotten, the region let go,
 /// the default name prefix. Only while no IO runs (tests).
 pub fn reset() {
     ticker::stop();

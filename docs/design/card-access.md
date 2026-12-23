@@ -404,21 +404,24 @@ name is given out (`anyway_card_layout::held`). At Initialize the plug-in
 reads that record, withdraws the memory it names (if it is the plug-in's
 user's and a region's size) and removes its name, then makes the new
 memory. The engine sees `Reconfigured` and `reattach` asks for the new
-name. The uninstaller does the same with `anyway-card forget-memory`, which
-touches only `_coreaudiod`'s objects and only a name the plug-in makes.
-`uninstall.sh` runs nothing from the checkout for this: after its Core
-Audio restart, the system's `python3` with the code inline in the
-script, run as `_coreaudiod` from `/`, reads the record (only from a
-`/anyway-card` of `_coreaudiod`'s, mode 0600), removes the memory it
-names (only `/anyway-card.` and 16 characters of the name's alphabet) and
-`/anyway-card`. With no `python3` (no developer folder chosen, so the
-stub is never run and asks to install nothing) it says a restart of the
-Mac frees the memory.
+name. `uninstall.sh` removes no shared memory: running an interpreter
+from a root script to free 17 MB is more risk than it is worth, so it
+says that a restart of the Mac frees the memory the plug-in left.
+`anyway-card forget-memory` (run by hand, as `_coreaudiod` or root)
+removes it from the library; it touches only `_coreaudiod`'s objects and
+only a name the plug-in makes.
 
-A failed lookup and an answer are kept apart: configd answering that
-nobody is at the screen (no console-user key) reads as the login window,
-uid 0, a departure that closes and rotates at once; only a lookup that
-fails (configd and /dev/console both) is no news.
+A null answer from configd is no news (then the owner of /dev/console is
+asked; if that fails too, nothing changes until the 30 s lease runs out).
+It cannot be read as "nobody at the screen": Apple's SCDConsoleUser.c
+sets kSCStatusNoKey for every failed lookup, configd not answering
+included, so one hiccup would close the card and rotate its memory. The
+login window answers uid 0, another user, which closes at once.
+
+If the plug-in cannot write its record (another account made
+`/anyway-card` first, as after an uninstall, or the sandbox refuses the
+write), it logs why and that after a Core Audio restart, Route must be
+restarted: nothing withdraws the old memory, so the engine stays on it.
 
 "Login Window..." in the user menu stops the card at once: the login
 window (uid 0) is another user at the screen. Locking the screen does not:

@@ -46,10 +46,11 @@ gone and `ConsoleWatch` keeps no state). Route ships with these (see its pins).
   written before the name is given out: when Core Audio restarts (or crashes) under a running
   engine, the plug-in's next start withdraws that memory, so the engine sees the card changed,
   asks again and carries on without a restart, and removes its name, so the memory (about 17 MB)
-  does not stay until the Mac restarts. `uninstall.sh` removes it too, with the system's `python3` and code inline
-  in the script, run as `_coreaudiod` (nothing from the checkout is run); the new
-  `anyway-card forget-memory` does the same from the library. configd answering that nobody is at the screen counts as the login window
-  (a departure, closed at once); a failed lookup is no news. Choosing "Login Window..." in
+  does not stay until the Mac restarts. `uninstall.sh` removes no shared memory and says a
+  restart of the Mac frees it; the new `anyway-card forget-memory` (by hand) removes it from the library. If the record cannot be written (another account's
+  `/anyway-card`, or the sandbox), the log says why and that after a Core Audio restart, Route must be
+  restarted. A null answer from configd is no news, whatever SCError says (it gives the same
+  status for every failed lookup); the login window answers uid 0 and closes the card at once. Choosing "Login Window..." in
   the user menu stops the card for the user at once (the login window is another user at the
   screen); locking the screen does not. With nobody at the screen, nobody can
   attach or configure the card.

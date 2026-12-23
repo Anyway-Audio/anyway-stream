@@ -173,16 +173,10 @@ to nobody else. The design and its reasons are in
   start withdraws that memory and removes its name. The engine sees
   `Reconfigured`, asks again (`reattach`) and carries on with the new
   memory, with no restart; and the old memory (about 17 MB) does not stay
-  until the Mac restarts. `uninstall.sh` removes what the plug-in left
-  after its Core Audio restart with the system's `python3` and code inline
-  in the script, run as `_coreaudiod` (the memory's user) from `/`: it
-  reads the record in `/anyway-card` (only if that is `_coreaudiod`'s,
-  mode 0600), removes the memory it names (only a name of the plug-in's
-  form) and `/anyway-card`. Nothing from the checkout is run or opened.
-  Without `python3` (no developer folder chosen) it says a restart of the
-  Mac frees the memory. `tests/forget_memory.sh` runs that code on fake
-  objects. `anyway-card forget-memory` (as `_coreaudiod` or root) does the
-  same from the library. A package's uninstaller needs the same step.
+  until the Mac restarts. `uninstall.sh` removes no shared memory: it
+  says that a restart of the Mac frees what the plug-in left (about
+  17 MB). `anyway-card forget-memory` (by hand, as `_coreaudiod` or root)
+  removes it from the library.
 - An engine of layout 2 cannot open the card's memory with this plug-in
   (the old name is held, mode 0600). This
   engine with a plug-in of layout 2 gets `AttachError::Version`.
@@ -1543,8 +1537,8 @@ installed: the installed plug-in reports no version).
   file.
 - **The latency margins are constants.** The owner's input lead (144 frames)
   and output lag (48) are not settings, and `status` does not show them.
-- **uninstall.sh leaves the shared memory object** `/anyway-card` until
-  the Mac restarts.
+- **uninstall.sh leaves the shared memory** (`/anyway-card` and the
+  memory it names, about 17 MB) until the Mac restarts, and says so.
 - **Any header change must bump the layout version.** Before the plug-in was
   installed the header could gain fields freely; now an owner built against
   another layout must be refused, so every change to it raises

@@ -206,9 +206,9 @@ pub fn system_console_uid() -> Option<u32> {
 pub(crate) enum Configd {
     /// A user, by uid (the login window's 0 too).
     User(u32),
-    /// Nobody: configd answered that there is no console user.
-    Nobody,
-    /// The lookup failed: configd did not answer.
+    /// A null answer: no news. SCError cannot tell "nobody" from "configd
+    /// did not answer" (Apple's SCDConsoleUser.c sets kSCStatusNoKey for
+    /// every failed lookup), and the login window answers uid 0.
     Failed,
 }
 
@@ -218,9 +218,6 @@ pub(crate) enum Configd {
 pub(crate) fn console_from(configd: Configd, dev: impl FnOnce() -> Option<u32>) -> Option<u32> {
     match configd {
         Configd::User(uid) => Some(uid),
-        // An answer, not a failure: nobody is at the screen. As the login
-        // window, uid 0: a departure, which closes and rotates at once.
-        Configd::Nobody => Some(0),
         Configd::Failed => dev(),
     }
 }
@@ -306,22 +303,28 @@ pub fn watch_console() {
     });
 }
 
-/// SCError's status when the key is not there: no console user.
-const SC_STATUS_NO_KEY: i32 = 1004;
-
 fn configd_console() -> Configd {
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
     let user = unsafe { SCDynamicStoreCopyConsoleUser(std::ptr::null(), &mut uid, &mut gid) };
     if user.is_null() {
-        return if unsafe { SCError() } == SC_STATUS_NO_KEY {
-            Configd::Nobody
-        } else {
-            Configd::Failed
-        };
+        return configd_from(None, unsafe { SCError() });
     }
     unsafe { crate::abi::CFRelease(user) };
-    Configd::User(uid)
+    configd_from(Some(uid), 0)
+}
+
+/// configd_console's result from SCDynamicStoreCopyConsoleUser's answer
+/// (the uid, None for a null answer) and SCError's status after it. A
+/// null answer is no news whatever the status: SCDConsoleUser.c sets
+/// kSCStatusNoKey (1004) for every failed lookup, configd not answering
+/// included, so taking 1004 as "nobody at the screen" would close and
+/// rotate the card on one hiccup. The 30 s lease bounds a null answer.
+pub(crate) fn configd_from(answer: Option<u32>, _status: i32) -> Configd {
+    match answer {
+        Some(uid) => Configd::User(uid),
+        None => Configd::Failed,
+    }
 }
 
 fn dev_console_uid() -> Option<u32> {
@@ -363,18 +366,27 @@ pub fn test_log() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn configd_answering_nobody_is_the_login_window_and_a_failed_lookup_is_no_news() {
-        use super::{console_from, Configd};
-        // configd answers nobody at the console: a departure, uid 0 at
-        // once, whoever still owns /dev/console.
-        assert_eq!(console_from(Configd::Nobody, || Some(501)), Some(0));
-        assert_eq!(console_from(Configd::Nobody, || None), Some(0));
-        // A user, the login window's 0 too: as answered.
-        assert_eq!(console_from(Configd::User(501), || Some(502)), Some(501));
-        assert_eq!(console_from(Configd::User(0), || Some(501)), Some(0));
-        // A failed lookup: /dev/console's owner, else no news.
-        assert_eq!(console_from(Configd::Failed, || Some(501)), Some(501));
-        assert_eq!(console_from(Configd::Failed, || None), None);
+    fn a_null_answer_from_configd_is_no_news_whatever_scerror_says() {
+        use super::{configd_from, console_from};
+        // Apple's SCDConsoleUser.c sets kSCStatusNoKey (1004) for every
+        // failed lookup, configd not answering included: the status tells
+        // nothing. /dev/console's owner, else no news.
+        for status in [1004, 0, 1001, 1003] {
+            assert_eq!(
+                console_from(configd_from(None, status), || Some(501)),
+                Some(501)
+            );
+            assert_eq!(console_from(configd_from(None, status), || None), None);
+        }
+        // An answer is taken as it is: the login window's uid 0 too.
+        assert_eq!(
+            console_from(configd_from(Some(0), 0), || Some(501)),
+            Some(0)
+        );
+        assert_eq!(
+            console_from(configd_from(Some(502), 0), || Some(501)),
+            Some(502)
+        );
     }
 
     use super::*;

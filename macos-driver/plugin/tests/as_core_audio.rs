@@ -3842,3 +3842,46 @@ fn the_login_window_at_the_screen_closes_the_card_at_once() {
     drop(card);
     drop(clock);
 }
+
+#[test]
+fn a_name_that_cannot_be_recorded_says_route_must_be_restarted() {
+    let _turn = serial();
+    let _spawns = Spawns;
+    // No ticker: the request's own look rotates.
+    let t0 = now_ticks();
+    let clock = FakeClock::at(t0, Duration::from_secs(3_600));
+    refuse_ticker_spawn_for_tests();
+    let card = Card::start();
+    let old = card.shared();
+    let r = unsafe { Region::from_init(old.ptr) };
+    card.start_io();
+    assert!(reaches(&card, &r));
+    // The object holding the old fixed name is gone, so the next memory's
+    // name cannot be recorded there.
+    drop(Unlink(legacy_name()));
+    let before = log_lines_for_tests().len();
+    set_console_uid_for_tests(Some(Some(my_uid() + 1)));
+    assert!(card.access_as(my_pid()).is_empty());
+    assert!(r.revoked(), "did not rotate");
+    let lines = log_lines_for_tests()[before..].to_vec();
+    assert!(
+        lines.iter().any(|l| l.contains("could not record")
+            && l.contains("it is not there")
+            && l.contains("after a Core Audio restart, Route must be restarted")),
+        "{lines:?}"
+    );
+    card.stop_io();
+    drop(old);
+    drop(card);
+    drop(clock);
+}
+
+#[test]
+fn the_bundle_version_is_the_plug_ins() {
+    let plist = include_str!("../../Info.plist");
+    let want = format!(
+        "<key>CFBundleShortVersionString</key><string>{}</string>",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(plist.contains(&want), "Info.plist does not say {want}");
+}
