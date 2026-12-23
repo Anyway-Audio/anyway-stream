@@ -18,7 +18,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 # For the PTP message types the ordinary clock's targets build.
-anyway-stream-proto = "0.1.0-beta.11"
+anyway-stream-proto = "0.1.0-beta.12"
 # For the AM824 reader and the receiver, which interpret what the parsers
 # read (no I/O is used).
 anyway-stream = { path = "../crates/anyway-stream" }
