@@ -211,9 +211,8 @@ checksum = "9d3d41e96d07742e868ca14aecd8503740cd630ab3ab44a952f4b77799ecdc9f"
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f21c9419300870b62c2df17d30c7cbf482580375cab26fcf13694d7d96ce844"
+version = "0.1.0-beta.10"
+source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=a5e2c3d44c6b02135ce4404ae8776db82ed6d024#a5e2c3d44c6b02135ce4404ae8776db82ed6d024"
 
 [[package]]
 name = "anyway-stream"

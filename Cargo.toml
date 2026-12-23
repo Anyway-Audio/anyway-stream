@@ -14,3 +14,8 @@ repository = "https://github.com/Anyway-Audio/anyway-stream"
 homepage = "https://anyway.audio"
 keywords = ["aes67", "audio", "aoip", "ptp", "rtp"]
 categories = ["multimedia::audio", "network-programming"]
+
+# FOR THE TRIAL ONLY: Base's feat/filtered-samples-2, until a release has
+# Servo::set_filtered.
+[patch.crates-io]
+anyway-ptp-servo = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "a5e2c3d44c6b02135ce4404ae8776db82ed6d024" }
