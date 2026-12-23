@@ -187,7 +187,9 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
           cargo test -p anyway-stream --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
           cargo test -p anyway-stream --features test-hooks --lib a_manager_on_any_port_gets_its_answer_on_that_port
-          cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture
+          # Optimised: without, reading 60 subframes of AES3 takes longer
+          # (188 µs measured) than the 125 µs between two packets.
+          cargo test -p anyway-stream --features test-hooks --release --test ptp_master -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture two_clocks_on_p2p_ports_lock_on_loopback
           cargo test -p anyway-stream --features test-hooks --test conformance_wire -- --ignored --nocapture --test-threads=1
           cargo test -p anyway-stream --features test-hooks --test ptp_sys -- --ignored --nocapture

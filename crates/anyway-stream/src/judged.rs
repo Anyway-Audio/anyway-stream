@@ -88,6 +88,17 @@ pub fn judged(test: impl Fn()) {
     RUN.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Runs `test` once, and says also how long a thread waited for a processor
+/// at most while it ran: [`judged`]'s measure, for a test that is not run
+/// again and has to say why it failed.
+pub fn longest_wait<T>(test: impl FnOnce() -> T) -> (T, Duration) {
+    let longest = Longest::default();
+    let watch = Watch::start(&longest);
+    let result = test();
+    drop(watch);
+    (result, longest.get())
+}
+
 /// [`judged`], saying each run not judged to `disturbed`: its number, and
 /// the longest wait.
 fn judge(test: &dyn Fn(), disturbed: &dyn Fn(usize, Duration)) {
