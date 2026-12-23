@@ -1084,6 +1084,11 @@ pub struct LinkOffset {
     settle_need: u32,
     /// The most the card has needed, settling included.
     card_most: u32,
+    /// Stream frames the delay is still longer than `frames` (shorter, if
+    /// negative) while a glide is under way: see [`LinkOffset::glide_left`].
+    gliding: i32,
+    /// What a raise adds to that glide, for the caller to take.
+    glide_more: i32,
     headroom: u32,
     ceiling: u32,
     raises: u32,
@@ -1189,6 +1194,8 @@ impl LinkOffset {
             settle_left: ms(SETTLE_MS),
             settle_need: 0,
             card_most: 0,
+            gliding: 0,
+            glide_more: 0,
             headroom: ms(HEADROOM_MS),
             ceiling: ms(MAX_OFFSET_MS),
             raises: 0,
@@ -1242,13 +1249,19 @@ impl LinkOffset {
             self.frames = self.frames.min(self.ceiling);
             return OffsetStep::Play { raised: false };
         }
-        if card_frames + self.headroom > self.frames {
+        let enough = card_frames + self.headroom;
+        if enough > self.frames {
             let more = self.network.unwrap_or(self.headroom);
             return OffsetStep::Play {
-                raised: self.raise_to(card_frames + more),
+                raised: self.raise_to(card_frames + more, enough),
             };
         }
-        OffsetStep::Play { raised: false }
+        // On the way up, and the card can't wait for it.
+        let raised = self.gliding < 0 && enough > self.now();
+        if raised {
+            self.gliding = 0;
+        }
+        OffsetStep::Play { raised }
     }
 
     /// After each block: by how many frames the newest audio was ahead of
@@ -1316,7 +1329,10 @@ impl LinkOffset {
         }
         self.beyond_streak = 0;
         let before = self.frames;
-        let raised = self.raise_to(self.frames + late.worst + self.headroom);
+        // Late at the delay there is now, a glide's included: only a restart
+        // helps.
+        let needed = self.now().max(self.frames) + late.worst + self.headroom;
+        let raised = self.raise_to(needed, needed);
         if raised {
             self.last_late_raise = Some((before, 0));
         }
@@ -1375,41 +1391,83 @@ impl LinkOffset {
         self.network = Some(needed);
         // While the card is still being learned, the offset is yet to be
         // set and will take this into account.
-        self.settle_left == 0 && self.raise_to(self.settle_need + needed)
+        let enough = self.card_most + late_frames;
+        self.settle_left == 0 && self.raise_to(self.settle_need + needed, enough)
     }
 
     /// Allows the network `network_frames` from now on, if that makes the
     /// offset shorter, and returns by how many frames it did: the caller
     /// hands them to [`Playout::glide`], and the delay comes down with no
-    /// gap. Raises made for late audio come down with it.
+    /// gap. Raises made for late audio come down with it. As
+    /// [`LinkOffset::can_lower`] by all it says.
+    pub fn lower_network(&mut self, network_frames: u32, late_frames: u32) -> u32 {
+        let down = self.can_lower(network_frames, late_frames);
+        self.lower_by(down);
+        if let Some(network) = self.network.filter(|_| self.settle_left > 0) {
+            self.network = Some(network.min(self.needed(network_frames, late_frames)));
+        }
+        down
+    }
+
+    /// By how many frames the offset could come down if the network were
+    /// allowed `network_frames`.
     ///
     /// It stays long enough for what is known: the most the card has
     /// needed and 2 ms, and packets running `late_frames` late (as told to
-    /// [`LinkOffset::cover_network`]) and 5 ms. Should the network then
-    /// need more, it is raised as ever, with a restart. While the card is
-    /// still being learned the allowance alone changes, and 0 is returned.
-    /// A fixed offset ([`LinkOffset::fixed`]) and a redundant one
-    /// ([`LinkOffset::redundant`]) are left alone.
-    pub fn lower_network(&mut self, network_frames: u32, late_frames: u32) -> u32 {
-        let Some(network) = self.network.filter(|_| !self.fixed_network) else {
+    /// [`LinkOffset::cover_network`]) and 5 ms. 0 while the card is still
+    /// being learned, and for a fixed offset ([`LinkOffset::fixed`]) or a
+    /// redundant one ([`LinkOffset::redundant`]).
+    pub fn can_lower(&self, network_frames: u32, late_frames: u32) -> u32 {
+        if self.network.is_none() || self.fixed_network || self.settle_left > 0 {
             return 0;
-        };
+        }
+        let needed = self.needed(network_frames, late_frames);
+        let frames = self.card_most.saturating_add(needed);
+        self.frames.saturating_sub(frames)
+    }
+
+    fn needed(&self, network_frames: u32, late_frames: u32) -> u32 {
         let needed = match late_frames {
             0 => network_frames,
             late => network_frames.max(late.saturating_add(self.spare)),
         };
-        self.network = Some(network.min(needed));
-        if self.settle_left > 0 {
-            return 0;
+        needed.max(self.headroom)
+    }
+
+    /// Lowers the offset by `frames`, no more than
+    /// [`LinkOffset::can_lower`] said: for feeds that come down together,
+    /// each by what all of them can. The caller hands them to
+    /// [`Playout::glide`]. Should the card or the network then need more,
+    /// it is raised as ever.
+    pub fn lower_by(&mut self, frames: u32) {
+        if frames == 0 {
+            return;
         }
-        let frames = self.card_most.saturating_add(needed.max(self.headroom));
-        let down = self.frames.saturating_sub(frames);
-        if down > 0 {
-            self.frames = frames;
-            self.late = Late::default();
-            self.last_late_raise = None;
-        }
-        down
+        self.frames = self.frames.saturating_sub(frames);
+        let left = self.frames.saturating_sub(self.card_most);
+        self.network = self.network.map(|network| network.min(left));
+        self.gliding = self.gliding.saturating_add(frames as i32);
+        self.late = Late::default();
+        self.last_late_raise = None;
+    }
+
+    /// Told before each block how much of a glide is left
+    /// ([`PlayoutStats::glide_frames`]), so that a raise knows the delay
+    /// there is now. A raise that this delay already covers asks for no
+    /// restart: only the glide's end moves ([`LinkOffset::take_glide`]).
+    pub fn glide_left(&mut self, frames: f64) {
+        self.gliding = frames.floor() as i32;
+    }
+
+    /// What to hand to [`Playout::glide`] for a raise made during a glide
+    /// that asked for no restart; 0 for none.
+    pub fn take_glide(&mut self) -> i32 {
+        std::mem::take(&mut self.glide_more)
+    }
+
+    /// The delay now, a glide's part included.
+    fn now(&self) -> u32 {
+        self.frames.saturating_add_signed(self.gliding)
     }
 
     /// Told how the stream is timed now (see
@@ -1446,18 +1504,31 @@ impl LinkOffset {
         self.network = Some(needed);
         // While the card is still being learned, the offset is yet to be
         // set and will take this into account.
-        self.settle_left == 0 && self.raise_to(self.settle_need + needed)
+        let frames = self.settle_need + needed;
+        self.settle_left == 0 && self.raise_to(frames, frames)
     }
 
-    fn raise_to(&mut self, frames: u32) -> bool {
+    /// Raises the offset to `frames`, if that is more. Returns whether the
+    /// caller restarts for it: always, but for a raise made while the delay
+    /// glides and is still `enough`. Then only the end of the glide moves.
+    fn raise_to(&mut self, frames: u32, enough: u32) -> bool {
         // Any raise but one from late audio is kept for good.
         self.last_late_raise = None;
         let frames = frames.min(self.ceiling);
         if frames <= self.frames {
             return false;
         }
+        let more = (frames - self.frames) as i32;
+        let covered = self.gliding != 0 && self.now() >= enough;
         self.frames = frames;
         self.raises += 1;
+        if covered {
+            self.gliding -= more;
+            self.glide_more -= more;
+            return false;
+        }
+        self.gliding = 0;
+        self.glide_more = 0;
         true
     }
 }
@@ -1597,10 +1668,26 @@ mod tests {
             OffsetStep::Play { raised: false }
         );
         // Late audio raises it as ever, and that can come down again.
+        offset.glide_left(0.0);
         assert!((0..10).any(|_| offset.after_block(-480, 480, 480)));
         assert_eq!(offset.frames(), 752 + 96 + 480 + 96);
         assert_eq!(offset.lower_network(144, 0), 432 + 96);
         assert_eq!(offset.frames(), 752 + 144);
+
+        // While it glides, a raise the delay still covers only moves the
+        // glide's end; one it doesn't restarts, and is never made from
+        // the end when there is more.
+        offset.glide_left(200.4);
+        assert_eq!(
+            offset.before_block(900, 480),
+            OffsetStep::Play { raised: false }
+        );
+        assert_eq!(offset.frames(), 900 + 96);
+        assert_eq!((offset.take_glide(), offset.take_glide()), (-100, 0));
+        offset.glide_left(52.0);
+        assert!((0..10).any(|_| offset.after_block(-480, 480, 480)));
+        assert_eq!(offset.frames(), 900 + 96 + 52 + 480 + 96);
+        assert_eq!(offset.take_glide(), 0);
 
         // A card that needed more since it was learned.
         let mut offset = settled(LinkOffset::automatic(48_000, 480));

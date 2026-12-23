@@ -25,8 +25,12 @@ command uses it yet.
 - `LinkOffset::lower_network` shortens an automatic link offset, but never
   below what the card has needed and 2 ms, nor below how late packets are
   known to run and 5 ms.
-- `MixerCommand::LowerNetwork` does both for a feed that is playing.
-- A delay that proves too short is still raised at once, with a restart.
+- `MixerCommand::LowerNetwork` does both for a set of feeds that are
+  playing (`FeedSet`): all come down by the same time, the most that every
+  one can, and stay in step on the way.
+- A delay that proves too short is still raised at once, with a restart. A
+  raise during a glide that the delay of the moment covers only moves the
+  glide's end.
 
 ### Changed: the sends of `anyway card` are stamped when they are sent
 

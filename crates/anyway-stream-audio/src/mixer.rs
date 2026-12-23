@@ -93,19 +93,58 @@ impl FeedConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FeedId(pub u32);
 
+/// Up to [`MAX_FEEDS`] feeds a [`MixerCommand`] is for, held in place: the
+/// callback that reads the command frees nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FeedSet {
+    ids: [FeedId; MAX_FEEDS],
+    len: usize,
+}
+
+impl FeedSet {
+    /// These feeds; `None` if they are more than [`MAX_FEEDS`].
+    pub fn new(feeds: &[FeedId]) -> Option<FeedSet> {
+        let mut ids = [FeedId(0); MAX_FEEDS];
+        ids.get_mut(..feeds.len())?.copy_from_slice(feeds);
+        let len = feeds.len();
+        Some(FeedSet { ids, len })
+    }
+
+    /// The feeds.
+    pub fn ids(&self) -> &[FeedId] {
+        &self.ids[..self.len]
+    }
+}
+
+impl fmt::Debug for FeedSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.ids()).finish()
+    }
+}
+
 /// What a mixer is told between blocks.
 #[derive(Debug)]
 #[non_exhaustive]
+// In place on purpose: a box would be freed by the callback.
+#[allow(clippy::large_enum_variant)]
 pub enum MixerCommand {
     /// Starts playing a feed. One whose id is already playing, one beyond
     /// [`MAX_FEEDS`], or one made for another device is retired at once.
     Add(FeedId, Box<FeedState>),
     /// Fades a feed out and then retires it.
     Remove(FeedId),
-    /// Allows a feed's network this many stream frames, if that makes its
-    /// delay shorter ([`LinkOffset::lower_network`]). The delay comes down
-    /// 1 ms in 2 s, with no gap. Nothing for a feed that is not playing.
-    LowerNetwork(FeedId, u32),
+    /// Allows the network of these feeds this many microseconds, if that
+    /// makes their delay shorter ([`LinkOffset::can_lower`]). The delay
+    /// comes down 1 ms in 2 s, with no gap.
+    ///
+    /// All of them come down by the same time, the most that every one of
+    /// them can, and in the same blocks: feeds that were in step stay so,
+    /// on the way too. If one cannot come down (its card still being
+    /// learned, an offset that was chosen, one for two legs), none does.
+    /// Feeds told in separate commands can end apart, by milliseconds, as
+    /// each comes down by what it can. Ids that are not playing here are
+    /// passed over.
+    LowerNetwork(FeedSet, u32),
 }
 
 /// A feed made ready to play: its configuration and all the memory it
@@ -313,6 +352,8 @@ impl FeedState {
         let block = (frames as f64 * self.rate_ratio).ceil() as u32;
         let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
         let card = delay + block + self.playout.reach_ahead();
+        self.link_offset
+            .glide_left(self.playout.stats().glide_frames);
         match self.link_offset.before_block(card, block) {
             OffsetStep::Settling => {
                 self.playout.deliver_silence(frames, Some(play_local));
@@ -338,6 +379,8 @@ impl FeedState {
         {
             self.playout.restart();
         }
+        // A raise that the delay, still on its way down, covers.
+        self.playout.glide(self.link_offset.take_glide());
         let offset = self.link_offset.frames();
         let (frame, fraction) = media.position(model.ptp_ns(play_local));
         let target = (media.timestamp(frame).wrapping_sub(offset), fraction);
@@ -606,6 +649,32 @@ impl Mixer {
         }
     }
 
+    /// Brings the feeds of `set` down together: see
+    /// [`MixerCommand::LowerNetwork`].
+    fn lower_network(&mut self, set: &FeedSet, network_us: u32) {
+        let named = |f: &FeedState| !f.removing && f.id.is_some_and(|id| set.ids().contains(&id));
+        let down_s = self
+            .feeds
+            .iter()
+            .filter(|feed| named(feed))
+            .map(|feed| {
+                let rate = f64::from(feed.media.sample_rate);
+                let network = (f64::from(network_us) * rate / 1e6).ceil() as u32;
+                let late = feed.running_late.load(Ordering::Relaxed);
+                f64::from(feed.link_offset.can_lower(network, late)) / rate
+            })
+            .fold(f64::INFINITY, f64::min);
+        if !down_s.is_finite() {
+            return;
+        }
+        for feed in self.feeds.iter_mut().filter(|feed| named(feed)) {
+            // To the nearest frame, and no more than it can.
+            let down = (down_s * f64::from(feed.media.sample_rate) + 1e-6).floor() as u32;
+            feed.link_offset.lower_by(down);
+            feed.playout.glide(down as i32);
+        }
+    }
+
     /// Fills `data` (interleaved, the device's channel count) with every
     /// feed's audio. `play_local_ns` is the local time at which the
     /// block's first frame reaches the converter, `ahead_ns` how long from
@@ -624,12 +693,8 @@ impl Mixer {
                         feed.removing = true;
                     }
                 }
-                Ok(MixerCommand::LowerNetwork(id, frames)) => {
-                    if let Some(feed) = self.feeds.iter_mut().find(|f| f.id == Some(id)) {
-                        let late = feed.running_late.load(Ordering::Relaxed);
-                        let down = feed.link_offset.lower_network(frames, late);
-                        feed.playout.glide(down as i32);
-                    }
+                Ok(MixerCommand::LowerNetwork(set, network_us)) => {
+                    self.lower_network(&set, network_us);
                 }
                 Err(_) => break,
             }
@@ -785,6 +850,8 @@ mod tests {
         block: i64,
         /// What each output channel played.
         out: Vec<Vec<f32>>,
+        /// How late each automatic feed is told its packets run.
+        late: Vec<Arc<AtomicU32>>,
     }
 
     impl Bench {
@@ -806,6 +873,7 @@ mod tests {
                 device_channels,
                 block: 0,
                 out: vec![Vec::new(); device_channels],
+                late: Vec::new(),
             }
         }
 
@@ -872,7 +940,28 @@ mod tests {
                 .unwrap();
         }
 
+        /// Adds a feed of its own tone with an automatic offset of 10 ms
+        /// for the network.
+        fn add_automatic(&mut self, id: u32, map: Vec<Option<u16>>) -> Arc<PlayerStats> {
+            let config = FeedConfig {
+                link_offset: LinkOffset::automatic(RATE, 480),
+                ..self.config(1000.0, 0.5, 1, map)
+            };
+            self.late.push(config.running_late.clone());
+            let feed = feed_state(config, RATE, self.device_channels).unwrap();
+            let stats = feed.stats();
+            let add = MixerCommand::Add(FeedId(id), feed);
+            self.commands.try_send(add).unwrap();
+            stats
+        }
+
         fn run(&mut self, blocks: usize) {
+            self.run_ahead(blocks, AHEAD_NS);
+        }
+
+        /// Blocks that reach the converter `ahead` after they are asked for,
+        /// played at the time they always are.
+        fn run_ahead(&mut self, blocks: usize, ahead: i64) {
             let mut data = vec![0.0f32; BLOCK * self.device_channels];
             for _ in 0..blocks {
                 let local = self.block * BLOCK_NS;
@@ -882,7 +971,7 @@ mod tests {
                 }
                 // Whatever the buffer held before must not come out.
                 data.fill(1.0);
-                self.mixer.render(&mut data, local + AHEAD_NS, AHEAD_NS);
+                self.mixer.render(&mut data, local + AHEAD_NS, ahead);
                 for (channel, out) in self.out.iter_mut().enumerate() {
                     out.extend(data.iter().skip(channel).step_by(self.device_channels));
                 }
@@ -1398,6 +1487,86 @@ mod tests {
         assert_eq!(stats.offset(), Some((retimed, raised)));
     }
 
+    fn only(id: u32) -> FeedSet {
+        FeedSet::new(&[FeedId(id)]).unwrap()
+    }
+
+    /// Found by review: a raise 1 s into a glide restarted the playout at
+    /// the glide's end and a little more, 5 ms less than the delay there
+    /// was, which had been enough.
+    #[test]
+    fn a_raise_during_a_glide_never_cuts_the_delay() {
+        let second = RATE as usize / BLOCK;
+        // What the card needs more, once: within the delay there is, and
+        // past it.
+        for (more_us, restarts) in [(100, false), (3_000, false), (12_000, true)] {
+            let mut bench = Bench::new(1);
+            let stats = bench.add_automatic(1, vec![Some(0)]);
+            bench.run(SETTLED + 20);
+            // What the card needs: all of it but the network's 10 ms.
+            let card = stats.offset().unwrap().0 - 10.0;
+            let lower = MixerCommand::LowerNetwork(only(1), 2_000);
+            bench.commands.try_send(lower).unwrap();
+            bench.run(second);
+            let (before, raises) = stats.offset().unwrap();
+            let from = bench.out[0].len() - BLOCK;
+            bench.run_ahead(1, AHEAD_NS + more_us * 1_000);
+            let (after, raised) = stats.offset().unwrap();
+            assert_eq!(raised, raises + 1, "{more_us}");
+            assert!(after > before - 0.01, "{more_us}: {before}, then {after}");
+            bench.run(second);
+            let step = largest_step(&bench.out[0][from..]);
+            let smooth = step <= tone_step(1000.0, 0.5) * 1.001;
+            assert_eq!(smooth, !restarts, "{more_us}: {step}");
+            // On its way to the raised end, not the old one.
+            bench.run(20 * second);
+            let (end, _) = stats.offset().unwrap();
+            let needed = card + more_us as f64 / 1e3 + 2.0;
+            if !restarts {
+                assert!(end >= needed - 0.1 && end < before, "{more_us}: {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn feeds_told_together_stay_in_step_all_the_way() {
+        let second = RATE as usize / BLOCK;
+        let mut bench = Bench::new(2);
+        let one = bench.add_automatic(1, vec![Some(0), None]);
+        let other = bench.add_automatic(2, vec![None, Some(0)]);
+        // The second's packets run 1 ms late: it can come down by less.
+        bench.late.last().unwrap().store(48, Ordering::Relaxed);
+        bench.run(SETTLED + 20);
+        let before = one.offset().unwrap().0;
+        assert_eq!(one.offset(), other.offset());
+        let both = FeedSet::new(&[FeedId(1), FeedId(2), FeedId(99)]).unwrap();
+        let lower = MixerCommand::LowerNetwork(both, 3_000);
+        bench.commands.try_send(lower).unwrap();
+        let from = bench.out[0].len();
+        for _ in 0..16 {
+            bench.run(second);
+            assert_eq!(one.offset(), other.offset());
+        }
+        // By what both can: 10 ms to the 6 the second needs.
+        let after = one.offset().unwrap().0;
+        assert!((before - after - 4.0).abs() < 0.1, "{before}, {after}");
+        assert_eq!(bench.out[0][from..], bench.out[1][from..], "to the sample");
+
+        // One that cannot come down keeps the others where they are.
+        let config = bench.config(1000.0, 0.5, 1, vec![Some(0), None]);
+        let fixed = feed_state(config, RATE, 2).unwrap();
+        let add = MixerCommand::Add(FeedId(3), fixed);
+        bench.commands.try_send(add).unwrap();
+        bench.run(SETTLED);
+        bench.late.last().unwrap().store(0, Ordering::Relaxed);
+        let set = FeedSet::new(&[FeedId(1), FeedId(3)]).unwrap();
+        let lower = MixerCommand::LowerNetwork(set, 2_000);
+        bench.commands.try_send(lower).unwrap();
+        bench.run(2 * second);
+        assert_eq!(one.offset().unwrap().0, after);
+        assert!(FeedSet::new(&[FeedId(0); MAX_FEEDS + 1]).is_none());
+    }
+
     #[test]
     fn a_feed_told_to_comes_down_slowly_without_a_gap() {
         let mut bench = Bench::new(1);
@@ -1414,7 +1583,7 @@ mod tests {
         let (before, raises) = stats.offset().expect("playing");
         let playing = bench.out[0].len() - 10 * BLOCK;
         // 10 ms for the network to 3.
-        let lower = MixerCommand::LowerNetwork(FeedId(1), 144);
+        let lower = MixerCommand::LowerNetwork(only(1), 3_000);
         bench.commands.try_send(lower).unwrap();
         let second = RATE as usize / BLOCK;
         bench.run(7 * second);

@@ -20,7 +20,7 @@ use anyway_stream::output_guard::{GuardCounters, OutputLimit};
 use anyway_stream::playout::LinkOffset;
 use anyway_stream::ring::ring;
 use anyway_stream::stream_clock::SharedStreamClock;
-use anyway_stream_audio::{feed_state, FeedConfig, FeedId, Mixer, MixerCommand};
+use anyway_stream_audio::{feed_state, FeedConfig, FeedId, FeedSet, Mixer, MixerCommand};
 
 thread_local! {
     /// Whether this thread is being counted, and its own counts of
@@ -208,8 +208,9 @@ fn following_a_retime_allocates_nothing() {
     );
     // Told to come down again, it does so without memory either.
     let (raised, _) = stats.offset().unwrap();
+    let set = FeedSet::new(&[FeedId(0)]).unwrap();
     let made = counted(|| {
-        let lower = MixerCommand::LowerNetwork(FeedId(0), 480);
+        let lower = MixerCommand::LowerNetwork(set, 10_000);
         commands.try_send(lower).unwrap();
         render(200);
     });

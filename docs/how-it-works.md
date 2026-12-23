@@ -40,6 +40,15 @@ it keeps what it has learned. The other way is not used for a delay that
 has proved too short, as audio would be missing until it had grown. No
 command asks for either yet.
 
+Streams that arrive together, such as the channels of one desk sent as
+several streams, have to come down together. One command to the mixer
+names them all (`MixerCommand::LowerNetwork`): they come down by the same
+time, the most that every one of them can, in the same blocks, so they
+are in step at every moment of it. If one cannot come down, none does.
+Told one by one they would end apart, by milliseconds, as one stream's
+packets may need more time than another's. A delay raised later is raised
+for its own stream only, as before, and ends the step between them.
+
 ## Receiving without PTP, and the media clock
 
 A stream can be received without PTP, which is what a laptop on Wi-Fi
