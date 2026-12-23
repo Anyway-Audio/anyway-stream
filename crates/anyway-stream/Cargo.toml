@@ -18,20 +18,21 @@ readme = "../../README.md"
 # requirement, never `=`: Anyway Base's API only grows within 0.1 (its CI
 # checks it), so this crate, Anyway Control and Anyway Route can each be
 # built against any later release of it.
-anyway-stream-proto = "0.1.0-beta.9"
+anyway-stream-proto = "0.1.0-beta.10"
 # Its socket driver, for RAVENNA browsing over multicast DNS.
-anyway-dns = { version = "0.1.0-beta.9", features = ["std"] }
+anyway-dns = { version = "0.1.0-beta.10", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
 # From 0.1.0-beta.9 its `ServoKind` is non-exhaustive, and
 # `phc_tools::make_servo` has the arm that asks for.
-anyway-ptp-servo = "0.1.0-beta.9"
+anyway-ptp-servo = "0.1.0-beta.10"
 # The compliance switch: the departure registry, the setting's resolver,
 # and the local-plan clockIdentity every clock takes (Anyway Base's
-# docs/design/conformance.md). 0.1.0-beta.9 is its first release.
-anyway-conformance = "0.1.0-beta.9"
+# docs/design/conformance.md). From 0.1.0-beta.10 it has the row
+# `aes67.late-burst`, which the sender carries out.
+anyway-conformance = "0.1.0-beta.10"
 # The logic of links between sites, with no I/O (link_session): new in
 # 0.1.0-beta.9.
-anyway-link-core = "0.1.0-beta.9"
+anyway-link-core = "0.1.0-beta.10"
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
 # The system's random source: a clock identity made up, and the secret
@@ -99,7 +100,7 @@ srtp = [
 
 [dev-dependencies]
 # The statement generator, for tests/conformance_statement.rs only.
-anyway-conformance = { version = "0.1.0-beta.9", features = ["statement"] }
+anyway-conformance = { version = "0.1.0-beta.10", features = ["statement"] }
 
 [[test]]
 name = "ptp_master"

@@ -13,6 +13,22 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: a sender that keeps AES67-2023 7.5's limit
+
+`anyway-stream` (`SendConfig::late_burst`), `anyway-card-bridge`
+(`SendSpec::late_burst`) and the `anyway` command.
+
+- By default nothing changes: a sender woken late sends every packet that
+  fell due, up to 100 ms late, because a receiver with a deep enough
+  buffer then loses nothing. This is now a declared departure,
+  `aes67.late-burst`, in the AES67 statement, with what was measured.
+- With `--conformance strict` or `aes67=strict` (`late_burst` off) no packet
+  is sent that is later than 17 packet times, or 17 ms if that is less.
+  Later ones are skipped with their sequence numbers, so receivers count
+  them lost, and those still within the limit are sent.
+- `anyway-stream` and `anyway-cli` require Anyway Base's crates from
+  0.1.0-beta.10.
+
 ### Fixed: `--conformance` for one standard
 
 `anyway` command, and `anyway-stream` (`Election`).

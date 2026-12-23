@@ -121,6 +121,9 @@ static PTP_ELECTION: std::sync::OnceLock<anyway_stream::ptp_service::Election> =
 /// packets when there is no usable lock (`aes67.sync-fallback`), set from
 /// `--conformance` once.
 static SYNC_FALLBACK: AtomicBool = AtomicBool::new(true);
+/// Whether `send` sends what fell due while its thread was woken late
+/// (`aes67.late-burst`), set from `--conformance` once.
+static LATE_BURST: AtomicBool = AtomicBool::new(true);
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -299,7 +302,8 @@ struct Cli {
     /// and leaves the rest. Under `strict` the PTP
     /// election is the standard one, PTP runs with AES67 Annex A's
     /// default values, `send` says TSMODE and TSDELAY, `receive` only
-    /// reports a sync failure, and a flag that departs is refused (exit
+    /// reports a sync failure, a sender woken late skips packets past
+    /// AES67 7.5's limit, and a flag that departs is refused (exit
     /// status 2) with the override that allows it. Said as a status line
     /// when given
     #[arg(long, global = true, value_name = "SPEC")]
@@ -1009,6 +1013,7 @@ fn run(mut cli: Cli) -> Result<()> {
     let choice = apply_conformance(&mut cli)?;
     let _ = PTP_ELECTION.set(choice.election);
     SYNC_FALLBACK.store(!choice.sync_failure_report, Ordering::Relaxed);
+    LATE_BURST.store(choice.late_burst, Ordering::Relaxed);
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -4713,6 +4718,7 @@ fn send(
     config.payload_type = payload_type;
     config.format_parameters = format_parameters;
     config.name_grandmaster = describing.name_grandmaster;
+    config.late_burst = LATE_BURST.load(Ordering::Relaxed);
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {

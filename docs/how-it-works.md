@@ -283,7 +283,12 @@ holds B of audio:
 So sending the backlog never loses more audio than giving it up, and
 that is why 100 ms stays the default.
 
-This departs from AES67-2023 clause 7.5 (a sender's packets within 17
+With `--conformance strict` (or `aes67=strict`, or `SendConfig::late_burst`
+off) the sender keeps the clause's limit instead: packets later than that
+are given up and skipped in the sequence numbers, as after a stall, and
+those still within it are sent.
+
+The default departs from AES67-2023 clause 7.5 (`aes67.late-burst`; a sender's packets within 17
 packet times of their time, 17 ms at most), which a computer without
 real-time scheduling does not keep: on a loaded Windows desktop without
 it (and with another test suite running beside the load), 5,104 of
