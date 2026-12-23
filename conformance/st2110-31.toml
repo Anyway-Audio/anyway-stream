@@ -376,7 +376,7 @@ evidence = [
   "ci-test:am824_is_sent_and_received_exact_when_timed_by_st_2059_2_ptp in PTP between two processes, on loopback",
   "test:am824_streams_are_sent_and_received_exact",
 ]
-note = "At each rate with one number past level B's and with the most. A build without optimisation loses packets at 60 on a busy machine"
+note = "At each rate with one number past level B's and with the most. A build without optimisation loses packets at 60, or 30 at 96 kHz, on a busy machine"
 
 [[section.statement]]
 id = "7-D"
