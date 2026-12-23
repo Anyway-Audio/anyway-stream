@@ -74,7 +74,7 @@ def command(tools, impl, role, node, profile, directory):
         if follow:
             # needed: the test leaders are free-running (untraceable), and
             # other nodes' clock programs are visible in /proc.
-            argv += ["ptp", "sys", "--untraceable", "--untraceable-limit-ms", "0",
+            argv += ["ptp", "sys", "--untraceable", "--untraceable-limit-ms", "0", "--max-step-ms", "0",
                      "--alongside", "--utc-offset", "0"]
         else:
             argv += ["--grandmaster", "--priority1", str(p1), "ptp", "--measure"]

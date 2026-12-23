@@ -177,7 +177,7 @@ one() { # round, config
   phc_ctl "$iface" freq 0 >/dev/null
   python3 -I "$here/pi-config.py" perturb
   phc_ctl "$iface" set adj 37 >/dev/null
-  conf "$out/$f/judge.conf" "$judge" 255 "clientOnly 1" "free_running 1"
+  conf "$out/$f/judge.conf" "$judge" 255 "clientOnly 1" "free_running 1" "freq_est_interval -3"
   : > "$out/$f/judge-net.log"
   bg "$f/judge-net.log" python3 -I "$here/pi-config.py" stamp ptp4l -f "$out/$f/judge.conf" -m -q
   bg "$f/judge-sys.log" python3 -I "$here/pi-config.py" stamp "$anyway" phc offset \

@@ -291,3 +291,72 @@ run on a Pi yet: its first use is the trial above. **UNVERIFIED** until
 then: that several PTP programs share ports 319 and 320 and the card's
 stamps there (they do in mode (a), with software stamps), and that sfptpd
 accepts the Pi's Ethernet.
+
+## Mode (c): two builds of ours, side by side
+
+Which of two builds of `anyway` reads the leader's time better on a real
+network: both follow at the same moment, on the same packets, with software
+stamps. The judge is the card's stamps: `ptp4l` with `free_running 1` (this
+card's clock less the leader's) and `anyway phc offset` (this system clock
+less the card's), as in mode (b). No clock is set or steered on either
+machine; the cards' stamping mode is changed by `ptp4l` and put back.
+
+It uses one domain, 110, refuses to start if another clock announces there,
+and ends if one comes. Stop anything that uses either card's stamps or clock
+first. **UNVERIFIED on a Pi** until the first ten minutes have run: tested
+in network namespaces, with a stand-in for the card.
+
+Both Pis: `linuxptp`, `python3`, `ethtool`, and the three files `pi-side.sh`,
+`pi-side-report.py` and `pi-config.py` in one directory. The second Pi also has
+the two binaries, here `./anyway-a` (without the change) and `./anyway-b`
+(with it).
+
+1. First Pi, in a terminal of its own:
+
+   ```sh
+   sudo sh pi-side.sh leader --iface eth0
+   ```
+
+   After 25 s: `leading on domain 110 as` and its identity. It stays until
+   Ctrl-C, and then says `the card's stamping mode is as it was`.
+
+2. Second Pi, ten minutes:
+
+   ```sh
+   sudo sh pi-side.sh quiet --iface eth0 --a ./anyway-a --b ./anyway-b --seconds 600 --out side-trial
+   ```
+
+   `the leader is` and the same identity; after 30 s `both judges work` and
+   `both builds follow; 600 s from` the time; at the end the table, with
+   about 550 readings a build, then `the card's stamping mode is as it was`.
+   If something is wrong it ends within a minute and says what.
+
+3. Second Pi, the hour:
+
+   ```sh
+   sudo sh pi-side.sh quiet --iface eth0 --a ./anyway-a --b ./anyway-b --seconds 3600 --out side-quiet
+   ```
+
+   The same, with about 3550 readings a build and six parts of ten minutes.
+
+4. Only when nothing on the same switch is being recorded or relied on: this
+   puts up to 800 Mbit/s each way on it. `iperf3` on both Pis and on a third
+   machine.
+
+   ```sh
+   sudo sh pi-side.sh load --iface eth0 --a ./anyway-a --b ./anyway-b --seconds 3600 --out side-load --nothing-is-recorded yes
+   ```
+
+   It prints two `iperf3` commands: start the first on the first Pi and the
+   second on the third machine, within 20 s. The table's first line says what
+   the link really carried.
+
+5. First Pi: Ctrl-C.
+
+**The table**: for each build the median, 99th percentile, largest and RMS
+error of the time followed; its mean and the RMS about it (software stamps
+have a constant asymmetry of their own, the same for both builds); how often
+the true error was within what the build states; processor time; and in how
+many of the seconds, and of the parts of ten minutes, b was nearer the
+leader. The parts decide: neighbouring seconds are not independent.
+`python3 -I pi-side-report.py side-quiet side-load` prints it again.

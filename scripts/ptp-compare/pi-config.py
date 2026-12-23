@@ -6,6 +6,10 @@
     pi-config.py perturb            the system clock 50 us ahead, adjustment 0
     pi-config.py mark WHAT          a line: WHAT and CLOCK_MONOTONIC_RAW
     pi-config.py stamp COMMAND...   runs it, each line with that clock before it
+    pi-config.py others ADDRESS DOMAIN SECONDS [IDENTITY]
+                                    the clocks that announce on the domain, one a
+                                    line, but not IDENTITY; ends at the first if
+                                    one is given
     pi-config.py CONFIG IFACE ADDRESS DOMAIN TOOLS DIR
                                     writes the program's settings into DIR and
                                     prints its command, an argument a line
@@ -13,6 +17,7 @@
 import ctypes
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -41,6 +46,29 @@ def stamp(argv):
     signal.signal(signal.SIGTERM, lambda *_: p.terminate())
     for line in p.stdout:
         print(f"{raw():.6f} {line}", end="", flush=True)
+
+
+def others(address, domain, seconds, but=None):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("", 320))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                 socket.inet_aton("224.0.1.129") + socket.inet_aton(address))
+    end, seen = raw() + float(seconds), set()
+    while raw() < end:
+        s.settimeout(max(0.01, end - raw()))
+        try:
+            m = s.recv(2048)
+        except TimeoutError:
+            break
+        # An Announce of the domain: its sender's clock identity.
+        if len(m) >= 64 and m[0] & 15 == 11 and m[4] == int(domain):
+            who = m[20:28].hex()
+            if who != but and who not in seen:
+                seen.add(who)
+                print(who, flush=True)
+                if but:
+                    return
 
 
 def settings(config, iface, address, domain, tools, directory):
@@ -119,5 +147,7 @@ if __name__ == "__main__":
         print(rest[0], f"{raw():.6f}")
     elif what == "stamp":
         stamp(rest)
+    elif what == "others":
+        others(*rest)
     else:
         settings(what, *rest)
