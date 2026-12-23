@@ -56,8 +56,9 @@ use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use anyway_stream::proto::text::shown;
 use anyway_stream::ptp_service::{
-    DelayMechanism, GrandmasterQuality, HardwareRefusal, HardwareTimestamps, IdentityKey,
-    PeerDelayStatus, PortIntervals, PtpConfig, PtpOptions, PtpProfile, PtpService, Timestamping,
+    pdelay_interval_refusal, DelayMechanism, GrandmasterQuality, HardwareRefusal,
+    HardwareTimestamps, IdentityKey, PeerDelayStatus, PortIntervals, PtpConfig, PtpOptions,
+    PtpProfile, PtpService, Timestamping,
 };
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
@@ -128,6 +129,14 @@ static LATE_BURST: AtomicBool = AtomicBool::new(true);
 fn late_burst() -> bool {
     LATE_BURST.load(Ordering::Relaxed)
 }
+/// Whether `send` and `card` send a stream whose packets are larger than
+/// the interface takes (`st2110-10.fragments`), set from `--conformance`
+/// once.
+static FRAGMENTS: AtomicBool = AtomicBool::new(true);
+/// [`FRAGMENTS`], for `send` and for the sends of `card`.
+fn fragments() -> bool {
+    FRAGMENTS.load(Ordering::Relaxed)
+}
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -150,7 +159,10 @@ static PTP_STEER_CARD: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-delay-mechanism` once: 0 the profile's, 1 E2E, 2 P2P.
 static PTP_DELAY_MECHANISM: AtomicU8 = AtomicU8::new(0);
 /// Set from `--ptp-pdelay-interval` once.
-static PTP_PDELAY_LOG: AtomicU8 = AtomicU8::new(0);
+static PTP_PDELAY_LOG: std::sync::OnceLock<i8> = std::sync::OnceLock::new();
+/// Set from `--priority1` (for a clock that only follows) and
+/// `--priority2` once, before any PTP service starts.
+static PTP_PRIORITIES: std::sync::OnceLock<(Option<u8>, Option<u8>)> = std::sync::OnceLock::new();
 /// Set from `--ptp-announce-interval`, `--ptp-sync-interval`,
 /// `--ptp-delay-req-interval` and `--ptp-announce-timeout` once.
 static PTP_INTERVALS: std::sync::OnceLock<PortIntervals> = std::sync::OnceLock::new();
@@ -270,9 +282,14 @@ struct Cli {
     /// default, 250, is a computer's: behind any clock at 249 or less (a
     /// Dante unit measured at 249, devices left at 128); 248 or less
     /// leads such a Dante unit, 127 or less devices at 128 whatever their
-    /// quality [default: 250; 128 with --aes67-defaults]
+    /// quality [default: 250; 128 with --aes67-defaults,
+    /// --conformance strict and --ptp-profile 1588-e2e or 1588-p2p]
     #[arg(long, global = true)]
     priority1: Option<u8>,
+    /// priority2, 0 to 255 (for `ptp`, `receive` and `send`): ranks clocks
+    /// alike in priority1 and quality; lower wins [default: 128]
+    #[arg(long, global = true, value_name = "N")]
+    priority2: Option<u8>,
     /// PTP minor version written in every PTP message sent: 1 (the
     /// default) is IEEE 1588-2019, PTP 2.1; 0 is IEEE 1588-2008, PTP 2.0,
     /// for older gear that refuses 2.1. Messages of either are accepted
@@ -307,7 +324,8 @@ struct Cli {
     /// election is the standard one, PTP runs with AES67 Annex A's
     /// default values, `send` says TSMODE and TSDELAY, `receive` only
     /// reports a sync failure, a sender woken late skips packets past
-    /// AES67 7.5's limit, and a flag that departs is refused (exit
+    /// AES67 7.5's limit, a send with packets larger than its interface
+    /// takes is refused, and a flag that departs is refused (exit
     /// status 2) with the override that allows it. Said as a status line
     /// when given
     #[arg(long, global = true, value_name = "SPEC")]
@@ -352,17 +370,21 @@ struct Cli {
     #[arg(long, global = true, value_enum)]
     ptp_delay_mechanism: Option<DelayArg>,
     /// With p2p: a Pdelay_Req every 2^LOG seconds, 0 (every second, the
-    /// default) to 5 (every 32 s)
-    #[arg(long, global = true, value_name = "LOG",
-          value_parser = clap::value_parser!(u8).range(0..=5))]
-    ptp_pdelay_interval: Option<u8>,
+    /// default) to 5 (every 32 s); under st2059-2 the Sync interval (the
+    /// default) to 5 more, so -3 to 2 with its default Sync interval
+    #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true,
+          value_parser = clap::value_parser!(i8).range(-7..=5))]
+    ptp_pdelay_interval: Option<i8>,
     /// Announces every 2^LOG seconds when serving: 0 to 4 under aes67
     /// (AES67-2018 A.2.2) and 1588-e2e or 1588-p2p (IEEE 1588-2008 J.3.2,
-    /// J.4.2); not under st2059-2 [default: the profile's]
+    /// J.4.2). Under st2059-2, where this machine only follows, -3 to 1: the
+    /// interval its data sets say, and which strict counts time-outs in
+    /// [default: the profile's]
     #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
     ptp_announce_interval: Option<i8>,
     /// Syncs every 2^LOG seconds when serving: -4 to 1 under aes67, -1 to
-    /// 1 under 1588-e2e or 1588-p2p [default: the profile's]
+    /// 1 under 1588-e2e or 1588-p2p, -7 to -1 under st2059-2 (as above)
+    /// [default: the profile's]
     #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
     ptp_sync_interval: Option<i8>,
     /// The Delay_Req interval stated to followers when serving
@@ -1029,6 +1051,7 @@ fn run(mut cli: Cli) -> Result<()> {
     let _ = PTP_ELECTION.set(choice.election);
     SYNC_FALLBACK.store(!choice.sync_failure_report, Ordering::Relaxed);
     LATE_BURST.store(choice.late_burst, Ordering::Relaxed);
+    FRAGMENTS.store(choice.fragments, Ordering::Relaxed);
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -1129,7 +1152,10 @@ fn run(mut cli: Cli) -> Result<()> {
         },
         Ordering::Relaxed,
     );
-    PTP_PDELAY_LOG.store(cli.ptp_pdelay_interval.unwrap_or(0), Ordering::Relaxed);
+    if let Some(log) = cli.ptp_pdelay_interval {
+        let _ = PTP_PDELAY_LOG.set(log);
+    }
+    let _ = PTP_PRIORITIES.set((cli.priority1, cli.priority2));
     let _ = PTP_INTERVALS.set(cli_intervals(&cli));
     let lookup = match (cli.dns_domain, cli.dns_server) {
         (Some(domain), server) => {
@@ -1561,11 +1587,11 @@ fn cli_profile(cli: &Cli) -> PtpProfile {
 }
 
 /// The priority1 asked for with --grandmaster: --priority1, else 128
-/// under `--aes67-defaults` (AES67-2018 A.2.2) and a computer's 250
-/// otherwise.
+/// under `--aes67-defaults` (AES67-2018 A.2.2) and IEEE 1588's default
+/// profiles (I.3.2, I.4.2), and a computer's 250 otherwise.
 fn priority1(cli: &Cli, profile: PtpProfile) -> u8 {
     cli.priority1
-        .unwrap_or(if profile == PtpProfile::Aes67Defaults {
+        .unwrap_or(if profile.serves_by_quality_at_128() {
             DEFAULT_PRIORITY
         } else {
             COMPUTER_PRIORITY1
@@ -1602,7 +1628,18 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
                 .into(),
         );
     }
-    if let Some(refusal) = cli_intervals(cli).refusal(profile) {
+    if cli.priority2.is_some() && matches!(cli.command, Command::Card { .. }) {
+        return Some(
+            "--priority2 is for `ptp`, `receive` and `send`. `card` does not take it: \
+             its PTP runs at 128"
+                .into(),
+        );
+    }
+    let intervals = cli_intervals(cli);
+    if let Some(refusal) = intervals
+        .refusal(profile)
+        .or_else(|| pdelay_interval_refusal(&intervals, cli.ptp_pdelay_interval, profile))
+    {
         // Named by flag, with the data set field it sets.
         let mut said = refusal;
         for (field, flag) in [
@@ -1610,6 +1647,7 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
             ("logSyncInterval", "--ptp-sync-interval"),
             ("logMinDelayReqInterval", "--ptp-delay-req-interval"),
             ("announceReceiptTimeout", "--ptp-announce-timeout"),
+            ("logMinPdelayReqInterval", "--ptp-pdelay-interval"),
         ] {
             said = said.replace(field, &format!("{flag} ({field})"));
         }
@@ -1671,7 +1709,11 @@ fn ptp_config_with_profile(
         2 => Some(DelayMechanism::P2P),
         _ => None,
     };
-    config.log_min_pdelay_req_interval = PTP_PDELAY_LOG.load(Ordering::Relaxed) as i8;
+    config.log_min_pdelay_req_interval = PTP_PDELAY_LOG.get().copied();
+    if let Some(&(priority1, priority2)) = PTP_PRIORITIES.get() {
+        config.priority1 = priority1;
+        config.priority2 = priority2;
+    }
     if let Some(intervals) = PTP_INTERVALS.get() {
         config.intervals = *intervals;
     }
@@ -2605,8 +2647,11 @@ fn peer_delay_line(peer: &PeerDelayStatus) -> Option<String> {
         ),
     };
     Some(format!(
-        "  peer delay (P2P): link {link}{to}, a Pdelay_Req every {} s{held}",
-        1u32 << peer.log_min_pdelay_req_interval.clamp(0, 5)
+        "  peer delay (P2P): link {link}{to}, {}{held}",
+        match peer.log_min_pdelay_req_interval.clamp(-7, 5) {
+            log if log < 0 => format!("{} Pdelay_Reqs a second", 1u32 << -log),
+            log => format!("a Pdelay_Req every {} s", 1u32 << log),
+        }
     ))
 }
 
@@ -2780,6 +2825,22 @@ impl PtpNarration {
             PtpEvent::TimeStepped { by_ns } => {
                 format!("PTP: time stepped by {}", signed_time(by_ns))
             }
+            PtpEvent::AnnounceIntervalDiffers {
+                master,
+                stated_log,
+                own_log,
+            } => format!(
+                "PTP: warning: {master} announces every {} s and this machine expects every {} s, \
+                 which strict counts its time-outs in: give both the same interval \
+                 (--ptp-announce-interval {stated_log}){}",
+                2f64.powi(stated_log.into()),
+                2f64.powi(own_log.into()),
+                if stated_log > own_log {
+                    ", or they may take the lead from each other again and again"
+                } else {
+                    ""
+                },
+            ),
             PtpEvent::UtcOffsetDisputed { masters_s, host_s } => format!(
                 "PTP: serving the time of the grandmaster that went, with its UTC offset, {masters_s} \
                  s, though this machine has {host_s} s; not announced as valid"
@@ -4738,6 +4799,7 @@ fn send(
     config.format_parameters = format_parameters;
     config.name_grandmaster = describing.name_grandmaster;
     config.late_burst = late_burst();
+    config.fragments = fragments();
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
@@ -5767,6 +5829,14 @@ mod tests {
             },
         );
         say(&mut said, PtpEvent::GrandmasterRefused { grandmaster: gm });
+        say(
+            &mut said,
+            PtpEvent::AnnounceIntervalDiffers {
+                master: gm,
+                stated_log: 3,
+                own_log: 1,
+            },
+        );
         assert_eq!(
             lines,
             [
@@ -5786,6 +5856,10 @@ mod tests {
                 "PTP: grandmaster 10-10-10-10-10-10-10-10's time jumped by +1.000 s, beyond \
                  --ptp-max-step; held, not followed (restart to follow it)",
                 "PTP: grandmaster 10-10-10-10-10-10-10-10 is not on the allow-list; not followed",
+                "PTP: warning: 10-10-10-10-10-10-10-10 announces every 8 s and this machine \
+                 expects every 2 s, which strict counts its time-outs in: give both the same \
+                 interval (--ptp-announce-interval 3), or they may take the lead from each \
+                 other again and again",
             ]
         );
     }
@@ -5944,7 +6018,7 @@ mod tests {
         // Not given: the profile decides (P2P under J.4 only).
         let config = PtpConfig::follow(0);
         assert_eq!(config.delay_mechanism, None);
-        assert_eq!(config.log_min_pdelay_req_interval, 0);
+        assert_eq!(config.log_min_pdelay_req_interval, None);
         assert_eq!(
             PtpProfile::Ieee1588P2P.default_delay_mechanism(),
             DelayMechanism::P2P
@@ -6006,7 +6080,23 @@ mod tests {
             "0",
         ])
         .expect("refused under st2059-2");
-        assert!(why.contains("only follows here"), "{why}");
+        assert!(why.contains("outside -7 to -1"), "{why}");
+        // ST 2059-2:2021 6.5.2: each over its range, Pdelay_Req from the
+        // Sync interval to 5 more.
+        let st = ["--ptp-profile", "st2059-2", "ptp", "--ptp-sync-interval"];
+        for (sync, pdelay, taken) in [
+            ("-7", "-7", true),
+            ("-7", "-2", true),
+            ("-7", "-1", false),
+            ("-3", "2", true),
+            ("-3", "-4", false),
+        ] {
+            let why = refused(&[&st[..], &[sync, "--ptp-pdelay-interval", pdelay]].concat());
+            assert_eq!(why.is_none(), taken, "{sync} {pdelay}: {why:?}");
+            if let Some(why) = why {
+                assert!(why.contains("--ptp-pdelay-interval"), "{why}");
+            }
+        }
         let cli = Cli::try_parse_from([
             "anyway",
             "--ptp-profile",
@@ -6036,7 +6126,7 @@ mod tests {
         let e2e = OrdinaryClock::new(config, anyway_stream::clock::ClockModel::fixed(0, 0));
         assert_eq!(peer_delay_line(&e2e.status().peer_delay), None);
         config.delay_mechanism = Some(DelayMechanism::P2P);
-        config.log_min_pdelay_req_interval = 2;
+        config.log_min_pdelay_req_interval = Some(2);
         let p2p = OrdinaryClock::new(config, anyway_stream::clock::ClockModel::fixed(0, 0));
         let mut peer = p2p.status().peer_delay;
         assert_eq!(
@@ -6300,6 +6390,49 @@ mod tests {
         let cli = parsed(&["--aes67-defaults", "card"]);
         let why = profile_flags_refused(&cli, cli_profile(&cli), 0).unwrap();
         assert!(why.contains("`card` does not take"), "{why}");
+    }
+
+    /// IEEE 1588-2019 I.3.2 and I.4.2: priority1 is 128 by default, also
+    /// with --grandmaster: read off the Announce of the clock the command
+    /// line asks for. AES67 keeps a computer's 250.
+    #[test]
+    fn a_grandmaster_announces_its_profiles_default_priority1() {
+        use anyway_stream::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use anyway_stream::proto::ptp::{self, Message, PortIdentity};
+        let announced = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["anyway", "--grandmaster"], args, &["ptp"]].concat())
+                .unwrap();
+            let profile = cli_profile(&cli);
+            let mut options = PtpOptions::follow(0);
+            options.grandmaster = cli.grandmaster;
+            options.priority1 = priority1(&cli, profile);
+            let asked = ptp_config_with_profile(options, false, 1, profile);
+            let Serve::Prefer { priority1 } = asked.serve else {
+                panic!("{:?}", asked.serve)
+            };
+            let own = PortIdentity {
+                clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+                port: 1,
+            };
+            let mut config = ClockConfig::preferred(asked.domain, own, priority1, 128);
+            config.profile = asked.profile;
+            let mut clock =
+                OrdinaryClock::new(config, anyway_stream::clock::ClockModel::fixed(0, 0));
+            (0..10_000i64)
+                .flat_map(|step| clock.poll(step * 10_000_000))
+                .find_map(|sent| match ptp::parse(&sent.bytes) {
+                    Ok((_, Message::Announce(announce))) => Some(announce.priority1),
+                    _ => None,
+                })
+                .expect("it serves")
+        };
+        for profile in ["1588-e2e", "1588-p2p"] {
+            assert_eq!(announced(&["--ptp-profile", profile]), 128, "{profile}");
+            let given = announced(&["--ptp-profile", profile, "--priority1", "250"]);
+            assert_eq!(given, 250, "{profile}");
+        }
+        assert_eq!(announced(&["--aes67-defaults"]), 128);
+        assert_eq!(announced(&[]), 250);
     }
 
     /// SMPTE ER 1009:2023 section 7 (backlog F62): management answering
@@ -7777,7 +7910,7 @@ mod tests {
     /// A new setting of a send belongs in the list.
     #[test]
     fn every_send_made_here_has_what_the_setting_asks() {
-        const SET: [&str; 1] = ["late_burst"];
+        const SET: [&str; 2] = ["late_burst", "fragments"];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut made = Vec::new();
         for dir in [

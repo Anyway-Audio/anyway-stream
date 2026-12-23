@@ -750,6 +750,8 @@ jobs:
         run: cargo test -p anyway-stream --features test-hooks --test wire_marking --no-run
       - name: PTP, RTP, SAP and IGMP over the pair
         run: scripts/wire-marking.sh --sudo
+      - name: Packets larger than a link takes
+        run: scripts/path-mtu.sh --sudo
 
   # The SDP of every shape of stream the library sends (AES67 L16 and L24,
   # each channel count and packet time, 44.1 and 96 kHz, the ST 2110-30

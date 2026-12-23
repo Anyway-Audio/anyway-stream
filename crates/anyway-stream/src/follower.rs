@@ -421,8 +421,9 @@ impl PtpProfile {
 
     /// The ranges the port values are held to under this profile: AES67's
     /// (AES67-2023 A.2.2) under the AES67 profiles, IEEE 1588-2008 J.3.2's
-    /// and J.4.2's under the default profiles; none under ST 2059-2, which
-    /// only follows here.
+    /// and J.4.2's under the default profiles, ST 2059-2:2021 6.5.2's under
+    /// that profile (which only follows here: there they are what the data
+    /// sets say, and what the time-outs count where 17.8 is off).
     pub fn interval_ranges(self) -> Option<IntervalRanges> {
         match self {
             PtpProfile::Aes67Media | PtpProfile::Aes67Defaults => Some(IntervalRanges {
@@ -441,11 +442,45 @@ impl PtpProfile {
                 announce_receipt_timeout: J_ANNOUNCE_RECEIPT_TIMEOUT,
                 clause: "IEEE 1588-2008 J.3.2 and J.4.2",
             }),
-            PtpProfile::St2059_2 => None,
+            PtpProfile::St2059_2 => Some(IntervalRanges {
+                log_announce_interval: ST2059_2_LOG_ANNOUNCE,
+                log_sync_interval: ST2059_2_LOG_SYNC_INTERVAL,
+                // Only the bound relative to logSyncInterval (6.5.3).
+                log_min_delay_req_interval: *ST2059_2_LOG_SYNC_INTERVAL.start()
+                    ..=*ST2059_2_LOG_SYNC_INTERVAL.end() + 5,
+                delay_req_from_sync: Some((0, 5)),
+                announce_receipt_timeout: J_ANNOUNCE_RECEIPT_TIMEOUT,
+                clause: "ST 2059-2:2021 6.5.2",
+            }),
+        }
+    }
+
+    /// The range of logMinPdelayReqInterval with `sync` the logSyncInterval
+    /// in force, and the clause that gives it: 0 to 5 (IEEE 1588-2008 J.4.2;
+    /// AES67-2023 Table A.1), but under ST 2059-2 logSyncInterval to
+    /// logSyncInterval + 5 (6.5.2).
+    pub fn pdelay_req_range(self, sync: i8) -> (std::ops::RangeInclusive<i8>, &'static str) {
+        match self {
+            PtpProfile::St2059_2 => (sync..=sync.saturating_add(5), "ST 2059-2:2021 6.5.2"),
+            _ => (
+                crate::peer_delay::LOG_MIN_PDELAY_REQ_INTERVAL_RANGE,
+                "IEEE 1588-2008 J.4.2 and AES67-2023 Table A.1",
+            ),
+        }
+    }
+
+    /// logMinPdelayReqInterval when none is given: 0, a request a second,
+    /// but under ST 2059-2 the logSyncInterval in force (6.5.2).
+    pub fn default_log_min_pdelay_req_interval(self, sync: i8) -> i8 {
+        match self {
+            PtpProfile::St2059_2 => sync,
+            _ => crate::peer_delay::DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
         }
     }
 }
 
+/// portDS.logSyncInterval's range under ST 2059-2:2021 (6.5.2).
+pub const ST2059_2_LOG_SYNC_INTERVAL: std::ops::RangeInclusive<i8> = -7..=-1;
 /// portDS.logAnnounceInterval's range under the AES67 media profile
 /// (AES67-2023 A.2.2).
 pub const AES67_LOG_ANNOUNCE_INTERVAL: std::ops::RangeInclusive<i8> = 0..=4;
@@ -459,8 +494,8 @@ const RECEIPT_TIMEOUT: &str = "announceReceiptTimeout";
 
 impl PortIntervals {
     /// Why these values are refused under `profile`: a value outside the
-    /// profile's range ([`PtpProfile::interval_ranges`]), or any but
-    /// announceReceiptTimeout under ST 2059-2. `None` when they are taken.
+    /// profile's range ([`PtpProfile::interval_ranges`]). `None` when they
+    /// are taken.
     pub fn refusal(&self, profile: PtpProfile) -> Option<String> {
         fn outside<T: PartialOrd + std::fmt::Display + Copy>(
             name: &str,
@@ -477,34 +512,7 @@ impl PortIntervals {
                 )
             })
         }
-        let given = [
-            ("logAnnounceInterval", self.log_announce_interval.is_some()),
-            ("logSyncInterval", self.log_sync_interval.is_some()),
-            (
-                "logMinDelayReqInterval",
-                self.log_min_delay_req_interval.is_some(),
-            ),
-            (RECEIPT_TIMEOUT, self.announce_receipt_timeout.is_some()),
-        ];
-        let Some(ranges) = profile.interval_ranges() else {
-            // One that only follows still says how long it waits for its
-            // master's Announces.
-            let refused = given.iter().filter(|g| g.1 && g.0 != RECEIPT_TIMEOUT);
-            let named: Vec<&str> = refused.map(|g| g.0).collect();
-            if named.is_empty() {
-                return outside(
-                    RECEIPT_TIMEOUT,
-                    self.announce_receipt_timeout,
-                    &profile.receipt_timeout_range(),
-                    "ST 2059-2 6.5.2",
-                );
-            }
-            return Some(format!(
-                "{} cannot be set under the {} profile, which only follows here",
-                named.join(", "),
-                profile.name()
-            ));
-        };
+        let ranges = profile.interval_ranges()?;
         let sync = self
             .log_sync_interval
             .unwrap_or_else(|| profile.sync_log_interval());
@@ -1804,6 +1812,12 @@ pub struct Follower {
     foreign_window_floor: Option<bool>,
     /// See [`Follower::set_needs_sync`].
     needs_sync: bool,
+    /// See [`Follower::set_keeps_records`].
+    keeps_records: bool,
+    /// See [`Follower::set_own_interval`].
+    own_interval: Option<i8>,
+    /// See [`Follower::set_early_delay_req`].
+    early_delay_req: bool,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -1988,6 +2002,9 @@ impl Follower {
             receipt_timeout: None,
             foreign_window_floor: None,
             needs_sync: true,
+            keeps_records: true,
+            own_interval: None,
+            early_delay_req: true,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -2086,6 +2103,44 @@ impl Follower {
     /// ([`crate::ordinary_clock::Election::needs_sync`]).
     pub(crate) fn set_needs_sync(&mut self, needs_sync: bool) {
         self.needs_sync = needs_sync;
+    }
+
+    /// Whether the masters weighed and not chosen are remembered, so that
+    /// the next best is followed at once when a master goes, and a new one
+    /// takes the place of the oldest not yet qualified. Without it, those
+    /// records are deleted (IEEE 1588-2019 9.3.2.3 b), and an Announce from
+    /// a new master is discarded while the list is full (9.5.3 b).
+    pub(crate) fn set_keeps_records(&mut self, keeps: bool) {
+        self.keeps_records = keeps;
+    }
+
+    /// Counts the receipt time-out and the foreign-master window in
+    /// intervals of this logAnnounceInterval, the port's own (IEEE
+    /// 1588-2019 9.2.6.12 and 9.3.2.4.5 as amended by 1588a-2023). `None`:
+    /// in those the master states, the option of 17.8.
+    pub(crate) fn set_own_interval(&mut self, log: Option<i8>) {
+        self.own_interval = log;
+    }
+
+    /// Whether a Delay_Req goes every second until a first path delay is
+    /// held, also to a master that has answered and allows fewer (IEEE
+    /// 1588-2019 9.5.11.2 does not let it).
+    pub(crate) fn set_early_delay_req(&mut self, early: bool) {
+        self.early_delay_req = early;
+    }
+
+    /// The announce interval that counts for a master stating `stated_log`.
+    fn counted_log(&self, stated_log: i8) -> i8 {
+        self.own_interval.unwrap_or(stated_log)
+    }
+
+    /// The interval a master first followed is timed by.
+    fn held_interval(&self, stated_log: i8, now_ns: i64) -> HeldInterval {
+        match self.own_interval {
+            // The port's own, from the start.
+            Some(log) => HeldInterval { log, shorter: None },
+            None => HeldInterval::start(self.profile, stated_log, now_ns),
+        }
     }
 
     /// The last Sync measured since this was last asked, if any.
@@ -2223,28 +2278,42 @@ impl Follower {
     /// the one heard longest ago among them, so that a flood of Announces
     /// each from a new identity (one each, never qualifying) cannot push
     /// out a qualified master ready to take over. Only if every record has
-    /// qualified does the one heard longest ago go.
-    fn make_room(&mut self) {
+    /// qualified does the one heard longest ago go. Without
+    /// [`Follower::set_keeps_records`] nothing goes (9.5.3 b); says whether
+    /// there is room.
+    fn make_room(&mut self) -> bool {
         if self.foreign.len() < MAX_FOREIGN {
-            return;
+            return true;
+        }
+        if !self.keeps_records {
+            return false;
         }
         let victim = (0..self.foreign.len())
             .min_by_key(|&i| (self.foreign[i].qualified(), self.foreign[i].last_ns()));
         if let Some(victim) = victim {
             self.foreign.remove(victim);
         }
+        true
     }
 
     /// Records an Announce from a clock not followed, and says whether that
     /// clock has now qualified.
     fn qualify(&mut self, header: &Header, announce: Announce, now_ns: i64) -> bool {
         let source = header.source;
-        self.foreign
-            .retain(|f| now_ns.saturating_sub(f.last_ns()) <= RECORD_KEPT_NS);
+        let stated_log = self.counted_log(header.log_interval);
+        // Not kept beyond its window, a record of a clock gone quiet takes
+        // no room in the list: it counts no Announce any more (9.3.2.4.3).
+        let keeps = self.keeps_records;
+        self.foreign.retain(|f| {
+            let kept_ns = if keeps { RECORD_KEPT_NS } else { f.window_ns };
+            now_ns.saturating_sub(f.last_ns()) <= kept_ns
+        });
         let index = match self.foreign.iter().position(|f| f.port == source) {
             Some(index) => index,
             None => {
-                self.make_room();
+                if !self.make_room() {
+                    return false;
+                }
                 self.foreign.push(Foreign {
                     port: source,
                     announce,
@@ -2254,7 +2323,7 @@ impl Follower {
                     window_ns: MIN_FOREIGN_WINDOW_NS,
                     timeout_ns: MIN_RECEIPT_TIMEOUT_NS,
                     gaps: Gaps::default(),
-                    stated_log: header.log_interval,
+                    stated_log,
                     dropped: false,
                 });
                 self.foreign.len() - 1
@@ -2266,7 +2335,7 @@ impl Follower {
         // before it can: so a master that announces less often than it
         // says qualifies on its third Announce.
         let window_ns = (FOREIGN_MASTER_WINDOW
-            * announce_interval_ns(window, header.log_interval, record.gaps.largest()))
+            * announce_interval_ns(window, stated_log, record.gaps.largest()))
         .max(window.min_foreign_window_ns());
         // The same Announce again (a copy by another path, a replay) is not
         // a second one: qualifying counts distinct sequenceIds (9.3.2.5).
@@ -2286,13 +2355,12 @@ impl Follower {
             }
         }
         record.dropped = false;
-        record.timeout_ns =
-            record
-                .gaps
-                .timeout_ns(self.profile, self.receipt_timeout, header.log_interval);
+        record.timeout_ns = record
+            .gaps
+            .timeout_ns(self.profile, self.receipt_timeout, stated_log);
         record.announce = announce;
         record.flags = header.flags;
-        record.stated_log = header.log_interval;
+        record.stated_log = stated_log;
         record.window_ns = window_ns;
         record.arrivals.push_back(now_ns);
         record.sequences.push_back(Some(header.sequence_id));
@@ -2393,6 +2461,7 @@ impl Follower {
         if announce.steps_removed >= MAX_STEPS_REMOVED || self.barred(header.source, now_ns) {
             return;
         }
+        let stated_log = self.counted_log(header.log_interval);
         if let Some((candidate, _)) = self
             .candidate
             .as_mut()
@@ -2408,7 +2477,7 @@ impl Follower {
             );
             candidate
                 .interval
-                .stated(self.profile, header.log_interval, now_ns, held);
+                .stated(self.profile, stated_log, now_ns, held);
             let log = candidate.interval.log;
             candidate.timeout_ns =
                 candidate
@@ -2439,6 +2508,10 @@ impl Follower {
                 better((&announce, header.source), (&m.announce, m.port), receiver)
             });
             if !is_better {
+                if qualified && !self.keeps_records {
+                    // Weighed, and not chosen (9.3.2.3 b).
+                    self.foreign.retain(|f| f.port != header.source);
+                }
                 return;
             }
             // A clock must qualify before it is followed, the first master
@@ -2455,7 +2528,7 @@ impl Follower {
             // Announce heard, its stated interval is all there is.
             let record = self.foreign.iter().find(|f| f.port == header.source);
             let gaps = record.map(|f| f.gaps.clone()).unwrap_or_default();
-            let interval = HeldInterval::start(self.profile, header.log_interval, now_ns);
+            let interval = self.held_interval(header.log_interval, now_ns);
             let timeout_ns = gaps.timeout_ns(self.profile, self.receipt_timeout, interval.log);
             let receipt_extra_ns = self.receipt_extra_ns(interval.log, &gaps);
             let next = Master {
@@ -2478,8 +2551,10 @@ impl Follower {
                 let best_waiting = self.candidate.as_ref().is_none_or(|(c, _)| {
                     better((&announce, header.source), (&c.announce, c.port), receiver)
                 });
-                if best_waiting {
+                if best_waiting || !self.keeps_records {
                     self.foreign.retain(|f| f.port != header.source);
+                }
+                if best_waiting {
                     self.candidate = Some((next, None));
                 }
                 return;
@@ -2499,7 +2574,7 @@ impl Follower {
             .timeout_ns(self.profile, self.receipt_timeout, master.interval.log);
         master
             .interval
-            .stated(self.profile, header.log_interval, now_ns, held);
+            .stated(self.profile, stated_log, now_ns, held);
         let log = master.interval.log;
         master.timeout_ns = master
             .gaps
@@ -3225,20 +3300,21 @@ impl Follower {
             self.foreign
                 .retain(|f| now_local_ns.saturating_sub(f.last_ns()) <= RECORD_KEPT_NS);
             // Kept, for 64 s, should it come back (see `Foreign::dropped`).
-            self.make_room();
-            self.foreign.push(Foreign {
-                port: dropped.port,
-                announce: dropped.announce,
-                flags: dropped.flags,
-                arrivals: VecDeque::from([dropped.last_seen_ns]),
-                sequences: VecDeque::from([None]),
-                window_ns: MIN_FOREIGN_WINDOW_NS,
-                timeout_ns: dropped.timeout_ns,
-                gaps: dropped.gaps,
-                // Set again by its next Announce, before it is used.
-                stated_log: 0,
-                dropped: true,
-            });
+            if self.keeps_records && self.make_room() {
+                self.foreign.push(Foreign {
+                    port: dropped.port,
+                    announce: dropped.announce,
+                    flags: dropped.flags,
+                    arrivals: VecDeque::from([dropped.last_seen_ns]),
+                    sequences: VecDeque::from([None]),
+                    window_ns: MIN_FOREIGN_WINDOW_NS,
+                    timeout_ns: dropped.timeout_ns,
+                    gaps: dropped.gaps,
+                    // Set again by its next Announce, before it is used.
+                    stated_log: 0,
+                    dropped: true,
+                });
+            }
             self.follow_next(now_local_ns);
         }
         // Announcing, but its Syncs have not come: no lock is claimed on
@@ -3291,7 +3367,7 @@ impl Follower {
         }
         // No path delay held yet: ask again within 1 s if this one's
         // response is lost.
-        let wait_ns = if self.delay_ns.is_none() {
+        let wait_ns = if self.delay_ns.is_none() && self.early_delay_req {
             self.delay_interval_ns.min(DELAY_REQ_START_NS)
         } else {
             // Spread at random, with the interval as the mean (IEEE
@@ -3398,7 +3474,7 @@ impl Follower {
         });
         if let Some((port, (announce, flags), last_seen_ns, gaps, stated_log)) = best {
             self.foreign.retain(|f| f.port != port);
-            let interval = HeldInterval::start(self.profile, stated_log, now_ns);
+            let interval = self.held_interval(stated_log, now_ns);
             let timeout_ns = gaps.timeout_ns(self.profile, self.receipt_timeout, interval.log);
             let receipt_extra_ns = self.receipt_extra_ns(interval.log, &gaps);
             self.master = Some(Master {
@@ -6901,10 +6977,9 @@ pub(crate) mod tests {
                 }
             }
             // The AES67 profiles take them within A.2.2's ranges (tested in
-            // ptp_service); ST 2059-2, follow-only here, takes none.
+            // ptp_service), ST 2059-2 within 6.5.2's (in
+            // ordinary_clock's standards tests).
             assert_eq!(PortIntervals::default().refusal(PtpProfile::St2059_2), None);
-            let why = cases[0].1.refusal(PtpProfile::St2059_2).expect("refused");
-            assert!(why.contains("logAnnounceInterval cannot be set"), "{why}");
         }
 
         #[test]

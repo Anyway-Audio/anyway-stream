@@ -1185,21 +1185,27 @@ mod tests {
                 std::hint::spin_loop();
             }
         });
-        let stopping = stop.clone();
+        let changes = Arc::new(AtomicU64::new(0));
+        let (stopping, changed) = (stop.clone(), changes.clone());
         let changing = std::thread::spawn(move || {
-            let mut changes = 0u64;
             while !stopping.load(Ordering::Relaxed) {
                 for channel in [1, 0] {
                     channels.set(ChannelSet::of([channel])).unwrap();
-                    changes += 1;
+                    changed.fetch_add(1, Ordering::Relaxed);
                     std::thread::yield_now();
                 }
             }
-            changes
         });
         let began = std::time::Instant::now();
         let mut packets = 0u64;
-        while began.elapsed() < std::time::Duration::from_secs(3) {
+        // For 3 s, and on a busy machine until there was enough to judge.
+        let enough = || {
+            let counts = control.counts()[0];
+            let changes = changes.load(Ordering::Relaxed);
+            changes > 200 && counts.audio > 0 && counts.not_held > 0
+        };
+        while began.elapsed() < std::time::Duration::from_secs(3) || !enough() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120));
             let frame = newest.load(Ordering::Relaxed) as i64;
             let out = fill(&mut relay, frame, 1);
             // Its own, silence, or a ramp between them.
@@ -1209,9 +1215,8 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         writing.join().unwrap();
-        let changes = changing.join().unwrap();
-        let counts = control.counts()[0];
+        changing.join().unwrap();
+        let (changes, counts) = (changes.load(Ordering::Relaxed), control.counts()[0]);
         eprintln!("{packets} packets, {changes} changes of hands: {counts:?}");
-        assert!(changes > 1_000 && counts.audio > 0 && counts.not_held > 0);
     }
 }

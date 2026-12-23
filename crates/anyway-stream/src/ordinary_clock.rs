@@ -34,8 +34,9 @@ use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, P
 use crate::clock::ClockModel;
 pub use crate::follower::PortIntervals;
 use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
+use crate::peer_delay::PeerDelay;
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
-use crate::peer_delay::{PeerDelay, DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL};
+use crate::phc_tools::nmea::day_may_leap;
 
 /// The AES67 media profile's default announce interval, 2 s: AES67-2023
 /// A.2.2 gives a default portDS.logAnnounceInterval of 1. A real master may
@@ -411,6 +412,48 @@ const LEAP_OVER_NS: i64 = 3_600_000_000_000;
 /// How long after a leap second the host may take to know the new offset: it
 /// reads its sources again every minute.
 const HOST_LEAP_NS: i64 = 180_000_000_000;
+/// How long before midnight UTC a leap second the host knows of is
+/// announced (IEEE 1588-2019 9.4).
+const LEAP_SAID_NS: i64 = 12 * 3_600_000_000_000;
+
+/// How long before its midnight a host may stop saying that a leap second
+/// is ahead, as it is making it: a kernel that takes one away does so at
+/// 23:59:58. Before that, one no longer said is taken back.
+const LEAP_MADE_NS: i64 = 2_000_000_000;
+
+/// The least time between two [`PtpEvent::AnnounceIntervalDiffers`].
+const INTERVAL_SAID_NS: i64 = 60_000_000_000;
+
+/// A leap second a host knows of, at the end of the UTC day now running
+/// ([`OrdinaryClock::set_known_leap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostLeap {
+    /// 1 when the last minute has 61 seconds, -1 when it has 59.
+    pub by: i16,
+    /// How long until that day's midnight by the host's own clock, ns.
+    pub in_ns: i64,
+}
+
+/// Set apart, in the seed, from its other draws: the random part of the
+/// time a clock listens before it serves.
+const LISTEN_DRAW: u64 = 0x6c69_7374_656e_2121;
+
+/// A leap second the host knows of, on this clock's own time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnLeap {
+    /// To come: the PTP time from which the offset is another, ns, by how
+    /// much, and what it is then.
+    /// `host_at` is the local time the host comes to its own midnight.
+    Ahead {
+        at_ns: i64,
+        by: i16,
+        after: i16,
+        host_at: i64,
+    },
+    /// Made: until this local time the host may still give the offset from
+    /// before.
+    Made { until: i64, before: i16 },
+}
 
 /// The UTC offset of the master followed, kept while this clock carries that
 /// master's time on (IEEE 1588-2019 9.4).
@@ -425,12 +468,24 @@ struct CarriedUtc {
     host_late_until: Option<i64>,
     /// The host knows another offset.
     disputed: bool,
+    /// The master announced a leap second on a day none is on: what it says
+    /// of UTC is not to be trusted.
+    doubtful: bool,
     /// Which has been said.
     said: bool,
 }
 
+/// Whether a leap second at the end of the UTC day that PTP time `ptp_ns` is
+/// in cannot be ([`day_may_leap`]). Not in the day's first hour, when a flag
+/// may be left standing from the day before.
+fn no_leap_day(offset: i16, ptp_ns: i64) -> bool {
+    let utc_ns = ptp_ns.saturating_sub(i64::from(offset) * 1_000_000_000);
+    utc_ns.rem_euclid(DAY_NS) >= LEAP_OVER_NS && !day_may_leap(utc_ns.div_euclid(1_000_000_000))
+}
+
 /// The leap second in an Announce's flags, for the end of the UTC day that
 /// PTP time `ptp_ns` is in: when the offset changes, PTP time, and by what.
+/// `None` on a day that no leap second is on ([`no_leap_day`]).
 fn leap_ahead(flags: u16, offset: i16, ptp_ns: i64) -> Option<(i64, i16)> {
     let by = match (flags & FLAG_LEAP61 != 0, flags & FLAG_LEAP59 != 0) {
         (true, false) => 1,
@@ -439,7 +494,7 @@ fn leap_ahead(flags: u16, offset: i16, ptp_ns: i64) -> Option<(i64, i16)> {
     };
     let offset_ns = i64::from(offset) * 1_000_000_000;
     let utc_ns = ptp_ns.checked_sub(offset_ns)?;
-    if utc_ns.rem_euclid(DAY_NS) < LEAP_OVER_NS {
+    if utc_ns.rem_euclid(DAY_NS) < LEAP_OVER_NS || no_leap_day(offset, ptp_ns) {
         return None;
     }
     let midnight = (utc_ns.div_euclid(DAY_NS) + 1).checked_mul(DAY_NS)?;
@@ -706,6 +761,20 @@ pub enum PtpEvent {
         grandmaster: ClockIdentity,
         /// How far the second Sync was from the time the lock gave, in nanoseconds.
         off_by_ns: i64,
+    },
+    /// Without the option of IEEE 1588a-2023 17.8 ([`Election::stated_interval`]
+    /// off, as under `--conformance strict`): a better master states another
+    /// Announce interval than this clock's own, which its time-outs are
+    /// counted in. One that announces less often is lost and found again, and
+    /// this clock serves in between, for as long as the two differ. Said once
+    /// for each master and interval, and at most once a minute.
+    AnnounceIntervalDiffers {
+        /// The master, by its clock identity.
+        master: ClockIdentity,
+        /// The logAnnounceInterval it states.
+        stated_log: i8,
+        /// This clock's own.
+        own_log: i8,
     },
     /// This clock serves the time of a master it followed, with the UTC offset
     /// that master gave, and the host knows another. The master's is kept, not
@@ -1196,6 +1265,13 @@ pub struct ClockConfig {
     /// Change it only for a clock that really has a better reference;
     /// a better claim than the truth takes the network's clock from a
     /// better clock.
+    ///
+    /// A clockClass of 1 to 127 is not carried through to IEEE 1588-2019's
+    /// state decision: such a clock is to be PASSIVE while a better master
+    /// is there (9.3.3, figure 33), and this one follows that master
+    /// instead, also under [`Election::STANDARD`]. With 128 or more, as
+    /// every constructor and [`crate::ptp_service`] give, PASSIVE is never
+    /// asked of a clock with one port.
     pub quality: ClockQuality,
     /// The grandmasters this clock may follow, when set: an Announce
     /// naming any other is refused ([`PtpEvent::GrandmasterRefused`]), so
@@ -1225,15 +1301,15 @@ pub struct ClockConfig {
     /// See [`crate::peer_delay`].
     pub delay_mechanism: Option<DelayMechanism>,
     /// portDS.logMinPdelayReqInterval, for a P2P port: Pdelay_Reqs go
-    /// every 2^this seconds. 0 by default (one a second), held to 0 to 5
-    /// (IEEE 1588-2008 J.4.2; AES67-2023 Table A.1).
-    pub log_min_pdelay_req_interval: i8,
+    /// every 2^this seconds. `None` (the default) for the profile's: 0 (one
+    /// a second), but under ST 2059-2 the Sync interval (6.5.2). Held to the
+    /// profile's range ([`PtpProfile::pdelay_req_range`]).
+    pub log_min_pdelay_req_interval: Option<i8>,
     /// portDS.logAnnounceInterval, logSyncInterval, logMinDelayReqInterval
-    /// and announceReceiptTimeout, under IEEE 1588's default profiles only:
-    /// each `None` for the profile's default. Checked by
-    /// [`PortIntervals::refusal`] in [`crate::ptp_service::PtpService`];
-    /// out of range here, a value is clamped to its range, and under
-    /// another profile ignored.
+    /// and announceReceiptTimeout: each `None` for the profile's default.
+    /// Checked by [`PortIntervals::refusal`] in
+    /// [`crate::ptp_service::PtpService`]; out of the profile's range here,
+    /// a value is clamped to it.
     pub intervals: PortIntervals,
     /// How this clock takes and gives up the master's role:
     /// [`Election::ANYWAY`] by default, [`Election::STANDARD`] for the
@@ -1243,8 +1319,9 @@ pub struct ClockConfig {
 
 /// This program's departures from the election IEEE 1588-2019 gives
 /// (Anyway Base's docs/design/conformance.md, rows
-/// `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces`
-/// and `ptp.sync-required`), each on (`true`, the
+/// `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces`,
+/// `ptp.sync-required`, `ptp.records-kept`, `ptp.stated-interval`,
+/// `ptp.listen-floor` and `ptp.first-delay-req`), each on (`true`, the
 /// default) or off. Off, the clock does what 9.3.3 and 9.2.6.12 say: it
 /// applies the state decision at once and serves when the receipt
 /// time-out expires.
@@ -1285,6 +1362,28 @@ pub struct Election {
     /// from it while it sends no Sync (IEEE 1588-2019 9.3.2.3 weighs
     /// Announces alone).
     pub needs_sync: bool,
+    /// The masters weighed and not chosen are remembered (16 at most, for
+    /// 64 s): when the master goes, the best of them is followed at once,
+    /// and a new one takes the place of the oldest that has not qualified.
+    /// Off: they are deleted (IEEE 1588-2019 9.3.2.3 b), so a clock that
+    /// may serve serves when its master is lost, and an Announce from a
+    /// new master is discarded while the list is full (9.5.3 b). A flood of
+    /// made-up masters then keeps a real one out for as long as it goes on.
+    pub keeps_records: bool,
+    /// The receipt time-out and the foreign-master window are counted in
+    /// the Announce interval the master states: the option of IEEE
+    /// 1588a-2023 17.8. Off: in this clock's own (9.2.6.12, 9.3.2.4.5), so
+    /// every clock of the domain must have the same one.
+    pub stated_interval: bool,
+    /// A clock that starts listens for 6 s at least before it serves. Off:
+    /// for announceReceiptTimeout of its own Announce intervals and a
+    /// random part of up to one more (9.2.6.12).
+    pub listen_floor: bool,
+    /// Until a first path delay is held, a Delay_Req goes every second,
+    /// also to a master that has said it allows fewer. Off: no more often,
+    /// on average, than it says (9.5.11.2). Not of the election, but one of
+    /// the same rows.
+    pub early_delay_req: bool,
 }
 
 impl Election {
@@ -1296,27 +1395,33 @@ impl Election {
         second_worse: true,
         foreign_window_floor: None,
         needs_sync: true,
+        keeps_records: true,
+        stated_interval: true,
+        listen_floor: true,
+        early_delay_req: true,
     };
     /// The election IEEE 1588-2019 gives: all off, and the window
-    /// four stated intervals.
+    /// four intervals.
     pub const STANDARD: Election = Election {
         follow_first: false,
         serve_hold: false,
         second_worse: false,
         foreign_window_floor: Some(false),
         needs_sync: false,
+        keeps_records: false,
+        stated_interval: false,
+        listen_floor: false,
+        early_delay_req: false,
     };
 
     /// With each of three departures as given, the window as the profile
-    /// has it, and [`Election::needs_sync`] on
-    /// ([`Election::with_sync_needed`]).
+    /// has it, and the rest on (see the `with_` functions).
     pub const fn new(follow_first: bool, serve_hold: bool, second_worse: bool) -> Election {
         Election {
             follow_first,
             serve_hold,
             second_worse,
-            foreign_window_floor: None,
-            needs_sync: true,
+            ..Election::ANYWAY
         }
     }
 
@@ -1329,6 +1434,38 @@ impl Election {
     /// With [`Election::needs_sync`] as given.
     pub const fn with_sync_needed(self, needs_sync: bool) -> Election {
         Election { needs_sync, ..self }
+    }
+
+    /// With [`Election::keeps_records`] as given.
+    pub const fn with_records_kept(self, keeps_records: bool) -> Election {
+        Election {
+            keeps_records,
+            ..self
+        }
+    }
+
+    /// With [`Election::stated_interval`] as given.
+    pub const fn with_stated_interval(self, stated_interval: bool) -> Election {
+        Election {
+            stated_interval,
+            ..self
+        }
+    }
+
+    /// With [`Election::listen_floor`] as given.
+    pub const fn with_listen_floor(self, listen_floor: bool) -> Election {
+        Election {
+            listen_floor,
+            ..self
+        }
+    }
+
+    /// With [`Election::early_delay_req`] as given.
+    pub const fn with_early_delay_req(self, early_delay_req: bool) -> Election {
+        Election {
+            early_delay_req,
+            ..self
+        }
     }
 }
 
@@ -1516,7 +1653,7 @@ impl ClockConfig {
             allowed_grandmasters: None,
             max_step_ns: None,
             delay_mechanism: None,
-            log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
+            log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
             utc_offset: UTC_OFFSET_S,
@@ -1547,7 +1684,7 @@ impl ClockConfig {
             allowed_grandmasters: None,
             max_step_ns: None,
             delay_mechanism: None,
-            log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
+            log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
             utc_offset: UTC_OFFSET_S,
@@ -1575,7 +1712,7 @@ impl ClockConfig {
             allowed_grandmasters: None,
             max_step_ns: None,
             delay_mechanism: None,
-            log_min_pdelay_req_interval: DEFAULT_LOG_MIN_PDELAY_REQ_INTERVAL,
+            log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
             utc_offset: UTC_OFFSET_S,
@@ -1583,9 +1720,7 @@ impl ClockConfig {
         }
     }
 
-    /// The ranges [`ClockConfig::intervals`] are held to, when they apply:
-    /// under the AES67 profiles and IEEE 1588's default ones, not under
-    /// ST 2059-2.
+    /// The ranges [`ClockConfig::intervals`] are held to.
     fn interval_ranges(&self) -> Option<crate::follower::IntervalRanges> {
         self.profile.interval_ranges()
     }
@@ -1614,20 +1749,33 @@ impl ClockConfig {
 
     /// portDS.logMinDelayReqInterval, as
     /// [`ClockConfig::log_announce_interval`]; 0 by default, held under
-    /// AES67 to logSyncInterval to logSyncInterval + 5 (A.2.2).
+    /// AES67 to logSyncInterval to logSyncInterval + 5 (A.2.2). Under
+    /// ST 2059-2 the Sync interval by default (6.5.3).
     pub fn log_min_delay_req_interval(&self) -> i8 {
         let Some(r) = self.interval_ranges() else {
             return DELAY_LOG_INTERVAL;
         };
         let range = r.delay_req(self.log_sync_interval());
-        let log = self
-            .intervals
-            .log_min_delay_req_interval
-            .unwrap_or(DELAY_LOG_INTERVAL);
+        let default = match self.profile {
+            // ST 2059-2:2021 6.5.3.
+            PtpProfile::St2059_2 => self.log_sync_interval(),
+            _ => DELAY_LOG_INTERVAL,
+        };
+        let log = self.intervals.log_min_delay_req_interval.unwrap_or(default);
         if range.is_empty() {
             return log;
         }
         log.clamp(*range.start(), *range.end())
+    }
+
+    /// portDS.logMinPdelayReqInterval: the configured one, held to the
+    /// profile's range, else the profile's default.
+    pub fn log_min_pdelay_req_interval(&self) -> i8 {
+        let sync = self.log_sync_interval();
+        let (range, _) = self.profile.pdelay_req_range(sync);
+        self.log_min_pdelay_req_interval
+            .unwrap_or_else(|| self.profile.default_log_min_pdelay_req_interval(sync))
+            .clamp(*range.start(), *range.end())
     }
 
     /// portDS.announceReceiptTimeout, as
@@ -1649,14 +1797,16 @@ impl ClockConfig {
     /// whichever is longer (6 s, [`LISTEN_NS`]); under IEEE 1588's default
     /// profiles at least announceReceiptTimeout of this clock's own
     /// Announce intervals (IEEE 1588-2019 9.2.6.12), which is 6 s
-    /// at their defaults.
-    fn listen_ns(&self) -> i64 {
-        if self.interval_ranges().is_none() {
-            return LISTEN_NS;
+    /// at their defaults. Without [`Election::listen_floor`],
+    /// announceReceiptTimeout of its own Announce intervals and `random`
+    /// (0 to `u64::MAX`, for 0 to 1) of one more, whatever that comes to.
+    fn listen_ns(&self, random: u64) -> i64 {
+        let interval = log_interval_ns(self.log_announce_interval());
+        let own = i64::from(self.announce_receipt_timeout()) * interval;
+        if self.election.listen_floor {
+            return own.max(LISTEN_NS);
         }
-        let own = i64::from(self.announce_receipt_timeout())
-            * (1_000_000_000i64 << self.log_announce_interval().clamp(0, 4));
-        own.max(LISTEN_NS)
+        own + ((u128::from(random) * interval as u128) >> 64) as i64
     }
 
     /// The delay mechanism the port uses: [`ClockConfig::delay_mechanism`],
@@ -2055,6 +2205,10 @@ pub struct OrdinaryClock {
     /// The UTC offset the leader followed states as valid, kept while its
     /// time is carried on; `None` while serving on this clock's own time.
     carried_utc: Option<CarriedUtc>,
+    /// See [`OrdinaryClock::set_known_leap`].
+    own_leap: Option<OwnLeap>,
+    /// The master and interval last said to differ, and when.
+    interval_said: Option<((PortIdentity, i8), i64)>,
     /// The UTC offset the host last knew, and whether it knows it now
     /// ([`OrdinaryClock::set_known_utc_offset`]).
     host_utc: Option<i16>,
@@ -2200,7 +2354,7 @@ fn with_minor_version(mut bytes: Vec<u8>, minor: u8) -> Vec<u8> {
 }
 
 /// 2^`log` seconds, in nanoseconds, for a log from -7 to 5.
-fn log_interval_ns(log: i8) -> i64 {
+pub(crate) fn log_interval_ns(log: i8) -> i64 {
     let log = log.clamp(-7, 5);
     if log >= 0 {
         1_000_000_000i64 << log
@@ -2240,12 +2394,17 @@ impl OrdinaryClock {
         follower.set_receipt_timeout(config.receipt_timeout_override());
         follower.set_foreign_window_floor(config.election.foreign_window_floor);
         follower.set_needs_sync(config.election.needs_sync);
+        follower.set_keeps_records(config.election.keeps_records);
+        follower.set_early_delay_req(config.election.early_delay_req);
+        follower.set_own_interval(
+            (!config.election.stated_interval).then(|| config.log_announce_interval()),
+        );
         OrdinaryClock {
             config,
             follower,
             peer_delay: PeerDelay::new(
                 mechanism,
-                config.log_min_pdelay_req_interval,
+                config.log_min_pdelay_req_interval(),
                 config.domain,
                 config.identity,
             ),
@@ -2253,6 +2412,8 @@ impl OrdinaryClock {
             own_time,
             followed_time: None,
             carried_utc: None,
+            own_leap: None,
+            interval_said: None,
             host_utc: None,
             host_knows_utc: false,
             given: None,
@@ -2396,9 +2557,17 @@ impl OrdinaryClock {
         if self.role == Role::Master {
             self.role = Role::Listening;
         }
-        self.listen_until = Some(now_ns.saturating_add(self.config.listen_ns()));
+        self.listen_until = Some(now_ns.saturating_add(self.listen_ns()));
         self.push(now_ns, PtpEvent::IdentityRenewed { from, to });
         true
+    }
+
+    /// [`ClockConfig::listen_ns`], with a random part of its own each time.
+    fn listen_ns(&self) -> i64 {
+        self.config.listen_ns(mix(self.seed
+            ^ LISTEN_DRAW
+            ^ (self.resumes << 32)
+            ^ self.clashes_cleared))
     }
 
     /// Whether a sign of a twin arrived within [`CLASH_CLEAR_NS`].
@@ -2418,8 +2587,7 @@ impl OrdinaryClock {
         self.twin_heard.clear();
         self.clashes_cleared += 1;
         let steps = mix(self.seed ^ self.clashes_cleared) % CLASH_BACKOFF_STEPS;
-        self.listen_until =
-            Some(now_ns + self.config.listen_ns() + steps as i64 * ANNOUNCE_INTERVAL_NS);
+        self.listen_until = Some(now_ns + self.listen_ns() + steps as i64 * ANNOUNCE_INTERVAL_NS);
     }
 
     /// Whether `announce`, sent by `sender`, is better than this clock's
@@ -2607,7 +2775,7 @@ impl OrdinaryClock {
         let own = self.config.identity;
         let mut limit = std::mem::take(&mut self.management);
         let reply = crate::ptp_management::answer(buf, own, &mut limit, source, now_ns, || {
-            self.data_sets()
+            self.data_sets(now_ns)
         });
         self.management = limit;
         reply
@@ -2623,7 +2791,7 @@ impl OrdinaryClock {
 
     /// This clock's data sets as management gives them (IEEE 1588-2019
     /// clause 8; 15.5.3).
-    fn data_sets(&self) -> crate::ptp_management::DataSets {
+    fn data_sets(&self, now_ns: i64) -> crate::ptp_management::DataSets {
         use crate::ptp_management::{DataSets, Description};
         use ptp::management::{
             port_state, time_interval, CurrentDs, DefaultDs, ParentDs, PortDs, TimePropertiesDs,
@@ -2642,7 +2810,7 @@ impl OrdinaryClock {
         let status = self.follower.status();
         let (parent, gm, flags) = match followed {
             Some((port, announce, flags)) => (port, announce, flags),
-            None => (self.config.identity, own, self.announce_flags()),
+            None => (self.config.identity, own, self.announce_flags(now_ns)),
         };
         let current = match followed {
             Some((_, announce, _)) => CurrentDs {
@@ -2863,6 +3031,9 @@ impl OrdinaryClock {
                 // A clock no better than this one is not worth following;
                 // it will hear this clock's announcements and yield.
                 let worse = !self.better_than_own(&announce, header.source);
+                if !worse || !self.config.master_capable {
+                    self.note_leaders_interval(&header, rx_local_ns);
+                }
                 // The master followed, better than this clock until now,
                 // announcing worse: only the second such Announce in a row
                 // counts, so that one stray or forged one changes nothing
@@ -3055,8 +3226,8 @@ impl OrdinaryClock {
         // The listening period runs from the first look, whether or not a
         // master is followed meanwhile: a clock that follows from the
         // start has listened by the time it loses its master.
-        self.listen_until
-            .get_or_insert(now_ns + self.config.listen_ns());
+        let listen_ns = self.listen_ns();
+        self.listen_until.get_or_insert(now_ns + listen_ns);
         if self
             .lesser_heard
             .is_some_and(|(_, at)| now_ns.saturating_sub(at) > LESSER_HEARD_NS)
@@ -3066,6 +3237,7 @@ impl OrdinaryClock {
         self.clear_clash(now_ns);
         self.forget_refused(now_ns);
         self.finish_rejoining(now_ns);
+        self.make_own_leap(now_ns);
         let following = self.follower.status().state != LockState::NoMaster;
         if following {
             self.note_leaders_utc(now_ns);
@@ -3094,9 +3266,8 @@ impl OrdinaryClock {
             // quiet.
             Role::Listening
         } else {
-            let listen = self.config.listen_ns();
-            let until = *self.listen_until.get_or_insert(now_ns + listen);
-            if now_ns < until {
+            // Set above.
+            if self.listen_until.is_some_and(|until| now_ns < until) {
                 Role::Listening
             } else {
                 Role::Master
@@ -3490,7 +3661,7 @@ impl OrdinaryClock {
         if self.role == Role::Master {
             self.role = Role::Listening;
         }
-        self.listen_until = Some(now_ns.saturating_add(self.config.listen_ns()));
+        self.listen_until = Some(now_ns.saturating_add(self.listen_ns()));
         self.step_on_lock = true;
         self.rejoining = self.config.master_capable && self.config.election.follow_first;
         self.resumes += 1;
@@ -3653,11 +3824,82 @@ impl OrdinaryClock {
         let Some(seconds) = known else {
             return;
         };
+        match self.own_leap {
+            // Read before the leap second, or not read again since.
+            Some(OwnLeap::Made { before, .. }) if before == seconds => return,
+            // The host has made it, this clock being a little behind.
+            Some(OwnLeap::Ahead { after, .. }) if after == seconds => self.own_leap = None,
+            _ => {}
+        }
         if self.host_utc.is_some_and(|was| was != seconds) {
             self.carried_utc = None;
         }
         self.host_utc = Some(seconds);
         self.config.utc_offset = seconds;
+    }
+
+    /// The leap second the host knows of for the end of the UTC day now
+    /// running, from a source that vouches for it, or `None`. Call it as
+    /// often as the host looks. Believed for 30 June and 31 December only.
+    /// One no longer said before the host's own midnight is taken back.
+    ///
+    /// Announced on this clock's own time, from 12 h before that midnight
+    /// (IEEE 1588-2019 9.4), while the UTC offset is announced as valid; the
+    /// offset changes at the midnight. While this clock carries on the time
+    /// of a master it followed, that master's word stands.
+    pub fn set_known_leap(&mut self, leap: Option<HostLeap>, now_ns: i64) {
+        // One whose time has come first: after midnight none is ahead.
+        self.make_own_leap(now_ns);
+        match (&mut self.own_leap, leap) {
+            (Some(OwnLeap::Made { .. }), _) => return,
+            // Said again.
+            (Some(OwnLeap::Ahead { by, host_at, .. }), Some(leap)) if *by == leap.by => {
+                *host_at = now_ns.saturating_add(leap.in_ns);
+                return;
+            }
+            // The host has made it, and this clock's midnight is still to
+            // come.
+            (Some(OwnLeap::Ahead { host_at, .. }), None)
+                if now_ns >= host_at.saturating_sub(LEAP_MADE_NS) =>
+            {
+                return
+            }
+            _ => self.own_leap = None,
+        }
+        let Some(leap) = leap else {
+            return;
+        };
+        let flags = match leap.by {
+            1 => FLAG_LEAP61,
+            -1 => FLAG_LEAP59,
+            _ => return,
+        };
+        let offset = self.config.utc_offset;
+        self.own_leap =
+            leap_ahead(flags, offset, self.own_time.ptp_ns(now_ns)).map(|(at_ns, by)| {
+                OwnLeap::Ahead {
+                    at_ns,
+                    by,
+                    after: offset.saturating_add(by),
+                    host_at: now_ns.saturating_add(leap.in_ns),
+                }
+            });
+    }
+
+    /// Changes the offset at the leap second the host told of.
+    fn make_own_leap(&mut self, now_ns: i64) {
+        match self.own_leap {
+            Some(OwnLeap::Ahead { at_ns, after, .. }) if self.own_time.ptp_ns(now_ns) >= at_ns => {
+                let before = self.config.utc_offset;
+                self.config.utc_offset = after;
+                self.own_leap = Some(OwnLeap::Made {
+                    until: now_ns.saturating_add(HOST_LEAP_NS),
+                    before,
+                });
+            }
+            Some(OwnLeap::Made { until, .. }) if now_ns >= until => self.own_leap = None,
+            _ => {}
+        }
     }
 
     /// Takes the followed master's UTC offset and the leap second it
@@ -3676,6 +3918,11 @@ impl OrdinaryClock {
                 .and_then(|time| leap_ahead(flags, announce.utc_offset, time.ptp_ns(now_ns))),
             host_late_until: None,
             disputed: false,
+            doubtful: flags & (FLAG_LEAP59 | FLAG_LEAP61) != 0
+                && self
+                    .clock()
+                    .or(self.followed_time)
+                    .is_some_and(|time| no_leap_day(announce.utc_offset, time.ptp_ns(now_ns))),
             said: false,
         });
     }
@@ -3713,22 +3960,63 @@ impl OrdinaryClock {
     }
 
     /// The flags this clock's Announces carry now.
-    fn announce_flags(&self) -> u16 {
+    fn announce_flags(&self, now_ns: i64) -> u16 {
         let own = self.config.announce_flags();
         let Some(carried) = self.carried_utc else {
-            return own;
+            let leap = match self.own_leap {
+                Some(OwnLeap::Ahead { at_ns, by, .. })
+                    if own & FLAG_UTC_OFFSET_VALID != 0
+                        && self.own_time.ptp_ns(now_ns)
+                            >= at_ns - i64::from(by) * 1_000_000_000 - LEAP_SAID_NS =>
+                {
+                    if by > 0 {
+                        FLAG_LEAP61
+                    } else {
+                        FLAG_LEAP59
+                    }
+                }
+                _ => 0,
+            };
+            return own | leap;
         };
         let leap = match carried.leap {
             Some((_, by)) if by > 0 => FLAG_LEAP61,
             Some(_) => FLAG_LEAP59,
             None => 0,
         };
-        let disputed = if carried.disputed {
+        let disputed = if carried.disputed || carried.doubtful {
             FLAG_UTC_OFFSET_VALID
         } else {
             0
         };
         (own & !disputed) | leap
+    }
+
+    /// Without the option of 17.8, says a better master whose Announce
+    /// interval is not this clock's: once for each master and interval, and
+    /// at most once a minute, whatever is heard.
+    fn note_leaders_interval(&mut self, header: &Header, now_ns: i64) {
+        let own_log = self.config.log_announce_interval();
+        let stated = (header.source, header.log_interval);
+        if self.config.election.stated_interval
+            || header.log_interval == own_log
+            // What unicast ones carry (Table 42).
+            || header.log_interval == 0x7f
+            || self.interval_said.is_some_and(|(said, at)| {
+                said == stated || now_ns.saturating_sub(at) < INTERVAL_SAID_NS
+            })
+        {
+            return;
+        }
+        self.interval_said = Some((stated, now_ns));
+        self.push(
+            now_ns,
+            PtpEvent::AnnounceIntervalDiffers {
+                master: header.source.clock,
+                stated_log: header.log_interval,
+                own_log,
+            },
+        );
     }
 
     /// Whether the Announces from now on state the UTC offset as valid
@@ -3788,7 +4076,7 @@ impl OrdinaryClock {
             self.announce_sequence = self.announce_sequence.wrapping_add(1);
             let header = self.header(
                 ptp::ANNOUNCE,
-                self.announce_flags(),
+                self.announce_flags(now_ns),
                 self.announce_sequence,
                 log,
             );
@@ -4022,6 +4310,8 @@ impl OrdinaryClock {
 
 #[cfg(test)]
 mod tests {
+    mod standards;
+
     use super::*;
 
     const TICK_NS: i64 = 5_000_000;
@@ -4565,7 +4855,7 @@ mod tests {
             for _ in 0..seconds * S / TICK_NS {
                 network.run(TICK_NS as f64 / 1e9);
                 // What management gives, without its limit of a rate.
-                let sets = network.clocks[1].data_sets();
+                let sets = network.clocks[1].data_sets(network.now);
                 let (parent, current) = (sets.parent, sets.current);
                 let (time, port) = (sets.time_properties, sets.port);
                 let who = parent.parent.clock.0[7];
@@ -7059,6 +7349,10 @@ mod tests {
         assert_eq!(announced(&network.clocks[1]), UTC_OFFSET_S);
     }
 
+    /// The day after 31 December 2026, in days since 1970: a leap second can
+    /// be at the end of the day before it.
+    const LEAP_DAY_END: i64 = 20_819;
+
     /// A follower that takes over in the last minutes of a UTC day, the
     /// master having stated `flags` more: what it announces then, UTC offset
     /// and flags, at each of so many `seconds`.
@@ -7068,7 +7362,7 @@ mod tests {
         seconds: usize,
     ) -> (Vec<(i16, u16)>, OrdinaryClock) {
         // UTC 23:56:00 at the start.
-        let start_s = 20_000 * 86_400 - 240 + 37;
+        let start_s = LEAP_DAY_END * 86_400 - 240 + 37;
         let mut network = Network::new(vec![
             clock(1, true, 2, start_s),
             clock(2, true, 200, start_s + 7),
@@ -7084,6 +7378,7 @@ mod tests {
                 leap: Some(leap),
                 host_late_until: None,
                 disputed: false,
+                doubtful: false,
                 said: false,
             });
         network.run(20.0);
@@ -7096,7 +7391,10 @@ mod tests {
             .map(|_| {
                 network.run(1.0);
                 let clock = &network.clocks[1];
-                (clock.own_announce().utc_offset, clock.announce_flags())
+                (
+                    clock.own_announce().utc_offset,
+                    clock.announce_flags(network.now),
+                )
             })
             .collect();
         (announced, network.clocks.remove(1))
@@ -7138,7 +7436,7 @@ mod tests {
         assert!(!disputed(&clock));
         clock.set_known_utc_offset(Some(38));
         assert_eq!(clock.own_announce().utc_offset, 38);
-        assert_eq!(clock.announce_flags(), valid);
+        assert_eq!(clock.announce_flags(0), valid);
     }
 
     /// When the offset changes, by the flags: to the end of the UTC day, and
@@ -7146,13 +7444,22 @@ mod tests {
     #[test]
     fn a_leap_second_is_at_the_end_of_the_utc_day() {
         let s = 1_000_000_000;
-        let midnight = 20_000 * DAY_NS + 37 * s;
+        let midnight = LEAP_DAY_END * DAY_NS + 37 * s;
         let noon = midnight - DAY_NS / 2;
         assert_eq!(leap_ahead(FLAG_LEAP61, 37, noon), Some((midnight + s, 1)));
         assert_eq!(leap_ahead(FLAG_LEAP59, 37, noon), Some((midnight - s, -1)));
         assert_eq!(leap_ahead(0, 37, noon), None);
         assert_eq!(leap_ahead(FLAG_LEAP59 | FLAG_LEAP61, 37, noon), None);
         assert_eq!(leap_ahead(FLAG_LEAP61, 37, midnight + 5 * s), None);
+        // The end of 30 June, and no other day.
+        let june = noon - 184 * DAY_NS;
+        assert_eq!(
+            leap_ahead(FLAG_LEAP61, 37, june),
+            Some((midnight + s - 184 * DAY_NS, 1))
+        );
+        for days in (1..184).chain(185..365) {
+            assert_eq!(leap_ahead(FLAG_LEAP61, 37, noon - days * DAY_NS), None);
+        }
     }
 
     /// The offset of the master followed goes with its time until what the
@@ -7172,7 +7479,7 @@ mod tests {
             }
             assert_eq!(network.role(1), Role::Master);
             let clock = network.clocks.remove(1);
-            let valid = clock.announce_flags() & FLAG_UTC_OFFSET_VALID != 0;
+            let valid = clock.announce_flags(0) & FLAG_UTC_OFFSET_VALID != 0;
             let said = all_events(&clock)
                 .iter()
                 .filter(|e| matches!(e, PtpEvent::UtcOffsetDisputed { .. }))
@@ -8261,7 +8568,7 @@ mod tests {
         // A request every 2 s: the poll ending one's window is not the
         // next one's.
         let mut base = clock(1, false, 128, 1_000);
-        base.config.log_min_pdelay_req_interval = 1;
+        base.config.log_min_pdelay_req_interval = Some(1);
         let mut c = on(DelayMechanism::P2P, base);
         let used = |c: &OrdinaryClock| c.status().follower.path_delay_ns;
         let mut at = SECOND_NS;
@@ -8299,7 +8606,7 @@ mod tests {
     fn management_reads_the_peer_delay_fields() {
         use ptp::management::{id, CurrentDs, PortDs, DELAY_MECHANISM_P2P};
         let mut slow = clock(2, false, 128, 5_000);
-        slow.config.log_min_pdelay_req_interval = 1;
+        slow.config.log_min_pdelay_req_interval = Some(1);
         let mut network = Network::new(vec![
             on(DelayMechanism::P2P, clock(1, true, 128, 1_000)),
             on(DelayMechanism::P2P, slow),
@@ -8428,7 +8735,7 @@ mod tests {
 
     /// [`PortIntervals`] apply under the AES67 profiles, held to AES67-2023
     /// A.2.2's ranges, and under IEEE 1588's default ones, held to J.3.2's
-    /// and J.4.2's; not under ST 2059-2 (the service refuses them first).
+    /// and J.4.2's, and under ST 2059-2 to 6.5.2's.
     #[test]
     fn port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles() {
         let mut aes67 = config(1, true, 128);
@@ -8453,7 +8760,7 @@ mod tests {
         );
         let mut st = aes67;
         st.profile = PtpProfile::St2059_2;
-        assert_eq!(st.log_announce_interval(), 0);
+        assert_eq!(st.log_announce_interval(), 1, "held to 6.5.2's range");
         let mut j = config(1, true, 128);
         j.intervals.log_announce_interval = Some(3);
         j.intervals.announce_receipt_timeout = Some(9);

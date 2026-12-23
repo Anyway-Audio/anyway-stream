@@ -83,6 +83,5 @@ yet done** for this behaviour.
 
 ## Licence
 
-AGPL-3.0-or-later (see LICENSE) from the release after 0.1.0-beta.2;
-versions already published stay MPL-2.0. Commercial licences: see
-COMMERCIAL.md in the repository.
+AGPL-3.0-or-later (see LICENSE). Commercial licences: see COMMERCIAL.md
+in the repository.

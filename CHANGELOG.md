@@ -76,6 +76,115 @@ under them and stay as written.
   block's first frame is when the card hands it over. That is what a
   capture delay has to cover. It keeps no audio.
 
+### Fixed: nobody on the network can make a stream go in fragments (Linux)
+
+`anyway-stream`, and so `send` and `card`.
+
+- With the DF bit no longer set by default, a router may cut a packet its
+  next link does not take, where it used to drop it.
+- Linux believed a message that says a link on the way takes less (ICMP
+  type 3, code 4) from anybody who named the stream's addresses and ports:
+  for ten minutes every larger packet went in fragments, which many
+  receivers ignore, of that stream and of new ones to the same place. The
+  sends now go by their own interface's MTU and by nothing else, on every
+  setting. **So a stream does not stop at such a message**, which AES67-2023
+  6.1.2 says a sender should: nobody on the network may stop a show.
+- macOS and Windows: what they make of such a message has not been tried,
+  and we know of no setting there against it for a stream that may go in
+  fragments.
+
+### Fixed: PTP messages from before a sleep could be missed on Windows
+
+- After a sleep the PTP clock throws away what was queued before it. On
+  Windows it asked how many bytes were waiting (`FIONREAD`), which said 0
+  while messages were there, for 5 of 150 runs of its test on a real Windows
+  11 machine; those were then read as new. It asks `WSAPoll` now: 590 runs,
+  none missed.
+
+### Added: no fragments under strict, and the time looked at as a packet leaves
+
+`anyway-stream`, `anyway-card-bridge` and the `anyway` command.
+
+- **A stream too large for its interface is said** (`send` and `card`): a
+  warning names the interface, its MTU and what would fit, a shorter packet
+  time or fewer channels. It was sent in fragments with nothing said, and
+  many receivers ignore those (AES67 lets them). As for a VPN with an MTU
+  of 1,420 and a stream of 80 channels in 125 µs packets.
+- **With `--conformance strict` such a stream is refused** (SMPTE ST
+  2110-10 clause 6.3), and on Linux and Windows no router cuts its packets
+  either (DF). `SendConfig::fragments` and `SendSpec::fragments`, on by
+  default; `SendError::TooLarge`.
+- Strict looks at the time again as a packet leaves, not only when its
+  thread wakes: one held up while it was made is skipped when it is past
+  AES67 7.5's limit. After one it goes on from three quarters of the limit
+  back, not from the limit itself, so that the next wake is not late too.
+
+### Added: closer to IEEE 1588 and SMPTE ST 2059-2
+
+`anyway-stream` and the `anyway` command. Without
+`--conformance strict` three things change: the leap second, `--grandmaster`
+under IEEE 1588's own profiles, and the Pdelay_Req interval under ST 2059-2.
+
+- **priority2 can be set** (IEEE 1588-2019 7.6.2.4): `--priority2`, 0 to
+  255, 128 by default (`PtpConfig::priority2`).
+- **`--grandmaster` under `--ptp-profile 1588-e2e` or `1588-p2p` announces
+  priority1 128**, the profiles' default (I.3.2, I.4.2), unless
+  `--priority1` is given. It announced 250. Under `aes67` it stays 250.
+  **So it now leads a Dante unit**, which announces 249 in AES67 mode and
+  led it before.
+- **A leap second is announced ahead** (9.4): when this machine's time
+  service or leap second list knows of one, a clock serving its own time
+  says so from 12 h before, and changes its UTC offset at that midnight.
+  One is believed for 30 June and 31 December only, also when a lost
+  grandmaster announced it, and not against a leap second list that has
+  not expired: one NTP server that is wrong makes none. Where the sources
+  conflict, no leap second is announced and the UTC offset is not
+  announced as valid. While a lost grandmaster's time is carried on and only
+  this machine knows of the leap second, the offset changes up to 60 s
+  late. Tested in simulation; no clock has been taken through a real one.
+- **Strict keeps to four more clauses.** With `--conformance strict` or
+  `ptp=strict`: masters weighed and not chosen are forgotten and a full
+  list takes no new one (9.3.2.3, 9.5.3); time-outs count this clock's own
+  Announce interval, not the master's (17.8 is off, I.3.3), so every clock
+  of the domain must have the same one; a clock that starts listens for its
+  receipt time-out, not 6 s at least (9.2.6.12); and a master that allows
+  few Delay_Reqs gets no more before a path delay is known (9.5.11.2). Each
+  is switched by itself, as `strict,ptp.records-kept=on`.
+  **What it costs:** when a master goes, the next one has to qualify again,
+  and a flood of made-up masters can keep a real one out while it lasts.
+  **Beside a better grandmaster that announces less often than this clock
+  expects, a strict clock flaps**: it loses it, serves, and yields again
+  (62 changes in 500 s beside one that announces every 8 s, simulated). The
+  standard has it so; a warning says when a grandmaster's interval is
+  another (`PtpEvent::AnnounceIntervalDiffers`).
+- **ST 2059-2's values can be set over their ranges** (6.5.2):
+  `--ptp-announce-interval` -3 to 1, `--ptp-sync-interval` -7 to -1, and
+  `--priority1` and `--priority2` for a clock that only follows.
+- **Under ST 2059-2 with peer delay, Pdelay_Reqs go at the Sync interval**
+  (8 a second) by default, and can be set from there to 32 times slower.
+  They went once a second.
+- **Breaking** (library): `log_min_pdelay_req_interval` of `PtpConfig` and
+  `ClockConfig` is an `Option<i8>`, `None` for the profile's default.
+
+### Added: a playout delay that comes down without a gap
+
+`anyway-stream` and `anyway-stream-audio`. No default changes, and no
+command uses it yet.
+
+- `Playout::glide` changes a playout's delay by reading 0.05 % fast or
+  slow, 1 ms in 2 s: no gap, no jump, and under a cent of pitch. Until now
+  every change was a restart, which is heard. `PlayoutStats::glide_frames`
+  says how much is left.
+- `LinkOffset::lower_network` shortens an automatic link offset, but never
+  below what the card has needed and 2 ms, nor below how late packets are
+  known to run and 5 ms.
+- `MixerCommand::LowerNetwork` does both for a set of feeds that are
+  playing (`FeedSet`): all come down by the same time, the most that every
+  one can, and stay in step on the way.
+- A delay that proves too short is still raised at once, with a restart. A
+  raise during a glide that the delay of the moment covers only moves the
+  glide's end.
+
 ## Anyway Stream 0.1.0-beta.10 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
