@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: whether an interface has a link
+
+- `anyway-stream`: `link::link_up(address)` and
+  `link::link_up_on(name, address)`, whether the interface that holds an
+  address has a link (a cable with something at its other end, a Wi-Fi
+  network joined), on Linux, macOS and Windows. `None` when the system
+  cannot say: a virtual interface never reads as down for having no
+  carrier. An address that is gone, or with `link_up_on` held by another
+  interface now, is `Some(false)`. Not for a real-time thread.
+
 ### Fixed: `--conformance` for one standard
 
 `anyway` command, and `anyway-stream` (`Election`).
