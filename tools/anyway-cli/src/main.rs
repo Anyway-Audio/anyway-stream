@@ -373,7 +373,7 @@ struct Cli {
     ptp_delay_req_interval: Option<i8>,
     /// A master is lost N of its Announce intervals after its last, and
     /// this machine listens N of its own before it serves
-    /// (announceReceiptTimeout), 2 to 10; not under st2059-2 [default:
+    /// (announceReceiptTimeout), 2 to 10 [default:
     /// the profile's]
     #[arg(long, global = true, value_name = "N")]
     ptp_announce_timeout: Option<u8>,

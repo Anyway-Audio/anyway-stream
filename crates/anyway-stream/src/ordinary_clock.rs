@@ -1241,9 +1241,10 @@ pub struct ClockConfig {
     pub election: Election,
 }
 
-/// This program's three departures from the election IEEE 1588-2019
-/// gives (Anyway Base's docs/design/conformance.md, rows `ptp.follow-then-take-over`,
-/// `ptp.serve-hold` and `ptp.two-worse-announces`), each on (`true`, the
+/// This program's departures from the election IEEE 1588-2019 gives
+/// (Anyway Base's docs/design/conformance.md, rows
+/// `ptp.follow-then-take-over`, `ptp.serve-hold`, `ptp.two-worse-announces`
+/// and `ptp.sync-required`), each on (`true`, the
 /// default) or off. Off, the clock does what 9.3.3 and 9.2.6.12 say: it
 /// applies the state decision at once and serves when the receipt
 /// time-out expires.
@@ -1277,33 +1278,45 @@ pub struct Election {
     /// [`PtpProfile::Aes67Defaults`]. Every other profile has the second,
     /// whatever is given.
     pub foreign_window_floor: Option<bool>,
+    /// A better master is followed at its first Sync, the one before kept
+    /// till then, and one that announces and sends no Sync is left alone for
+    /// 10 to 60 s while another is known. Off: the best by its Announces is
+    /// followed at once and for as long as it is the best, with no time
+    /// from it while it sends no Sync (IEEE 1588-2019 9.3.2.3 weighs
+    /// Announces alone).
+    pub needs_sync: bool,
 }
 
 impl Election {
-    /// This program's election: all three departures on, and the window as
+    /// This program's election: all departures on, and the window as
     /// the profile has it.
     pub const ANYWAY: Election = Election {
         follow_first: true,
         serve_hold: true,
         second_worse: true,
         foreign_window_floor: None,
+        needs_sync: true,
     };
-    /// The election IEEE 1588-2019 gives: all three off, and the window
+    /// The election IEEE 1588-2019 gives: all off, and the window
     /// four stated intervals.
     pub const STANDARD: Election = Election {
         follow_first: false,
         serve_hold: false,
         second_worse: false,
         foreign_window_floor: Some(false),
+        needs_sync: false,
     };
 
-    /// With each departure as given, and the window as the profile has it.
+    /// With each of three departures as given, the window as the profile
+    /// has it, and [`Election::needs_sync`] on
+    /// ([`Election::with_sync_needed`]).
     pub const fn new(follow_first: bool, serve_hold: bool, second_worse: bool) -> Election {
         Election {
             follow_first,
             serve_hold,
             second_worse,
             foreign_window_floor: None,
+            needs_sync: true,
         }
     }
 
@@ -1311,6 +1324,11 @@ impl Election {
     pub const fn with_foreign_window_floor(mut self, floor: Option<bool>) -> Election {
         self.foreign_window_floor = floor;
         self
+    }
+
+    /// With [`Election::needs_sync`] as given.
+    pub const fn with_sync_needed(self, needs_sync: bool) -> Election {
+        Election { needs_sync, ..self }
     }
 }
 
@@ -1544,8 +1562,10 @@ impl ClockConfig {
             domain,
             identity,
             master_capable: false,
-            priority1: LAST_RESORT_PRIORITY,
-            priority2: LAST_RESORT_PRIORITY,
+            // It never competes; what it says of itself is the default of
+            // every profile (IEEE 1588-2019 I.3.2, ST 2059-2 6.5.2).
+            priority1: DEFAULT_PRIORITY,
+            priority2: DEFAULT_PRIORITY,
             utc_offset_valid: false,
             sequence_seed: 0,
             ptp_minor_version: 1,
@@ -1618,13 +1638,10 @@ impl ClockConfig {
     }
 
     fn receipt_timeout_override(&self) -> Option<u8> {
-        let r = self.interval_ranges()?;
-        self.intervals.announce_receipt_timeout.map(|n| {
-            n.clamp(
-                *r.announce_receipt_timeout.start(),
-                *r.announce_receipt_timeout.end(),
-            )
-        })
+        let range = self.profile.receipt_timeout_range();
+        self.intervals
+            .announce_receipt_timeout
+            .map(|n| n.clamp(*range.start(), *range.end()))
     }
 
     /// How long a clock that may serve listens before it does: three
@@ -2222,6 +2239,7 @@ impl OrdinaryClock {
         follower.set_delay_mechanism(mechanism);
         follower.set_receipt_timeout(config.receipt_timeout_override());
         follower.set_foreign_window_floor(config.election.foreign_window_floor);
+        follower.set_needs_sync(config.election.needs_sync);
         OrdinaryClock {
             config,
             follower,
@@ -2497,8 +2515,11 @@ impl OrdinaryClock {
             return;
         };
         let own = self.own_announce();
-        let better = (master.priority1, master.clock_class, master.clock_accuracy)
-            < (own.priority1, own.clock_class, own.clock_accuracy);
+        // A clock that cannot serve ranks behind every master, whatever its
+        // priority1 says.
+        let better = !self.config.master_capable
+            || (master.priority1, master.clock_class, master.clock_accuracy)
+                < (own.priority1, own.clock_class, own.clock_accuracy);
         if !better {
             return;
         }
@@ -6087,6 +6108,25 @@ mod tests {
         assert_eq!(network.clocks[1].own_announce().variance, measured);
         assert_eq!(network.clocks[1].status().steadiness.kept_s2, Some(kept));
         assert_eq!(network.clocks[1].status().offset_ns, None);
+    }
+
+    /// A clock that only follows measures it against the master it follows,
+    /// here a computer at priority1 250, though it reports 128 itself.
+    #[test]
+    fn a_clock_that_only_follows_measures_its_steadiness_against_any_master() {
+        let mut follower = OrdinaryClock::new(
+            ClockConfig::follow_only(0, identity(9)),
+            ClockModel::fixed(0, 3_000_000_000_000),
+        );
+        assert_eq!(follower.own_announce().priority1, DEFAULT_PRIORITY);
+        follower.config.utc_offset_valid = true;
+        let mut network = Network::new(vec![by_quality(2, 5_000), follower]);
+        network.rx_noise.push((1, 30));
+        network.run(75.0);
+        assert_eq!(network.role(1), Role::Follower);
+        let measured = network.clocks[1].status().steadiness;
+        assert_eq!(measured.measured_against, Some(identity(2).clock));
+        assert!(measured.kept_s2.is_some());
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use std::fmt;
 
 use anyway_stream::conformance::{
-    id, resolve, DepartureSet, Level, Product, Resolved, Setting, Source, Spec, Standard,
+    id, resolve, DepartureSet, Id, Level, Product, Resolved, Setting, Source, Spec, Standard,
 };
 use anyway_stream::ptp_service::{Election, PtpProfile};
 
@@ -25,6 +25,9 @@ const ANNEX_A: [&str; 3] = [
     "aes67.announce-interval",
     "aes67.announce-timeout",
 ];
+
+/// The row of [`sync_needed`].
+const SYNC_REQUIRED: &str = "ptp.sync-required";
 
 /// Every row on by default that Stream turns off when the setting says so.
 /// The registry is a crate of its own, taken by a caret requirement, so a
@@ -308,6 +311,16 @@ pub(crate) fn aes67_defaults_warning() -> String {
     )
 }
 
+/// Whether a better master must send Syncs to be followed
+/// ([`Election::needs_sync`]): by its row `ptp.sync-required`, once the
+/// registry has one that can be switched; until then not while PTP is held
+/// to `strict`, by itself or by a standard that builds on it, whatever else
+/// is set beside it.
+fn sync_needed(resolved: &Resolved) -> bool {
+    let by_level = resolved.level(Standard::Ptp) != Level::Strict;
+    Id::from_name(SYNC_REQUIRED).map_or(by_level, |id| by_level && resolved.is_on(id))
+}
+
 /// Resolves `setting` for Stream with the flags given, and says what it
 /// asks: refused (exit status 2) when a flag departs where the setting
 /// has it off, or the three Annex A rows are not alike.
@@ -361,7 +374,8 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             false => Some(false),
             // On where the profile has it off, else as the profile has it.
             true => (!annex[0]).then_some(true),
-        }),
+        })
+        .with_sync_needed(sync_needed(&resolved)),
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
         late_burst: on("aes67.late-burst"),
@@ -438,11 +452,33 @@ mod tests {
     #[test]
     fn one_departure_back_on_under_strict() {
         let c = chosen(Some("strict,ptp.serve-hold=on"), false, Flags::default()).unwrap();
-        assert_eq!(
-            c.election,
-            Election::new(false, true, false).with_foreign_window_floor(Some(false))
-        );
+        let expected = Election::new(false, true, false)
+            .with_foreign_window_floor(Some(false))
+            .with_sync_needed(false);
+        assert_eq!(c.election, expected, "strict but for the one row");
         assert!(c.status_line().contains("active: ptp.serve-hold"));
+    }
+
+    /// PTP is strict too when a standard that builds on it is.
+    #[test]
+    fn a_better_master_needs_no_syncs_while_ptp_is_strict() {
+        for (text, needed) in [
+            ("anyway", true),
+            ("strict", false),
+            ("strict,ptp.serve-hold=on", false),
+            ("anyway,ptp=strict", false),
+            ("anyway,aes67=strict", false),
+            ("anyway,st2059-2=strict", false),
+            ("anyway,st2110-30=strict", false),
+        ] {
+            let resolved = resolve(
+                &setting(Some(text), false).unwrap(),
+                Product::Stream,
+                DepartureSet::EMPTY,
+            )
+            .unwrap();
+            assert_eq!(sync_needed(&resolved), needed, "{text}");
+        }
     }
 
     #[test]
