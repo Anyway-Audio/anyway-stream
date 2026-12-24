@@ -13,17 +13,21 @@ under them and stay as written.
 
 ## Unreleased
 
-### Fixed: silence on an output with a long delay, such as Bluetooth or AirPlay
+## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
-`anyway-stream`, `anyway-stream-audio`. An output that plays more than about a
-quarter of a second after it asks for audio never played a stream timed by PTP
-(half a second for one timed from its own packets): the delay was capped with
-the card's part in it, and what the output asked for had not been sent yet. The
-card's delay beyond 100 ms is on top of the cap now, up to 5 s: once it has
-lasted for 0.2 s, and until the card has needed less for a second, as when
-another output takes over. Outputs that need 100 ms or less play as before.
-Tested with a mixer that has such delays, up to 2 s, not with a Bluetooth or
-AirPlay output.
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.14. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1. Nothing breaks (checked with `cargo semver-checks` against
+0.1.0-beta.13: no break found), and one entry changes what a program sees:
+who a stream announcement is taken to come from ("Changed", below). Update
+from 0.1.0-beta.13 as it is.
+
+What is in it, what a user hears first: silence that stayed on Wi-Fi after
+a slower output, silence in place of noise when a sender changes its format,
+and outputs with a long delay (Bluetooth, AirPlay). Known limits are given
+in each entry, as the branches say them.
 
 ### Fixed: silence for good when an output becomes slower and then the network later
 
@@ -38,15 +42,19 @@ the output stays as it was, or for a stream timed by PTP. Not covered, as
 before: more than half a second for the network and the first 100 ms of the
 output together. Tested with a mixer that has such delays, not on Wi-Fi.
 
-### Fixed: a stream on two paths fell silent for as long as its sender's clock stepped back
+### Fixed: silence on an output with a long delay, such as Bluetooth or AirPlay
 
-`anyway-stream`. Only with a sender that numbers its packets from its clock,
-which this library's does not: after a step back it sends numbers it has sent
-before, and a stream received on two paths (SMPTE ST 2022-7) dropped them all as
-known, for as long as the step was, up to 12 hours. It is followed now within
-0.1 s, as on one path. Earlier releases have it since they receive on two paths.
+`anyway-stream`, `anyway-stream-audio`. An output that plays more than about a
+quarter of a second after it asks for audio never played a stream timed by PTP
+(half a second for one timed from its own packets): the delay was capped with
+the card's part in it, and what the output asked for had not been sent yet. The
+card's delay beyond 100 ms is on top of the cap now, up to 5 s: once it has
+lasted for 0.2 s, and until the card has needed less for a second, as when
+another output takes over. Outputs that need 100 ms or less play as before.
+Tested with a mixer that has such delays, up to 2 s, not with a Bluetooth or
+AirPlay output.
 
-### Fixed: noise when a sender changes its channels or encoding before its description
+### Fixed: silence, not noise, when a sender changes its channels or encoding before its description
 
 `anyway-stream`. A receiver went on reading the packets as the old format:
 noise for 22 to 43 ms with this library's own sender, and for good with a
@@ -58,6 +66,14 @@ description again. Lost, doubled and late packets, restarts and changes of
 the packet time never count. Not found: a format whose frames are as long
 in bytes (6 channels of L16 for 4 of L24), and another sampling rate. See
 "When a sender changes its format first" in `docs/how-it-works.md`.
+
+### Fixed: a stream on two paths fell silent for as long as its sender's clock stepped back
+
+`anyway-stream`. Only with a sender that numbers its packets from its clock,
+which this library's does not: after a step back it sends numbers it has sent
+before, and a stream received on two paths (SMPTE ST 2022-7) dropped them all as
+known, for as long as the step was, up to 12 hours. It is followed now within
+0.1 s, as on one path. Earlier releases have it since they receive on two paths.
 
 ### Changed: one packet from any computer could replace or withdraw a device's stream, now it cannot
 
@@ -98,7 +114,9 @@ clock that steps back does.
 relay leave a packet out where a source's audio is missing, instead of sending
 silence, for a stream that several computers send alike. A `PacketSource` says
 so with `left_out` (by default never; a source that wraps another passes it
-on), and `SendCounts::left_out` and `Sent::left_out` tell how often.
+on), and `SendCounts::left_out` and `Sent::left_out` tell how often. For a
+program that uses the library's relay (`RelaySource`); the `anyway` command
+does not.
 
 ## Anyway Stream 0.1.0-beta.13 (2026-12-23)
 
