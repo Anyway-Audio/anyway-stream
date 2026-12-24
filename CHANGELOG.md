@@ -59,7 +59,7 @@ the packet time never count. Not found: a format whose frames are as long
 in bytes (6 channels of L16 for 4 of L24), and another sampling rate. See
 "When a sender changes its format first" in `docs/how-it-works.md`.
 
-### Fixed: one packet from any computer could replace or withdraw a device's stream
+### Changed: one packet from any computer could replace or withdraw a device's stream, now it cannot
 
 `anyway-stream`, `anyway-cli`. A SAP announcement was taken for the host it
 names, whoever sent it. Now `Browser` keeps each sender's sessions apart:
