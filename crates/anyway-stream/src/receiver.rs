@@ -28,6 +28,7 @@ use anyway_stream_proto::rtp::{RtpError, RtpPacket};
 use anyway_stream_proto::ts_df::TsDf;
 
 use crate::am824::{Am824Counts, Am824Reader, StatusBoard, StatusReader};
+use crate::frame_guard::{FrameGuard, Heard, Verdict};
 use crate::ring::{self, ChannelSet, RingChannels, RingReader, RingWriter, Snapshot};
 
 /// Consecutive packets too old to store before the stream is taken to have
@@ -227,6 +228,17 @@ pub struct ReceiveCounts {
     pub ts_df_worst_ns: u64,
     /// Whole seconds measured for [`ts_df_ns`](ReceiveCounts::ts_df_ns).
     pub ts_df_periods: u64,
+    /// Packets stored as silence because they are not in the format
+    /// described: their payloads, read as described, hold other numbers of
+    /// frames than their timestamps move by (RFC 3550 section 5.1). So
+    /// from the third such packet in a row, which silences the two before
+    /// it too, to the second packet that fits again. A count that goes up
+    /// says the sender has changed its channels, encoding or packet time,
+    /// and the description is to be read again. A right stream never
+    /// counts here, whatever is lost, doubled, out of order or restarted.
+    /// Not told: a format whose frames are as long in bytes, and another
+    /// sampling rate.
+    pub misframed: u64,
     /// AM824 streams only: what the AES3 reading counted
     /// ([`crate::am824::Am824Reader`]); `None` for another encoding.
     pub am824: Option<Am824Counts>,
@@ -267,6 +279,7 @@ impl ReceiveCounts {
             self.ts_df_ns,
             self.ts_df_worst_ns,
             self.ts_df_periods,
+            self.misframed,
         ]);
         if let Some(am824) = self.am824 {
             words[AM824_WORD] = 1;
@@ -300,13 +313,14 @@ impl ReceiveCounts {
             ts_df_ns: w[20],
             ts_df_worst_ns: w[21],
             ts_df_periods: w[22],
+            misframed: w[23],
             am824: (w[AM824_WORD] != 0).then(|| Am824Counts::from_words(&w[AM824_WORD + 1..])),
         }
     }
 }
 
 /// Where the AM824 words start: a flag, then [`Am824Counts`].
-const AM824_WORD: usize = 23;
+const AM824_WORD: usize = 24;
 const COUNT_WORDS: usize = AM824_WORD + 1 + Am824Counts::WORDS;
 
 /// Reads a receiver's [`ReceiveCounts`] from any thread, without the
@@ -523,6 +537,7 @@ pub struct Receiver {
     stats: ReceiverStats,
     scratch: Vec<f32>,
     tracker: Tracker,
+    guard: FrameGuard,
     counts: ReceiveCounts,
     published: Arc<Snapshot<COUNT_WORDS>>,
     /// AM824 streams only: what reads AES3 in place of `pcm`.
@@ -570,6 +585,7 @@ impl Receiver {
             stats: ReceiverStats::default(),
             scratch: Vec::new(),
             tracker: Tracker::new(),
+            guard: FrameGuard::default(),
             published: Arc::new(Snapshot::new(counts.words())),
             counts,
             am824,
@@ -730,13 +746,36 @@ impl Receiver {
         }
         self.rebase = false;
 
-        let held = self.ring.holds(timestamp, frames as u32);
+        // Whether it is in the format described. If not, its true frames
+        // are the ones counted with, so that loss still is told from jumps.
+        let verdict = self.guard.take(Heard {
+            sequence: packet.header.sequence,
+            timestamp,
+            frames: frames as u32,
+            bytes: packet.payload.len() as u32,
+        });
+        let sent_frames = match verdict {
+            Verdict::Fits => frames as u32,
+            Verdict::Found(_, sent) | Verdict::Wrong(sent) => sent,
+        };
+        if let Verdict::Found(before, sent) = verdict {
+            for heard in before {
+                self.put_silence(heard.timestamp, heard.frames.max(sent));
+            }
+            self.counts.misframed += before.len() as u64;
+            if let Some(am824) = &mut self.am824 {
+                am824.reset();
+                self.counts.am824 = Some(am824.counts());
+            }
+        }
+
+        let held = self.ring.holds(timestamp, sent_frames);
         let slept_before = self.unheard_total();
         let sender_before = self.counts.sender_away;
         let arrival = self.tracker.take(
             packet.header.sequence,
             timestamp,
-            frames as u32,
+            sent_frames,
             held,
             self.asleep.map(|(why, _)| why),
             &mut self.counts,
@@ -841,12 +880,19 @@ impl Receiver {
             let behind = played.wrapping_sub(timestamp) as i32;
             if behind > 0 {
                 self.counts.late += 1;
-                let late = (behind as u64).min(frames as u64);
+                let late = (behind as u64).min(u64::from(sent_frames));
                 self.counts.late_frames += late;
                 self.ring.note_late(late);
             }
         }
 
+        if verdict != Verdict::Fits {
+            if arrival != Arrival::Duplicate {
+                self.counts.misframed += 1;
+            }
+            self.put_silence(timestamp, sent_frames);
+            return Ok(Some(timestamp));
+        }
         self.scratch.resize(frames * self.config.channels, 0.0);
         if let Some(am824) = &mut self.am824 {
             // AES3 decides what is audio: muted samples come as silence.
@@ -879,6 +925,30 @@ impl Receiver {
         }
         self.ring.put(timestamp, &self.scratch);
         Ok(Some(timestamp))
+    }
+
+    /// Stores `frames` frames of silence at `timestamp`, if the ring still
+    /// covers it. Allocates nothing: written in pieces as long as a packet
+    /// already decoded.
+    fn put_silence(&mut self, timestamp: u32, frames: u32) {
+        let capacity = self.capacity_frames();
+        let covered = self.ring.head().is_none_or(|head| {
+            let behind = head.wrapping_sub(timestamp) as i32;
+            behind <= 0 || behind as usize <= capacity
+        });
+        let channels = self.config.channels;
+        let piece = (self.scratch.len() / channels) as u32;
+        if !covered || piece == 0 {
+            return;
+        }
+        self.scratch.fill(0.0);
+        let mut done = 0;
+        while done < frames {
+            let now = piece.min(frames - done);
+            let samples = &self.scratch[..now as usize * channels];
+            self.ring.put(timestamp.wrapping_add(done), samples);
+            done += now;
+        }
     }
 
     /// The machine slept, as noticed at local time `noticed_ns`: the
@@ -953,6 +1023,7 @@ impl Receiver {
         }
         self.ring.reset();
         self.tracker.forget();
+        self.guard.forget();
         self.next_sequence = None;
         self.stale_run = 0;
         self.restart_unstored = false;
@@ -1800,6 +1871,47 @@ mod tests {
         push_all(&mut r, &in_order(40_000, 77, 3));
         assert_eq!(r.counts().sequence_restarts, 1);
         assert_eq!(r.counts().slept, 2000);
+    }
+
+    /// A stream numbered from its clock
+    /// ([`crate::send_session::SendConfig::numbered`]) whose clock steps back
+    /// sends numbers and timestamps it sent before, with other audio. What
+    /// comes is what is held: at once within the ring, and further back
+    /// after the 50 packets that show the stream has moved.
+    #[test]
+    fn numbers_that_come_again_after_a_clock_stepped_back_bring_their_new_audio() {
+        let line = |r: &mut Receiver, n: u32, level: f32| {
+            let mut out = Vec::new();
+            Packetizer::new(97, Encoding::L24, CHANNELS, 0x1234, n as u16).packet(
+                n * FRAMES as u32,
+                &[level; FRAMES * CHANNELS],
+                &mut out,
+            );
+            r.push(&out, 0, None).unwrap()
+        };
+        for (back, missed) in [(150u32, 0), (300, 0), (5_000, 50), (66_000, 50)] {
+            let mut r = Receiver::new(ReceiverConfig {
+                payload_type: 97,
+                encoding: Encoding::L24,
+                channels: CHANNELS,
+                sample_rate: 48_000,
+                capacity_frames: 16_384,
+                used: ChannelSet::ALL,
+            });
+            let mut reader = r.reader();
+            for n in 70_000..71_000 {
+                line(&mut r, n, 0.25);
+            }
+            let from = 71_000 - back;
+            for n in from..from + 100 {
+                line(&mut r, n, 0.5);
+            }
+            let mut out = [0f32; FRAMES * CHANNELS];
+            for n in from + missed..from + 100 {
+                reader.read(n * FRAMES as u32, &mut out);
+                assert!(out.iter().all(|s| *s == 0.5), "{back} back, packet {n}");
+            }
+        }
     }
 
     /// Packets queued on the socket before the sleep are read first, after

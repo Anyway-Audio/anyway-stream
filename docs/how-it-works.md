@@ -216,6 +216,16 @@ beforehand). A stream that stops, loses PTP or is held
 for its timestamps is silence on its channels, and the stream sent goes
 on.
 
+Where another computer sends the same stream, a relay can leave a packet
+out in place of a hole (`RelayControl::leave_out_holes`; off unless asked
+for): silence would take the place of the other's packet, which may have
+the audio. The packets sent are then the sources' samples to the bit,
+with no ramps. One channel without audio keeps the whole packet back, so
+a channel whose source nobody has must be given nothing instead.
+
+A channel set just after the clock stepped back is silent until its
+source's timestamps are past where they were.
+
 A received stream may keep only the channels that are used. A channel that
 is sent on is kept for as long as it is, by the relay's own hold on it, so
 what a program says it plays need not name it.
@@ -345,6 +355,36 @@ the receive's health then says so, with that cause. PTP is unchanged by
 an outage: a follower carries its fit through it until it loses the
 master (6 s), then starts again as after any loss.
 
+## Packets numbered from the clock
+
+A stream begins with an identity (SSRC) and a sequence number at random,
+as RFC 3550 asks, so each time it is opened it is another stream to a
+receiver. With `SendConfig::numbered` it has the identity given, and each
+packet the number of its place: the media frame it begins at, counted in
+full since the PTP epoch, divided by the frames of a packet, modulo 2^16.
+All senders cut their packets at the same frames, so:
+
+- Several computers that follow one PTP leader and send the same audio in
+  the same format make the same packets, byte for byte.
+- A stream opened again goes on where it would have been, and a receiver
+  counts the packets between as lost.
+
+The number comes from the full count and not from the timestamp, which
+comes round every 2^32 frames (about a day at 48 kHz): that is no whole
+number of packets of 48, so a number taken from it would jump there.
+
+The numbers follow the clock wherever it goes. If it steps back by more
+than 100 ms, numbers and timestamps sent before come again with other
+audio (a smaller step is waited out). This library's receiver stores
+what comes: at once if the step is within its buffer, after 50 packets
+if it is longer. What other makers' receivers do is not known. While PTP
+is lost the stream goes on by the last reading of the clock, and is
+numbered by it.
+
+**Not for a stream that is received on two paths**, by this library in a
+release that does not follow such a step there: it takes the numbers for
+ones it has had, and is silent for as long as the step was.
+
 ## When the sending thread is woken late
 
 A sender sleeps until each packet's time. When the system wakes it late,
@@ -399,6 +439,68 @@ virtual machine ran beside the measurement), so that figure is to be
 measured again. The figures are
 in [hardware-results.md](hardware-results.md#how-late-a-sending-thread-is-woken).
 A sender does not yet count its late wakes or say when they are frequent.
+
+## When a sender changes its format first
+
+A receiver knows the channels, the encoding and the packet time only from
+the stream's description. A sender may change them before the new
+description is here, or without ever giving one (a device that lists its
+sessions over RAVENNA and does not list the changed one again). Packets
+whose payload type stays and whose payload still divides into whole frames
+would then be played as noise.
+
+The receiver finds this from the RTP timestamps, which move by the frames
+sent (RFC 3550 section 5.1). When three packets that follow each other
+make two steps that don't match the frames read in them, and that make the
+payloads whole frames of one other size, the stream is in another format:
+its packets are stored as silence, those three too, and counted in
+`ReceiveCounts::misframed`. So nothing of it is heard while the link offset
+is more than two packets longer than the way through the network. The
+stream plays again from the second packet that fits. On two paths (ST
+2022-7) it is the same.
+
+One step that doesn't match is not enough, since a sender that restarts,
+or whose clock steps, makes one. Lost, doubled and late packets, packet
+times that change, and short packets make none. With loss it takes longer
+to find, as it needs three packets in a row.
+A sender whose timestamps jump by the same wrong amount twice running, by
+one that would fit another format, is silenced for those packets.
+
+What it can't find:
+
+- a format whose frames are as long in bytes: 6 channels of L16 for 4 of
+  L24, or AM824 for F32;
+- another sampling rate, whose timestamps move by its own frames;
+- a stream in which three packets in a row never arrive.
+
+A program that sees `misframed` go up should read the description again,
+and say that the sender's format doesn't match it.
+
+## Who sent an announcement
+
+A SAP packet names the host it is announced for, and anybody can write any
+address there. `Browser` compares it with the address the packet came from.
+When they agree, the session's key is `SessionKey::Sap`; when they don't,
+it is `SessionKey::SapBy`, with the `sender`. Each sender's sessions are its
+own: one never replaces or ends another's, and a deletion of another's
+session changes nothing and is told as `StreamEvent::WithdrawnByAnother`.
+
+The library doesn't judge who is right. A gateway or a controller that
+announces for devices, and a device with two addresses, send such packets
+too. What a program should do:
+
+- show such a stream with the address that announced it, apart from the
+  origin's own;
+- let it change or end nothing that plays from another key, unless a person
+  has allowed that sender to announce for others;
+- if it believes a deletion told so, treat the session as gone and call
+  `Browser::forget`, so that it is found again if it goes on.
+
+That both addresses agree is no proof: a host on the same network can forge
+the address it sends from. SAP is received over IPv4 only; an announcement
+that names an IPv6 origin always comes as `SapBy`. A receive session that
+reads its description again (`redescribe`) has its own rule: the address
+the stream's packets come from is believed first.
 
 ## Reading a stream's description again
 

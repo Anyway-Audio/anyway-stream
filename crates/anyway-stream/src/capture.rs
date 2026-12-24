@@ -333,7 +333,7 @@ impl CaptureSource {
     /// too short). `None` when nothing was read since.
     pub fn take_margin_ms(&mut self) -> Option<f64> {
         let margin = std::mem::replace(&mut self.margin_frames, i32::MAX);
-        (margin != i32::MAX).then(|| margin as f64 * 1000.0 / self.device_rate as f64)
+        (margin != i32::MAX).then_some(margin as f64 * 1000.0 / self.device_rate as f64)
     }
 }
 

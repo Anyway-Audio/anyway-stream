@@ -57,6 +57,7 @@ fn relaying_allocates_and_frees_nothing_while_the_routes_change() {
                 })
                 .collect();
             control.set(taps).unwrap();
+            control.leave_out_holes(changes.is_multiple_of(2));
             // Something new: until then a new tap is silent.
             for mut writer in writers {
                 writer.put(4_800 + 8 * PACKET as u32, &[0.5; PACKET * 2]);
@@ -67,12 +68,13 @@ fn relaying_allocates_and_frees_nothing_while_the_routes_change() {
         (control, changes)
     });
     let mut out = [0.0f32; PACKET * 4];
-    let mut packets = 0u64;
+    let (mut packets, mut left_out) = (0u64, 0u64);
     let (allocations, frees) = counted(|| {
         let began = std::time::Instant::now();
         while began.elapsed() < std::time::Duration::from_millis(500) {
             for n in 0..64i64 {
                 source.fill(4_800 + n * PACKET as i64, &model, &media, &mut out);
+                left_out += u64::from(source.left_out());
                 packets += 1;
             }
         }
@@ -82,6 +84,7 @@ fn relaying_allocates_and_frees_nothing_while_the_routes_change() {
     let counts = control.counts();
     eprintln!("{packets} packets, {changes} changes: {allocations} allocations, {frees} frees");
     assert!(changes > 100, "{changes}");
+    assert!((1..packets).contains(&left_out), "{left_out}");
     assert!(counts
         .iter()
         .all(|c| c.audio > 0 && c.late + c.not_held > 0));

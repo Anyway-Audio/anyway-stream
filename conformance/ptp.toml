@@ -29,7 +29,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.13: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.14: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"

@@ -1004,6 +1004,23 @@ mod tests {
             self.run_ahead(blocks, AHEAD_NS);
         }
 
+        /// Blocks on a card that plays each one `delay` ms after it asked for
+        /// it, of audio that comes `late` ms after it was sent.
+        fn run_slow(&mut self, blocks: usize, delay: i64, late: i64) {
+            let ahead = delay * 1_000_000;
+            let mut data = vec![0.0f32; BLOCK * self.device_channels];
+            for _ in 0..blocks {
+                let now = self.now_frame() - late * 48;
+                self.tones.iter_mut().for_each(|t| t.write_until(now));
+                let local = self.block * BLOCK_NS;
+                self.mixer.render(&mut data, local + ahead, ahead);
+                for (channel, out) in self.out.iter_mut().enumerate() {
+                    out.extend(data.iter().skip(channel).step_by(self.device_channels));
+                }
+                self.block += 1;
+            }
+        }
+
         /// Blocks that reach the converter `ahead` after they are asked for,
         /// played at the time they always are.
         fn run_ahead(&mut self, blocks: usize, ahead: i64) {
@@ -1602,6 +1619,202 @@ mod tests {
             late_frames + open > 150 * 480,
             "{late_frames} late, {open} under way: {counts:?}"
         );
+    }
+
+    /// A card that plays long after it asked, as a Bluetooth or AirPlay
+    /// output does: a stream is played on it whole, however its offset is
+    /// made, and late packets still raise what is left for the network.
+    #[test]
+    fn a_card_with_a_long_delay_plays_whole() {
+        type Made = fn() -> LinkOffset;
+        let made: [(&str, Made); 4] = [
+            ("automatic", || LinkOffset::automatic(RATE, 480)),
+            ("told", || LinkOffset::told(RATE, 2_880)),
+            ("two paths", || LinkOffset::redundant(RATE, 960, 12_000)),
+            ("fixed", || LinkOffset::fixed(RATE, OFFSET)),
+        ];
+        for delay in [5, 90, 150, 240, 300, 800, 2_000] {
+            for (what, link_offset) in made {
+                let mut bench = Bench::new(1);
+                let config = FeedConfig {
+                    link_offset: link_offset(),
+                    ..bench.config(1000.0, 0.5, 1, vec![Some(0)])
+                };
+                let feed = feed_state(config, RATE, 1).unwrap();
+                let stats = feed.stats();
+                let add = MixerCommand::Add(FeedId(1), feed);
+                bench.commands.try_send(add).unwrap();
+                // Learned in 0.2 s, and then the first audio it has.
+                bench.run_slow(SETTLED + 20, delay, 0);
+                let from = bench.out[0].len();
+                bench.run_slow(100, delay, 0);
+                let peaks = bench.out[0][from..].as_chunks::<48>().0.iter();
+                let silent = peaks.filter(|ms| ms.iter().all(|s| s.abs() < 0.4)).count();
+                let offset = stats.offset();
+                assert_eq!(silent, 0, "{what}, {delay} ms: of 1000 ms; {offset:?}");
+                if what != "automatic" {
+                    continue;
+                }
+                // The packets come 40 ms later from now on.
+                bench.run_slow(40, delay, 40);
+                let from = bench.out[0].len();
+                bench.run_slow(100, delay, 40);
+                assert_no_gap(&bench.out[0], from, 0.4);
+            }
+        }
+    }
+
+    /// A card whose delay changes: what it says in one block alone changes
+    /// nothing for long, and a long delay that comes, goes (another output
+    /// takes over) or wanders is followed. Never silent for good, nor left
+    /// far behind.
+    #[test]
+    fn a_cards_delay_that_changes_is_followed() {
+        type Made = fn() -> LinkOffset;
+        let made: [(&str, Made); 4] = [
+            ("automatic", || LinkOffset::automatic(RATE, 480)),
+            ("told", || LinkOffset::told(RATE, 2_880)),
+            ("two paths", || LinkOffset::redundant(RATE, 960, 12_000)),
+            ("fixed", || LinkOffset::fixed(RATE, 4_800)),
+        ];
+        // The delay in ms: at first, for one block (from the start, or
+        // after 1 s), and from then on; and how far behind it may be left.
+        type Change = (Option<i64>, i64, Option<i64>, i64, f64);
+        let changes: [Change; 11] = [
+            (None, 5, Some(3_000), 5, 500.0),
+            (Some(3_000), 5, None, 5, 500.0),
+            (None, 2_000, None, 5, 260.0),
+            (None, 1_000, None, 5, 260.0),
+            (None, 300, None, 5, 260.0),
+            (None, 5, Some(1_000), 5, 500.0),
+            (None, 5, None, 300, 560.0),
+            (None, 5, None, 2_000, 2_260.0),
+            (None, 300, None, 2_000, 2_260.0),
+            (None, 2_000, None, 300, 560.0),
+            (None, 2_000, Some(5), 2_000, 2_260.0),
+        ];
+        for (first, at, once, then, behind) in changes {
+            for (what, link_offset) in made {
+                let mut bench = Bench::new(1);
+                let config = FeedConfig {
+                    link_offset: link_offset(),
+                    ..bench.config(1000.0, 0.5, 1, vec![Some(0)])
+                };
+                let feed = feed_state(config, RATE, 1).unwrap();
+                let stats = feed.stats();
+                let add = MixerCommand::Add(FeedId(1), feed);
+                bench.commands.try_send(add).unwrap();
+                if let Some(delay) = first {
+                    bench.run_slow(1, delay, 0);
+                }
+                bench.run_slow(100, at, 0);
+                if let Some(delay) = once {
+                    bench.run_slow(1, delay, 0);
+                }
+                let from = bench.out[0].len();
+                bench.run_slow(220, then, 0);
+                let ms = bench.out[0][from..].as_chunks::<48>().0.iter();
+                let quiet: Vec<bool> = ms.map(|ms| ms.iter().all(|s| s.abs() < 0.4)).collect();
+                let (silent, last) = (
+                    quiet.iter().filter(|q| **q).count(),
+                    quiet[1_700..].iter().filter(|q| **q).count(),
+                );
+                let (offset, _) = stats.offset().unwrap();
+                let told = format!(
+                    "{what}: {first:?} {at} {once:?} {then}: {silent} ms silent, {offset} ms behind"
+                );
+                println!("measured: {told}");
+                assert_eq!(last, 0, "{told}");
+                assert!(silent < 700, "{told}");
+                assert!(offset <= behind, "{told}");
+            }
+        }
+        // Wandering between 150 and 250 ms.
+        for (what, link_offset) in made {
+            let mut bench = Bench::new(1);
+            let config = FeedConfig {
+                link_offset: link_offset(),
+                ..bench.config(1000.0, 0.5, 1, vec![Some(0)])
+            };
+            let feed = feed_state(config, RATE, 1).unwrap();
+            let add = MixerCommand::Add(FeedId(1), feed);
+            bench.commands.try_send(add).unwrap();
+            for n in 0..300 {
+                bench.run_slow(1, 150 + (n * 37) % 100, 0);
+            }
+            let from = bench.out[0].len() - 100 * BLOCK;
+            let ms = bench.out[0][from..].as_chunks::<48>().0.iter();
+            let silent = ms.filter(|ms| ms.iter().all(|s| s.abs() < 0.4)).count();
+            println!("measured: {what}, wandering: {silent} of 1000 ms silent");
+            assert!(silent < 20, "{what}, wandering: {silent}");
+        }
+    }
+
+    /// Whole milliseconds of `out` from `from` on: whether each is silent.
+    fn silent_ms(out: &[f32], from: usize) -> Vec<bool> {
+        let ms = out[from..].as_chunks::<48>().0.iter();
+        ms.map(|ms| ms.iter().all(|s| s.abs() < 0.4)).collect()
+    }
+
+    /// A stream timed from its own packets on an output that becomes slower
+    /// or faster while its packets run later or less late, in any order: it
+    /// sounds again within 300 ms of the last change (of the lateness, once
+    /// it is told), and then without a gap.
+    #[test]
+    fn a_stream_told_its_lateness_sounds_whatever_changes_and_in_what_order() {
+        let mut slowest = 0;
+        let mut check = |what: &str, phases: &[(i64, i64)]| {
+            let mut bench = Bench::new(1);
+            let config = FeedConfig {
+                link_offset: LinkOffset::told(RATE, 2_880),
+                ..bench.config(1000.0, 0.5, 1, vec![Some(0)])
+            };
+            let told = config.running_late.clone();
+            let feed = feed_state(config, RATE, 1).unwrap();
+            let add = MixerCommand::Add(FeedId(1), feed);
+            bench.commands.try_send(add).unwrap();
+            // The latest of the last ten seconds, as a receive tells it.
+            let mut lates = vec![0; 5];
+            for (n, &(card, late)) in phases.iter().enumerate() {
+                // Told a second after it begins. If more was told already,
+                // only the output's change is to be heard, from its start.
+                let known = late <= *lates[lates.len() - 5..].iter().max().unwrap();
+                let begins = bench.out[0].len();
+                bench.run_slow(100, card, late);
+                lates.extend([late, late]);
+                let latest = lates[lates.len() - 5..].iter().max().unwrap();
+                told.store((latest * 48) as u32, Ordering::Relaxed);
+                let from = if known { begins } else { bench.out[0].len() };
+                bench.run_slow(300, card, late);
+                let silent = silent_ms(&bench.out[0], from);
+                let sounds = silent.iter().rposition(|s| *s).map_or(0, |ms| ms + 1);
+                slowest = slowest.max(sounds);
+                assert!(sounds <= 300, "{what} {phases:?}, phase {n}: {sounds} ms");
+            }
+        };
+        for then in [40, 70, 90, 300] {
+            check("the card first", &[(5, 0), (then, 0), (then, 120)]);
+            check("the packets first", &[(5, 0), (5, 120), (then, 120)]);
+            check("both at once", &[(5, 0), (then, 120), (5, 0), (then, 60)]);
+        }
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) % n) as i64
+        };
+        let rounds = std::env::var("SLOWER_ROUNDS").map_or(4, |n| n.parse().unwrap());
+        for _ in 0..rounds {
+            let phases: Vec<_> = (0..8)
+                .map(|_| {
+                    let most = [90, 400][below(2) as usize];
+                    (5 + below(most), below(370))
+                })
+                .collect();
+            check("random", &phases);
+        }
+        println!("sounds at the latest {slowest} ms after");
     }
 
     /// The bench's clock, saying it is timed from the stream's packets

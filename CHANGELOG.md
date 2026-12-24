@@ -13,6 +13,111 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.14 (2026-12-24)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.14. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1. Nothing breaks (checked with `cargo semver-checks` against
+0.1.0-beta.13: no break found), and one entry changes what a program sees:
+who a stream announcement is taken to come from ("Changed", below). Update
+from 0.1.0-beta.13 as it is.
+
+What is in it, what a user hears first: silence that stayed on Wi-Fi after
+a slower output, silence in place of noise when a sender changes its format,
+and outputs with a long delay (Bluetooth, AirPlay). Known limits are given
+in each entry, as the branches say them.
+
+### Fixed: silence for good when an output becomes slower and then the network later
+
+`anyway-stream`. A stream timed from its own packets (as on Wi-Fi) fell silent
+and stayed so when its output came to play later than when the stream began
+(from 5 to 40 ms after it is asked, say), and its packets ran later too, in
+either order: the delay was made for the output as it was at first. 0.1.0-beta.13
+has it. Now the delay covers both as they are: the stream sounds again within
+0.2 s of a slower output, or of the network being found later (about a second
+after it is). A single odd block changes nothing, nor is any delay added where
+the output stays as it was, or for a stream timed by PTP. Not covered, as
+before: more than half a second for the network and the first 100 ms of the
+output together. Tested with a mixer that has such delays, not on Wi-Fi.
+
+### Fixed: silence on an output with a long delay, such as Bluetooth or AirPlay
+
+`anyway-stream`, `anyway-stream-audio`. An output that plays more than about a
+quarter of a second after it asks for audio never played a stream timed by PTP
+(half a second for one timed from its own packets): the delay was capped with
+the card's part in it, and what the output asked for had not been sent yet. The
+card's delay beyond 100 ms is on top of the cap now, up to 5 s: once it has
+lasted for 0.2 s, and until the card has needed less for a second, as when
+another output takes over. Outputs that need 100 ms or less play as before.
+Tested with a mixer that has such delays, up to 2 s, not with a Bluetooth or
+AirPlay output.
+
+### Fixed: silence, not noise, when a sender changes its channels or encoding before its description
+
+`anyway-stream`. A receiver went on reading the packets as the old format:
+noise for 22 to 43 ms with this library's own sender, and for good with a
+device that never lists its changed session again. Such packets are silence
+now, from the first one if the link offset is more than two packets longer
+than the way through the network, and counted in the new
+`ReceiveCounts::misframed`. A program that sees it go up should read the
+description again. Lost, doubled and late packets, restarts and changes of
+the packet time never count. Not found: a format whose frames are as long
+in bytes (6 channels of L16 for 4 of L24), and another sampling rate. See
+"When a sender changes its format first" in `docs/how-it-works.md`.
+
+### Fixed: a stream on two paths fell silent for as long as its sender's clock stepped back
+
+`anyway-stream`. Only with a sender that numbers its packets from its clock,
+which this library's does not: after a step back it sends numbers it has sent
+before, and a stream received on two paths (SMPTE ST 2022-7) dropped them all as
+known, for as long as the step was, up to 12 hours. It is followed now within
+0.1 s, as on one path. Earlier releases have it since they receive on two paths.
+
+### Changed: one packet from any computer could replace or withdraw a device's stream, now it cannot
+
+`anyway-stream`, `anyway-cli`. A SAP announcement was taken for the host it
+names, whoever sent it. Now `Browser` keeps each sender's sessions apart:
+
+- one sent from another address than the origin it names has a key of its
+  own, `SessionKey::SapBy`, with the `sender`
+  (`SessionKey::announced_by_another`), and `anyway discover` says
+  "announced by" with that address;
+- a deletion of a session its sender did not announce removes nothing, and
+  is told as `StreamEvent::WithdrawnByAnother`; `Browser::forget` lets go
+  of the session for a program that believes it;
+- `NAME@ADDRESS` takes what that address sent before what others sent in
+  its name.
+
+Which of them to believe is the program's choice, since gateways and
+controllers rightly announce for others: see "Who sent an announcement" in
+`docs/how-it-works.md`. **A device that announces from two addresses, or a
+gateway, is now found under the new key.** A program with its own socket
+must call `Directory::handle_packet_from` instead of `handle_packet`,
+which is not told the sender and works as before, and can use
+`StreamEvent::sap_lost` for the sessions `Directory::expire` returns.
+
+### Added: packets numbered from the clock
+
+`anyway-stream`: `SendConfig::numbered` gives a stream its SSRC and numbers its
+packets from the media clock. Several computers that follow one PTP leader and
+send the same audio then make the same packets, byte for byte, and a stream
+opened again goes on as the same one, with the packets between counted as lost.
+Without it nothing changes: both start at random, as before. See
+`docs/how-it-works.md`, "Packets numbered from the clock", also for what a
+clock that steps back does.
+
+### Added: a relay that leaves out what it doesn't have
+
+`anyway-stream`: `RelayControl::leave_out_holes`, off unless asked for, makes a
+relay leave a packet out where a source's audio is missing, instead of sending
+silence, for a stream that several computers send alike. A `PacketSource` says
+so with `left_out` (by default never; a source that wraps another passes it
+on), and `SendCounts::left_out` and `Sent::left_out` tell how often. For a
+program that uses the library's relay (`RelaySource`); the `anyway` command
+does not.
+
 ## Anyway Stream 0.1.0-beta.13 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

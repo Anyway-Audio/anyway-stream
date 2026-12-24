@@ -13,7 +13,7 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 - **Not claimed:** the media profile of Annex A. Statement 4.1-1 is not answered yes.
 - **Answers, as delivered:** 163 in all: 19 No, 2 Not verified, 4 Partial, 95 Yes, 10 information only, 33 n/a.
 - **Evidence, as delivered:** 58 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
-- **Checked for:** 0.1.0-beta.13
+- **Checked for:** 0.1.0-beta.14
 - **PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.
 - **Covers:** `anyway send`, `anyway receive` and `anyway ptp`, and the library `anyway-stream` under them. `anyway card`, the virtual sound card, takes no other profile than the default one.
 - **Leaves out:** runs with no PTP (`receive --stream-clock`, `send --free-run`) and `anyway ptp sys`.
@@ -100,7 +100,7 @@ The form has no statement for:
 |---|---|
 | Supplier | Anyway Audio |
 | Contact | https://github.com/Anyway-Audio/anyway-stream/issues |
-| Implementation and version | Anyway Stream 0.1.0-beta.13: the `anyway` command and the `anyway-stream` library |
+| Implementation and version | Anyway Stream 0.1.0-beta.14: the `anyway` command and the `anyway-stream` library |
 | Systems | Linux (x86-64, aarch64), macOS (Apple silicon), Windows |
 | Protocol | AES67-2023 |
 | Amendments to the form | none |

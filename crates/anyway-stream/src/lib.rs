@@ -58,6 +58,7 @@ pub mod delivery;
 pub mod describe_server;
 pub mod discovery;
 pub mod follower;
+mod frame_guard;
 mod identity_claim;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
