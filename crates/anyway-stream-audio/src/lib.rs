@@ -274,7 +274,7 @@ impl PlayerStats {
     /// silence, counted as packets late. `None` when it has not been.
     pub fn take_late_beyond_ms(&self) -> Option<f64> {
         let us = self.late_beyond_us.swap(0, Ordering::Relaxed);
-        (us > 0).then(|| us as f64 / 1e3)
+        (us > 0).then_some(us as f64 / 1e3)
     }
 
     /// The last counted resync of [`PlayerStats::read`]: which rule made
@@ -291,7 +291,7 @@ impl PlayerStats {
     /// the callback and the clock did in its block.
     pub fn last_resync_detail(&self) -> Option<ResyncDetail> {
         let rule = ResyncRule::from_code(self.last_resync_rule.load(Ordering::Acquire))?;
-        let ms = |ns: i64| (ns != NOT_KNOWN).then(|| ns as f64 / 1e6);
+        let ms = |ns: i64| (ns != NOT_KNOWN).then_some(ns as f64 / 1e6);
         Some(ResyncDetail {
             rule,
             error_ms: self.last_resync_error_us.load(Ordering::Relaxed) as f64 / 1e3,
