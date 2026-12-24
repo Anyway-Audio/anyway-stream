@@ -2041,14 +2041,21 @@ fn say_unavailable(browser: &Browser, told: &mut bool) {
 /// or by the escaped form printed here. A text more than one stream
 /// contains is refused, the streams listed, unless one is named exactly;
 /// `NAME@ADDRESS` picks the sender ([`anyway_stream::browse::Browser::choose`]).
+/// For a stream announced over SAP from another address than the one it
+/// names, that address is said.
 fn discovery_line(event: &StreamEvent) -> String {
+    let by = event
+        .key()
+        .announced_by_another()
+        .map(|sender| format!(", announced by {sender}"))
+        .unwrap_or_default();
     match event {
         StreamEvent::Found {
             stream,
             from,
             via: Via::Sap,
             ..
-        } => format!("+ {stream}  from {from}{}", encoding_label(stream)),
+        } => format!("+ {stream}  from {from}{by}{}", encoding_label(stream)),
         StreamEvent::Found {
             stream,
             from,
@@ -2063,13 +2070,19 @@ fn discovery_line(event: &StreamEvent) -> String {
             name,
             via: Via::Sap,
             ..
-        } => format!("- \"{}\" withdrawn", shown(name)),
+        } => format!("- \"{}\" withdrawn{by}", shown(name)),
         StreamEvent::Lost {
             name,
             via: Via::Ravenna { .. },
             ..
         } => format!("- \"{}\" withdrawn (RAVENNA session)", shown(name)),
-        StreamEvent::LeftOut { left_out, from, .. } => format!("! {left_out}  from {from}"),
+        StreamEvent::LeftOut { left_out, from, .. } => format!("! {left_out}  from {from}{by}"),
+        StreamEvent::WithdrawnByAnother {
+            name, from, sender, ..
+        } => format!(
+            "? \"{}\" from {from}: {sender}, which did not announce it, asks for its withdrawal; still listed",
+            shown(name)
+        ),
         // An event a newer library added.
         other => format!("? {other:?}"),
     }

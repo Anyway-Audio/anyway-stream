@@ -208,6 +208,8 @@
 use anyway_stream_proto::pcm::Encoding;
 use anyway_stream_proto::rtp::RtpPacket;
 
+use crate::frame_guard::{FrameGuard, Heard};
+
 /// The most legs one merger takes.
 pub(crate) const MAX_LEGS: usize = 4;
 
@@ -875,6 +877,9 @@ enum Hold {
 #[derive(Clone)]
 struct Leg {
     track: Track,
+    /// Whether its packets are in the format described, and the SSRC they
+    /// were judged under.
+    guard: (u32, FrameGuard),
     counts: LegCounts,
     /// Last packet taken, at all.
     heard: Option<i64>,
@@ -913,6 +918,7 @@ impl Leg {
     fn new() -> Self {
         Leg {
             track: Track::new(None),
+            guard: (0, FrameGuard::default()),
             counts: LegCounts::default(),
             heard: None,
             last_arrival: None,
@@ -1255,11 +1261,12 @@ impl Merger {
             self.counts.stopped += 1;
             return Offer::Stopped;
         }
-        let Some(h) = self.usable(packet) else {
+        let Some((h, bytes)) = self.usable(packet) else {
             self.legs[leg].counts.unusable += 1;
             self.counts.passed += 1;
             return Offer::Pass;
         };
+        let h = self.as_sent(leg, h, bytes);
         let digest = digest(packet);
         let now = arrival_ns;
         let own = self.legs[leg].track.relate(h);
@@ -1379,8 +1386,9 @@ impl Merger {
         }
     }
 
-    /// The packet's identity, if the receiver could use it.
-    fn usable(&self, packet: &[u8]) -> Option<Head> {
+    /// The packet's identity and its payload's bytes, if the receiver could
+    /// use it.
+    fn usable(&self, packet: &[u8]) -> Option<(Head, usize)> {
         let p = RtpPacket::parse(packet).ok()?;
         let frames = self
             .config
@@ -1389,12 +1397,34 @@ impl Merger {
         if p.header.payload_type != self.config.payload_type || frames > u32::MAX as usize {
             return None;
         }
-        Some(Head {
+        let head = Head {
             ssrc: p.header.ssrc,
             sequence: p.header.sequence,
             timestamp: p.header.timestamp,
             frames: frames as u32,
-        })
+        };
+        Some((head, p.payload.len()))
+    }
+
+    /// `h` with the frames it was sent with. A sender that changes its
+    /// format before its description is here makes steps that never match
+    /// the frames read, each a restart to the merger, which would hold most
+    /// of them back and hand on one now and then: too few in a row for the
+    /// receiver to know them for what they are. Followed by its true
+    /// frames, the stream goes on whole, and the receiver silences it.
+    fn as_sent(&mut self, leg: usize, h: Head, bytes: usize) -> Head {
+        let (ssrc, guard) = &mut self.legs[leg].guard;
+        if *ssrc != h.ssrc {
+            *ssrc = h.ssrc;
+            guard.forget();
+        }
+        let frames = guard.sent_frames(Heard {
+            sequence: h.sequence,
+            timestamp: h.timestamp,
+            frames: h.frames,
+            bytes: bytes as u32,
+        });
+        Head { frames, ..h }
     }
 
     /// The leg's own accounting of a usable packet.
@@ -2120,7 +2150,7 @@ mod tests {
             .write(&mut buf);
             buf
         };
-        let frames = |payload| m.usable(&packet(payload)).map(|h| h.frames);
+        let frames = |payload| m.usable(&packet(payload)).map(|(h, _)| h.frames);
         // 1, 3 and 47 frames: 8, 23 and 353 bytes, the last half used.
         assert_eq!(frames(8), Some(1));
         assert_eq!(frames(23), Some(3));

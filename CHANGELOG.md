@@ -46,6 +46,42 @@ before, and a stream received on two paths (SMPTE ST 2022-7) dropped them all as
 known, for as long as the step was, up to 12 hours. It is followed now within
 0.1 s, as on one path. Earlier releases have it since they receive on two paths.
 
+### Fixed: noise when a sender changes its channels or encoding before its description
+
+`anyway-stream`. A receiver went on reading the packets as the old format:
+noise for 22 to 43 ms with this library's own sender, and for good with a
+device that never lists its changed session again. Such packets are silence
+now, from the first one if the link offset is more than two packets longer
+than the way through the network, and counted in the new
+`ReceiveCounts::misframed`. A program that sees it go up should read the
+description again. Lost, doubled and late packets, restarts and changes of
+the packet time never count. Not found: a format whose frames are as long
+in bytes (6 channels of L16 for 4 of L24), and another sampling rate. See
+"When a sender changes its format first" in `docs/how-it-works.md`.
+
+### Fixed: one packet from any computer could replace or withdraw a device's stream
+
+`anyway-stream`, `anyway-cli`. A SAP announcement was taken for the host it
+names, whoever sent it. Now `Browser` keeps each sender's sessions apart:
+
+- one sent from another address than the origin it names has a key of its
+  own, `SessionKey::SapBy`, with the `sender`
+  (`SessionKey::announced_by_another`), and `anyway discover` says
+  "announced by" with that address;
+- a deletion of a session its sender did not announce removes nothing, and
+  is told as `StreamEvent::WithdrawnByAnother`; `Browser::forget` lets go
+  of the session for a program that believes it;
+- `NAME@ADDRESS` takes what that address sent before what others sent in
+  its name.
+
+Which of them to believe is the program's choice, since gateways and
+controllers rightly announce for others: see "Who sent an announcement" in
+`docs/how-it-works.md`. **A device that announces from two addresses, or a
+gateway, is now found under the new key.** A program with its own socket
+must call `Directory::handle_packet_from` instead of `handle_packet`,
+which is not told the sender and works as before, and can use
+`StreamEvent::sap_lost` for the sessions `Directory::expire` returns.
+
 ### Added: packets numbered from the clock
 
 `anyway-stream`: `SendConfig::numbered` gives a stream its SSRC and numbers its
