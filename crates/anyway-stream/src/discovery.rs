@@ -80,8 +80,14 @@ impl Gaps {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Session {
-    /// The address of the host that announced it (the SAP origin).
+    /// The host it is announced for, as the packet claims (the SAP origin).
+    /// Anybody can write any address there: see [`Session::sender`].
     pub origin: IpAddr,
+    /// The address its packets came from, if the directory was told
+    /// ([`Directory::handle_packet_from`]). Not `origin` when a host
+    /// announces for another, or in another's name:
+    /// [`crate::browse::SessionKey::SapBy`] says what to do with it.
+    pub sender: Option<IpAddr>,
     /// The announcement's 16-bit message id hash (RFC 2974), which with `origin`
     /// identifies it.
     pub id_hash: u16,
@@ -109,6 +115,7 @@ impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("origin", &self.origin)
+            .field("sender", &self.sender)
             .field("id_hash", &self.id_hash)
             .field("sdp", &sdp_without_inline_keys(&self.sdp))
             .field("streams", &self.streams)
@@ -153,6 +160,19 @@ pub(crate) fn sdp_without_inline_keys(sdp: &str) -> String {
 }
 
 impl Session {
+    /// The address its packets came from, when that is not the origin they
+    /// claim; `None` when it is, or when the directory was not told.
+    pub fn announced_by_another(&self) -> Option<IpAddr> {
+        self.sender
+            .filter(|_| self.heard_from() != self.origin.to_canonical())
+    }
+
+    /// The address its packets came from; the origin they claim when the
+    /// directory was not told.
+    fn heard_from(&self) -> IpAddr {
+        self.sender.unwrap_or(self.origin).to_canonical()
+    }
+
     /// How long it is held unheard: [`EXPIRY_NS`], or ten of its
     /// [`Session::interval_ns`] when that is longer, at most
     /// [`MAX_EXPIRY_NS`]. RFC 2974 section 3.2 says ten intervals or an hour,
@@ -210,6 +230,16 @@ pub enum Event {
     /// too big to hold (see [`MAX_DIRECTORY_BYTES`]). A session that merely stops
     /// announcing is not reported here: [`Directory::expire`] returns it.
     Removed(Session),
+    /// A host that did not announce the session asked for its deletion
+    /// ([`Directory::handle_packet_from`] only). It is still held, and goes
+    /// when its own sender deletes it or stops announcing it, or by
+    /// [`Directory::forget`].
+    DeletionByAnother {
+        /// The session named, as held.
+        session: Session,
+        /// The address the deletion came from.
+        sender: IpAddr,
+    },
 }
 
 /// The most sessions a directory holds. A new session beyond it is dropped
@@ -259,8 +289,8 @@ impl Default for DirectoryLimits {
 pub struct Directory {
     limits: DirectoryLimits,
     sessions: Vec<Session>,
-    /// Sessions that went unheard: origin, session id, when last heard and
-    /// their gaps, for at most [`MAX_EXPIRY_NS`] and [`GONE_REMEMBERED`] of
+    /// Sessions that went unheard: origin, sender, session id, when last
+    /// heard and their gaps, for at most [`MAX_EXPIRY_NS`] and [`GONE_REMEMBERED`] of
     /// them. Kept by session id, so a session heard again under a new
     /// version is found too. Heard again, it is added again at once, with the
     /// time it was unheard as one more gap: for a sender slower than
@@ -268,7 +298,7 @@ pub struct Directory {
     /// interval, so it is dropped once, not at every announcement; for one
     /// whose gaps are known, an outage is one long gap among them, which the
     /// lower median leaves out.
-    gone: Vec<(IpAddr, u64, i64, Gaps)>,
+    gone: Vec<(IpAddr, IpAddr, u64, i64, Gaps)>,
     /// New sessions dropped because the directory was full.
     dropped: u64,
     /// The sum of the sessions' [`Session::held_bytes`].
@@ -318,8 +348,46 @@ impl Directory {
         self.left_out
     }
 
-    /// Feeds one SAP packet. Repeats of a known announcement return `None`.
+    /// Feeds one SAP packet whose sender is not known: the origin it claims
+    /// is taken for it, so any host can replace or delete the session of
+    /// any other. With a socket, use [`Directory::handle_packet_from`].
+    /// Repeats of a known announcement return `None`.
     pub fn handle_packet(&mut self, buf: &[u8], now_ns: i64) -> Option<Event> {
+        self.handle(buf, None, now_ns)
+    }
+
+    /// Feeds one SAP packet that came from `sender`, the address
+    /// `recv_from` gave. Repeats of a known announcement return `None`.
+    ///
+    /// Each sender's sessions are its own: one that announces a session of
+    /// an origin and session id already held from another address is held
+    /// beside it ([`Session::sender`] tells them apart), and its deletion
+    /// of one it did not announce removes nothing and is
+    /// [`Event::DeletionByAnother`] (of several senders' sessions, it names
+    /// the one the origin itself announced, if held).
+    pub fn handle_packet_from(&mut self, buf: &[u8], sender: IpAddr, now_ns: i64) -> Option<Event> {
+        self.handle(buf, Some(sender), now_ns)
+    }
+
+    /// Lets go of a session held, for a program that has decided it is gone
+    /// or is not to be believed. Announced again, it is added again. `None`
+    /// if it is not held.
+    pub fn forget(
+        &mut self,
+        origin: IpAddr,
+        session_id: u64,
+        sender: Option<IpAddr>,
+    ) -> Option<Session> {
+        let sender = sender.unwrap_or(origin).to_canonical();
+        let index = self.sessions.iter().position(|s| {
+            s.origin == origin && s.session_id() == session_id && s.heard_from() == sender
+        })?;
+        let session = self.sessions.remove(index);
+        self.held_bytes -= session.held_bytes();
+        Some(session)
+    }
+
+    fn handle(&mut self, buf: &[u8], sender: Option<IpAddr>, now_ns: i64) -> Option<Event> {
         let packet = SapPacket::parse(buf).ok()?;
         if packet
             .payload_type
@@ -327,16 +395,27 @@ impl Directory {
         {
             return None;
         }
+        let heard_from = sender.unwrap_or(packet.origin).to_canonical();
+        let same = |s: &Session| s.origin == packet.origin && s.id_hash == packet.id_hash;
         let known = self
             .sessions
             .iter()
-            .position(|s| s.origin == packet.origin && s.id_hash == packet.id_hash);
+            .position(|s| same(s) && s.heard_from() == heard_from);
 
         if packet.deletion {
-            return known.map(|index| {
+            if let Some(index) = known {
                 let session = self.sessions.remove(index);
                 self.held_bytes -= session.held_bytes();
-                Event::Removed(session)
+                return Some(Event::Removed(session));
+            }
+            let named = self
+                .sessions
+                .iter()
+                .filter(|s| same(s))
+                .min_by_key(|s| s.announced_by_another().is_some())?;
+            return Some(Event::DeletionByAnother {
+                session: named.clone(),
+                sender: heard_from,
             });
         }
         if let Some(index) = known {
@@ -353,6 +432,7 @@ impl Directory {
         }
         let mut session = Session {
             origin: packet.origin,
+            sender,
             id_hash: packet.id_hash,
             sdp: packet.payload.to_string(),
             streams,
@@ -366,19 +446,20 @@ impl Directory {
         // and keeps its gaps (the sender's own), with the one since the old
         // version was last heard.
         let session_id = session.session_id();
-        let replaced = self
-            .sessions
-            .iter()
-            .position(|s| s.origin == packet.origin && s.session_id() == session_id);
+        let replaced = self.sessions.iter().position(|s| {
+            s.origin == packet.origin
+                && s.session_id() == session_id
+                && s.heard_from() == heard_from
+        });
         let before = match replaced {
             Some(index) => Some((self.sessions[index].last_seen_ns, self.sessions[index].gaps)),
             // Heard again after it went unheard, under any version.
             None => self
                 .gone
                 .iter()
-                .position(|g| g.0 == packet.origin && g.1 == session_id)
+                .position(|g| (g.0, g.1, g.2) == (packet.origin, heard_from, session_id))
                 .map(|index| {
-                    let (_, _, last_seen_ns, gaps) = self.gone.swap_remove(index);
+                    let (_, _, _, last_seen_ns, gaps) = self.gone.swap_remove(index);
                     (last_seen_ns, gaps)
                 }),
         };
@@ -417,7 +498,7 @@ impl Directory {
     /// [`Session::expiry_ns`]), returning them.
     pub fn expire(&mut self, now_ns: i64) -> Vec<Session> {
         self.gone
-            .retain(|g| now_ns.saturating_sub(g.2) <= MAX_EXPIRY_NS);
+            .retain(|g| now_ns.saturating_sub(g.3) <= MAX_EXPIRY_NS);
         if !self
             .sessions
             .iter()
@@ -434,12 +515,17 @@ impl Directory {
         for s in &gone {
             if self.gone.len() >= GONE_REMEMBERED {
                 // The one heard longest ago makes room.
-                if let Some(oldest) = (0..self.gone.len()).min_by_key(|&i| self.gone[i].2) {
+                if let Some(oldest) = (0..self.gone.len()).min_by_key(|&i| self.gone[i].3) {
                     self.gone.swap_remove(oldest);
                 }
             }
-            self.gone
-                .push((s.origin, s.session_id(), s.last_seen_ns, s.gaps));
+            self.gone.push((
+                s.origin,
+                s.heard_from(),
+                s.session_id(),
+                s.last_seen_ns,
+                s.gaps,
+            ));
         }
         gone
     }
@@ -519,6 +605,7 @@ mod tests {
         );
         let session = Session {
             origin: IpAddr::from([192, 0, 2, 1]),
+            sender: None,
             id_hash: 1,
             sdp,
             streams: Vec::new(),

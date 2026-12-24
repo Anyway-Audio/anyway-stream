@@ -57,13 +57,42 @@ pub enum Via {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum SessionKey {
-    /// A SAP announcement: the host that announced it, and the session id
-    /// of its description's origin (`o=`) line.
+    /// A SAP announcement: the host it names as its origin, and the session
+    /// id of its description's origin (`o=`) line. From a [`Browser`] it
+    /// came from that host's address; from a [`Directory`] fed by
+    /// [`Directory::handle_packet`], which is not told the sender, that is
+    /// not known.
     Sap {
-        /// The address of the host that announced it.
+        /// The address of the host it names as its origin.
         origin: IpAddr,
         /// The session id of the description's origin (`o=`) line.
         session_id: u64,
+    },
+    /// A SAP announcement sent from another address than the origin it
+    /// names. It is held beside the origin's own ([`SessionKey::Sap`]) and
+    /// beside other senders' of the same session, never in place of them.
+    ///
+    /// This library does not judge it, since it may be right: a gateway or
+    /// a controller announces for devices that cannot, and a device with
+    /// two addresses may announce from both, naming one. It may also be a
+    /// host speaking in a device's name. A program should
+    ///
+    /// * show who sent it, and not let it stand for the origin's own;
+    /// * not let it change, or end, what plays from another key, unless a
+    ///   person has allowed `sender` to announce for others (keep that by
+    ///   `sender`, or by `sender` and `origin`);
+    /// * treat [`StreamEvent::WithdrawnByAnother`] the same way.
+    ///
+    /// That the addresses agree is no proof: a host on the same network can
+    /// forge the address it sends from. It stops mistakes, and hosts that
+    /// cannot forge.
+    SapBy {
+        /// The address of the host it names as its origin.
+        origin: IpAddr,
+        /// The session id of the description's origin (`o=`) line.
+        session_id: u64,
+        /// The address it came from.
+        sender: IpAddr,
     },
     /// A session a RAVENNA device lists: the name it lists it under (which
     /// may differ from the name its description gives the stream) and the
@@ -76,11 +105,42 @@ pub enum SessionKey {
     },
 }
 
+impl SessionKey {
+    /// The key of a session a SAP [`Directory`] holds.
+    pub fn of_sap(session: &Session) -> SessionKey {
+        let (origin, session_id) = (session.origin, session.session_id());
+        match session.announced_by_another() {
+            Some(sender) => SessionKey::SapBy {
+                origin,
+                session_id,
+                sender,
+            },
+            None => SessionKey::Sap { origin, session_id },
+        }
+    }
+
+    /// The address that spoke for another host: the sender of a
+    /// [`SessionKey::SapBy`], whose documentation says what to do with it.
+    /// `None` for the others.
+    pub fn announced_by_another(&self) -> Option<IpAddr> {
+        match self {
+            SessionKey::SapBy { sender, .. } => Some(*sender),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for SessionKey {
-    /// `sap <origin> <session id>` or `ravenna <address> <listed name>`.
+    /// `sap <origin> <session id>`, the same and `by <sender>`, or
+    /// `ravenna <address> <listed name>`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SessionKey::Sap { origin, session_id } => write!(f, "sap {origin} {session_id}"),
+            SessionKey::SapBy {
+                origin,
+                session_id,
+                sender,
+            } => write!(f, "sap {origin} {session_id} by {sender}"),
             SessionKey::Ravenna { session, address } => {
                 write!(f, "ravenna {address} {}", shown(session))
             }
@@ -97,7 +157,9 @@ pub enum StreamEvent {
     Found {
         /// The stream, as its description gives it.
         stream: StreamInfo,
-        /// The address the description was heard from.
+        /// The address of the host that offers it: for SAP, the origin the
+        /// announcement names, which `key` says another sent if one did
+        /// ([`SessionKey::SapBy`]).
         from: IpAddr,
         /// How it was found.
         via: Via,
@@ -127,12 +189,28 @@ pub enum StreamEvent {
     LeftOut {
         /// The stream left out, and which limit it is over.
         left_out: LeftOut,
-        /// The address its description was heard from.
+        /// The address of the host that offers it, as for `Found`.
         from: IpAddr,
         /// How it was found.
         via: Via,
         /// The announcement it came from.
         key: SessionKey,
+    },
+    /// A host asked over SAP for the deletion of a session it did not
+    /// announce. The session is still on offer, and its own sender's
+    /// repeats bring no new event. A program that believes `sender` (see
+    /// [`SessionKey::SapBy`]) treats it as Lost and calls
+    /// [`Browser::forget`], so that the session is found again if it is
+    /// still announced.
+    WithdrawnByAnother {
+        /// The session's name.
+        name: String,
+        /// The address its streams were found from.
+        from: IpAddr,
+        /// The session named, as it was found.
+        key: SessionKey,
+        /// The address the deletion came from.
+        sender: IpAddr,
     },
 }
 
@@ -142,17 +220,19 @@ impl StreamEvent {
         match self {
             StreamEvent::Found { key, .. }
             | StreamEvent::Lost { key, .. }
-            | StreamEvent::LeftOut { key, .. } => key,
+            | StreamEvent::LeftOut { key, .. }
+            | StreamEvent::WithdrawnByAnother { key, .. } => key,
         }
     }
 
     /// The events a change in a SAP [`Directory`] makes, as the browser
     /// makes them: one Found per stream of an added session, one Lost for
-    /// a removed one.
+    /// a removed one, one WithdrawnByAnother for a deletion by a host that
+    /// did not announce it.
     pub fn from_sap(event: Event) -> Vec<StreamEvent> {
         match event {
             Event::Added(session) => {
-                let key = sap_key(&session);
+                let key = SessionKey::of_sap(&session);
                 let found = session
                     .streams
                     .into_iter()
@@ -173,7 +253,26 @@ impl StreamEvent {
                     });
                 found.chain(left_out).collect()
             }
-            Event::Removed(session) => vec![sap_lost(&session)],
+            Event::Removed(session) => vec![StreamEvent::sap_lost(&session)],
+            Event::DeletionByAnother { session, sender } => {
+                vec![StreamEvent::WithdrawnByAnother {
+                    name: session.name().to_string(),
+                    from: session.origin,
+                    key: SessionKey::of_sap(&session),
+                    sender,
+                }]
+            }
+        }
+    }
+
+    /// The event a SAP session no longer offered makes: one of those
+    /// [`Directory::expire`] returns, or one deleted.
+    pub fn sap_lost(session: &Session) -> StreamEvent {
+        StreamEvent::Lost {
+            name: session.name().to_string(),
+            from: session.origin,
+            via: Via::Sap,
+            key: SessionKey::of_sap(session),
         }
     }
 
@@ -217,22 +316,6 @@ impl StreamEvent {
                 address,
             },
         }
-    }
-}
-
-fn sap_key(session: &Session) -> SessionKey {
-    SessionKey::Sap {
-        origin: session.origin,
-        session_id: session.session_id(),
-    }
-}
-
-fn sap_lost(session: &Session) -> StreamEvent {
-    StreamEvent::Lost {
-        name: session.name().to_string(),
-        from: session.origin,
-        via: Via::Sap,
-        key: sap_key(session),
     }
 }
 
@@ -305,7 +388,7 @@ impl Browser {
                 membership.poll(socket, local_now_ns());
                 let mut buf = [0u8; 4096];
                 let packet = match socket.recv_from(&mut buf) {
-                    Ok((length, _)) => Some(length),
+                    Ok((length, from)) => Some((length, from.ip())),
                     // One datagram's error (Windows: an announcement
                     // longer than the buffer) is not the socket's.
                     Err(error)
@@ -321,7 +404,8 @@ impl Browser {
                         return Err(error);
                     }
                 };
-                self.take_sap(packet.map(|length| &buf[..length]), local_now_ns(), events);
+                let packet = packet.map(|(length, from)| (&buf[..length], from));
+                self.take_sap(packet, local_now_ns(), events);
             }
         }
         while let Some(event) = self.ravenna.as_ref().and_then(|r| r.next_event()) {
@@ -330,15 +414,39 @@ impl Browser {
         Ok(())
     }
 
-    /// Takes what SAP brought by `now_ns`, local time: a packet, if one
-    /// arrived, and the sessions that have stopped announcing.
-    fn take_sap(&mut self, packet: Option<&[u8]>, now_ns: i64, events: &mut Vec<StreamEvent>) {
-        if let Some(event) = packet.and_then(|packet| self.directory.handle_packet(packet, now_ns))
+    /// Lets go of a SAP session, for a program that has decided it is gone
+    /// ([`StreamEvent::WithdrawnByAnother`]) or is not to be believed: it is
+    /// no longer chosen by name, and is found again when it is next
+    /// announced. No event is made. False if it is not held, or not SAP's.
+    pub fn forget(&mut self, key: &SessionKey) -> bool {
+        let (origin, session_id, sender) = match key {
+            SessionKey::Sap { origin, session_id } => (*origin, *session_id, None),
+            SessionKey::SapBy {
+                origin,
+                session_id,
+                sender,
+            } => (*origin, *session_id, Some(*sender)),
+            SessionKey::Ravenna { .. } => return false,
+        };
+        self.directory.forget(origin, session_id, sender).is_some()
+    }
+
+    /// Takes what SAP brought by `now_ns`, local time: a packet and the
+    /// address it came from, if one arrived, and the sessions that have
+    /// stopped announcing.
+    fn take_sap(
+        &mut self,
+        packet: Option<(&[u8], IpAddr)>,
+        now_ns: i64,
+        events: &mut Vec<StreamEvent>,
+    ) {
+        if let Some(event) = packet
+            .and_then(|(packet, from)| self.directory.handle_packet_from(packet, from, now_ns))
         {
             events.extend(StreamEvent::from_sap(event));
         }
         for session in self.directory.expire(now_ns) {
-            events.push(sap_lost(&session));
+            events.push(StreamEvent::sap_lost(&session));
         }
     }
 
@@ -412,7 +520,9 @@ impl Browser {
     /// The streams on offer that `text` names, one a session (its first
     /// stream named so; for RAVENNA, its first stream if the session's own
     /// name matches), each with whether the name is exactly `text`; only
-    /// those found from `from`, if given. SAP's first.
+    /// those found from `from`, if given: sent from that address, or else
+    /// (none so) offered in its name by another host. SAP's first, and of
+    /// those what the origin announced itself.
     fn named(&self, text: &str, from: Option<IpAddr>) -> Vec<Named<'_>> {
         let wanted = text.to_lowercase();
         let mut found = Vec::new();
@@ -425,6 +535,7 @@ impl Browser {
                 found.push(Named {
                     exact: named_exactly(&stream.name, &wanted),
                     from: session.origin,
+                    by: session.announced_by_another(),
                     sdp: &session.sdp,
                     stream: stream.clone(),
                     source: DescriptionSource::Sap {
@@ -434,6 +545,7 @@ impl Browser {
                 });
             }
         }
+        found.sort_by_key(|n| n.by.is_some());
         for session in &self.sessions {
             let by_session = named_like(&session.name, &wanted);
             let named = session
@@ -447,13 +559,23 @@ impl Browser {
                     exact: named_exactly(&session.name, &wanted)
                         || named_exactly(&stream.name, &wanted),
                     from: IpAddr::V4(session.address),
+                    by: None,
                     sdp: &session.sdp,
                     stream: stream.clone(),
                     source: DescriptionSource::Rtsp { url },
                 });
             }
         }
-        found.retain(|n| from.is_none_or(|from| n.from == from));
+        if let Some(from) = from {
+            let sent = found.iter().any(|n| n.sender() == from);
+            found.retain(|n| {
+                if sent {
+                    n.sender() == from
+                } else {
+                    n.from == from
+                }
+            });
+        }
         found
     }
 
@@ -538,7 +660,13 @@ impl Browser {
                 Ok(Some((one.stream, described, one.sdp.to_string())))
             }
             _ => Err(Ambiguous {
-                candidates: named.into_iter().map(|n| (n.stream.name, n.from)).collect(),
+                candidates: named
+                    .into_iter()
+                    .map(|n| {
+                        let sender = n.sender();
+                        (n.stream.name, sender)
+                    })
+                    .collect(),
             }),
         }
     }
@@ -547,11 +675,11 @@ impl Browser {
     /// while it is on offer: a SAP announcement or a RAVENNA session.
     pub fn description_of(&self, key: &SessionKey) -> Option<&str> {
         match key {
-            SessionKey::Sap { origin, session_id } => self
+            SessionKey::Sap { .. } | SessionKey::SapBy { .. } => self
                 .directory
                 .sessions()
                 .iter()
-                .find(|s| s.origin == *origin && s.session_id() == *session_id)
+                .find(|s| SessionKey::of_sap(s) == *key)
                 .map(|s| s.sdp.as_str()),
             SessionKey::Ravenna { session, address } => self
                 .sessions
@@ -577,6 +705,8 @@ impl Browser {
 struct Named<'a> {
     exact: bool,
     from: IpAddr,
+    /// The host that announced it, when that was not `from`.
+    by: Option<IpAddr>,
     /// The description it was found in, as heard.
     sdp: &'a str,
     stream: StreamInfo,
@@ -584,8 +714,13 @@ struct Named<'a> {
 }
 
 impl Named<'_> {
-    /// Whether `other` is this stream found again: same sender, group,
-    /// port and format.
+    /// The address it was announced from.
+    fn sender(&self) -> IpAddr {
+        self.by.unwrap_or(self.from)
+    }
+
+    /// Whether `other` is this stream found again: same host it is offered
+    /// for, group, port and format.
     fn same_stream(&self, other: &Named) -> bool {
         let (a, b) = (&self.stream, &other.stream);
         self.from == other.from
@@ -605,7 +740,8 @@ pub struct Ambiguous {
 
 impl Ambiguous {
     /// Each stream named so: its name (as it came; show it with
-    /// [`anyway_stream_proto::text::shown`]) and the address it was found from.
+    /// [`anyway_stream_proto::text::shown`]) and the address it was
+    /// announced from, which chooses it as `NAME@ADDRESS`.
     pub fn candidates(&self) -> impl Iterator<Item = (&str, IpAddr)> + '_ {
         self.candidates
             .iter()
@@ -691,6 +827,11 @@ mod tests {
         sap::write(false, sap::id_hash(&text), origin, &text)
     }
 
+    /// A packet sent by the host it names.
+    fn told(packet: &[u8]) -> Option<(&[u8], IpAddr)> {
+        Some((packet, sap::SapPacket::parse(packet).unwrap().origin))
+    }
+
     /// A stream sent twice (ST 2022-7), announced as one description of
     /// two sections in a DUP group: chosen once by name, with the text it
     /// came in, which names both legs; and the text found by its key.
@@ -708,7 +849,7 @@ mod tests {
         let mut browser = browser();
         let mut events = Vec::new();
         let packet = sap::write(false, sap::id_hash(&text), origin, &text);
-        browser.take_sap(Some(&packet), 0, &mut events);
+        browser.take_sap(told(&packet), 0, &mut events);
         // Two streams found, one session.
         let keys: Vec<&SessionKey> = events
             .iter()
@@ -739,13 +880,190 @@ mod tests {
         assert_eq!(browser.description_of(&gone), None);
     }
 
+    const DEVICE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 5);
+    const STRANGER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 66));
+
+    fn own_key() -> SessionKey {
+        SessionKey::Sap {
+            origin: IpAddr::V4(DEVICE),
+            session_id: 77,
+        }
+    }
+
+    fn strangers_key() -> SessionKey {
+        SessionKey::SapBy {
+            origin: IpAddr::V4(DEVICE),
+            session_id: 77,
+            sender: STRANGER,
+        }
+    }
+
+    /// One packet in a device's name from another computer: a key of its
+    /// own, and the device's description, stream and choice by name stay.
+    #[test]
+    fn an_announcement_in_anothers_name_stands_beside_it_with_its_sender() {
+        let mut browser = browser();
+        let mut events = Vec::new();
+        browser.take_sap(told(&announce("Stage", DEVICE)), 0, &mut events);
+        assert_eq!(events.pop().unwrap().key(), &own_key());
+        // The same session, sent elsewhere.
+        let text = sdp("Stage", DEVICE)
+            .replace("77 1 IN", "77 2 IN")
+            .replace("239.69.0.5", "239.69.0.99");
+        let forged = sap::write(false, sap::id_hash(&text), DEVICE, &text);
+        browser.take_sap(Some((&forged, STRANGER)), 1, &mut events);
+        match events.as_slice() {
+            [StreamEvent::Found { from, key, .. }] => {
+                assert_eq!(*from, IpAddr::V4(DEVICE), "as claimed");
+                assert_eq!(*key, strangers_key());
+                assert_eq!(key.announced_by_another(), Some(STRANGER));
+                assert_eq!(key.to_string(), "sap 192.0.2.5 77 by 192.0.2.66");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(own_key().announced_by_another(), None);
+        assert_eq!(
+            browser.description_of(&own_key()),
+            Some(sdp("Stage", DEVICE).as_str())
+        );
+        assert_eq!(
+            browser.description_of(&strangers_key()),
+            Some(text.as_str())
+        );
+        // By name they are two, each chosen by the address that sent it.
+        let ambiguous = browser.choose("Stage").unwrap_err();
+        let candidates: Vec<_> = ambiguous.candidates().collect();
+        assert_eq!(
+            candidates,
+            [("Stage", IpAddr::V4(DEVICE)), ("Stage", STRANGER)]
+        );
+        let group = |text: &str| browser.choose(text).unwrap().unwrap().0.destination;
+        assert_eq!(group("Stage@192.0.2.5"), Ipv4Addr::new(239, 69, 0, 5));
+        assert_eq!(group("Stage@192.0.2.66"), Ipv4Addr::new(239, 69, 0, 99));
+        // The device's repeat is no news: nothing was overwritten.
+        events.clear();
+        browser.take_sap(told(&announce("Stage", DEVICE)), 2, &mut events);
+        assert!(events.is_empty(), "{events:?}");
+        // Forgotten, only the device's is left, and the other is told
+        // again when it comes again.
+        assert!(browser.forget(&strangers_key()));
+        assert!(!browser.forget(&strangers_key()));
+        assert_eq!(
+            browser.choose("Stage").unwrap().unwrap().0.destination,
+            Ipv4Addr::new(239, 69, 0, 5)
+        );
+        browser.take_sap(Some((&forged, STRANGER)), 3, &mut events);
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn a_deletion_in_anothers_name_is_told_and_removes_nothing() {
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let text = sdp("Stage", DEVICE);
+        let deletion = sap::write(true, sap::id_hash(&text), DEVICE, &text);
+        // Of a session nobody announced: nothing to say.
+        browser.take_sap(Some((&deletion, STRANGER)), 0, &mut events);
+        assert!(events.is_empty(), "{events:?}");
+        browser.take_sap(told(&announce("Stage", DEVICE)), 0, &mut events);
+        events.clear();
+        browser.take_sap(Some((&deletion, STRANGER)), 1, &mut events);
+        match events.as_slice() {
+            [StreamEvent::WithdrawnByAnother {
+                name, key, sender, ..
+            }] => {
+                assert_eq!((name.as_str(), *sender), ("Stage", STRANGER));
+                assert_eq!(*key, own_key());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(browser.find("Stage").is_some());
+        // A program that believes it forgets the session, and hears of it
+        // again if it goes on.
+        assert!(browser.forget(&own_key()));
+        assert!(browser.find("Stage").is_none());
+        events.clear();
+        browser.take_sap(told(&announce("Stage", DEVICE)), 2, &mut events);
+        assert!(matches!(events.as_slice(), [StreamEvent::Found { .. }]));
+        // Its own deletion removes it.
+        events.clear();
+        browser.take_sap(told(&deletion), 3, &mut events);
+        assert!(matches!(events.as_slice(), [StreamEvent::Lost { key, .. }] if *key == own_key()));
+        assert!(browser.find("Stage").is_none());
+    }
+
+    /// A gateway that announces for a device: found, replaced, chosen by
+    /// either address, and withdrawn by the gateway, under one key.
+    #[test]
+    fn a_gateway_announces_changes_and_withdraws_for_a_device() {
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let first = announce("Stage", DEVICE);
+        browser.take_sap(Some((&first, STRANGER)), 0, &mut events);
+        let text = sdp("Stage", DEVICE).replace("77 1 IN", "77 2 IN");
+        let second = sap::write(false, sap::id_hash(&text), DEVICE, &text);
+        browser.take_sap(Some((&second, STRANGER)), 1, &mut events);
+        assert_eq!(browser.sap_sessions(), 1);
+        for name in ["Stage", "Stage@192.0.2.5", "Stage@192.0.2.66"] {
+            assert!(browser.choose(name).unwrap().is_some(), "{name}");
+        }
+        let deletion = sap::write(true, sap::id_hash(&text), DEVICE, &text);
+        browser.take_sap(Some((&deletion, STRANGER)), 2, &mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                StreamEvent::Found { .. },
+                StreamEvent::Found { .. },
+                StreamEvent::Lost { .. }
+            ]
+        ));
+        assert!(events.iter().all(|e| *e.key() == strangers_key()));
+    }
+
+    /// A device with two addresses announces one session from both, naming
+    /// one: one choice by name, the origin's own.
+    #[test]
+    fn one_stream_announced_from_two_addresses_is_one_choice() {
+        let mut browser = browser();
+        let mut events = Vec::new();
+        let packet = announce("Stage", DEVICE);
+        browser.take_sap(Some((&packet, STRANGER)), 0, &mut events);
+        browser.take_sap(told(&packet), 0, &mut events);
+        assert_eq!(events.len(), 2);
+        assert!(browser.choose("Stage").unwrap().is_some());
+    }
+
+    /// An origin in IPv6, which an IPv4 packet may carry, is never the
+    /// sender's; one IPv4 address written both ways is one.
+    #[test]
+    fn origins_and_senders_of_ip_version_6() {
+        let text = sdp("Six", DEVICE);
+        let mut packet = vec![0x30, 0, 0x12, 0x34];
+        let origin: IpAddr = "2001:db8::5".parse().unwrap();
+        let IpAddr::V6(v6) = origin else { panic!() };
+        packet.extend_from_slice(&v6.octets());
+        packet.extend_from_slice(text.as_bytes());
+        for (sender, by) in [(STRANGER, Some(STRANGER)), (origin, None)] {
+            let mut directory = Directory::new();
+            let event = directory.handle_packet_from(&packet, sender, 0).unwrap();
+            let found = StreamEvent::from_sap(event).remove(0);
+            assert_eq!(found.key().announced_by_another(), by);
+        }
+        let mut directory = Directory::new();
+        let mapped = IpAddr::V6(DEVICE.to_ipv6_mapped());
+        let packet = announce("Four", DEVICE);
+        let event = directory.handle_packet_from(&packet, mapped, 0).unwrap();
+        assert_eq!(StreamEvent::from_sap(event)[0].key(), &own_key());
+        assert!(directory.handle_packet(&packet, 1).is_none(), "the same");
+    }
+
     #[test]
     fn a_name_two_streams_match_is_refused_and_an_exact_one_wins() {
         let (first, second) = (Ipv4Addr::new(192, 0, 2, 5), Ipv4Addr::new(192, 0, 2, 6));
         let mut browser = browser();
         let mut events = Vec::new();
-        browser.take_sap(Some(&announce("Stage", first)), 0, &mut events);
-        browser.take_sap(Some(&announce("Stage Left", second)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", first)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage Left", second)), 0, &mut events);
         // Exact (ignoring case) wins over a longer name containing it.
         let found = browser.choose("stage").unwrap().unwrap();
         assert_eq!((found.0.name.as_str(), found.0.origin), ("Stage", first));
@@ -760,7 +1078,7 @@ mod tests {
         assert!(browser.find_described("tag").is_none());
         // Two of one name from two senders: refused, unless the sender is
         // given.
-        browser.take_sap(Some(&announce("Stage", second)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", second)), 0, &mut events);
         let error = browser.choose("Stage").unwrap_err();
         let mut candidates: Vec<_> = error.candidates().collect();
         candidates.sort();
@@ -773,12 +1091,12 @@ mod tests {
         assert_eq!(browser.choose("Stage@198.51.100.1"), Ok(None));
         // Names that print alike are told apart, escaped.
         browser.take_sap(
-            Some(&announce("Mix\u{200b}", Ipv4Addr::new(192, 0, 2, 7))),
+            told(&announce("Mix\u{200b}", Ipv4Addr::new(192, 0, 2, 7))),
             0,
             &mut events,
         );
         browser.take_sap(
-            Some(&announce("Mix", Ipv4Addr::new(192, 0, 2, 8))),
+            told(&announce("Mix", Ipv4Addr::new(192, 0, 2, 8))),
             0,
             &mut events,
         );
@@ -796,10 +1114,10 @@ mod tests {
         let mut events = Vec::new();
         let text = sdp("Own", origin) + "a=mediaclk:sender\r\n";
         let packet = sap::write(false, sap::id_hash(&text), origin, &text);
-        browser.take_sap(Some(&packet), 0, &mut events);
+        browser.take_sap(told(&packet), 0, &mut events);
         // Another sender (one origin's session id names one session).
         browser.take_sap(
-            Some(&announce("Plain", Ipv4Addr::new(192, 0, 2, 6))),
+            told(&announce("Plain", Ipv4Addr::new(192, 0, 2, 6))),
             0,
             &mut events,
         );
@@ -828,7 +1146,7 @@ mod tests {
         let device = Ipv4Addr::new(192, 0, 2, 9);
         let mut browser = browser();
         let mut events = Vec::new();
-        browser.take_sap(Some(&announce("Stage", device)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", device)), 0, &mut events);
         let sap = browser.directory.sessions()[0].streams[0].clone();
         let mut listed = session("Stage", "Stage");
         listed.streams = vec![sap.clone()];
@@ -842,7 +1160,7 @@ mod tests {
         // Another stream of that name from another sender is another
         // choice: refused, both listed.
         browser.take_sap(
-            Some(&announce("Stage", Ipv4Addr::new(192, 0, 2, 10))),
+            told(&announce("Stage", Ipv4Addr::new(192, 0, 2, 10))),
             0,
             &mut events,
         );
@@ -856,7 +1174,7 @@ mod tests {
         let device = Ipv4Addr::new(192, 0, 2, 9);
         let mut browser = browser();
         let mut events = Vec::new();
-        browser.take_sap(Some(&announce("Stage", device)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", device)), 0, &mut events);
         let mut other = stream("Stage");
         other.origin = device;
         other.destination = Ipv4Addr::new(239, 69, 9, 9);
@@ -872,9 +1190,9 @@ mod tests {
         let mut browser = browser();
         let mut events = Vec::new();
         let sender = Ipv4Addr::new(192, 0, 2, 5);
-        browser.take_sap(Some(&announce("Desk@192.0.2.1", sender)), 0, &mut events);
+        browser.take_sap(told(&announce("Desk@192.0.2.1", sender)), 0, &mut events);
         browser.take_sap(
-            Some(&announce("Desk", Ipv4Addr::new(192, 0, 2, 1))),
+            told(&announce("Desk", Ipv4Addr::new(192, 0, 2, 1))),
             0,
             &mut events,
         );
@@ -886,7 +1204,7 @@ mod tests {
         );
         // Read as NAME@ADDRESS only when no name is exactly the text.
         browser.take_sap(
-            Some(&announce("Desk", Ipv4Addr::new(192, 0, 2, 2))),
+            told(&announce("Desk", Ipv4Addr::new(192, 0, 2, 2))),
             0,
             &mut events,
         );
@@ -904,7 +1222,7 @@ mod tests {
         let mut events = Vec::new();
         let protected = sdp("Stage", secret).replace("RTP/AVP", "RTP/SAVP");
         browser.take_sap(
-            Some(&sap::write(false, 1, secret, &protected)),
+            told(&sap::write(false, 1, secret, &protected)),
             0,
             &mut events,
         );
@@ -917,7 +1235,7 @@ mod tests {
         assert!(browser.choose("stage").unwrap().is_none());
         assert_eq!(browser.left_out_named("stage").map(|l| l.port), Some(5004));
         // The same name from an unprotected sender is the one chosen.
-        browser.take_sap(Some(&announce("Stage", plain)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", plain)), 0, &mut events);
         let found = browser.choose("stage").unwrap().unwrap().0;
         assert_eq!(found.origin, plain);
         assert_eq!(browser.left_out(), 1);
@@ -929,7 +1247,7 @@ mod tests {
         let mut browser = browser();
         let mut events = Vec::new();
         let big = sdp("Dxd", origin).replace("L24/48000/2", "L24/384000/64");
-        browser.take_sap(Some(&sap::write(false, 1, origin, &big)), 0, &mut events);
+        browser.take_sap(told(&sap::write(false, 1, origin, &big)), 0, &mut events);
         let [StreamEvent::LeftOut {
             left_out,
             via: Via::Sap,
@@ -966,7 +1284,7 @@ mod tests {
         let mut browser = browser();
         let mut events = Vec::new();
         let raw = "Desk\u{1b}[2J\u{202e}A";
-        browser.take_sap(Some(&announce(raw, origin)), 0, &mut events);
+        browser.take_sap(told(&announce(raw, origin)), 0, &mut events);
         browser
             .sessions
             .push(session("Rack\u{1b}]52;c;eA==\u{7}", "Out\u{9b}1m"));
@@ -999,11 +1317,11 @@ mod tests {
         let origin = Ipv4Addr::new(192, 0, 2, 5);
         let mut browser = browser();
         let mut events = Vec::new();
-        browser.take_sap(Some(&announce("Stage", origin)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", origin)), 0, &mut events);
         assert!(matches!(events.as_slice(), [StreamEvent::Found { .. }]));
         events.clear();
         // Heard again a little later, then silent.
-        browser.take_sap(Some(&announce("Stage", origin)), 1_000, &mut events);
+        browser.take_sap(told(&announce("Stage", origin)), 1_000, &mut events);
         browser.take_sap(None, EXPIRY_NS + 1_000, &mut events);
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(browser.sap_sessions(), 1);
@@ -1030,8 +1348,8 @@ mod tests {
         let packet = |t: &str| sap::write(false, sap::id_hash(t), origin, t);
         let mut browser = browser();
         let mut events = Vec::new();
-        browser.take_sap(Some(&packet(&text(1, "239.69.0.5"))), 0, &mut events);
-        browser.take_sap(Some(&packet(&text(2, "239.69.0.6"))), 1, &mut events);
+        browser.take_sap(told(&packet(&text(1, "239.69.0.5"))), 0, &mut events);
+        browser.take_sap(told(&packet(&text(2, "239.69.0.6"))), 1, &mut events);
         let key = SessionKey::Sap {
             origin: IpAddr::V4(origin),
             session_id: 77,
@@ -1054,7 +1372,7 @@ mod tests {
             origin,
             &format!("o=- 77 2 IN IP4 {origin}\r\n"),
         );
-        browser.take_sap(Some(&withdrawal), 2, &mut events);
+        browser.take_sap(told(&withdrawal), 2, &mut events);
         assert!(
             matches!(events.as_slice(), [StreamEvent::Lost { key: lost, .. }] if *lost == key),
             "{events:?}"
@@ -1099,7 +1417,7 @@ mod tests {
             .handle_packet(&announce("Stage", origin), 0)
             .expect("added");
         let mut from_browser = Vec::new();
-        browser().take_sap(Some(&announce("Stage", origin)), 0, &mut from_browser);
+        browser().take_sap(told(&announce("Stage", origin)), 0, &mut from_browser);
         assert_eq!(
             format!("{:?}", StreamEvent::from_sap(added)),
             format!("{from_browser:?}")
@@ -1119,8 +1437,8 @@ mod tests {
         let (first, second) = (Ipv4Addr::new(192, 0, 2, 5), Ipv4Addr::new(192, 0, 2, 6));
         let mut browser = browser();
         let mut events = Vec::new();
-        browser.take_sap(Some(&announce("Stage", first)), 0, &mut events);
-        browser.take_sap(Some(&announce("Stage", second)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", first)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", second)), 0, &mut events);
         assert_eq!(browser.sap_sessions(), 2);
         events.clear();
         let text = sdp("Stage", second);
@@ -1130,7 +1448,7 @@ mod tests {
             second,
             &format!("o=- 77 1 IN IP4 {second}\r\n"),
         );
-        browser.take_sap(Some(&withdrawal), 1, &mut events);
+        browser.take_sap(told(&withdrawal), 1, &mut events);
         assert!(matches!(
             events.as_slice(),
             [StreamEvent::Lost { name, from, via: Via::Sap, .. }]
@@ -1164,7 +1482,7 @@ mod tests {
         let origin = Ipv4Addr::new(192, 0, 2, 5);
         let mut browser = browser();
         let mut events = Vec::new();
-        browser.take_sap(Some(&announce("Stage", origin)), 0, &mut events);
+        browser.take_sap(told(&announce("Stage", origin)), 0, &mut events);
         browser.take_ravenna(
             RavennaEvent::Added(session("Studio Mix", "Channel One")),
             &mut events,

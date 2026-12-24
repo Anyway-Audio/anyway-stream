@@ -161,7 +161,10 @@ known:
 
 - A host can fill the SAP directory (1024 sessions or 4 MiB) with
   sessions of forged origins for 300 s; a real session first announced
-  meanwhile is not listed. The count of dropped sessions shows it.
+  meanwhile is not listed. The count of dropped sessions shows it. It can
+  not replace or delete a session another address announced, unless it
+  forges the address it sends from too: see "Who sent an announcement" in
+  [how-it-works.md](how-it-works.md).
 - A host can list RAVENNA sessions whose descriptions never come. A
   real session is still described within the bound above (about 45 s
   over multicast DNS), and a fetch goes only to an address on the link

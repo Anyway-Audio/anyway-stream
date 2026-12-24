@@ -186,8 +186,8 @@ impl SapListener {
                     let mut buf = [0u8; 4096];
                     while !stop.load(Ordering::Relaxed) {
                         // A timeout every 50 ms, to look at the flag.
-                        let length = match socket.recv_from(&mut buf) {
-                            Ok((length, _)) => length,
+                        let (length, from) = match socket.recv_from(&mut buf) {
+                            Ok((length, from)) => (length, from.ip()),
                             Err(error) if net::is_timeout(&error) => continue,
                             Err(_) => {
                                 std::thread::sleep(Duration::from_millis(50));
@@ -195,7 +195,7 @@ impl SapListener {
                             }
                         };
                         if let Some(Event::Added(session)) =
-                            directory.handle_packet(&buf[..length], local_now_ns())
+                            directory.handle_packet_from(&buf[..length], from, local_now_ns())
                         {
                             heard.take(&session.streams);
                         }
