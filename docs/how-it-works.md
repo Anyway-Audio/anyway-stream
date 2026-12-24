@@ -463,6 +463,8 @@ One step that doesn't match is not enough, since a sender that restarts,
 or whose clock steps, makes one. Lost, doubled and late packets, packet
 times that change, and short packets make none. With loss it takes longer
 to find, as it needs three packets in a row.
+A sender whose timestamps jump by the same wrong amount twice running, by
+one that would fit another format, is silenced for those packets.
 
 What it can't find:
 
