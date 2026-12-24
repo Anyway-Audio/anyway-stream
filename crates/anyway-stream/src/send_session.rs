@@ -3731,7 +3731,9 @@ pub(crate) mod tests {
             (96_000, Encoding::L24, 96),
             (96_000, Encoding::F32, 12),
         ] {
-            let start = before_the_wrap(rate, frames, 60);
+            // 100 ms at least: a busy computer takes a while to open both.
+            let lead = (rate as usize / 10 / frames as usize).max(60);
+            let start = before_the_wrap(rate, frames, lead as _);
             let now = local_now_ns();
             // The other computer's clock reads 40 us on, and drifts.
             let models = [
@@ -3752,7 +3754,7 @@ pub(crate) mod tests {
                 SendSession::open(from, config, None, models[n]).unwrap()
             });
             let mut made: [HashMap<i64, Vec<u8>>; 2] = Default::default();
-            for _ in 0..200 {
+            for _ in 0..lead + 140 {
                 for (session, made) in sessions.iter_mut().zip(&mut made) {
                     let frame = next_numbered(session, &mut placed(2));
                     made.insert(frame, session.packet.clone());
