@@ -13,6 +13,31 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: silence on an output with a long delay, such as Bluetooth or AirPlay
+
+`anyway-stream`, `anyway-stream-audio`. An output that plays more than about a
+quarter of a second after it asks for audio never played a stream timed by PTP
+(half a second for one timed from its own packets): the delay was capped with
+the card's part in it, and what the output asked for had not been sent yet. The
+card's delay beyond 100 ms is on top of the cap now, up to 5 s: once it has
+lasted for 0.2 s, and until the card has needed less for a second, as when
+another output takes over. Outputs that need 100 ms or less play as before.
+Tested with a mixer that has such delays, up to 2 s, not with a Bluetooth or
+AirPlay output.
+
+### Fixed: silence for good when an output becomes slower and then the network later
+
+`anyway-stream`. A stream timed from its own packets (as on Wi-Fi) fell silent
+and stayed so when its output came to play later than when the stream began
+(from 5 to 40 ms after it is asked, say), and its packets ran later too, in
+either order: the delay was made for the output as it was at first. 0.1.0-beta.13
+has it. Now the delay covers both as they are: the stream sounds again within
+0.2 s of a slower output, or of the network being found later (about a second
+after it is). A single odd block changes nothing, nor is any delay added where
+the output stays as it was, or for a stream timed by PTP. Not covered, as
+before: more than half a second for the network and the first 100 ms of the
+output together. Tested with a mixer that has such delays, not on Wi-Fi.
+
 ### Fixed: a stream on two paths fell silent for as long as its sender's clock stepped back
 
 `anyway-stream`. Only with a sender that numbers its packets from its clock,
