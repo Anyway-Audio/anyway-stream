@@ -440,6 +440,66 @@ measured again. The figures are
 in [hardware-results.md](hardware-results.md#how-late-a-sending-thread-is-woken).
 A sender does not yet count its late wakes or say when they are frequent.
 
+## When a sender changes its format first
+
+A receiver knows the channels, the encoding and the packet time only from
+the stream's description. A sender may change them before the new
+description is here, or without ever giving one (a device that lists its
+sessions over RAVENNA and does not list the changed one again). Packets
+whose payload type stays and whose payload still divides into whole frames
+would then be played as noise.
+
+The receiver finds this from the RTP timestamps, which move by the frames
+sent (RFC 3550 section 5.1). When three packets that follow each other
+make two steps that don't match the frames read in them, and that make the
+payloads whole frames of one other size, the stream is in another format:
+its packets are stored as silence, those three too, and counted in
+`ReceiveCounts::misframed`. So nothing of it is heard while the link offset
+is more than two packets longer than the way through the network. The
+stream plays again from the second packet that fits. On two paths (ST
+2022-7) it is the same.
+
+One step that doesn't match is not enough, since a sender that restarts,
+or whose clock steps, makes one. Lost, doubled and late packets, packet
+times that change, and short packets make none. With loss it takes longer
+to find, as it needs three packets in a row.
+
+What it can't find:
+
+- a format whose frames are as long in bytes: 6 channels of L16 for 4 of
+  L24, or AM824 for F32;
+- another sampling rate, whose timestamps move by its own frames;
+- a stream in which three packets in a row never arrive.
+
+A program that sees `misframed` go up should read the description again,
+and say that the sender's format doesn't match it.
+
+## Who sent an announcement
+
+A SAP packet names the host it is announced for, and anybody can write any
+address there. `Browser` compares it with the address the packet came from.
+When they agree, the session's key is `SessionKey::Sap`; when they don't,
+it is `SessionKey::SapBy`, with the `sender`. Each sender's sessions are its
+own: one never replaces or ends another's, and a deletion of another's
+session changes nothing and is told as `StreamEvent::WithdrawnByAnother`.
+
+The library doesn't judge who is right. A gateway or a controller that
+announces for devices, and a device with two addresses, send such packets
+too. What a program should do:
+
+- show such a stream with the address that announced it, apart from the
+  origin's own;
+- let it change or end nothing that plays from another key, unless a person
+  has allowed that sender to announce for others;
+- if it believes a deletion told so, treat the session as gone and call
+  `Browser::forget`, so that it is found again if it goes on.
+
+That both addresses agree is no proof: a host on the same network can forge
+the address it sends from. SAP is received over IPv4 only; an announcement
+that names an IPv6 origin always comes as `SapBy`. A receive session that
+reads its description again (`redescribe`) has its own rule: the address
+the stream's packets come from is believed first.
+
 ## Reading a stream's description again
 
 Known limits of reading a stream's description again. One forged RTP
