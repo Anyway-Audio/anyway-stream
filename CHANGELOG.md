@@ -25,6 +25,19 @@ another output takes over. Outputs that need 100 ms or less play as before.
 Tested with a mixer that has such delays, up to 2 s, not with a Bluetooth or
 AirPlay output.
 
+### Fixed: silence for good when an output becomes slower and then the network later
+
+`anyway-stream`. A stream timed from its own packets (as on Wi-Fi) fell silent
+and stayed so when its output came to play later than when the stream began
+(from 5 to 40 ms after it is asked, say), and its packets ran later too, in
+either order: the delay was made for the output as it was at first. 0.1.0-beta.13
+has it. Now the delay covers both as they are: the stream sounds again within
+0.2 s of a slower output, or of the network being found later (about a second
+after it is). A single odd block changes nothing, nor is any delay added where
+the output stays as it was, or for a stream timed by PTP. Not covered, as
+before: more than half a second for the network and the first 100 ms of the
+output together. Tested with a mixer that has such delays, not on Wi-Fi.
+
 ## Anyway Stream 0.1.0-beta.13 (2026-12-23)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

@@ -1750,6 +1750,73 @@ mod tests {
         }
     }
 
+    /// Whole milliseconds of `out` from `from` on: whether each is silent.
+    fn silent_ms(out: &[f32], from: usize) -> Vec<bool> {
+        let ms = out[from..].as_chunks::<48>().0.iter();
+        ms.map(|ms| ms.iter().all(|s| s.abs() < 0.4)).collect()
+    }
+
+    /// A stream timed from its own packets on an output that becomes slower
+    /// or faster while its packets run later or less late, in any order: it
+    /// sounds again within 300 ms of the last change (of the lateness, once
+    /// it is told), and then without a gap.
+    #[test]
+    fn a_stream_told_its_lateness_sounds_whatever_changes_and_in_what_order() {
+        let mut slowest = 0;
+        let mut check = |what: &str, phases: &[(i64, i64)]| {
+            let mut bench = Bench::new(1);
+            let config = FeedConfig {
+                link_offset: LinkOffset::told(RATE, 2_880),
+                ..bench.config(1000.0, 0.5, 1, vec![Some(0)])
+            };
+            let told = config.running_late.clone();
+            let feed = feed_state(config, RATE, 1).unwrap();
+            let add = MixerCommand::Add(FeedId(1), feed);
+            bench.commands.try_send(add).unwrap();
+            // The latest of the last ten seconds, as a receive tells it.
+            let mut lates = vec![0; 5];
+            for (n, &(card, late)) in phases.iter().enumerate() {
+                // Told a second after it begins. If more was told already,
+                // only the output's change is to be heard, from its start.
+                let known = late <= *lates[lates.len() - 5..].iter().max().unwrap();
+                let begins = bench.out[0].len();
+                bench.run_slow(100, card, late);
+                lates.extend([late, late]);
+                let latest = lates[lates.len() - 5..].iter().max().unwrap();
+                told.store((latest * 48) as u32, Ordering::Relaxed);
+                let from = if known { begins } else { bench.out[0].len() };
+                bench.run_slow(300, card, late);
+                let silent = silent_ms(&bench.out[0], from);
+                let sounds = silent.iter().rposition(|s| *s).map_or(0, |ms| ms + 1);
+                slowest = slowest.max(sounds);
+                assert!(sounds <= 300, "{what} {phases:?}, phase {n}: {sounds} ms");
+            }
+        };
+        for then in [40, 70, 90, 300] {
+            check("the card first", &[(5, 0), (then, 0), (then, 120)]);
+            check("the packets first", &[(5, 0), (5, 120), (then, 120)]);
+            check("both at once", &[(5, 0), (then, 120), (5, 0), (then, 60)]);
+        }
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) % n) as i64
+        };
+        let rounds = std::env::var("SLOWER_ROUNDS").map_or(4, |n| n.parse().unwrap());
+        for _ in 0..rounds {
+            let phases: Vec<_> = (0..8)
+                .map(|_| {
+                    let most = [90, 400][below(2) as usize];
+                    (5 + below(most), below(370))
+                })
+                .collect();
+            check("random", &phases);
+        }
+        println!("sounds at the latest {slowest} ms after");
+    }
+
     /// The bench's clock, saying it is timed from the stream's packets
     /// when told to, as a receive's does once retimed.
     struct Retimable {

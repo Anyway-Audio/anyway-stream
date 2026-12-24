@@ -1150,6 +1150,22 @@ pub struct LinkOffset {
     /// What it was made with, for one that was chosen.
     chosen: u32,
     slow: SlowCard,
+    short: Short,
+}
+
+/// Whether the card and the packets together need more than the offset, of
+/// one told how late packets run: the card may have become slower since the
+/// network's part was added to it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Short {
+    /// How late packets run, as last told.
+    late: u32,
+    /// What the card needed for the last two blocks, the newer first.
+    card: (u32, u32),
+    /// Stream frames of blocks that needed more, less a quarter of those
+    /// that did not, and the two of them whose card needed the most.
+    blocks: u32,
+    most_two: (u32, u32),
 }
 
 /// What a card needs beyond its share of the ceiling, weighed block by
@@ -1267,6 +1283,7 @@ impl LinkOffset {
             sample_rate,
             chosen: frames,
             slow: SlowCard::default(),
+            short: Short::default(),
         }
     }
 
@@ -1288,6 +1305,7 @@ impl LinkOffset {
     /// the block's length in stream frames.
     pub fn before_block(&mut self, card_frames: u32, block_frames: u32) -> OffsetStep {
         self.card_most = self.card_most.max(card_frames);
+        self.short.card = (card_frames, self.short.card.0);
         let lowered = self.weigh_card(card_frames, block_frames.max(1));
         if self.settle_left > 0 {
             self.settle_need = self.settle_need.max(card_frames);
@@ -1323,7 +1341,53 @@ impl LinkOffset {
         if raised {
             self.gliding = 0;
         }
-        OffsetStep::Play { raised }
+        OffsetStep::Play {
+            raised: raised || self.cover_both(card_frames, block_frames.max(1)),
+        }
+    }
+
+    /// Raises an offset too short for a card that has become slower since
+    /// it was learned and packets as late as told, together: after 20 ms
+    /// (`LATE_MS`) of blocks, two at least, by the second worst of them, so
+    /// that one odd block changes nothing. Returns whether the caller
+    /// restarts for it.
+    fn cover_both(&mut self, card: u32, block: u32) -> bool {
+        let there = self.frames.min(self.now());
+        let late = self.short.late;
+        let short = &mut self.short;
+        if late == 0 || card.saturating_add(late) <= there {
+            short.blocks = short.blocks.saturating_sub(block.div_ceil(4));
+            if short.blocks == 0 {
+                short.most_two = (0, 0);
+            }
+            return false;
+        }
+        let (most, second) = short.most_two;
+        short.most_two = (most.max(card), second.max(card.min(most)));
+        short.blocks = short.blocks.saturating_add(block);
+        let card = short.most_two.1;
+        if short.blocks < self.late_window || card == 0 {
+            return false;
+        }
+        (short.blocks, short.most_two) = (0, (0, 0));
+        let enough = card.saturating_add(late);
+        if enough <= self.frames {
+            // Enough at the end of a glide up, which can't be waited for.
+            let waits = enough > self.now();
+            if waits {
+                (self.gliding, self.glide_more) = (0, 0);
+            }
+            return waits;
+        }
+        let network = self.network.unwrap_or(0).max(late);
+        self.raise_to(card.saturating_add(network), enough)
+    }
+
+    /// What the card needs, for adding the network's part to: what it needed
+    /// while it was learned, or for both of the last two blocks if more.
+    fn card_need(&self) -> u32 {
+        let (last, before) = self.short.card;
+        self.settle_need.max(last.min(before))
     }
 
     /// After each block: by how many frames the newest audio was ahead of
@@ -1438,12 +1502,14 @@ impl LinkOffset {
     /// offset that allows the network less grows to allow that much and
     /// 5 ms more. Late
     /// audio alone cannot show this when packets come in bunches, since
-    /// nothing arrives while a block waits. Returns whether the offset was
-    /// raised.
+    /// nothing arrives while a block waits. A card that has become slower
+    /// since it was learned, or becomes so later, has this on top of what it
+    /// needs then. Returns whether the offset was raised.
     pub fn cover_network(&mut self, late_frames: u32) -> bool {
         let Some(network) = self.network.filter(|_| !self.fixed_network) else {
             return false;
         };
+        self.short.late = late_frames;
         // Only once what is allowed has been outrun, and then with room,
         // so that a figure creeping up does not mean a raise each time.
         if late_frames <= network {
@@ -1454,7 +1520,7 @@ impl LinkOffset {
         // While the card is still being learned, the offset is yet to be
         // set and will take this into account.
         let enough = self.card_most + late_frames;
-        self.settle_left == 0 && self.raise_to(self.settle_need + needed, enough)
+        self.settle_left == 0 && self.raise_to(self.card_need() + needed, enough)
     }
 
     /// Allows the network `network_frames` from now on, if that makes the
@@ -1628,7 +1694,7 @@ impl LinkOffset {
         self.network = Some(needed);
         // While the card is still being learned, the offset is yet to be
         // set and will take this into account.
-        let frames = self.settle_need + needed;
+        let frames = self.card_need() + needed;
         self.settle_left == 0 && self.raise_to(frames, frames)
     }
 
@@ -2107,6 +2173,65 @@ mod tests {
             capped.before_block(752, 480);
         }
         assert_eq!(capped.frames(), 1000);
+    }
+
+    /// The card becomes slower and packets later, in either order: the
+    /// offset covers both, with one raise for each. A single odd block, and
+    /// a card that stays as it was, change nothing.
+    #[test]
+    fn a_slower_card_and_later_packets_are_covered_together() {
+        let ms = |ms: u32| ms * 48;
+        let settled = || {
+            let mut offset = LinkOffset::told(48_000, ms(60));
+            for _ in 0..25 {
+                offset.before_block(ms(15), 480);
+            }
+            assert_eq!(offset.frames(), ms(75));
+            offset
+        };
+        // Slower first, within what the offset has.
+        let mut offset = settled();
+        for _ in 0..50 {
+            offset.before_block(ms(70), 480);
+            assert!(!offset.cover_network(0));
+        }
+        assert_eq!(offset.frames(), ms(75));
+        assert!(offset.cover_network(ms(120)));
+        assert_eq!((offset.frames(), offset.raises()), (ms(195), 1));
+        // Later packets first.
+        let mut offset = settled();
+        assert!(offset.cover_network(ms(120)));
+        assert_eq!(offset.frames(), ms(140));
+        let raised = |step| step == OffsetStep::Play { raised: true };
+        assert!(!raised(offset.before_block(ms(70), 480)), "one block");
+        for _ in 0..100 {
+            assert!(!raised(offset.before_block(ms(15), 480)));
+            assert!(!offset.cover_network(ms(120)));
+        }
+        assert_eq!(offset.raises(), 1);
+        assert!(!raised(offset.before_block(ms(70), 480)));
+        assert!(raised(offset.before_block(ms(70), 480)));
+        assert_eq!((offset.frames(), offset.raises()), (ms(195), 2));
+        // Retimed from its packets once the card is slower.
+        let mut offset = LinkOffset::automatic(48_000, ms(10));
+        for n in 0..50 {
+            offset.before_block(ms(if n < 25 { 15 } else { 70 }), 480);
+        }
+        assert_eq!(offset.frames(), ms(80));
+        assert!(offset.follow_timing(true));
+        assert_eq!(offset.frames(), ms(130));
+        // Two legs, and an offset set by hand: only the card counts.
+        for mut offset in [
+            LinkOffset::redundant(48_000, ms(20), ms(250)),
+            LinkOffset::fixed(48_000, ms(100)),
+        ] {
+            for n in 0..50 {
+                offset.before_block(ms(if n < 25 { 15 } else { 30 }), 480);
+                offset.cover_network(ms(120));
+            }
+            let expected = if offset.network.is_some() { 35 } else { 100 };
+            assert_eq!(offset.frames(), ms(expected));
+        }
     }
 
     #[test]
