@@ -28,18 +28,18 @@
 //! only where it is asked for (IGMP snooping) forgot, when the link went,
 //! what was asked for on that port. The stream then stays away until the
 //! switch's next question, which can be two minutes. So a membership also
-//! notes when its link returned ([`Returns`]), and if nothing has been
-//! heard on the group for [`QUIET_NS`] it leaves the group and joins it
-//! again [`APART_NS`] later, which makes the system report it. Tried at
-//! once and, while the group stays silent, four times more in half a
-//! minute ([`RENEW_AFTER_NS`]): a switch may not forward from the start. A
-//! group that is heard is left alone. All memberships of the process do so
-//! at the same moment, because the system reports a group only when its
-//! last holder leaves and its first joins; one that another process holds
-//! too is not reported. How a returned link is known: on Linux by the
-//! kernel's own count of carriers found, so that no pull is too short; on
-//! macOS and Windows by a look each second at [`link_up`], so that one
-//! under a second can be missed, and UNTESTED on a real machine there.
+//! notes when its link returned, and if nothing has been heard on the
+//! group for 200 ms it leaves the group and joins it again 250 ms later,
+//! which makes the system report it. Tried at once and, while the group
+//! stays silent, four times more in half a minute: a switch may not
+//! forward from the start. A group that is heard is left alone. All
+//! memberships of the process do so at the same moment, because the system
+//! reports a group only when its last holder leaves and its first joins;
+//! one that another process holds too is not reported. How a returned link
+//! is known: on Linux by the kernel's own count of carriers found, so that
+//! no pull is too short; on macOS and Windows by a look each second at
+//! [`link_up`], so that one under a second can be missed, and UNTESTED on
+//! a real machine there.
 //!
 //! What sends is set up again too: a send opens its sockets again
 //! ([`crate::send_session::SendSession::reopen_attempts`]), a PTP service
@@ -53,7 +53,7 @@
 //! - A cable pulled with the address kept (Linux keeps a static address
 //!   on a device with no carrier; NetworkManager and macOS may or may not
 //!   take it away): the memberships are kept too, nothing is said, and the
-//!   gap is counted lost. What is done about it is below.
+//!   gap is counted lost. What is done about it is above.
 //! - An interface that comes back with another address: the stream was
 //!   joined on the old one, which is still gone. Start the session again.
 //! - A loss and return between two checks (under a second), or one seen
