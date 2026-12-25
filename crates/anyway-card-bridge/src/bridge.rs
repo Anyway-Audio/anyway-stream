@@ -1367,9 +1367,7 @@ where
         };
         self.shared.stop.store(false, Ordering::Relaxed);
         // What the old thread handed back, before its queue goes.
-        while let Ok(item) = self.returned.try_recv() {
-            self.main.take_back(item);
-        }
+        self.main.take_back(self.returned.try_iter());
         self.host.beat();
         let remakes = self.host.remakes();
         // A refusal is the card not running at the rate; any other error

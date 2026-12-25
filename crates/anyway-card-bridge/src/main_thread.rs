@@ -156,6 +156,14 @@ pub(crate) trait Superseded {
     /// carries the same session id as the newer announcement, and could
     /// make a receiver drop that.
     fn leave_announced(&mut self);
+    /// Lets go of sends no longer driven, withdrawing them all in the time
+    /// one takes. By default each is withdrawn as it drops.
+    fn withdraw_together(sends: Vec<Self>)
+    where
+        Self: Sized,
+    {
+        drop(sends);
+    }
 }
 
 /// A send about to be handed to the real-time thread.
@@ -900,9 +908,7 @@ impl<N: Network> Main<N> {
     /// the sends when due, opens the host's sends that waited for a clock,
     /// and sends what the outbox holds.
     pub(crate) fn housekeeping(&mut self, returned: &Receiver<Returned<N::Send>>, now: i64) {
-        while let Ok(item) = returned.try_recv() {
-            self.take_back(item);
-        }
+        self.take_back(returned.try_iter());
         self.watch_late_ptp(now);
         self.watch_ptp();
         self.reopen_sends(now);
@@ -910,39 +916,49 @@ impl<N: Network> Main<N> {
         self.outbox.flush(&self.to_engine);
     }
 
-    /// Drops something the real-time thread let go of. A send removed (by
-    /// the host) is withdrawn as it drops. Old sends superseded in a
-    /// takeover that come back while the new ones are awaited are withdrawn
-    /// as they drop; those that come back after the new ones were opened
+    /// Drops what the real-time thread let go of. Sends removed (by the
+    /// host), and old sends superseded in a takeover that come back while the
+    /// new ones are awaited, are withdrawn, all of them together
+    /// ([`Superseded::withdraw_together`]): the streams of a takeover are
+    /// silent until that is done, and one by one each takes 40 ms. Those that come back after the new ones were opened
     /// are kept, not withdrawn (their withdrawal could take the new
     /// announcement down), until the end of the run. The real-time thread
     /// hands sends back one by one, in slot order ([`Returned::Send`]); a
     /// list of them is taken in its order too.
-    pub(crate) fn take_back(&mut self, item: Returned<N::Send>) {
-        match item {
-            Returned::Send {
-                slot,
-                send,
-                why: LetGo::Superseded,
-            } => self.take_back_send(slot, send),
-            Returned::Send {
-                slot,
-                send,
-                why: LetGo::Removed,
-            } => {
-                // Withdrawn here, as it drops; then a send of its stream may open.
-                drop(send);
-                if let Some(at) = self.withdrawing.iter().position(|(was, _)| *was == slot) {
-                    self.withdrawing.remove(at);
-                    self.relabel_withdrawn();
+    pub(crate) fn take_back(&mut self, items: impl Iterator<Item = Returned<N::Send>>) {
+        let (mut gone, mut removed) = (Vec::new(), Vec::new());
+        for item in items {
+            match item {
+                Returned::Send {
+                    slot,
+                    send,
+                    why: LetGo::Superseded,
+                } => gone.extend(self.superseded_send(slot, send)),
+                Returned::Send {
+                    slot,
+                    send,
+                    why: LetGo::Removed,
+                } => {
+                    gone.push(send);
+                    removed.push(slot);
                 }
-            }
-            Returned::Sends(old) => {
-                for old in old {
-                    self.take_back_send(self.superseded.len(), old);
+                Returned::Sends(old) => {
+                    for old in old {
+                        gone.extend(self.superseded_send(self.superseded.len(), old));
+                    }
                 }
+                Returned::Feed(_) | Returned::Clock(_) => {}
             }
-            Returned::Feed(_) | Returned::Clock(_) => {}
+        }
+        if !gone.is_empty() {
+            N::Send::withdraw_together(gone);
+        }
+        // Withdrawn now: a send of a removed one's stream may open.
+        for slot in removed {
+            if let Some(at) = self.withdrawing.iter().position(|(was, _)| *was == slot) {
+                self.withdrawing.remove(at);
+                self.relabel_withdrawn();
+            }
         }
     }
 
@@ -961,12 +977,18 @@ impl<N: Network> Main<N> {
         }
     }
 
-    fn take_back_send(&mut self, slot: usize, old: N::Send) {
+    /// An old send back from the takeover: given again to be withdrawn, or
+    /// kept.
+    fn superseded_send(&mut self, slot: usize, old: N::Send) -> Option<N::Send> {
         match self.reopen {
             Reopen::Withdrawing { .. } => self.reopen = Reopen::due_now(i64::MIN),
             Reopen::Due { .. } => {}
-            Reopen::No => self.superseded.push((slot, old)),
+            Reopen::No => {
+                self.superseded.push((slot, old));
+                return None;
+            }
         }
+        Some(old)
     }
 
     /// At the end of the run, once the real-time thread has dropped (and so

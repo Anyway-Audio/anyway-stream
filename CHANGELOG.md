@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: more than a second of silence with many card sends when PTP takes over
+
+`anyway-stream`, `anyway-card-bridge`, and `anyway card`. When PTP locked
+after the card had started, its streams were withdrawn one after another, 40
+ms each, before the first was sent again: with 32 of them each was silent for
+1.3 to 1.4 s. They are withdrawn together now: 90 to 170 ms (measured on
+loopback). Stopping the card, and removing many sends at once, is faster in
+the same way (32 streams: 50 ms, from 1.3 s). A program that sends without the
+bridge has `SendSession::withdraw_all` (new).
+
 ### Fixed: a card said to be on PTP after PTP was gone
 
 `anyway-card-bridge`, and `anyway card`. With the PTP lock lost, the card ran

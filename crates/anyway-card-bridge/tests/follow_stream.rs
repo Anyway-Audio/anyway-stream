@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyway_card_bridge::fake::{FakeCardHandle, FakeHost};
 use anyway_card_bridge::{
     Bridge, BridgeConfig, Capacity, ClockPolicy, ClockState, Event, FeedId, FeedSpec, FeedState,
-    Owned, Silence, Told,
+    Owned, SendSpec, Silence, Told,
 };
 use anyway_stream::clock::{ClockModel, ClockSource, MediaClock};
 use anyway_stream::net::{self, local_now_ns};
@@ -287,4 +287,64 @@ impl ClockSource for Machine {
     fn try_clock(&self) -> Option<Option<ClockModel>> {
         Some(Some(self.0))
     }
+}
+
+/// PTP that locks while many sends are open takes them all over together:
+/// how long a stream is silent does not grow with their number.
+#[test]
+#[ignore = "runs a PTP clock on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn many_sends_are_taken_over_by_ptp_together() {
+    const SENDS: usize = 32;
+    if !ptp_tests() {
+        eprintln!("skipped: set ANYWAY_STREAM_PTP_TESTS=1 to run");
+        return;
+    }
+    let ptp = ptp_on_loopback();
+    let (host, card) = FakeHost::new();
+    card.set_timing(RATE * 50 / 1000, RATE / 1000);
+    let mut owned = Owned::new(host);
+    owned.set_channels(2, 2).unwrap();
+    let capacity = Capacity::new(1, SENDS).unwrap();
+    let config = BridgeConfig::new(LO, ClockPolicy::ptp_or_mac(None), capacity);
+    let bridge = owned.start_with_ptp_service(config, ptp).unwrap();
+    let group = |n: usize| Ipv4Addr::new(239, 69, 215, 1 + n as u8);
+    // The longest time without a packet, of the first send and the last.
+    let stop = Arc::new(AtomicBool::new(false));
+    let gaps = [0, SENDS - 1].map(|n| {
+        let socket = net::open_receiver(group(n), 5004, LO, true).unwrap();
+        let wait = Some(Duration::from_millis(20));
+        socket.set_read_timeout(wait).unwrap();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let (mut last, mut longest) = (None::<Instant>, Duration::ZERO);
+            let mut packet = [0; 2048];
+            while !stop.load(Ordering::Relaxed) {
+                if socket.recv(&mut packet).is_ok() {
+                    let now = Instant::now();
+                    longest = longest.max(last.map_or(Duration::ZERO, |last| now - last));
+                    last = Some(now);
+                }
+            }
+            longest
+        })
+    });
+    for n in 0..SENDS {
+        let mut send = SendSpec::new(format!("Send {n}"), vec![0, 1]);
+        send.destination = Some(group(n));
+        bridge.add_send(send).unwrap();
+    }
+    let mut events = Vec::new();
+    wait_until("the sends taken over", 60, || {
+        events.extend(told(&bridge));
+        events.contains(&Told::SendsReopened)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    stop.store(true, Ordering::Relaxed);
+    let gaps = gaps.map(|gap| gap.join().unwrap());
+    println!("measured: the longest gap of the first and the last of {SENDS} sends {gaps:?}");
+    let began = Instant::now();
+    bridge.stop().unwrap();
+    println!("measured: stopped in {:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_millis(600));
+    assert!(gaps.iter().all(|gap| *gap < Duration::from_millis(600)));
 }

@@ -1219,6 +1219,14 @@ pub(crate) trait Sending {
     /// for its packet's time); gives how many it has sent, and how late
     /// that packet left.
     fn send_next(&mut self, cutter: &Cutter<'_>) -> SendProgress;
+    /// Withdraws the sends together, before they are dropped: one by one
+    /// each takes 40 ms. Off real-time scheduling. By default each is
+    /// withdrawn as it drops.
+    fn withdraw_all(_: &mut [Option<Self>])
+    where
+        Self: Sized,
+    {
+    }
     /// How many of its calls held so far: sent nothing and waited a
     /// packet's time (the library's `SendSession::held`, after a sleep of
     /// the machine). By default none.
@@ -1324,6 +1332,10 @@ impl Sending for SendSlot {
             sent: self.session.sent(),
             late_ns: sent.late_ns,
         }
+    }
+
+    fn withdraw_all(sends: &mut [Option<SendSlot>]) {
+        SendSession::withdraw_all(sends.iter_mut().flatten().map(|send| &mut send.session));
     }
 
     fn held(&self) -> u64 {
@@ -1490,6 +1502,7 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
     }
     engine.card.off_card();
     leave_real_time();
+    S::withdraw_all(&mut engine.sends);
     for send in &mut engine.sends {
         drop(send.take());
     }
@@ -1720,6 +1733,10 @@ impl anyway_stream::send_session::PacketSource for Silence {
 impl Superseded for SendSlot {
     fn leave_announced(&mut self) {
         self.session.leave_announced();
+    }
+
+    fn withdraw_together(mut sends: Vec<SendSlot>) {
+        SendSession::withdraw_all(sends.iter_mut().map(|send| &mut send.session));
     }
 }
 

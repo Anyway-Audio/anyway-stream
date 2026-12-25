@@ -2996,26 +2996,62 @@ impl SendSession {
     /// a Dante device's does: Dante Controller ignores one that carries
     /// only the origin line. Done once; on drop if not before. A stream
     /// that was never announced is not withdrawn.
+    ///
+    /// It takes 40 ms, for the pauses between. To withdraw several streams:
+    /// [`SendSession::withdraw_all`].
     pub fn withdraw(&mut self) {
-        if self.withdrawn {
+        if !self.leave() {
             return;
         }
-        self.withdrawn = true;
-        // Never announced: nothing to take back.
-        if self.announcements == 0 {
+        for n in 0..WITHDRAWALS {
+            pause_before(n);
+            self.say_withdrawn();
+        }
+    }
+
+    /// Withdraws several streams at once, as [`SendSession::withdraw`] does
+    /// one: the pauses are shared, so it takes 40 ms for any number of them.
+    /// Those withdrawn already, or never announced, are passed over; none
+    /// is withdrawn again as it drops.
+    pub fn withdraw_all<'a>(sessions: impl IntoIterator<Item = &'a mut SendSession>) {
+        let mut going: Vec<&mut SendSession> = sessions
+            .into_iter()
+            .filter_map(|session| session.leave().then_some(session))
+            .collect();
+        if going.is_empty() {
             return;
         }
+        for n in 0..WITHDRAWALS {
+            pause_before(n);
+            for session in &mut going {
+                session.say_withdrawn();
+            }
+        }
+    }
+
+    /// The stream is withdrawn from now on: whether that is to be said (not
+    /// a second time, nor for one never announced).
+    fn leave(&mut self) -> bool {
+        !std::mem::replace(&mut self.withdrawn, true) && self.announcements > 0
+    }
+
+    /// Sends the withdrawal once, on every leg.
+    fn say_withdrawn(&mut self) {
         let (legs, to) = (&self.legs, self.sap_to);
         self.announcement.withdrawal(|withdrawal| {
-            for n in 0..3 {
-                if n > 0 {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                for leg in legs {
-                    let _ = leg.sap_socket.send_to(withdrawal, to);
-                }
+            for leg in legs {
+                let _ = leg.sap_socket.send_to(withdrawal, to);
             }
         });
+    }
+}
+
+/// How often a withdrawal is said, and the pause between two.
+const WITHDRAWALS: u32 = 3;
+
+fn pause_before(n: u32) {
+    if n > 0 {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
