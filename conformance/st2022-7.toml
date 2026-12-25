@@ -121,7 +121,7 @@ evidence = [
   "test:a_leg_at_the_edge_of_class_a_fills_a_cut_of_the_other",
   "test:a_leg_cut_for_two_seconds_and_back_leaves_no_gap",
   "test:a_leg_cut_does_not_bend_the_clock_recovered_from_the_packets",
-  "test:the_line_runs_on_when_the_faster_path_goes",
+  "test:the_line_runs_on_when_the_faster_path_goes_and_comes_back",
 ]
 note = "Timed by PTP or from the stream's own packets: a leg 10 ms behind fills a cut of the other. Tried on loopback and between virtual interfaces of one machine, not on two real networks"
 

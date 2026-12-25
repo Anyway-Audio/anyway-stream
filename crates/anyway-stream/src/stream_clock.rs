@@ -60,7 +60,7 @@ const STEP_WINDOWS: u32 = 3;
 const MOST_SHIFT_NS: i64 = 200_000_000;
 /// With the headers running on, silence up to this long is the network's:
 /// the clock holds its rate through it.
-const LONGEST_CUT_NS: i64 = 600_000_000_000;
+pub(crate) const LONGEST_CUT_NS: i64 = 600_000_000_000;
 /// Seconds over which the latest arrival is remembered.
 const LATE_WINDOWS: usize = 10;
 

@@ -33,8 +33,8 @@
 //! which makes the system report it. Tried at once and, while the group
 //! stays silent, four times more in half a minute: a switch may not
 //! forward from the start. A group that is heard is left alone, and one
-//! whose packets come seconds apart ([`Membership::seldom`]) once any has
-//! come since the return. All of the process's memberships of one group do
+//! whose packets come seconds apart ([`Membership::seldom`]) after the
+//! first time, once any has come since the return. All of the process's memberships of one group do
 //! so at the same moment, because the system reports a group only when its
 //! last holder leaves and its first joins; one that another process holds
 //! too is not reported. With more than 32 memberships on the interface the
@@ -747,7 +747,8 @@ impl Renewal {
             return false;
         }
         let heard = self.heard_ns.is_some_and(|heard| match self.seldom {
-            true => heard >= returned.at_ns,
+            // Once in any case: what came may have come by another way.
+            true => self.done > 0 && heard >= returned.at_ns,
             false => now_ns.saturating_sub(heard) < QUIET_NS,
         });
         if heard {
@@ -790,8 +791,9 @@ impl Membership {
     }
 
     /// For a group whose packets come seconds or minutes apart
-    /// (announcements, PTP): it is taken to be heard when anything has come
-    /// since the link returned, not only within the last 200 ms.
+    /// (announcements, PTP): it is joined again once when the link returns,
+    /// and more often only until anything has come since, rather than within
+    /// the last 200 ms.
     pub const fn seldom(mut self) -> Self {
         self.renewal.seldom = true;
         self
@@ -1637,6 +1639,7 @@ mod tests {
         // A packet every 5 s: enough, once one came after the return.
         assert_eq!(leaves(true, &|t| t % 50 == 30), [100, 120]);
         assert_eq!(leaves(false, &|t| t % 50 == 30), [100, 120, 160, 240, 400]);
+        assert_eq!(leaves(true, &|_| true), [100]);
         // Never said: once.
         assert_eq!(leaves(false, &|_| false), [100]);
         // A return from before it was joined is not one to it.

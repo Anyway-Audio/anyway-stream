@@ -20,10 +20,10 @@ packets (no PTP), whose paths are up to 20 ms apart, played up to 0.05 % too
 fast or too slow for some seconds after a path was lost or came back, most in
 its first minute, and could end in a jump of a few milliseconds. The clock
 recovered from the packets took the difference between the paths for the
-sender's rate. Known differences between the paths are now taken off first, so that a
-path that fails, comes back or takes another route moves the clock no more
-(for paths no further apart than the receiver class allows, and after the
-first 8 s, in which it settles). Nothing changes for a stream on one path. The delay is as before; where a host lowers it
+sender's rate. The last measured difference is now taken off while the earlier
+path is lost, and put back when it is there again (for paths no further apart
+than the receiver class allows). Nothing changes while no path is lost, nor for
+a stream on one path. The delay is as before; where a host lowers it
 (`MixerCommand::LowerNetwork`), it now stays long enough for the slower path.
 How it behaves, and what a second path costs in delay:
 [docs/st2022-7.md](docs/st2022-7.md).

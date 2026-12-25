@@ -725,9 +725,11 @@ struct Shared {
     /// Times the interface came back: each receiving thread looks it up
     /// again ([`Arrivals::link_back`]).
     link_backs: AtomicU64,
-    /// When another clock's message to a group last came, or 0: for the
-    /// memberships ([`Membership::heard`]).
-    group_heard: AtomicI64,
+    /// When another clock's message last came to the primary group and to
+    /// the peer delay group, or 0: for their memberships
+    /// ([`Membership::heard`]). Where the system does not say where a
+    /// message was sent to, it counts for the primary group.
+    group_heard: [AtomicI64; 2],
     /// The counts of [`PtpService::receive_counts`] not held above.
     received: AtomicU64,
     malformed: AtomicU64,
@@ -1100,7 +1102,7 @@ impl Shared {
             off_link: AtomicU64::new(0),
             unchecked: AtomicU64::new(0),
             link_backs: AtomicU64::new(0),
-            group_heard: AtomicI64::new(0),
+            group_heard: [AtomicI64::new(0), AtomicI64::new(0)],
             received: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
             other_domain: AtomicU64::new(0),
@@ -2291,8 +2293,9 @@ impl PtpService {
                             .store(u64::from_be_bytes(own.0), Ordering::Relaxed);
                         sockets.send(&clock, due, None);
                         let now = local_now_ns();
-                        let heard = clock.group_heard.load(Ordering::Relaxed);
-                        for (membership, socket) in &mut groups {
+                        for (n, (membership, socket)) in groups.iter_mut().enumerate() {
+                            // Two sockets on the primary group come first.
+                            let heard = clock.group_heard[n / 2].load(Ordering::Relaxed);
                             if heard != 0 {
                                 membership.heard(heard);
                             }
@@ -2868,10 +2871,14 @@ fn spawn_receiver(
                             clock.unchecked.fetch_add(1, Ordering::Relaxed);
                         }
                         let message = &buf[..received.length];
-                        if addressing.destination.is_none_or(|to| to.is_multicast())
-                            && !clock.is_own(message)
-                        {
-                            clock.group_heard.store(local_now_ns(), Ordering::Relaxed);
+                        let group = match addressing.destination {
+                            Some(to) if to == sockets.network.group => Some(0),
+                            Some(to) if to == sockets.network.pdelay_group => Some(1),
+                            Some(_) => None,
+                            None => Some(0),
+                        };
+                        if let Some(group) = group.filter(|_| !clock.is_own(message)) {
+                            clock.group_heard[group].store(local_now_ns(), Ordering::Relaxed);
                         }
                         // With the card's stamps, an event message is timed
                         // by the card's stamp (IEEE 1588-2019 7.3.4.3),
