@@ -130,6 +130,53 @@ fn render_allocates_nothing() {
     assert!(retired.try_recv().is_ok(), "no feed was retired");
 }
 
+/// Feeds that sound, each taking the outputs over from the one before within
+/// its fade, one of them removed within its own: nor do the fades.
+#[test]
+fn a_changeover_allocates_nothing() {
+    const PTP_START: i64 = 1_797_000_000_000_000_000;
+    let media = MediaClock {
+        sample_rate: 48_000,
+        offset: 0,
+    };
+    let (commands, command_rx) = sync_channel(128);
+    let (retired_tx, retired) = sync_channel(128);
+    let mut mixer = Mixer::new(2, 48_000, command_rx, retired_tx);
+    let mut writers = Vec::new();
+    // Blocks of 1 ms: the second and third start 2 ms apart.
+    let mut data = vec![0.0f32; 48 * 2];
+    let mut heard = Vec::new();
+    for block in 0..1_000i64 {
+        if let Some(id) = [0, 500, 502].iter().position(|at| *at == block) {
+            let clock = Arc::new(SharedStreamClock::new());
+            clock.publish(Some(ClockModel::fixed(0, PTP_START)));
+            let (writer, reader) = ring(1, 48_000);
+            writers.push((writer, [0.5f32, 0.25, 0.125][id]));
+            let link_offset = LinkOffset::fixed(48_000, 2400);
+            let map = vec![Some(0), Some(0)];
+            let config = FeedConfig::new(reader, clock, media, link_offset, 1, map);
+            let state = feed_state(config, 48_000, 2).unwrap();
+            let add = MixerCommand::Add(FeedId(id as u32), state);
+            commands.try_send(add).unwrap();
+        }
+        let now = PTP_START + block * 1_000_000;
+        for (writer, level) in &mut writers {
+            writer.put(media.timestamp(media.frame(now)), &[*level; 48]);
+        }
+        // The second goes once it is heard, in the middle of its fade.
+        if heard.last().is_some_and(|s| *s < 0.499) && heard.contains(&0.5) {
+            let _ = commands.try_send(MixerCommand::Remove(FeedId(1)));
+        }
+        let made = counted(|| mixer.render(&mut data, block * 1_000_000 + 5_000_000, 5_000_000));
+        assert_eq!(made, (0, 0), "render allocated or freed in block {block}");
+        heard.push(data[94]);
+    }
+    assert!(heard.contains(&0.5), "the first feed was not heard");
+    assert!((heard[999] - 0.125).abs() < 1e-6, "nor the third");
+    let gone = retired.try_recv().expect("the second was not retired");
+    assert_eq!(gone.id(), Some(FeedId(1)));
+}
+
 /// A clock that says it is timed from the stream's packets when told, as
 /// a receive's does once retimed.
 struct Retimable {
