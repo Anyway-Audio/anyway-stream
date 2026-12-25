@@ -12,6 +12,7 @@ mod card_report;
 mod conformance;
 mod delivery_report;
 mod doctor;
+mod lines;
 mod link;
 mod link_status;
 #[cfg(target_os = "macos")]
@@ -3298,6 +3299,9 @@ fn receive(
     let mut resyncs_said = 0u64;
     // Why the session ended by itself, if it did.
     let mut ended = None;
+    // Not printed here: the card's cycles, and the recording, are this
+    // thread's (see `lines`). Before it asks for real-time scheduling.
+    let mut lines = lines::Lines::start()?;
 
     // A card in the sound server that programs record from. It runs when
     // this loop says so: one cycle each time a cycle's worth of the
@@ -3347,14 +3351,14 @@ fn receive(
     let mut card_delay = link_offset;
     let mut card_delay_grows = stream_timed && link_offset_ms.is_none();
 
-    while running(until) {
+    while running(until) && !lines.closed() {
         // Every pass (at most a few ms apart), not once a second: the log
         // of runs holds 64.
         if let Some(watch) = &mut dropouts {
-            watch.drain(|line| eprintln!("{line}"));
+            watch.drain(|line| lines.say(line));
         }
         for event in session.events(&mut session_events) {
-            eprintln!("{event}");
+            lines.say(format!("{event}"));
             match event {
                 ReceiveEvent::InterfaceGone => interface_away = true,
                 ReceiveEvent::InterfaceBack { .. } => interface_away = false,
@@ -3382,10 +3386,10 @@ fn receive(
                     awaiting_lock = false;
                     reading = ReadCursor::default();
                     cycle_due = None;
-                    eprintln!(
+                    lines.say(format!(
                         "Now reading the stream {:.0} ms behind its clock.",
                         frames_to_ms(link_offset as f64)
-                    );
+                    ));
                 }
                 _ => {}
             }
@@ -3393,7 +3397,7 @@ fn receive(
         if let Some(ptp) = &ptp {
             for timed in ptp.events(&mut ptp_events) {
                 if let Some(line) = narration.event(&timed.event, ptp.link()) {
-                    eprintln!("{line}");
+                    lines.say(line);
                 }
             }
         }
@@ -3429,10 +3433,10 @@ fn receive(
                 match raised_delay(card_delay, late, spare, ceiling) {
                     Some(delay) if card_delay_grows => {
                         card_delay = delay;
-                        eprintln!(
+                        lines.say(format!(
                             "Card delay raised to {:.0} ms: packets were running late.",
                             frames_to_ms(delay as f64)
-                        );
+                        ));
                     }
                     _ => {}
                 }
@@ -3455,7 +3459,7 @@ fn receive(
             }
         };
         if let (false, Some(error)) = (told_failure, player.as_ref().and_then(|p| p.failed())) {
-            eprintln!("audio device: {error}");
+            lines.say(format!("audio device: {error}"));
             told_failure = true;
         }
         let now = local_now_ns();
@@ -3474,20 +3478,22 @@ fn receive(
                 card.put(&audio);
                 card.start_cycle();
             }
-            if let Some(wav) = &mut wav {
-                if wav.write(&audio)? {
-                    eprintln!(
+            if let Some(file) = &mut wav {
+                match file.write(&audio) {
+                    Ok(false) => {}
+                    Ok(true) => lines.say(format!(
                         "receive: the recording stopped after {:.1} s: a WAV file holds at \
                          most 4 GiB. The stream is still received.",
-                        wav.seconds(rate)
-                    );
+                        file.seconds(rate)
+                    )),
+                    Err(error) => return Err(error.into()),
                 }
             }
             frames_written += frames as u64;
         }
 
         if now >= next_report {
-            next_report += 1_000_000_000;
+            next_report = lines::next_due(next_report, now);
             let (stats, transit) = (session.stats(), session.take_transit());
             let counts = session.counts();
             let disturbances = counts.slept + counts.away + counts.sender_away + counts.restarts();
@@ -3510,7 +3516,7 @@ fn receive(
             };
             if awaiting_lock && ptp.as_ref().is_some_and(|ptp| ptp.clock().is_some()) {
                 awaiting_lock = false;
-                eprintln!("PTP lock is now available; restart to use it.");
+                lines.say("PTP lock is now available; restart to use it.");
             }
             // Audio is read one link offset behind the clock, so a packet
             // must be in by then. Senders that stamp audio with the time it
@@ -3552,7 +3558,7 @@ fn receive(
                     let graph = card.graph();
                     if graph != card_told {
                         if let Some(words) = graph.words(rate, cycle, card::Way::Record) {
-                            eprintln!("{words}");
+                            lines.say(words);
                         }
                         card_told = graph;
                     }
@@ -3563,6 +3569,7 @@ fn receive(
                         card.not_driving(),
                         graph.short(),
                         || card.remake_unforced(),
+                        &mut |line| lines.say(line),
                     )?;
                     format!(
                         " | card: {} cycles with nothing new, {}{}{}",
@@ -3585,19 +3592,19 @@ fn receive(
                             detail.map(|d| (d.rule, d.error_ms)),
                             words.as_deref(),
                         ) {
-                            eprintln!("{line}");
+                            lines.say(line);
                         }
                         resyncs_said = resyncs;
                     }
                     if let Some(ms) = player.stats.take_late_beyond_ms() {
                         if late_said.is_none_or(|at| now - at >= LATE_SAID_GAP_NS) {
                             late_said = Some(now);
-                            eprintln!(
+                            lines.say(format!(
                                 "warning: audio is arriving {ms:.0} ms late, beyond the {} ms \
                                  the delay can cover: it plays as silence (counted as packets \
                                  late).",
                                 anyway_stream::playout::MAX_OFFSET_MS
-                            );
+                            ));
                         }
                     }
                     let margin = margin_text(player.stats.take_margin_ms(), packets_now);
@@ -3617,10 +3624,10 @@ fn receive(
             if let Some((ms, raises)) = player.as_ref().and_then(|p| p.stats.offset()) {
                 if raises > last_raises {
                     last_raises = raises;
-                    eprintln!(
+                    lines.say(format!(
                         "Delay raised to {ms:.1} ms: packets were running late, \
                          or the sound card needed longer."
-                    );
+                    ));
                 }
             }
             let faded = player.as_ref().map_or(0, |p| p.stats.gaps());
@@ -3642,7 +3649,7 @@ fn receive(
             let aes3 = am824_status(counts.am824.as_ref());
             if let Some(display) = &mut am824 {
                 for line in display.changes() {
-                    eprintln!("{line}");
+                    lines.say(line);
                 }
             }
             let leg_status = match session.leg_count() {
@@ -3659,7 +3666,7 @@ fn receive(
                     session.protected(),
                 ),
             };
-            println!(
+            let line = format!(
                 "{timed} | {} pkt/s  lost {}  late {}  reordered {} | arrival jitter {:.3} ms  \
                  TS-DF {:.3} ms | transit {transit} | gaps {:.1} ms | peak {level}{card}{others}{fades}{recording}{float}{aes3}{leg_status}{delivered}",
                 stats.packets - last.packets,
@@ -3670,11 +3677,12 @@ fn receive(
                 counts.ts_df_ns as f64 / 1e6,
                 frames_to_ms((gaps - last_gaps) as f64),
             );
+            lines.status(line, false);
             last_totals = now_totals;
             // The recording's lengths, so it reads whole up to here if
             // the program is killed.
-            if let Some(wav) = &mut wav {
-                wav.sync()?;
+            if let Some(file) = &mut wav {
+                file.sync()?;
             }
             last_report_ns = now;
             // Every leg's interface, for a stream sent twice: one alone
@@ -3687,21 +3695,21 @@ fn receive(
                     None => !anyway_stream::link::interface_present(interface),
                 };
             if let Some(line) = quiet.second(stats.packets - last.packets, interface_away) {
-                eprintln!("{line}");
+                lines.say(line);
             }
             if let Some(ptp) = &ptp {
                 if let Some(line) = jitter_hint.status(&ptp.status(), ptp.link()) {
-                    eprintln!("{line}");
+                    lines.say(line);
                 }
             }
             if let Some(line) = health_change(&mut health, session.health()) {
-                eprintln!("{line}");
+                lines.say(line);
             }
             if !told_realtime && session.realtime() == Some(false) {
                 told_realtime = true;
-                eprintln!(
+                lines.say(
                     "Real-time scheduling was refused for the receive thread; on a busy \
-                     machine packets will reach the player later."
+                     machine packets will reach the player later.",
                 );
             }
             last = stats;
@@ -3710,6 +3718,8 @@ fn receive(
         }
     }
 
+    let nobody_reads = lines.closed();
+    lines.finish();
     let stats = session.stats();
     eprintln!(
         "{}",
@@ -3739,15 +3749,17 @@ fn receive(
     if let Some(watch) = &mut dropouts {
         watch.drain(|line| eprintln!("{line}"));
     }
-    println!(
-        "{}",
-        delivery_report::last_interval_text(
-            &last_totals,
-            &final_totals,
-            played_rate,
-            (local_now_ns() - last_report_ns) as f64 / 1e9
-        )
-    );
+    if !nobody_reads {
+        println!(
+            "{}",
+            delivery_report::last_interval_text(
+                &last_totals,
+                &final_totals,
+                played_rate,
+                (local_now_ns() - last_report_ns) as f64 / 1e9
+            )
+        );
+    }
     eprintln!(
         "{}",
         delivery_report::summary_text(&final_totals, played_rate)
@@ -3779,6 +3791,7 @@ fn receive(
     }
     match ended {
         Some(reason) => Err(format!("stopped receiving: {reason}").into()),
+        None if nobody_reads => Err(NOBODY_READS.into()),
         None => Ok(()),
     }
 }
@@ -4925,6 +4938,8 @@ fn send(
     };
 
     let until = until(seconds);
+    // Not printed by this thread, which sends (see `lines`).
+    let mut lines = lines::Lines::start()?;
     if !anyway_stream::realtime::promote_current_thread(1_000_000, 100_000) {
         eprintln!("Real-time scheduling was refused; packet timing will be looser.");
     }
@@ -4935,7 +4950,7 @@ fn send(
     let mut holds = Holds::default();
     let mut jitter_hint = JitterHint::default();
 
-    while running(until) {
+    while running(until) && !lines.closed() {
         let source: &mut dyn PacketSource = match &mut feeding {
             Feeding::Tone(tone) => tone,
             Feeding::Input(input) => &mut input.source,
@@ -4959,41 +4974,41 @@ fn send(
                 .enumerate()
             {
                 match (was, session.leg_away(leg)) {
-                    (false, true) => eprintln!(
+                    (false, true) => lines.say(format!(
                         "The {name} leg's network interface went away: that leg is held; the \
                          other sends on."
-                    ),
-                    (true, false) => eprintln!(
+                    )),
+                    (true, false) => lines.say(format!(
                         "The {name} leg's network interface is back: sending on it again \
                          ({} packets held on it), and announcing the stream again.",
                         session.leg_away_packets(leg)
-                    ),
+                    )),
                     _ => {}
                 }
             }
         }
         match (away_before, session.interface_away()) {
-            (false, true) if two_legs => eprintln!(
+            (false, true) if two_legs => lines.say(
                 "Both legs' network interfaces are away: sending held (the stream keeps its \
-                 time) until one is back."
+                 time) until one is back.",
             ),
-            (false, true) => eprintln!(
+            (false, true) => lines.say(
                 "The network interface went away: sending held (the stream keeps its time) \
-                 until it is back."
+                 until it is back.",
             ),
             (true, false) if two_legs => {}
-            (true, false) => eprintln!(
+            (true, false) => lines.say(format!(
                 "The network interface is back: sending again, and announcing the stream \
                  again ({} packets held).",
                 session.away_packets()
-            ),
+            )),
             _ => {}
         }
         // A call that held after a sleep is not a resync: counted apart.
         let holding = session.held() > held_before;
         let why_waiting = || ptp.as_ref().and_then(|ptp| still_waiting_why(ptp));
         if let Some(line) = holds.after(holding, session.held(), local_now_ns(), why_waiting) {
-            eprintln!("{line}");
+            lines.say(line);
         }
         if sent.resynced {
             resyncs += !holding as u64;
@@ -5010,14 +5025,18 @@ fn send(
             }
         }
         if sent.grandmaster_changed {
-            eprintln!("The grandmaster changed. Now sending {}", session.stream());
+            lines.say(format!(
+                "The grandmaster changed. Now sending {}",
+                session.stream()
+            ));
         }
 
-        if local_now_ns() >= next_report {
-            next_report += 1_000_000_000;
+        let now = local_now_ns();
+        if now >= next_report {
+            next_report = lines::next_due(next_report, now);
             if let Some(ptp) = &ptp {
                 if let Some(line) = jitter_hint.status(&ptp.status(), ptp.link()) {
-                    eprintln!("{line}");
+                    lines.say(line);
                 }
             }
             let clock = match &ptp {
@@ -5067,7 +5086,7 @@ fn send(
                                 packet: source.cycle / source.cycle_packets.max(1),
                             },
                         ) {
-                            eprintln!("{words}");
+                            lines.say(words);
                         }
                         source.told = graph;
                     }
@@ -5078,6 +5097,7 @@ fn send(
                         source.card.not_driving(),
                         graph.short(),
                         || source.card.remake_unforced(),
+                        &mut |line| lines.say(line),
                     )?;
                     format!(
                         " | card: {} packets without audio in time, {} passed over, peak {level}, {state}",
@@ -5110,11 +5130,7 @@ fn send(
                 legs_status(&legs_of(&session)),
                 float_status(session.non_finite(), session.subnormal())
             );
-            if status_to_stderr {
-                eprintln!("{line}");
-            } else {
-                println!("{line}");
-            }
+            lines.status(line, status_to_stderr);
             worst_late = 0;
             (late_sum, late_count, over_quarter) = (0, 0, 0);
         }
@@ -5123,6 +5139,8 @@ fn send(
     session.withdraw();
     // The listing's goodbye, and the server stops.
     drop(serving);
+    let nobody_reads = lines.closed();
+    lines.finish();
     if let Some(writer) = &mut description_writer {
         if writer.owed() {
             writer.offer(session.description());
@@ -5169,8 +5187,15 @@ fn send(
                     the interface is up and has a route to the destination"
             .into());
     }
+    if nobody_reads {
+        return Err(NOBODY_READS.into());
+    }
     Ok(())
 }
+
+/// Why `send` and `receive` end by themselves when a pipe they print to is
+/// closed, as they always have. (One that is only not read stops nothing.)
+const NOBODY_READS: &str = "whoever read this command's output is gone";
 
 /// What the status line adds once the sending thread has stalled past the
 /// point where the stream rejoins the present: the packets never sent

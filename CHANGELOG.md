@@ -13,6 +13,18 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: `anyway send` stopped when its terminal was paused
+
+`anyway-cli`. The thread that sends the packets also printed the status line.
+Ctrl-S in the terminal, or a program that stops reading the command's output,
+held it up, and the stream stopped at every receiver without a word. `send`
+and `receive` now print from threads of their own: while the output is not
+read the stream goes on, and when it is read again the newest status line
+comes, not one for each second missed. More than 256 messages held up are left
+out, and counted. An output that is closed still ends the command, now with
+the stream withdrawn, and a log on a full disk no longer does. Tested on
+Linux; selecting text in a Windows console was not tried.
+
 ### Fixed: more than a second of silence with many card sends when PTP takes over
 
 `anyway-stream`, `anyway-card-bridge`, and `anyway card`. When PTP locked

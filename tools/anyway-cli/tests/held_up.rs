@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! What must not stop the sound: an output of the command that nobody
+//! reads, and a disk that is full. On loopback, with no sound card.
+
+#![cfg(target_os = "linux")]
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Kills the child when the test ends.
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn sender(name: &str, group: &str, more: &[&str], stdout: Stdio) -> Reap {
+    let child = Command::new(env!("CARGO_BIN_EXE_anyway"))
+        .args(["--interface", "127.0.0.1", "send", "--free-run"])
+        .args(["--name", name, "--dest", group])
+        .args(more)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the anyway binary starts");
+    Reap(child)
+}
+
+/// The packets that come to `socket` in `time`.
+fn packets(socket: &UdpSocket, time: Duration) -> u32 {
+    let mut packet = [0; 2048];
+    let until = Instant::now() + time;
+    let mut count = 0;
+    while Instant::now() < until {
+        count += socket.recv(&mut packet).is_ok() as u32;
+    }
+    count
+}
+
+/// A pipe that is full already, so that the first line written to it holds
+/// up its writer: (the end to read, the end to write).
+fn full_pipe() -> (std::fs::File, OwnedFd) {
+    let mut ends = [0; 2];
+    // SAFETY: two descriptors are written, and owned from here on.
+    let (read, write) = unsafe {
+        assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC), 0);
+        (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
+    };
+    let blocking = |on: bool| {
+        let flags = if on { 0 } else { libc::O_NONBLOCK };
+        // SAFETY: a flag of a descriptor this holds.
+        assert_eq!(
+            unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags) },
+            0
+        );
+    };
+    let mut fill = std::fs::File::from(write.try_clone().unwrap());
+    blocking(false);
+    while fill.write(b"\n").is_ok() {}
+    blocking(true);
+    (read.into(), write)
+}
+
+/// `send` whose status lines nobody takes sends on, and gives the newest
+/// once they are taken.
+#[test]
+fn a_status_line_not_read_does_not_stop_the_stream() {
+    let group = Ipv4Addr::new(239, 69, 216, 1);
+    let socket = UdpSocket::bind((group, 5004)).unwrap();
+    socket
+        .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+        .unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let (mut read, write) = full_pipe();
+    let _sender = sender("Held up", &group.to_string(), &[], write.into());
+    // Past the first status lines.
+    packets(&socket, Duration::from_millis(3_500));
+    let sent = packets(&socket, Duration::from_secs(1));
+    assert!(sent > 500, "{sent} packets in a second");
+
+    // Read again: the line held up comes, the newest, and then one each
+    // second, not one for each second missed.
+    let began = Instant::now();
+    let (mut text, mut some) = (String::new(), [0; 4096]);
+    while text.lines().filter(|l| l.contains("packets sent")).count() < 4 {
+        assert!(began.elapsed() < Duration::from_secs(10), "{text}");
+        let n = read.read(&mut some).unwrap();
+        text.push_str(&String::from_utf8_lossy(&some[..n]));
+    }
+    assert!(began.elapsed() > Duration::from_millis(800), "{text}");
+}

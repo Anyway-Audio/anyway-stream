@@ -191,7 +191,7 @@ pub fn judge(force_shared: bool) -> Result<Result<Vec<String>, MatchRefusal>, St
     anyway_card_bridge::pipewire::judge(force_shared)
 }
 
-/// One status tick of a card under [`Watch`]: says what changed, makes
+/// One status tick of a card under [`Watch`]: says what changed (to `say`), makes
 /// the card again (`remake`) when the probe says so (a remake that fails
 /// ends the command with why: the card is gone then), says and counts
 /// when the card stopped driving (`not_driving`: now, and news), and
@@ -205,16 +205,17 @@ pub fn tick(
     (not_driving, news): (bool, bool),
     plain: &'static str,
     mut remake: impl FnMut() -> Result<(), String>,
+    say: &mut dyn FnMut(String),
 ) -> Result<String, String> {
     for act in watch.see(now, graph_rate) {
         match act {
-            Act::Say(line) => eprintln!("{line}"),
+            Act::Say(line) => say(line),
             Act::Remake => remake()?,
         }
     }
     if news {
         watch.not_driving += 1;
-        eprintln!("{NOT_DRIVING_WORDS}");
+        say(NOT_DRIVING_WORDS.to_string());
     }
     Ok(status(watch, not_driving, plain))
 }
@@ -473,13 +474,40 @@ mod tests {
     #[test]
     fn not_driving_is_counted_and_said_at_the_end() {
         let mut watch = Watch::new(44_100, false, 0);
-        tick(&mut watch, 0, 48_000, (true, true), "plain", || Ok(())).unwrap();
-        tick(&mut watch, S, 48_000, (true, false), "plain", || Ok(())).unwrap();
+        tick(
+            &mut watch,
+            0,
+            48_000,
+            (true, true),
+            "plain",
+            || Ok(()),
+            &mut |_| {},
+        )
+        .unwrap();
+        tick(
+            &mut watch,
+            S,
+            48_000,
+            (true, false),
+            "plain",
+            || Ok(()),
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(
             closing(&watch),
             ["The card did not drive PipeWire's graph once."]
         );
-        tick(&mut watch, 2 * S, 48_000, (true, true), "plain", || Ok(())).unwrap();
+        tick(
+            &mut watch,
+            2 * S,
+            48_000,
+            (true, true),
+            "plain",
+            || Ok(()),
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(
             closing(&watch),
             ["The card did not drive PipeWire's graph 2 times."]
@@ -490,11 +518,28 @@ mod tests {
     fn a_remake_that_fails_ends_the_tick_with_why() {
         let mut watch = Watch::new(44_100, true, 0);
         let mut asked = 0;
-        tick(&mut watch, 0, 48_000, (false, false), "plain", || Ok(())).unwrap();
-        let ended = tick(&mut watch, 2 * S, 48_000, (false, false), "plain", || {
-            asked += 1;
-            Err("the card's thread stopped".into())
-        });
+        tick(
+            &mut watch,
+            0,
+            48_000,
+            (false, false),
+            "plain",
+            || Ok(()),
+            &mut |_| {},
+        )
+        .unwrap();
+        let ended = tick(
+            &mut watch,
+            2 * S,
+            48_000,
+            (false, false),
+            "plain",
+            || {
+                asked += 1;
+                Err("the card's thread stopped".into())
+            },
+            &mut |_| {},
+        );
         assert_eq!(ended, Err("the card's thread stopped".into()));
         assert_eq!(asked, 1);
     }
