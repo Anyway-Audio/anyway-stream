@@ -5482,6 +5482,76 @@ mod books {
         }
     }
 
+    /// Both legs lose 423 ms: the next packet's slot is held by one that the
+    /// ring could still hold as the stream stood, and no longer once this
+    /// one is handed on.
+    #[test]
+    fn the_packet_after_a_long_loss_on_both_legs_finds_its_place() {
+        let mut m = Merger::new(config(2, 48));
+        for i in 0..=600 {
+            m.offer(0, &packet(i), i * MS);
+        }
+        assert_eq!(m.window_packets(), 1_024);
+        assert_eq!(m.offer(1, &packet(1_024), 1_024 * MS), Offer::First);
+        assert_eq!(m.offer(0, &packet(1_024), 1_024 * MS), Offer::Copy);
+    }
+
+    /// Numbers that do not hold together: a packet of 48 frames after 1,101
+    /// of one frame. Its slot holds one still in the ring, which could come
+    /// again: that one stays.
+    #[test]
+    fn a_packet_whose_place_is_taken_is_not_handed_on() {
+        let mut m = Merger::new(config(2, 48));
+        for i in 0..1_101 {
+            assert_eq!(m.offer(0, &sized(7, i, 1), i * MS / 48), Offer::First);
+        }
+        let mut long = packet(0);
+        long[2..4].copy_from_slice(&1_101u16.to_be_bytes());
+        long[4..8].copy_from_slice(&1_101u32.to_be_bytes());
+        assert_eq!(m.offer(0, &long, 23 * MS), Offer::Stale);
+        assert_eq!(m.offer(1, &sized(7, 77, 1), 23 * MS), Offer::Copy);
+    }
+
+    /// 96 frames of one channel described, 48 of two sent: known for what it
+    /// is after three packets, and one stream from then on.
+    #[test]
+    fn a_stream_in_another_format_is_followed_by_its_true_frames() {
+        let mut m = Merger::new(config(2, 96));
+        let mut first = 0;
+        for i in 0..200i64 {
+            let mut p = sized(7, i, 96);
+            p[4..8].copy_from_slice(&(i as u32 * 48).to_be_bytes());
+            first += usize::from(m.offer(0, &p, i * MS) == Offer::First);
+            m.offer(1, &p, i * MS + 1);
+        }
+        assert!(first >= 195, "{first} of 200 handed on");
+        assert!(m.counts().restarts <= 3, "{:?}", m.counts());
+    }
+
+    /// Packets shorter than described: the table holds fewer of them than
+    /// the ring does, and one further back than the table is stale also
+    /// where its slot is empty.
+    #[test]
+    fn a_repair_from_further_back_than_the_table_is_stale() {
+        let mut m = Merger::new(config(2, 48));
+        let slots = m.window_packets() as i64;
+        assert_eq!(slots, 1_024);
+        for i in 0..5 * slots {
+            if i % slots != 77 {
+                m.offer(0, &sized(7, i, 6), i * MS / 8);
+            }
+        }
+        let now = 5 * slots * MS / 8;
+        let newest = 5 * slots - 1;
+        for (i, want) in [
+            (3 * slots + 77, Offer::Stale),
+            (4 * slots + 77, Offer::First),
+        ] {
+            assert!((newest - i) * 6 < RING as i64);
+            assert_eq!(m.offer(1, &sized(7, i, 6), now), want, "{i}");
+        }
+    }
+
     /// What a leg brings again: numbers it had, some of them brought first
     /// by the other leg, are a step back also where only the table knows
     /// that; each twice is one run; the same few over and over are none.
@@ -5517,7 +5587,10 @@ mod books {
             // The other leg follows too: nothing it had before counts.
             assert_eq!(m.offer(0, &at(1_900), now + 1), Offer::First);
             assert_eq!(m.offer(1, &at(1_900), now + 2), Offer::Copy);
-            assert_eq!(m.leg_counts(0).reordered + m.leg_counts(0).lost, 0);
+            let [a, b] = [0, 1].map(|leg| m.leg_counts(leg));
+            assert_eq!(a.reordered + a.lost, 0);
+            // The restart is booked on the leg that brought it.
+            assert_eq!((a.sequence_restarts, b.sequence_restarts), (0, 1));
         }
         let mut m = start();
         for n in 0..5_000 {
