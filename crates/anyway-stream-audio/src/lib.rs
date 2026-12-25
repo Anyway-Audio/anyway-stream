@@ -900,6 +900,8 @@ impl Output {
     /// names) and starts it playing silence. The device's callback takes no
     /// lock and, once running, asks for no memory. What it plays is
     /// guarded to the card's full scale (see [`Output::guarded`]).
+    /// [`Output::open_id`] is the strict way to choose a device: this one
+    /// follows the system's default on macOS and Windows.
     pub fn open(device_name_part: Option<&str>) -> Result<Output> {
         Output::open_with(device_name_part, OutputOptions::default())
     }
@@ -928,11 +930,11 @@ impl Output {
     /// # Errors
     ///
     /// No output with that ID is there; two have it (neither is opened);
-    /// on Linux it is an alias ("default", "pipewire") or a numbered card,
-    /// not tied to a named card; or the system's error, also if the system
-    /// panics while it lists.
+    /// with ALSA (Linux) always: "choosing an output by ID isn't possible
+    /// with ALSA: its names follow whichever card has them"; or the
+    /// system's error, also if the system panics while it lists or opens.
     pub fn open_id(id: &str) -> Result<Output> {
-        Output::on(outputs::device_by_id(id)?, OutputOptions::default())
+        outputs::at_the_edge(|| Output::on(outputs::device_by_id(id)?, OutputOptions::default()))
     }
 
     fn on(device: cpal::Device, options: OutputOptions) -> Result<Output> {
@@ -1676,6 +1678,7 @@ mod tests {
     /// there is one, is probed as having the channels `Input::open` captures (on a Mac the
     /// probe shows no microphone indicator: no stream is built).
     #[test]
+    #[ignore = "opens the default microphone"]
     fn a_probe_reads_the_input_channels_without_opening_the_device() {
         let unknown = Input::probe(Some("no device is named this, 6f1c9a"));
         assert!(unknown.is_err());

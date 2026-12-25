@@ -31,11 +31,11 @@ pub struct OutputInfo {
     /// system's choice (the speaker, headphones, a Bluetooth device). Not yet tried on a real
     /// Mac or Windows computer.
     ///
-    /// On Linux (ALSA) only a device tied to a named sound card is listed
-    /// ("alsa:hw:CARD=PCH,DEV=0"). The aliases ("alsa:default", "alsa:pipewire") and the
-    /// numbered cards ("alsa:hw:CARD=0", "alsa:hw:0,0") are left out and refused by
-    /// [`Output::open_id`](crate::Output::open_id), as they may mean another device later.
-    /// If two devices have one ID, both are listed and neither is opened by it.
+    /// With ALSA (Linux and the BSDs) there are no such IDs: [`outputs`] lists nothing and
+    /// [`Output::open_id`](crate::Output::open_id) refuses, because an ALSA card's name comes
+    /// from the product's name, so another product can take it, and the aliases ("default",
+    /// "pipewire") and card numbers may mean another device later. If two devices have one ID,
+    /// both are listed and neither is opened by it.
     pub id: String,
     /// The system's name of it, with control characters taken out and at most 128
     /// characters. Two devices may have one name.
@@ -49,18 +49,18 @@ pub struct OutputInfo {
     pub combined: bool,
 }
 
-/// Whether an ID may be listed and opened: on ALSA only when tied to a named card (not an
-/// alias like "default", not a number). Other sound systems give IDs of the device itself.
-fn tied_to_a_device(id: &str) -> bool {
-    let Some(pcm) = id.strip_prefix("alsa:") else {
-        return true;
-    };
-    let Some((_, rest)) = pcm.split_once("CARD=") else {
-        return false;
-    };
-    let card = rest.split(',').next().unwrap_or("");
-    !card.is_empty() && !card.bytes().all(|b| b.is_ascii_digit())
-}
+/// Whether the sound system is ALSA, which gives no IDs that keep to one device.
+const ALSA: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+));
+
+/// What `open_id` says with ALSA.
+const NOT_WITH_ALSA: &str =
+    "choosing an output by ID isn't possible with ALSA: its names follow whichever card has them";
 
 /// A name for showing: no control characters, at most [`NAME_LIMIT`] characters.
 fn clean_name(name: &str) -> String {
@@ -72,76 +72,112 @@ fn clean_name(name: &str) -> String {
         .to_string()
 }
 
+/// What a panic said.
+fn said(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".into())
+}
+
 /// Runs `f` and turns a panic inside it (cpal's, when a device goes while it lists, on
 /// Windows) into an error, so that the caller's thread goes on.
-fn at_the_edge<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn at_the_edge<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(result) => result,
-        Err(payload) => {
-            let what = payload
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "no message".into());
-            Err(format!("the sound system failed while asking for its devices: {what}").into())
-        }
+        Err(payload) => Err(format!(
+            "the sound system failed while asking for its devices: {}",
+            said(&*payload)
+        )
+        .into()),
     }
 }
 
-/// The host's sound outputs, in the system's order. Which are left out, and what the IDs
-/// promise: see [`OutputInfo::id`].
+/// The outputs `info` makes of `devices`, a panic taken per device: a device whose `info`
+/// panics is left out, and one the iterator panics on ends the list there (what was listed
+/// stays). An error only when a panic left nothing.
+fn list_of<D>(
+    mut devices: impl Iterator<Item = D>,
+    info: impl Fn(D) -> Option<OutputInfo>,
+) -> Result<Vec<OutputInfo>> {
+    let mut list = Vec::new();
+    let mut panicked: Option<String> = None;
+    loop {
+        let device = match catch_unwind(AssertUnwindSafe(|| devices.next())) {
+            Ok(Some(device)) => device,
+            Ok(None) => break,
+            Err(payload) => {
+                panicked.get_or_insert_with(|| said(&*payload));
+                break;
+            }
+        };
+        match catch_unwind(AssertUnwindSafe(|| info(device))) {
+            Ok(Some(output)) => list.push(output),
+            Ok(None) => {}
+            Err(payload) => {
+                panicked.get_or_insert_with(|| said(&*payload));
+            }
+        }
+    }
+    match panicked {
+        Some(what) if list.is_empty() => {
+            Err(format!("the sound system failed while asking for its devices: {what}").into())
+        }
+        _ => Ok(list),
+    }
+}
+
+/// The host's sound outputs, in the system's order. What the IDs promise: see
+/// [`OutputInfo::id`]. With ALSA the list is empty, and nothing is opened to make it.
+///
+/// A panic in the system's listing, one device at a time, leaves that device out (or ends the
+/// list there); the list is an error only if nothing was listed.
 ///
 /// # Errors
 ///
-/// The system's error if it cannot list them, also when it panics while listing.
+/// The system's error if it cannot list them, also when it panics and nothing was listed.
 pub fn outputs() -> Result<Vec<OutputInfo>> {
-    at_the_edge(|| {
-        let devices = cpal::default_host().output_devices()?;
-        let info = |device: cpal::Device| {
-            // One without an ID could not be opened by it.
-            let id = device.id().ok()?.to_string();
-            if !tied_to_a_device(&id) {
-                return None;
-            }
-            let config = device.default_output_config().ok();
-            let combined = device
-                .description()
-                .is_ok_and(|d| d.interface_type() == cpal::InterfaceType::Aggregate);
-            Some(OutputInfo {
-                id,
-                name: clean_name(&device_name(&device)),
-                channels: config.as_ref().map_or(0, |c| usize::from(c.channels())),
-                rate: config.as_ref().map_or(0, |c| c.sample_rate()),
-                combined,
-            })
-        };
-        Ok(devices.filter_map(info).collect())
+    if ALSA {
+        return Ok(Vec::new());
+    }
+    let devices = at_the_edge(|| Ok(cpal::default_host().output_devices()?))?;
+    list_of(devices, |device| {
+        // One without an ID could not be opened by it.
+        let id = device.id().ok()?.to_string();
+        let config = device.default_output_config().ok();
+        let combined = device
+            .description()
+            .is_ok_and(|d| d.interface_type() == cpal::InterfaceType::Aggregate);
+        Some(OutputInfo {
+            id,
+            name: clean_name(&device_name(&device)),
+            channels: config.as_ref().map_or(0, |c| usize::from(c.channels())),
+            rate: config.as_ref().map_or(0, |c| c.sample_rate()),
+            combined,
+        })
     })
 }
 
 /// The ID of the output the system uses for programs that don't choose one, now; `None` when
-/// there is none, or none that can be named. On Linux (ALSA) the system's default is an alias
-/// that is not a device, so this is `None` there unless it names a listed output.
+/// there is none, or none that can be named: always with ALSA.
 pub fn default_output() -> Option<String> {
-    let id = at_the_edge(|| {
+    if ALSA {
+        return None;
+    }
+    at_the_edge(|| {
         Ok(cpal::default_host()
             .default_output_device()
             .and_then(|device| device.id().ok())
             .map(|id| id.to_string()))
     })
-    .ok()??;
-    named_default(id, || outputs().ok())
+    .ok()?
 }
 
-/// `id` if it may be given: tied to a device and, on ALSA, one of the `listed` outputs.
-fn named_default(id: String, listed: impl FnOnce() -> Option<Vec<OutputInfo>>) -> Option<String> {
-    if !tied_to_a_device(&id) {
-        return None;
-    }
-    if id.starts_with("alsa:") && !listed()?.iter().any(|o| o.id == id) {
-        return None;
-    }
-    Some(id)
+/// Whether `id` is in the list once only.
+#[cfg(any(target_os = "macos", test))]
+fn once_in(list: &[OutputInfo], id: &str) -> bool {
+    list.iter().filter(|o| bare(&o.id) == bare(id)).count() == 1
 }
 
 /// Whether the combined output `id` plays on the device `inner` among others (both are IDs of
@@ -149,8 +185,14 @@ fn named_default(id: String, listed: impl FnOnce() -> Option<Vec<OutputInfo>>) -
 /// say, or does not know `id`; only macOS has combined outputs, so elsewhere always.
 pub fn output_holds(id: &str, inner: &str) -> Option<bool> {
     #[cfg(target_os = "macos")]
-    return macos::parts(bare(id))
-        .map(|parts| parts.iter().any(|part| part.as_str() == bare(inner)));
+    {
+        // An ID that two devices have says nothing of either.
+        let list = outputs().ok()?;
+        if !once_in(&list, id) || !once_in(&list, inner) {
+            return None;
+        }
+        macos::parts(bare(id)).map(|parts| parts.iter().any(|part| part.as_str() == bare(inner)))
+    }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (id, inner);
@@ -164,14 +206,8 @@ fn bare(id: &str) -> &str {
     id.split_once(':').map_or(id, |(_, uid)| uid)
 }
 
-/// The index among `ids` of the device with the ID `id`: one only, and one tied to a device.
+/// The index among `ids` of the device with the ID `id`: one only.
 fn the_one(ids: &[Option<String>], id: &str) -> Result<usize> {
-    if !tied_to_a_device(id) {
-        return Err(format!(
-            "the ID \"{id}\" is not tied to a sound device (an alias or a numbered card)"
-        )
-        .into());
-    }
     let mut found = ids
         .iter()
         .enumerate()
@@ -193,15 +229,19 @@ fn the_one(ids: &[Option<String>], id: &str) -> Result<usize> {
 /// The device with the ID `id`, taken from the list: the one a host gives as its default is, on
 /// macOS and Windows, not that device but whichever the default is at each moment.
 pub(crate) fn device_by_id(id: &str) -> Result<cpal::Device> {
-    at_the_edge(|| {
-        let devices: Vec<cpal::Device> = cpal::default_host().output_devices()?.collect();
-        let ids: Vec<Option<String>> = devices
-            .iter()
-            .map(|d| d.id().ok().map(|i| i.to_string()))
-            .collect();
-        let at = the_one(&ids, id)?;
-        Ok(devices.into_iter().nth(at).expect("index from the list"))
-    })
+    if ALSA {
+        return Err(NOT_WITH_ALSA.into());
+    }
+    let devices: Vec<cpal::Device> =
+        at_the_edge(|| Ok(cpal::default_host().output_devices()?.collect()))?;
+    let ids: Vec<Option<String>> = devices
+        .iter()
+        .map(|d| {
+            catch_unwind(AssertUnwindSafe(|| d.id().ok().map(|i| i.to_string()))).unwrap_or(None)
+        })
+        .collect();
+    let at = the_one(&ids, id)?;
+    Ok(devices.into_iter().nth(at).expect("index from the list"))
 }
 
 #[cfg(target_os = "macos")]
@@ -287,60 +327,17 @@ mod tests {
     }
 
     #[test]
-    fn alsa_aliases_and_numbered_cards_are_not_devices() {
-        for bad in [
-            "alsa:default",
-            "alsa:pipewire",
-            "alsa:sysdefault",
-            "alsa:hw:CARD=0",
-            "alsa:hw:CARD=0,DEV=1",
-            "alsa:hw:0,0",
-            "alsa:plughw:CARD=",
-            "alsa:",
-        ] {
-            assert!(!tied_to_a_device(bad), "{bad}");
+    fn with_alsa_nothing_is_listed_and_nothing_opened_by_id() {
+        if !ALSA {
+            return;
         }
-        for good in [
-            "alsa:hw:CARD=PCH,DEV=0",
-            "alsa:sysdefault:CARD=USB",
-            "alsa:front:CARD=C920,DEV=0",
-            "alsa:hw:CARD=2x,DEV=0",
-            "coreaudio:AppleUSB:1:2",
-            "wasapi:{0.0.0.00000000}.{abc}",
-        ] {
-            assert!(tied_to_a_device(good), "{good}");
+        // No device is opened for any of these.
+        assert!(outputs().unwrap().is_empty());
+        assert_eq!(default_output(), None);
+        for id in ["alsa:default", "alsa:hw:CARD=PCH,DEV=0", ""] {
+            let error = crate::Output::open_id(id).err().unwrap().to_string();
+            assert!(error.contains("isn't possible with ALSA"), "{error}");
         }
-    }
-
-    /// The comment of `default_output` that ALSA's default is `None` unless it names a listed
-    /// output: tried with what ALSA gives, and with a listing that does and does not hold it.
-    #[test]
-    fn the_default_on_alsa_is_none_unless_it_names_a_listed_output() {
-        let of = |id: &str| OutputInfo {
-            id: id.into(),
-            ..OutputInfo::default()
-        };
-        // What cpal's ALSA host gives as its default, whatever the machine has.
-        assert_eq!(
-            named_default("alsa:default".into(), || panic!("not asked")),
-            None
-        );
-        assert_eq!(named_default("alsa:pipewire".into(), || None), None);
-        let card = "alsa:hw:CARD=PCH,DEV=0";
-        assert_eq!(named_default(card.into(), || None), None);
-        assert_eq!(
-            named_default(card.into(), || Some(vec![of("alsa:hw:CARD=X,DEV=0")])),
-            None
-        );
-        assert_eq!(
-            named_default(card.into(), || Some(vec![of(card)])),
-            Some(card.into())
-        );
-        // Other sound systems: not listed first.
-        assert_eq!(
-            named_default("coreaudio:x".into(), || panic!("not asked")),
-            Some("coreaudio:x".into())
-        );
     }
 
     #[test]
@@ -376,12 +373,45 @@ mod tests {
     }
 
     #[test]
-    fn an_alias_is_refused_by_its_id() {
-        let ids = some(&["alsa:default", "alsa:hw:CARD=0"]);
-        for id in ["alsa:default", "alsa:hw:CARD=0"] {
-            let error = the_one(&ids, id).unwrap_err().to_string();
-            assert!(error.contains("not tied to a sound device"), "{error}");
-        }
+    fn a_doubled_id_says_nothing_of_holding() {
+        let of = |id: &str| OutputInfo {
+            id: id.into(),
+            ..OutputInfo::default()
+        };
+        let list = [of("coreaudio:a"), of("coreaudio:b"), of("coreaudio:a")];
+        assert!(!once_in(&list, "coreaudio:a"));
+        assert!(!once_in(&list, "a"));
+        assert!(once_in(&list, "coreaudio:b"));
+        assert!(!once_in(&list, "coreaudio:c"));
+    }
+
+    #[test]
+    fn a_panic_on_one_device_leaves_the_rest_listed() {
+        let of = |id: &str| OutputInfo {
+            id: id.into(),
+            ..OutputInfo::default()
+        };
+        let info = |n: u8| match n {
+            1 => panic!("device 1 went"),
+            2 => None,
+            n => Some(of(&n.to_string())),
+        };
+        let list = list_of([0u8, 1, 2, 3].into_iter(), info).unwrap();
+        assert_eq!(list, [of("0"), of("3")]);
+        // Nothing but a panic: an error that says so.
+        let error = list_of([1u8].into_iter(), info).unwrap_err().to_string();
+        assert!(error.contains("device 1 went"), "{error}");
+        // The iterator itself panics: what was listed stays.
+        let mut n = 0;
+        let flaky = std::iter::from_fn(|| {
+            n += 1;
+            if n == 3 {
+                panic!("list went");
+            }
+            Some(n)
+        });
+        let list = list_of(flaky, |n: u8| Some(of(&n.to_string()))).unwrap();
+        assert_eq!(list, [of("1"), of("2")]);
     }
 
     #[test]
@@ -412,7 +442,6 @@ mod tests {
             return;
         };
         for output in &list {
-            assert!(tied_to_a_device(&output.id));
             if list.iter().filter(|o| o.id == output.id).count() == 1 {
                 let found = device_by_id(&output.id).map(|d| d.id().map(|i| i.to_string()));
                 assert_eq!(found.unwrap().unwrap(), output.id);
@@ -424,8 +453,5 @@ mod tests {
             assert!(error.is_some());
         }
         assert_eq!(output_holds("nothing:here", "nothing"), None);
-        if let Some(id) = default_output() {
-            assert!(list.iter().any(|o| o.id == id) || !id.starts_with("alsa:"));
-        }
     }
 }

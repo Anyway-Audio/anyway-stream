@@ -24,16 +24,20 @@ output, and when the device is unplugged it fails and is silent.
 `output_holds()` says whether a combined output (macOS) plays on a device
 among others. Not yet tried on macOS or Windows.
 
-A wrong device never plays, and an opened output is that device and no other:
-on Linux only outputs tied to a named sound card are listed and opened (the
-aliases "default" and "pipewire" and numbered cards are left out and refused),
-and `default_output()` is `None` there unless it names a listed output. Two
-outputs with one ID are both listed, but opening by that ID is refused with an
-error that says why. Names have no control characters and at most 128
-characters. A panic inside the system's listing (seen as a risk on Windows) is
-caught and comes back as an error. `OutputInfo::id` now says what an ID
-promises and what is not verified (USB devices without a serial number, two
-identical ones, iOS). Tests no longer open real sound devices by default.
+A wrong device never plays, and an opened output is that device and no other.
+With ALSA (Linux) there is no such ID, so `outputs()` lists nothing,
+`default_output()` is `None` and `open_id()` refuses ("choosing an output by ID
+isn't possible with ALSA: its names follow whichever card has them"): an ALSA
+card's name comes from the product's name, so another product can take it.
+Two outputs with one ID are both listed, but opening by that ID is refused
+with an error that says why, and `output_holds()` is `None` for it. Names have
+no control characters and at most 128 characters. A panic inside the system's
+listing (a risk on Windows) is caught per device and comes back as an error or
+a shorter list, and `open_id()` catches one while opening. `OutputInfo::id`
+says what an ID promises and what is not verified (USB devices without a
+serial number, two identical ones, iOS). `Output::open(Some(..))` stays as it
+was; `open_id()` is the strict one. Tests no longer open real sound devices
+or the microphone by default.
 
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
