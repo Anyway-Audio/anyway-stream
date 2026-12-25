@@ -611,3 +611,92 @@ mod tests {
         }
     }
 }
+
+/// The rules by themselves, packet by packet.
+#[cfg(test)]
+mod rules {
+    use super::*;
+
+    /// A packet of 48 frames read as described, 288 bytes, at `sequence`,
+    /// stamped `timestamp`.
+    fn at(sequence: u16, timestamp: u32) -> Heard {
+        Heard {
+            sequence,
+            timestamp,
+            frames: 48,
+            bytes: 288,
+        }
+    }
+
+    /// Against the definition: a frame of `bits` bits, a whole number of 16,
+    /// 20 or 24 bit samples (32 is two of 16), `frames` of which fill the
+    /// payload, or all but its last half byte where samples have 20 bits.
+    #[test]
+    fn the_bits_of_a_frame_are_those_that_fill_the_payload() {
+        for bytes in 0..400u32 {
+            for frames in -2..200i32 {
+                let fills =
+                    |bits: u32, of: u32| i64::from(bits) * i64::from(frames) == i64::from(of);
+                let whole = (1..=bytes * 8)
+                    .find(|&b| fills(b, bytes * 8) && [16, 20, 24].iter().any(|w| b % w == 0));
+                let half = (20..=bytes * 8)
+                    .step_by(20)
+                    .find(|&b| fills(b, bytes * 8 - 4));
+                assert_eq!(
+                    frame_bits(bytes, frames),
+                    whole.or(half),
+                    "{bytes} {frames}"
+                );
+            }
+        }
+        assert_eq!(frame_bits(u32::MAX, 48), None);
+    }
+
+    /// A guard that found another format: packets of 24 frames that read as
+    /// 48.
+    fn found() -> FrameGuard {
+        let mut guard = FrameGuard::default();
+        assert_eq!(guard.take(at(0, 0)), Verdict::Fits);
+        assert_eq!(guard.take(at(1, 24)), Verdict::Fits);
+        let before = [at(0, 0), at(1, 24)];
+        assert_eq!(guard.take(at(2, 48)), Verdict::Found(before, 24));
+        guard
+    }
+
+    #[test]
+    fn what_was_found_stays_until_a_step_fits_or_it_is_forgotten() {
+        // A copy, a gap that does not fit and one between two sizes: as it was.
+        for next in [
+            at(2, 48),
+            at(5, 48 + 3 * 24),
+            Heard {
+                frames: 24,
+                ..at(5, 48 + 3 * 48)
+            },
+        ] {
+            assert_eq!(found().take(next), Verdict::Wrong(24), "{next:?}");
+        }
+        // The described step, also over a gap and backwards: over.
+        for next in [at(3, 96), at(5, 48 + 3 * 48), at(1, 0)] {
+            let mut guard = found();
+            assert_eq!(guard.take(next), Verdict::Fits, "{next:?}");
+            assert_eq!(guard.sent_frames(next), 48);
+        }
+        let mut guard = found();
+        assert_eq!(guard.sent_frames(at(3, 72)), 24);
+        guard.forget();
+        assert_eq!(guard.take(at(4, 96)), Verdict::Fits);
+        assert_eq!(guard.take(at(5, 144)), Verdict::Fits);
+    }
+
+    #[test]
+    fn two_steps_of_different_formats_are_not_one() {
+        let mut guard = FrameGuard::default();
+        guard.take(at(0, 0));
+        // 24 frames of 96 bits, then 12 of 192: a stray each.
+        assert_eq!(guard.take(at(1, 24)), Verdict::Fits);
+        assert_eq!(guard.take(at(2, 36)), Verdict::Fits);
+        let before = [at(1, 24), at(2, 36)];
+        assert_eq!(guard.take(at(3, 48)), Verdict::Found(before, 12));
+    }
+}
