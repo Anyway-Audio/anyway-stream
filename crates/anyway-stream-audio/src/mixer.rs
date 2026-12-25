@@ -2572,3 +2572,7 @@ mod tests {
         assert_eq!(ids, [Some(FeedId(1)), Some(FeedId(2))]);
     }
 }
+
+#[cfg(test)]
+#[path = "mixer_attack.rs"]
+mod attack;
