@@ -13,6 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a card said to be on PTP after PTP was gone
+
+`anyway-card-bridge`, and `anyway card`. With the PTP lock lost, the card ran
+on from its last time, and its state went on saying PTP, with a grandmaster
+of zeros and a jitter of 0: the best reading there is. The state is now
+`ClockState::Held`, and the loss and the return are told (`Told::PtpLost` and
+`Told::PtpAgain`, new). What is heard does not change.
+
 ### Fixed: "traceable time" said on after the grandmaster was gone
 
 `anyway-stream`, `anyway send`. When the PTP grandmaster disappeared and no

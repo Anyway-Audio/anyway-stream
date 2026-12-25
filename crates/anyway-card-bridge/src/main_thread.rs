@@ -340,6 +340,22 @@ pub enum Told {
         /// There are sends, withdrawn to be announced again.
         has_sends: bool,
     },
+    /// The PTP lock the card's clock followed is gone (its grandmaster was
+    /// `grandmaster`), and no other has taken over: the card, its feeds and
+    /// its sends run on from the last model of it, on this machine's own
+    /// clock ([`ClockState::Held`](crate::ClockState::Held)).
+    #[non_exhaustive]
+    PtpLost {
+        /// The last grandmaster's clock identity, as printed.
+        grandmaster: String,
+    },
+    /// PTP is locked again, to `grandmaster`, after [`Told::PtpLost`]: the
+    /// card follows it.
+    #[non_exhaustive]
+    PtpAgain {
+        /// The grandmaster's clock identity, as printed.
+        grandmaster: String,
+    },
     /// The old sends did not come back from the real-time thread within
     /// 2 s: the new ones are opened anyway.
     SendsNotBack,
@@ -755,6 +771,10 @@ pub(crate) struct Main<N: Network> {
     /// if given: counted again in the card's frames each time its format
     /// changes ([`Main::set_format`]), into `options`.
     pub(crate) link_offset_ms: Option<f64>,
+    /// The card is on PTP, and PTP gives no model now ([`Told::PtpLost`]).
+    pub(crate) ptp_lost: bool,
+    /// The grandmaster it followed when PTP last gave one.
+    followed: String,
     next_feed: u32,
     next_send: u32,
 }
@@ -836,6 +856,8 @@ impl<N: Network> Main<N> {
             not_driving: 0,
             rerate: None,
             link_offset_ms: None,
+            ptp_lost: false,
+            followed: String::new(),
             next_feed,
             next_send: 0,
         }
@@ -882,6 +904,7 @@ impl<N: Network> Main<N> {
             self.take_back(item);
         }
         self.watch_late_ptp(now);
+        self.watch_ptp();
         self.reopen_sends(now);
         self.open_waiting_sends(now);
         self.outbox.flush(&self.to_engine);
@@ -976,6 +999,22 @@ impl<N: Network> Main<N> {
                 kept: self.clock,
             }),
             LateLock::Wait => {}
+        }
+    }
+
+    /// While the card is on PTP: tells when the lock is lost, and when it is
+    /// back.
+    fn watch_ptp(&mut self) {
+        let lost = self.clock == CardClock::Ptp && self.net.ptp_model().is_none();
+        if !lost && self.clock == CardClock::Ptp {
+            self.followed = self.net.ptp_grandmaster();
+        }
+        if lost != std::mem::replace(&mut self.ptp_lost, lost) {
+            let grandmaster = self.followed.clone();
+            self.to_tell.push(match lost {
+                true => Told::PtpLost { grandmaster },
+                false => Told::PtpAgain { grandmaster },
+            });
         }
     }
 
@@ -2728,6 +2767,39 @@ mod tests {
             [Told::Receiving { stream, .. }] if *stream == new
         ));
         assert!(b.sent().is_empty());
+    }
+
+    #[test]
+    fn a_ptp_lock_lost_and_back_is_told_once_each() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Ptp, Capacity { feeds: 0, sends: 0 });
+        let grandmaster = b.main.net.ptp_grandmaster();
+        b.pass(T0);
+        assert!(b.main.take_told().is_empty());
+        b.main.net.ptp.as_mut().unwrap().locked = false;
+        b.pass(T0 + S);
+        b.pass(T0 + 2 * S);
+        assert!(b.main.ptp_lost);
+        let told = Told::PtpLost {
+            grandmaster: grandmaster.clone(),
+        };
+        assert_eq!(b.main.take_told(), [told]);
+        b.main.net.ptp.as_mut().unwrap().locked = true;
+        b.pass(T0 + 3 * S);
+        b.pass(T0 + 4 * S);
+        assert!(!b.main.ptp_lost);
+        assert_eq!(b.main.take_told(), [Told::PtpAgain { grandmaster }]);
+        // Not a card on another clock.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Mac, Capacity { feeds: 0, sends: 0 });
+        b.pass(T0);
+        assert!(!b.main.ptp_lost && b.main.take_told().is_empty());
     }
 
     /// The sources of the description go with it to each join, and are kept

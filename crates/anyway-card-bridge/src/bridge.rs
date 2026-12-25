@@ -1669,6 +1669,7 @@ where
             .clock_owner
             .and_then(|slot| main.receives.get(slot))
             .and_then(|receive| receive.id);
+        let ptp = ptp.filter(|_| !main.ptp_lost);
         let clock = clock_state(line_state, main.clock, settling_for, why, ptp, owner);
         let lead = shared.lead_min.swap(i64::MAX, Ordering::Relaxed);
         let mut feeds = Vec::new();

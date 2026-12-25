@@ -55,6 +55,20 @@ impl Told {
         }
     }
 
+    /// [`Told::PtpLost`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn ptp_lost(grandmaster: impl Into<String>) -> Told {
+        let grandmaster = grandmaster.into();
+        Told::PtpLost { grandmaster }
+    }
+
+    /// [`Told::PtpAgain`]: feature `test-support`,
+    /// outside the crate's stability promise.
+    pub fn ptp_again(grandmaster: impl Into<String>) -> Told {
+        let grandmaster = grandmaster.into();
+        Told::PtpAgain { grandmaster }
+    }
+
     /// [`Told::Matched`]: feature `test-support`,
     /// outside the crate's stability promise.
     pub fn matched(feed: FeedId, name: impl Into<String>, rate: u32, was: u32) -> Told {

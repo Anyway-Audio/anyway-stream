@@ -78,6 +78,13 @@ pub fn told_words(told: &Told) -> String {
                 ""
             }
         ),
+        Told::PtpLost { grandmaster, .. } => format!(
+            "The PTP clock is gone (grandmaster {grandmaster}): the card runs on from its last \
+             time, on this Mac's own clock."
+        ),
+        Told::PtpAgain { grandmaster, .. } => {
+            format!("The card follows PTP again (grandmaster {grandmaster}).")
+        }
         Told::SendsNotBack => "The old sends did not come back from the card's thread within 2 s; \
              the new ones are opened anyway (the card's thread lets go of the old ones \
              before it starts the new)."
@@ -389,7 +396,7 @@ impl fmt::Display for ClockLine {
             ClockLine::Ptp(text) => f.write_str(text),
             ClockLine::StreamTimed(name) => write!(f, "stream-timed by \"{}\"", shown(name)),
             ClockLine::FreeRunning => f.write_str("free-running"),
-            ClockLine::Held => f.write_str("holding the last stream clock (its stream stopped)"),
+            ClockLine::Held => f.write_str("holding the last clock (it is gone)"),
             ClockLine::Unknown(text) => write!(f, "an unknown state ({text})"),
         }
     }
@@ -1190,6 +1197,19 @@ mod tests {
     }
 
     #[test]
+    fn a_ptp_clock_gone_and_back_is_said() {
+        assert_eq!(
+            told_words(&Told::ptp_lost("00-11-22-FF-FE-33-44-55")),
+            "The PTP clock is gone (grandmaster 00-11-22-FF-FE-33-44-55): the card runs on from \
+             its last time, on this Mac's own clock."
+        );
+        assert_eq!(
+            told_words(&Told::ptp_again("00-11-22-FF-FE-33-44-55")),
+            "The card follows PTP again (grandmaster 00-11-22-FF-FE-33-44-55)."
+        );
+    }
+
+    #[test]
     fn the_status_line_gives_each_clock_state() {
         let lines: Vec<String> = [
             ClockLine::Waiting,
@@ -1531,7 +1551,7 @@ mod tests {
         );
         assert_eq!(
             line(ClockState::Held, None),
-            "holding the last stream clock (its stream stopped)"
+            "holding the last clock (it is gone)"
         );
         assert_eq!(
             line(ClockState::stream(FeedId::for_tests(0)), None),
