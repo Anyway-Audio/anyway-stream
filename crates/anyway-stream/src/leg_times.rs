@@ -390,6 +390,53 @@ mod tests {
         assert_eq!(times.legs[1].recent, [5 * MS; 3]);
     }
 
+    /// Packets of both legs in the order they come, the second 5 ms later;
+    /// from `jump_at` on the timestamps are 100 ms further on.
+    fn jumping(times: &mut LegTimes, to: i64, jump_at: i64, told: bool) {
+        for at in 0..to {
+            for (leg, k) in [(0, at), (1, at - 5)] {
+                if k < 0 {
+                    continue;
+                }
+                if told && leg == 0 && k == jump_at {
+                    times.restarted();
+                }
+                let jump = if k >= jump_at { 100 } else { 0 };
+                times.packet(leg, at * MS, ((k + jump) * 48) as u32, SILENT);
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_between_the_two_legs_ends_the_window() {
+        // The window's last packets are the new stream's on one leg only.
+        let mut times = LegTimes::new(48_000, 10 * MS);
+        jumping(&mut times, 204, 198, false);
+        assert_eq!(times.legs[1].behind, Some(105 * MS), "why it is told");
+        let mut times = LegTimes::new(48_000, 10 * MS);
+        jumping(&mut times, 204, 198, true);
+        assert_eq!(times.legs[1].behind, None);
+    }
+
+    #[test]
+    fn the_first_difference_is_known_after_200_ms_and_the_next_a_second_later() {
+        let mut times = LegTimes::new(48_000, 10 * MS);
+        jumping(&mut times, 200, i64::MAX, false);
+        assert_eq!(times.legs[1].known, 0);
+        let mut times = LegTimes::new(48_000, 10 * MS);
+        jumping(&mut times, 1_199, i64::MAX, false);
+        assert_eq!(
+            (times.legs[1].known, times.legs[1].behind),
+            (1, Some(5 * MS))
+        );
+        // One odd window of three changes nothing.
+        let mut leg = LegTime::NEW;
+        for (measured, behind) in [(5, 5), (7, 7), (90, 7), (6, 7), (6, 6), (-3, 6), (4, 4)] {
+            leg.measured(measured);
+            assert_eq!(leg.behind, Some(behind));
+        }
+    }
+
     /// Not a check: what it costs a packet.
     /// `cargo test --release -p anyway-stream --lib what_a_packet_costs -- --ignored --nocapture`
     #[test]
