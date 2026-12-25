@@ -484,7 +484,7 @@ impl Browser {
         }
     }
 
-    /// How many new SAP sessions were dropped because the directory held
+    /// How many SAP sessions were dropped, or gave way, because the directory held
     /// [`MAX_SESSIONS`](crate::discovery::MAX_SESSIONS) already.
     pub fn sap_dropped(&self) -> u64 {
         self.directory.dropped()

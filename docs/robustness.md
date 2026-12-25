@@ -74,7 +74,7 @@ states are not evidence of which network a packet came from there.
 | RTSP description | 64 KiB, 2 to 3 s for the whole exchange | fetch fails | a description is a few KiB |
 | RAVENNA description fetches | 16 at once; an attempt tries at most 2 addresses at once, 2 s each, the next attempt the next ones; 5 tries, 1 to 8 s apart; at most 1024 waiting and 64 withdrawn ones remembered for 60 s | the others wait their turn, the one due longest first | a session found is described within 22 rounds of 2 s with 256 sessions held (multicast DNS), 70 with 1024 (DNS server), however many never answer |
 | DNS answer over TCP | one at a time, off the browse thread; 2 s for the whole exchange | another cut-short answer meanwhile is left, its question asked again at the browser's next interval (the list at least every 30 s, a session's records until known); a late answer dropped | a DNS server answers in milliseconds |
-| SAP sessions | `discovery::MAX_SESSIONS` = 1024 | new one dropped and counted; held ones still refresh | far more than a LAN announces |
+| SAP sessions | `discovery::MAX_SESSIONS` = 1024 | the sender with the most gives way to one with less, else the new one is dropped; both counted; held ones still refresh | far more than a LAN announces |
 | SAP description bytes | `discovery::MAX_DIRECTORY_BYTES` = 4 MiB | new one dropped and counted; a new version of a held session that does not fit is dropped and counted, and the old version removed (`Event::Removed`) | 1024 real descriptions take under 2 MiB; datagram-sized ones would take 80 MiB |
 | SAP session lifetime | `Session::expiry_ns`: ten of its intervals (the lower median of its latest 8 gaps), at least `EXPIRY_NS` = 300 s, at most `MAX_EXPIRY_NS` = 1 h unheard | removed | announcements repeat about every 30 s; a sender at RFC 2974's 300 s or more is held through its gaps; the hour is a ceiling, not RFC 2974 3.2's floor, so a stream gone without a deletion is not offered for an hour |
 | RAVENNA sessions, DNS-server browse | `ravenna::MAX_ENTRIES` = 1024 | new one dropped and counted | as SAP |
@@ -159,9 +159,11 @@ mDNS browser displaces only instances that hold nothing but their PTR.
 What cannot be avoided on a network where the origin of a packet is not
 known:
 
-- A host can fill the SAP directory (1024 sessions or 4 MiB) with
-  sessions of forged origins for 300 s; a real session first announced
-  meanwhile is not listed. The count of dropped sessions shows it. It can
+- A host can fill the SAP directory (1024 sessions or 4 MiB) for 300 s,
+  but not from one address: that one's sessions give way to any other
+  device's. Only one that forges as many sender addresses as there are
+  places, with one session each, still keeps a new device out. The count of
+  dropped sessions shows it. It can
   not replace or delete a session another address announced, unless it
   forges the address it sends from too: see "Who sent an announcement" in
   [how-it-works.md](how-it-works.md).

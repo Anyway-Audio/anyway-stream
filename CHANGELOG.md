@@ -40,6 +40,14 @@ under them and stay as written.
 - With no path as described, the stream is silent and counted in `misframed`, as before.
 - **Added** (`anyway-stream`) `LegCounts::format_differs` and `LegDisagreement::Format`.
 
+### Fixed: one sender could keep every new device off the list (SAP)
+
+- The list has 1,024 places (4 MiB), and they went to the first who came: one host with that many
+  announcements kept every new device out. Now the sender with the most gives way to one with less, by
+  number and by bytes; no sender's only session does.
+- `Directory::expire()` also returns the sessions that gave way, and `dropped()` counts them.
+- Not solved: a host that forges a thousand sender addresses, with one session each.
+
 ### Fixed: a double click in a send when the sound card's thread was held off
 
 - A sound input's block is stamped by the thread that takes it. Held off for more than 2 ms just before
