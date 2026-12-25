@@ -445,7 +445,10 @@ pub struct SendState {
     pub packets: u64,
     /// The loudest sample sent since the state was last taken.
     pub peak: f32,
-    /// Packets sent without (all of) the card's audio.
+    /// Packets sent without (all of) the card's audio: the card had not been
+    /// given it (its sound server restarted, or no program plays to a card
+    /// that one uses), had it no longer, or was settling. Not while no
+    /// program uses the card at all, where the card can tell.
     pub without_audio: u64,
     /// Opened and on the real-time thread; not while it waits
     /// ([`SendState::waiting`]).

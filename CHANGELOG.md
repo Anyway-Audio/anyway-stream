@@ -13,6 +13,15 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: card sends without audio that were not counted
+
+`anyway-card-bridge`. When the card's outputs were given nothing more (after a
+restart of PipeWire, say), its sends went on with silence and
+`SendState::without_audio` stayed where it was: only the card's trouble told.
+Those packets are counted now, though not while no program uses the card. The
+audio does not change. Tested with the fake card, not with PipeWire or on a
+Mac.
+
 ### Fixed: a full disk ended `anyway receive`, and the sound with it
 
 `anyway-cli`. When a recording (`--wav`) could not be written any more, `receive

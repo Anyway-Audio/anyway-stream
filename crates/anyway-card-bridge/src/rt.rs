@@ -1053,7 +1053,7 @@ impl<C: CardIo, S> Engine<C, S> {
         while from < to && outputs > 0 {
             let n = ((to - from) as usize).min(MAX_BLOCK);
             let out = &mut self.out[..n * outputs];
-            self.card.read_output(from, out)?;
+            let real = self.card.read_output(from, out)?;
             let lost = match late {
                 true => self.card.oldest_output(from).saturating_sub(from),
                 false => 0,
@@ -1063,7 +1063,20 @@ impl<C: CardIo, S> Engine<C, S> {
                 self.history.push_lost(from, outputs, lost as usize);
             }
             let read = &out[lost as usize * outputs..];
+            // What the card did not have yet, at the end: not its audio
+            // either, unless no program plays to it, when there is none to
+            // miss.
+            let missing = (n - real.min(n)).saturating_sub(lost as usize);
+            let missing = match missing > 0 && !self.card.health().idle {
+                true => silent_at_end(read, outputs, missing),
+                false => 0,
+            };
+            let (read, gone) = read.split_at(read.len() - missing * outputs);
             self.history.push(from + lost, outputs, read);
+            if !gone.is_empty() {
+                let at = from + (n - missing) as u64;
+                self.history.push_lost(at, outputs, missing);
+            }
             from += n as u64;
         }
         self.next_out = Some(from);
@@ -1138,6 +1151,15 @@ impl<'a> Cutter<'a> {
             counters: self.counters,
         }
     }
+}
+
+/// How many frames at the end of `read` (`channels` wide) are silent, at
+/// most `most`. Of the frames a card says it did not have, those that can be
+/// told to be at the end: a card may count others it missed in between, and
+/// no frame with audio is taken for one.
+fn silent_at_end(read: &[f32], channels: usize, most: usize) -> usize {
+    let rows = read.chunks_exact(channels).rev().take(most);
+    rows.take_while(|row| row.iter().all(|&s| s == 0.0)).count()
 }
 
 /// Cuts a send's packets from the card's output history.
@@ -2039,6 +2061,8 @@ mod tests {
         epoch: u32,
         /// The oldest frame of its outputs it still has.
         oldest: u64,
+        /// One past the newest frame its outputs were given, if they stopped.
+        head: Option<u64>,
     }
 
     /// The Mac card's input lead and output lag, the fake card's by default
@@ -2071,6 +2095,7 @@ mod tests {
                     health: CardHealth::default(),
                     epoch: 0,
                     oldest: 0,
+                    head: None,
                 }),
             }
         }
@@ -2172,14 +2197,18 @@ mod tests {
                 .reads
                 .push((frame, out.len() / outputs));
             self.state.borrow_mut().read_samples.push(out.len());
-            let oldest = self.state.borrow().oldest;
+            let (oldest, head) = (self.state.borrow().oldest, self.state.borrow().head);
             for (at, row) in (frame..).zip(out.chunks_exact_mut(outputs)) {
                 for (c, sample) in row.iter_mut().enumerate() {
-                    *sample = if at < oldest { 0.0 } else { output(at, c) };
+                    let held = at >= oldest && head.is_none_or(|head| at < head);
+                    *sample = if held { output(at, c) } else { 0.0 };
                 }
             }
             // As PipeWire's card: only what is not there yet is not real.
-            Ok(out.len() / outputs)
+            let frames = out.len() / outputs;
+            Ok(head.map_or(frames, |head| {
+                (head.saturating_sub(frame) as usize).min(frames)
+            }))
         }
         fn oldest_output(&self, _: u64) -> u64 {
             self.state.borrow().oldest
@@ -2523,6 +2552,39 @@ mod tests {
             }
             assert_eq!(count(&bench) - before, with_silence, "{what}");
             assert_eq!(with_silence, silent, "{what}");
+        }
+    }
+
+    /// A card whose outputs come no more (its sound server restarted, say):
+    /// each packet cut from then on is counted, those before keep their
+    /// audio, and nothing is counted while no program uses the card.
+    #[test]
+    fn a_packet_past_what_the_card_was_given_is_counted_as_without_audio() {
+        for idle in [false, true] {
+            let mut bench = Bench::new(Clock::Fixed(model(0.0)), 0, 1);
+            bench.settle(None);
+            bench.run(300, None);
+            // Within a tick's read.
+            let last = bench.engine.next_out.unwrap() + 20;
+            bench.engine.card.state.borrow_mut().head = Some(last);
+            bench.engine.card.state.borrow_mut().health.idle = idle;
+            bench.run(100, None);
+            let end = bench.engine.next_out.unwrap();
+            let mut samples = [9.0f32; 2];
+            for frame in last - 100..end {
+                let real = bench
+                    .engine
+                    .history
+                    .take_each(frame as i64, 1, &[1, 2], &mut samples);
+                let held = frame < last;
+                assert_eq!(real == 1, held || idle, "frame {frame} of {last}");
+                let audio = if held {
+                    [output(frame, 1), output(frame, 2)]
+                } else {
+                    [0.0; 2]
+                };
+                assert_eq!(samples, audio, "frame {frame}");
+            }
         }
     }
 
