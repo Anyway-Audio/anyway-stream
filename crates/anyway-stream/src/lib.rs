@@ -88,7 +88,17 @@ pub mod ring;
 pub mod send_session;
 pub mod sender;
 pub mod sleep;
+#[cfg(test)]
+mod stamp_alike;
 mod stamp_line;
+// The copy without the quick path has it switched off with a bound that is
+// the largest number: a comparison that is never true, on purpose.
+#[cfg(test)]
+#[allow(dead_code, clippy::absurd_extreme_comparisons)]
+mod stamp_noquick;
+#[cfg(test)]
+#[allow(dead_code)]
+mod stamp_old;
 pub mod steadiness;
 // The SRTP packet transform, not yet used by any session (feature `srtp`).
 #[cfg(feature = "srtp")]
