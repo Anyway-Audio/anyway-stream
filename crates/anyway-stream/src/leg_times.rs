@@ -93,8 +93,6 @@ struct LegTime {
     /// How many windows in a row it was off the line, with `behind` taken
     /// off.
     off: u8,
-    /// Where its earliest packet was when it was last on the line, and when.
-    on_line: Option<(i64, i64)>,
     /// How much later than the clock's line it brings packets.
     behind: Option<i64>,
     /// `behind` holds now, so its packets are given to the clock.
@@ -109,7 +107,6 @@ impl LegTime {
         before: None,
         noise: 0,
         off: 0,
-        on_line: None,
         behind: None,
         holds: false,
     };
@@ -130,28 +127,33 @@ impl LegTime {
         self.holds && self.packets >= LEAST_PACKETS && self.off_line().abs() < self.moved_ns()
     }
 
+    /// Its earliest packet of the window, with what is known of its path
+    /// taken off.
+    fn corrected(&self) -> i64 {
+        self.least - self.behind.unwrap_or(0)
+    }
+
     /// How much of what it is off the line is its path's: as far as that
-    /// moved since it was on the line. For what is left a sender's crystal
-    /// can be the reason, or a line whose rate is wrong: the clock's to
-    /// learn.
-    fn path_moved(&self, now_ns: i64) -> i64 {
-        let from = self.off_line();
-        let Some((place, at)) = self.on_line else {
+    /// moved since it was on the line, by more than a sender's crystal can
+    /// be the reason for. Where it did not, the line is wrong, or its rate:
+    /// the clock's to learn.
+    fn path_moved(&self, on_line: Option<(i64, i64)>, now_ns: i64) -> i64 {
+        let off = self.off_line();
+        let Some((place, at)) = on_line else {
             return 0;
         };
-        let moved = self.least - place;
+        let moved = self.corrected() - place;
         let clocks = (now_ns - at) * SENDER_PPM / 1_000_000;
-        if (moved > 0) != (from > 0) || moved.abs() < 2 * clocks {
+        if (moved > 0) != (off > 0) || moved.abs() < clocks {
             return 0;
         }
-        moved.abs().min(from.abs()) * from.signum()
+        moved.abs().min(off.abs()) * off.signum()
     }
 
     /// That is taken off from now on.
-    fn take_off(&mut self, now_ns: i64) {
-        let behind = self.behind.unwrap_or(0) + self.path_moved(now_ns);
+    fn take_off(&mut self, on_line: Option<(i64, i64)>, now_ns: i64) {
+        let behind = self.behind.unwrap_or(0) + self.path_moved(on_line, now_ns);
         self.behind = Some(if behind.abs() <= MOST_NS { behind } else { 0 });
-        self.on_line = Some((self.least, now_ns));
         self.off = 0;
     }
 }
@@ -224,6 +226,9 @@ pub(crate) struct LegTimes {
     /// near to that the leg on it comes.
     line: Option<i64>,
     near_ns: i64,
+    /// Where the leg on the line was when it was last right on it, with what
+    /// is known of its path taken off, and when.
+    on_line: Option<(i64, i64)>,
     /// The newest timestamp given to the clock, and the newest to come.
     given: Option<u32>,
     newest: Option<u32>,
@@ -246,6 +251,7 @@ impl LegTimes {
             resuming: false,
             line: None,
             near_ns: MOVED_NS,
+            on_line: None,
             given: None,
             newest: None,
             late: Late::NEW,
@@ -262,9 +268,9 @@ impl LegTimes {
     }
 
     fn begin_again(&mut self) {
-        (self.window, self.line) = (None, None);
+        (self.window, self.line, self.on_line) = (None, None, None);
         for l in &mut self.legs {
-            (l.before, l.off, l.on_line) = (None, 0, None);
+            (l.before, l.off) = (None, 0);
         }
     }
 
@@ -410,7 +416,7 @@ impl LegTimes {
             // No leg to go by, but the clock's line itself, which ran on.
             let l = &mut self.legs[first];
             if !self.resuming {
-                l.take_off(self.now_ns);
+                l.take_off(self.on_line, self.now_ns);
             } else if l.off_line().abs() >= l.moved_ns() {
                 let lag = l.least_lag.filter(|lag| lag.abs() <= MOST_NS);
                 l.behind = Some(lag.unwrap_or(0));
@@ -421,7 +427,7 @@ impl LegTimes {
             let l = &mut self.legs[line];
             l.off += 1;
             if settled && l.off >= MOVED_FOR {
-                l.take_off(self.now_ns);
+                l.take_off(self.on_line, self.now_ns);
             }
             line
         };
@@ -431,12 +437,12 @@ impl LegTimes {
         // Where the leg on the line is; while it is off it, where it was.
         let stands = match from.off {
             0 => from.least,
-            _ => from.least - from.path_moved(self.now_ns),
+            _ => from.least - from.path_moved(self.on_line, self.now_ns),
         };
         for (n, l) in self.legs.iter_mut().enumerate() {
             if l.packets < LEAST_PACKETS {
                 l.holds = false;
-                (l.before, l.off, l.on_line) = (None, 0, None);
+                (l.before, l.off) = (None, 0);
                 continue;
             }
             if let Some(before) = l.before {
@@ -450,11 +456,13 @@ impl LegTimes {
                 l.holds = true;
                 if l.off_line().abs() < l.moved_ns() {
                     l.off = 0;
-                    l.on_line = Some((l.least, self.now_ns));
+                }
+                if l.off_line().abs() < l.moved_ns() / 3 {
+                    self.on_line = Some((l.corrected(), self.now_ns));
                 }
                 continue;
             }
-            (l.off, l.on_line) = (0, Some((l.least, self.now_ns)));
+            l.off = 0;
             let apart = l.least - stands;
             let near = l.moved_ns();
             let drifts = |b: i64| (base + apart - b).abs() < near && (b - base).abs() < near;
@@ -480,6 +488,7 @@ impl LegTimes {
             l.behind = l.behind.map(|b| b - off);
         }
         self.line = Some(stands - base + off);
+        self.on_line = self.on_line.map(|(place, at)| (place + off, at));
         self.near_ns = from.moved_ns();
     }
 }
