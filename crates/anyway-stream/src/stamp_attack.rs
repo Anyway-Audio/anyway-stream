@@ -72,7 +72,7 @@ impl LateState {
     fn next(&mut self, l: &Late, r: &mut Rng, dur_ms: f64) -> f64 {
         self.block += 1;
         let mut late = r.f() * l.jitter;
-        if l.every > 0 && self.block % l.every == 0 {
+        if l.every > 0 && self.block.is_multiple_of(l.every) {
             late += l.by;
         }
         if l.runs {
