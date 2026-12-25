@@ -31,6 +31,15 @@ under them and stay as written.
   `realtime::demote_current_thread()`.
 - Not yet tried with a real sound card.
 
+### Fixed: a redundant pair, one path of which comes in another format
+
+- A path in another sample format than described (other channels, or 16 bits for 24) is not played while
+  the other path brings the stream as described. Before, the pair was silent when the wrong path's packets
+  came first, and the wrong path showed as active when they came second.
+- Such a path is said to disagree after a second, and does not count as protection.
+- With no path as described, the stream is silent and counted in `misframed`, as before.
+- **Added** (`anyway-stream`) `LegCounts::format_differs` and `LegDisagreement::Format`.
+
 ### Fixed: a double click in a send when the sound card's thread was held off
 
 - A sound input's block is stamped by the thread that takes it. Held off for more than 2 ms just before
