@@ -64,6 +64,11 @@ pub(crate) const JOIN_MOST_WAIT_NS: i64 = 30_000_000_000;
 /// library's watch alone.
 pub(crate) const AWAY_MOST_NS: i64 = 60_000_000_000;
 
+/// How long after a restart of a stream another description is taken to be
+/// what its sender sends now. Later, only a stream that cannot be played as
+/// it was joined ([`Session::held`]) is joined again for one.
+pub(crate) const RESTARTED_NS: i64 = 10_000_000_000;
+
 /// How long the packets of the addresses a stream was joined for have to be
 /// gone before it is joined for others its description names now.
 pub(crate) const SOURCES_MOVED_NS: i64 = 500_000_000;
@@ -140,9 +145,10 @@ pub(crate) trait Session {
     /// How often its stream restarted, as its ring counts it
     /// (`RingReader::restarts`).
     fn restarts(&self) -> u64;
-    /// Its packets come, but it holds their audio: their timestamps cannot
-    /// be read with the offset it was started with.
-    fn held(&self) -> bool;
+    /// Its packets come, but their audio cannot be played as it was started:
+    /// their timestamps cannot be read with its offset, or they are in
+    /// another format.
+    fn held(&mut self) -> bool;
     /// Its own clock.
     fn clock(&self) -> Arc<dyn ClockSource>;
     /// Its place on the card: each of its channels on the input `map`
@@ -665,10 +671,10 @@ pub(crate) struct Running<S> {
     pub(crate) away_seen_ns: Option<i64>,
     /// Since when its interface has been away without a break.
     pub(crate) away_since_ns: Option<i64>,
-    /// The stream's restarts when it was joined, and when its feed was last
-    /// made ([`Session::restarts`]).
-    pub(crate) restarts_joined: u64,
-    pub(crate) restarts_fed: u64,
+    /// The stream's restarts as last looked at ([`Session::restarts`]), and
+    /// when they last grew, if they did since it was joined.
+    pub(crate) restarts: u64,
+    pub(crate) restarted_ns: Option<i64>,
     /// [`Session::held`], as last looked at.
     pub(crate) held: bool,
 }
@@ -1941,8 +1947,8 @@ impl<N: Network> Main<N> {
             interface_away: false,
             away_seen_ns: None,
             away_since_ns: None,
-            restarts_joined: restarts,
-            restarts_fed: restarts,
+            restarts,
+            restarted_ns: None,
             held: false,
         });
         receive.silence = if as_clock {
@@ -1961,8 +1967,8 @@ impl<N: Network> Main<N> {
     /// may be read only by another description (a new media clock offset,
     /// or a new format): if the host has remembered such a one, the stream
     /// is left here, to be joined under it (true). The description alone is
-    /// not enough: the stream must have restarted, or be held by its session
-    /// ([`Session::held`]), so that one that comes early, or is wrong, does
+    /// not enough: the stream must have restarted lately ([`RESTARTED_NS`]), or
+    /// be one its session cannot play ([`Session::held`]), so that one that comes early, or is wrong, does
     /// not end a stream that plays. Nor does one that names other sources:
     /// the packets of those it was joined for must have stopped, for
     /// [`SOURCES_MOVED_NS`].
@@ -1978,7 +1984,12 @@ impl<N: Network> Main<N> {
         let restarts = running.session.restarts();
         let held = running.session.held();
         let ptp = running.session.timing_is_ptp();
-        let moved = held || restarts != running.restarts_joined;
+        let again = restarts != std::mem::replace(&mut running.restarts, restarts);
+        if again {
+            running.restarted_ns = Some(now);
+        }
+        let lately = |at| now.saturating_sub(at) <= RESTARTED_NS;
+        let moved = held || running.restarted_ns.is_some_and(lately);
         let heard = running.session.last_packet_ns();
         let elsewhere = receive.sources != running.sources
             && heard.is_some_and(|heard| now - heard > SOURCES_MOVED_NS);
@@ -1993,8 +2004,7 @@ impl<N: Network> Main<N> {
             return true;
         }
         let mut feed = None;
-        if running.fed && restarts != running.restarts_fed {
-            running.restarts_fed = restarts;
+        if running.fed && again {
             feed = Some(
                 running
                     .session
@@ -2185,7 +2195,7 @@ mod tests {
         fn restarts(&self) -> u64 {
             self.state.borrow().restarts
         }
-        fn held(&self) -> bool {
+        fn held(&mut self) -> bool {
             self.state.borrow().held
         }
         fn clock(&self) -> Arc<dyn ClockSource> {
@@ -2822,6 +2832,35 @@ mod tests {
         let mut b = host_bench(net, CardClock::Mac, Capacity { feeds: 0, sends: 0 });
         b.pass(T0);
         assert!(!b.main.ptp_lost && b.main.take_told().is_empty());
+    }
+
+    /// One harmless restart does not leave a stream open to any description
+    /// that comes later: only for [`RESTARTED_NS`] is it taken for the
+    /// restarted sender's.
+    #[test]
+    fn a_description_long_after_a_restart_ends_no_stream_that_plays() {
+        for (after, starts) in [(RESTARTED_NS, 2), (RESTARTED_NS + 1, 1), (3_600 * S, 1)] {
+            let net = FakeNet {
+                ptp: ptp(true, 1_000.0),
+                ..FakeNet::default()
+            };
+            let mut b = host_bench(net, CardClock::Ptp, Capacity { feeds: 1, sends: 0 });
+            let id = b.main.add_feed(feed_of("A", 1)).unwrap();
+            b.pass(T0);
+            let pass = |b: &mut Bench, at: i64| {
+                b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(at);
+                b.pass(at);
+            };
+            b.main.net.sessions[0].borrow_mut().restarts = 1;
+            pass(&mut b, T0 + S);
+            let mut other = feed_of("A", 1).description.unwrap();
+            other.media_clock_offset = Some(4);
+            b.main
+                .remember_description(id, Some(other), vec![])
+                .unwrap();
+            pass(&mut b, T0 + S + after);
+            assert_eq!(b.starts(), starts, "{after} ns after");
+        }
     }
 
     /// The sources of the description go with it to each join, and are kept

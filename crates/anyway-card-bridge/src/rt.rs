@@ -1619,6 +1619,7 @@ pub(crate) struct HostReceive {
     /// Where its events were read up to.
     cursor: u64,
     away: AwayWatch,
+    misread: Misread,
 }
 
 impl HostReceive {
@@ -1628,7 +1629,38 @@ impl HostReceive {
             interface,
             cursor: 0,
             away: AwayWatch::default(),
+            misread: Misread::default(),
         }
+    }
+}
+
+/// Tells a stream that comes in another format than it is described in
+/// from a stray packet that does: its packets left out for that
+/// (`ReceiveCounts::misframed`) grow all the time for a second.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Misread {
+    count: u64,
+    /// When they began to grow, and when they last had.
+    growing: Option<(i64, i64)>,
+}
+
+impl Misread {
+    /// How long they have to grow, and with what pauses at most (the main
+    /// thread looks every 50 ms).
+    const FOR_NS: i64 = 1_000_000_000;
+    const PAUSE_NS: i64 = 200_000_000;
+
+    /// Whether it does, with `count` such packets by `now`.
+    fn look(&mut self, count: u64, now: i64) -> bool {
+        let kept = self
+            .growing
+            .filter(|(_, last)| now - last <= Self::PAUSE_NS);
+        self.growing = match count != std::mem::replace(&mut self.count, count) {
+            true => Some((kept.map_or(now, |(since, _)| since), now)),
+            false => kept,
+        };
+        self.growing
+            .is_some_and(|(since, _)| now - since >= Self::FOR_NS)
     }
 }
 
@@ -1706,8 +1738,10 @@ impl Session for HostReceive {
         self.session.reader().restarts_settled().0
     }
 
-    fn held(&self) -> bool {
-        !self.session.anchor().read().playing
+    fn held(&mut self) -> bool {
+        let misframed = self.session.counts().misframed;
+        let misread = self.misread.look(misframed, local_now_ns());
+        misread || !self.session.anchor().read().playing
     }
 
     fn clock(&self) -> Arc<dyn ClockSource> {
@@ -2470,6 +2504,29 @@ mod tests {
         bench.run(100, Some((&mut sender, &model)));
         let rows = bench.rows();
         assert!(rows.iter().any(|(_, row)| row[3] != 0.0));
+    }
+
+    #[test]
+    fn a_stream_in_another_format_is_told_from_a_stray_packet() {
+        let mut misread = Misread::default();
+        // One stray packet a second is none.
+        for s in 1..10 {
+            for look in 0..20 {
+                assert!(!misread.look(s, s as i64 * 1_000 * MS + look * 50 * MS));
+            }
+        }
+        // All of them, looked at every 50 ms: after a second.
+        let began = 20_000 * MS;
+        for look in 0..40 {
+            let now = began + look * 50 * MS;
+            assert_eq!(
+                misread.look(100 + look as u64 * 50, now),
+                look >= 20,
+                "{look}"
+            );
+        }
+        // It is over soon after the last.
+        assert!(!misread.look(100 + 39 * 50, began + 2_200 * MS));
     }
 
     #[test]

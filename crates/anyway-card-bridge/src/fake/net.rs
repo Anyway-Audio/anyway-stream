@@ -294,7 +294,7 @@ impl Session for FakeSession {
     fn restarts(&self) -> u64 {
         0
     }
-    fn held(&self) -> bool {
+    fn held(&mut self) -> bool {
         false
     }
     fn clock(&self) -> Arc<dyn ClockSource> {

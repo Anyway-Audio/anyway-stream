@@ -596,9 +596,9 @@ pub enum Silence {
     Stopped,
     /// It could not be joined.
     Failed(String),
-    /// Its packets come, but their timestamps cannot be read with the media
-    /// clock offset its description gives: its sender came back on another
-    /// one, say. It is joined again as soon as the host gives the new
+    /// Its packets come, but cannot be played by its description: not at the
+    /// media clock offset it gives, or not in its format. Its sender came
+    /// back on another one, say. It is joined again as soon as the host gives the new
     /// description ([`Bridge::remember_description`](crate::Bridge::remember_description)).
     AwaitingDescription,
 }

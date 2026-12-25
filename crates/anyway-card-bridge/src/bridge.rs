@@ -909,7 +909,10 @@ impl<H: CardHost> Bridge<H> {
     ///
     /// **Limit.** The bridge does not look for descriptions itself. A new
     /// offset within a second of the old one is silent too, or late, without
-    /// that reason: only [`FeedState::Receiving`]'s `late` may rise.
+    /// that reason: only [`FeedState::Receiving`]'s `late` may rise. It is
+    /// followed by [`Bridge::remember_description`] if the new description
+    /// comes within 10 s of the restart, later only by
+    /// [`Bridge::describe_feed`].
     pub fn add_feed(&self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         self.ask(|answer| Request::AddFeed(spec, answer))
     }
@@ -943,9 +946,10 @@ impl<H: CardHost> Bridge<H> {
     /// Records the latest description of feed `id`'s stream (none: not
     /// found) and leaves a running stream alone: only its packets stopping
     /// end it, and it is joined again from the description remembered then.
-    /// A stream whose sender restarted, and that only the description
-    /// remembered can read (another media clock offset or format), is
-    /// joined again under it at once.
+    /// A stream whose sender restarted in the last 10 s, or whose packets
+    /// cannot be played as they are, and that the description remembered
+    /// reads otherwise (another media clock offset or format), is joined
+    /// again under it at once.
     /// Use it to follow a browser whose listings may lag or drop while the
     /// packets still come; for a feed not running it is the same as
     /// [`Bridge::describe_feed`].
