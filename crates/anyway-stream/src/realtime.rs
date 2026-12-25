@@ -95,3 +95,91 @@ pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
 pub fn promote_current_thread(_period_ns: u64, _busy_ns: u64) -> bool {
     false
 }
+
+/// Gives the calling thread its ordinary priority back after
+/// [`promote_current_thread`]. Returns whether that was done: on Linux and
+/// Android only.
+pub fn demote_current_thread() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: as in `promote_current_thread`: the calling thread's own
+    // scheduling class, from a zeroed `sched_param`.
+    unsafe {
+        let param: libc::sched_param = std::mem::zeroed();
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param) == 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    false
+}
+
+/// What a thread has used since it began (see [`current_thread_use`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadUse {
+    /// Processor time, in nanoseconds.
+    pub cpu_ns: u64,
+    /// Times it gave the processor up to wait for something. One that only
+    /// polls what is always ready never does.
+    pub waits: u64,
+}
+
+impl ThreadUse {
+    /// A thread's use.
+    pub fn new(cpu_ns: u64, waits: u64) -> ThreadUse {
+        ThreadUse { cpu_ns, waits }
+    }
+}
+
+/// What the calling thread has used so far: whether it may be made
+/// real-time without taking a processor for itself. Neither waits nor asks
+/// for memory. `None` where it cannot be told (all but Linux and Android).
+pub fn current_thread_use() -> Option<ThreadUse> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: `rusage` is plain integers, which the call fills in for the
+        // calling thread.
+        let used = unsafe {
+            let mut used: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_THREAD, &mut used) != 0 {
+                return None;
+            }
+            used
+        };
+        let ns = |time: libc::timeval| {
+            (time.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(time.tv_usec as u64 * 1_000)
+        };
+        Some(ThreadUse {
+            cpu_ns: ns(used.ru_utime).saturating_add(ns(used.ru_stime)),
+            waits: used.ru_nvcsw as u64,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    None
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_that_waits_is_told_from_one_that_does_not() {
+        let before = current_thread_use().unwrap();
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let slept = current_thread_use().unwrap();
+        assert!(slept.waits >= before.waits + 5, "{before:?} {slept:?}");
+        while current_thread_use().unwrap().cpu_ns < slept.cpu_ns + 5_000_000 {}
+        assert_eq!(current_thread_use().unwrap().waits, slept.waits);
+    }
+
+    #[test]
+    fn ordinary_priority_can_always_be_had_back() {
+        let policy = || unsafe { libc::sched_getscheduler(0) };
+        let promoted = promote_current_thread(1_000_000, 100_000);
+        assert_eq!(policy() == libc::SCHED_FIFO, promoted);
+        assert!(demote_current_thread());
+        assert_eq!(policy(), libc::SCHED_OTHER);
+    }
+}

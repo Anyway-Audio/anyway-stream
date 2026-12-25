@@ -18,6 +18,19 @@ under them and stay as written.
 - **Fixed** a change within the fade of the one before it (`anyway-stream-audio`): the sound swelled for some milliseconds. Now each change goes on from what is heard.
 - **Fixed** a feed removed while its stream was held, its interface away or the machine just back from sleep (`anyway-stream-audio`, a feed with an anchor): it kept one of the mixer's 64 places until its stream sounded again, or for good. It is let go at once now; one that is heard still fades out first.
 
+### Changed: the thread that takes a sound input's audio is real-time (Linux)
+
+- It had ordinary priority, so a busy computer could hold it off: late stamps, and audio lost once the
+  card's buffer ran over. Now it asks for real-time priority itself, once, about three seconds after the
+  input is opened. Where the system refuses, everything is as before.
+- Only a thread that is seen to wait for its device is promoted. One that goes round without waiting
+  (ALSA's `null` device) would keep a processor for itself: it never is, and a promoted one that begins
+  to is put back within a tenth of a second or so, for good.
+- **Added** (`anyway-stream-audio`) `Input::priority()` and `Recorder::priority()` with `InputPriority`;
+  (`anyway-stream`) `realtime::current_thread_use()` with `ThreadUse`, and
+  `realtime::demote_current_thread()`.
+- Not yet tried with a real sound card.
+
 ### Fixed: a double click in a send when the sound card's thread was held off
 
 - A sound input's block is stamped by the thread that takes it. Held off for more than 2 ms just before

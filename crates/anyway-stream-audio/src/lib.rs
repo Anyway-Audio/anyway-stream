@@ -23,6 +23,7 @@ use anyway_stream::ring::RingReader;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 
+mod input_priority;
 pub mod mixer;
 mod outputs;
 // Public for the allocation tests only: its tuning is not part of the API.
@@ -30,6 +31,8 @@ mod outputs;
 pub mod pace;
 
 use pace::{Direction, Pacer};
+
+pub use input_priority::InputPriority;
 
 pub use mixer::{
     feed_state, FeedConfig, FeedId, FeedSet, FeedState, Mixer, MixerCommand, MAX_FEEDS,
@@ -1259,6 +1262,7 @@ fn start(
 /// A running input stream. Capture stops when this is dropped.
 pub struct Recorder {
     _stream: cpal::Stream,
+    priority: input_priority::Shared,
     /// Where the captured audio is read from, at `device_rate`.
     pub buffer: CaptureReader,
     /// The device's sample rate, in frames per second.
@@ -1266,6 +1270,13 @@ pub struct Recorder {
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
     pub description: String,
+}
+
+impl Recorder {
+    /// The priority of the thread that takes the audio, as [`Input::priority`].
+    pub fn priority(&self) -> InputPriority {
+        self.priority.get()
+    }
 }
 
 /// Starts capturing an input device into a buffer of `stream_channels`
@@ -1294,12 +1305,18 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         capture::buffer(stream_channels, device_rate, device_rate as usize * 2);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
     let mut pacer = Pacer::new(device_rate, Direction::Input);
+    let priority = input_priority::Shared::default();
+    let mut watch = input_priority::Watch::new(priority.clone());
+    let failing = priority.clone();
 
     let stream = input_stream(
         &device,
         config,
         format,
-        report,
+        move |error| {
+            failing.error();
+            report(error);
+        },
         move |data: &[f32], info: &InputCallbackInfo| {
             // A device with no clock is held to its rate first (see `pace`). A paced block is
             // stamped with its first frame's time: the device cannot say it.
@@ -1312,11 +1329,13 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
                 }
             }
             writer.write(&scratch, captured_at);
+            watch.block(local_now_ns(), pacer.paced());
         },
     )?;
     stream.play()?;
     Ok(Recorder {
         _stream: stream,
+        priority,
         buffer,
         device_rate,
         description,
@@ -1434,6 +1453,7 @@ pub struct Input {
     reader: CaptureReader,
     failure: DeviceFailure,
     paced: Arc<AtomicBool>,
+    priority: input_priority::Shared,
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
     pub description: String,
@@ -1591,17 +1611,25 @@ impl Input {
         let paced = Arc::new(AtomicBool::new(false));
         let marked = paced.clone();
         let mut pacer = Pacer::new(rate, Direction::Input);
+        let priority = input_priority::Shared::default();
+        let mut watch = input_priority::Watch::new(priority.clone());
+        let failing = priority.clone();
+        let mut reported = reporting(recorded, report);
         let stream = input_stream(
             &device,
             config,
             format,
-            reporting(recorded, report),
+            move |error| {
+                failing.error();
+                reported(error);
+            },
             move |data: &[f32], info: &InputCallbackInfo| {
                 // A device with no clock is held to its rate first (see `pace`). A paced block
                 // is stamped with its first frame's time: the device cannot say it.
                 let at = pace_callback(&mut pacer, Some(&marked), data.len() / channels)
                     .unwrap_or_else(|| captured_at(info));
-                writer.write(data, at)
+                writer.write(data, at);
+                watch.block(local_now_ns(), pacer.paced());
             },
         )?;
         stream.play()?;
@@ -1610,6 +1638,7 @@ impl Input {
             reader,
             failure,
             paced,
+            priority,
             description,
             channels,
             rate,
@@ -1626,6 +1655,13 @@ impl Input {
     /// for two seconds.
     pub fn paced(&self) -> bool {
         self.paced.load(Ordering::Relaxed)
+    }
+
+    /// The priority of the thread that takes the device's audio. On Linux it is made real-time
+    /// some three seconds after the input is opened, if the system allows it and the thread is
+    /// seen to wait for the device; nothing else changes when it is not. It can change later.
+    pub fn priority(&self) -> InputPriority {
+        self.priority.get()
     }
 
     /// Whether the device is known to be a sound card's own hardware,
