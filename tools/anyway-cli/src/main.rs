@@ -3167,7 +3167,7 @@ fn receive(
     if legs.is_some() && stream_timed {
         eprintln!(
             "receive: timed from its own packets, the network is allowed {STREAM_ALLOWANCE_MS} ms: \
-             that covers the slower leg, so losing either is not heard."
+             losing either leg is not heard while they are no further apart than the class allows."
         );
     }
     if hold_delay && !stream_timed {

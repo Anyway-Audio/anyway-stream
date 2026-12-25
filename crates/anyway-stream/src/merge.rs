@@ -1270,7 +1270,6 @@ impl Merger {
         let digest = digest(packet);
         let now = arrival_ns;
         let own = self.legs[leg].track.relate(h);
-        let repeats = self.legs[leg].track.duplicates;
         self.heard(leg, h, now);
         self.legs[leg].held_mark = None;
 
@@ -1281,8 +1280,7 @@ impl Merger {
         let again = matches!(own, Rel::Behind(_));
         if again {
             let far = |newest| behind(newest, h) > self.window_frames;
-            let had = self.legs[leg].track.duplicates > repeats
-                || held && self.table[slot].seen_by & (1 << leg) != 0
+            let had = held && self.table[slot].seen_by & (1 << leg) != 0
                 || matches!(rel, Rel::Behind(_)) && self.merged.newest.is_some_and(far);
             self.legs[leg].brings_again(h, had);
         } else {
@@ -5526,6 +5524,24 @@ mod books {
         }
         assert!(first >= 195, "{first} of 200 handed on");
         assert!(m.counts().restarts <= 3, "{:?}", m.counts());
+    }
+
+    /// The stream was found to be in another format; a new one comes, under
+    /// another SSRC and as described, of whose first packet each leg brings
+    /// another. Read as they are, both are of one stream, and followed at
+    /// once; as the format found before has it, they would not be.
+    #[test]
+    fn what_was_found_of_one_ssrc_is_not_held_against_the_next() {
+        let mut m = Merger::new(config(2, 96));
+        for i in 0..100i64 {
+            let mut p = sized(7, i, 96);
+            p[4..8].copy_from_slice(&(i as u32 * 48).to_be_bytes());
+            m.offer(0, &p, i * MS);
+            m.offer(1, &p, i * MS + 1);
+        }
+        let now = 130 * MS;
+        assert_eq!(m.offer(0, &sized(9, 5_000, 96), now), Offer::HeldBack);
+        assert_eq!(m.offer(1, &sized(9, 5_001, 96), now + 1), Offer::First);
     }
 
     /// Packets shorter than described: the table holds fewer of them than
