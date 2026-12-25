@@ -13,6 +13,8 @@ under them and stay as written.
 
 ## Unreleased
 
+- **Fixed** the licence notices of the prebuilt programs (`scripts/third-party-notices.py`): a crate's licence files are read from below its top folder too (a vendored part under its own licence was missing), each text once; the Rust standard library is named, and, for a musl target (no release builds one yet), musl libc with its licence text.
+
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
