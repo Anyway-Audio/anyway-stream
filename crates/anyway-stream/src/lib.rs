@@ -88,6 +88,7 @@ pub mod ring;
 pub mod send_session;
 pub mod sender;
 pub mod sleep;
+mod stamp_line;
 pub mod steadiness;
 // The SRTP packet transform, not yet used by any session (feature `srtp`).
 #[cfg(feature = "srtp")]
@@ -106,3 +107,6 @@ pub use anyway_stream_proto as proto;
 // Test settings read under their new and old names (shared with other crates).
 #[cfg(any(test, feature = "test-hooks"))]
 mod env_alias;
+
+#[cfg(test)]
+mod stamp_attack;
