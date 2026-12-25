@@ -13,6 +13,15 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: "traceable time" said on after the grandmaster was gone
+
+`anyway-stream`, `anyway send`. When the PTP grandmaster disappeared and no
+other took over, a stream ran on, on the computer's own clock, and its
+description went on saying that its time is traceable (to GPS, say). It now
+drops that line at once, as a new version, announced again. The last
+grandmaster is still named: the time was taken from it. Tested between two
+processes on loopback; no real traceable grandmaster has been tried.
+
 ### Fixed: a stream missing from the list on a host with many
 
 `anyway-stream`, and everything that lists streams. Announcements (SAP) carry

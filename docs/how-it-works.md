@@ -155,7 +155,9 @@ timescale, timeTraceable and a clockAccuracy of 250 ns or better, the
 description has a second line, `a=ts-refclk:ptp=IEEE1588-2008:traceable`,
 after the one naming the grandmaster and domain (which AES67-2018 clause
 8.2 requires, and receivers built to it read), and drops it when that
-ends; each change is a new version, announced at once (and written again
+ends, also when the grandmaster is gone and none takes over (the last one
+stays named: the stream runs on from its time, on the computer's own
+clock); each change is a new version, announced at once (and written again
 by `--sdp-out`). AES67 devices and computers do not say traceable, so
 with them nothing changes. `send --name-grandmaster` leaves the second
 line out, for receivers that take only one. Tested on loopback, with

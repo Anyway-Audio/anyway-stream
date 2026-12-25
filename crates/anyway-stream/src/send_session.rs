@@ -953,7 +953,8 @@ pub struct Sent {
     /// apart from resyncs.
     pub resynced: bool,
     /// The clock service follows another grandmaster now, or its time
-    /// became or ceased to be traceable (ST 2110-10 clause 8.2): the
+    /// became or ceased to be traceable (ST 2110-10 clause 8.2), as when the
+    /// grandmaster is gone and none has taken over: the
     /// stream's description says so, and has been announced again.
     pub grandmaster_changed: bool,
     /// The packet could not be handed to the network, and was not counted
@@ -2939,11 +2940,7 @@ impl SendSession {
         // what its Announce says, means a new version of the session,
         // announced straight away. Looked at on every packet: a few atomic
         // loads.
-        let grandmaster = self
-            .ptp
-            .as_ref()
-            .and_then(|ptp| ptp.try_status_snapshot())
-            .and_then(|status| status.grandmaster);
+        let status = self.ptp.as_ref().and_then(|ptp| ptp.try_status_snapshot());
         if let Some(quality) = self
             .ptp
             .as_ref()
@@ -2951,7 +2948,16 @@ impl SendSession {
         {
             self.traceable = describe_traceable(quality, self.name_grandmaster);
         }
-        let traceable = self.traceable;
+        // With no grandmaster any more the stream runs on this computer's own
+        // clock: the last one stays named, as whose time it was, but that is
+        // not traceable time.
+        let (grandmaster, traceable) = match status {
+            None => (None, self.traceable),
+            Some(status) => match (status.grandmaster, &self.announcement.stream.ref_clock) {
+                (None, RefClock::Ptp { grandmaster, .. }) => (Some(*grandmaster), false),
+                (followed, _) => (followed, self.traceable),
+            },
+        };
         if grandmaster.is_some_and(|g| {
             self.announcement
                 .follow_clock(g, traceable, &self.announced_version)
