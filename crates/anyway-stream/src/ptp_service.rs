@@ -725,6 +725,9 @@ struct Shared {
     /// Times the interface came back: each receiving thread looks it up
     /// again ([`Arrivals::link_back`]).
     link_backs: AtomicU64,
+    /// When another clock's message to a group last came, or 0: for the
+    /// memberships ([`Membership::heard`]).
+    group_heard: AtomicI64,
     /// The counts of [`PtpService::receive_counts`] not held above.
     received: AtomicU64,
     malformed: AtomicU64,
@@ -1097,6 +1100,7 @@ impl Shared {
             off_link: AtomicU64::new(0),
             unchecked: AtomicU64::new(0),
             link_backs: AtomicU64::new(0),
+            group_heard: AtomicI64::new(0),
             received: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
             other_domain: AtomicU64::new(0),
@@ -2243,6 +2247,9 @@ impl PtpService {
                         groups.push((Membership::joined(group, interface), &sockets.event));
                         groups.push((Membership::joined(group, interface), &sockets.general));
                     }
+                    for (membership, _) in &mut groups {
+                        *membership = membership.seldom();
+                    }
                     // Back, the sockets' sending interface is set again
                     // (`IP_MULTICAST_IF` names the address, and a system
                     // may have let go of the interface it stood for): at
@@ -2284,7 +2291,11 @@ impl PtpService {
                             .store(u64::from_be_bytes(own.0), Ordering::Relaxed);
                         sockets.send(&clock, due, None);
                         let now = local_now_ns();
+                        let heard = clock.group_heard.load(Ordering::Relaxed);
                         for (membership, socket) in &mut groups {
+                            if heard != 0 {
+                                membership.heard(heard);
+                            }
                             match membership.poll(socket, now) {
                                 Some(LinkChange::Gone) => away.store(true, Ordering::SeqCst),
                                 Some(LinkChange::Back) => {
@@ -2857,6 +2868,11 @@ fn spawn_receiver(
                             clock.unchecked.fetch_add(1, Ordering::Relaxed);
                         }
                         let message = &buf[..received.length];
+                        if addressing.destination.is_none_or(|to| to.is_multicast())
+                            && !clock.is_own(message)
+                        {
+                            clock.group_heard.store(local_now_ns(), Ordering::Relaxed);
+                        }
                         // With the card's stamps, an event message is timed
                         // by the card's stamp (IEEE 1588-2019 7.3.4.3),
                         // brought onto the local clock; one from a PTP
