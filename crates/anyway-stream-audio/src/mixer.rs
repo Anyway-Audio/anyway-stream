@@ -500,11 +500,11 @@ impl FeedState {
     /// output the feed plays on is gone over by itself, for the same bits.
     fn mix_into(&mut self, data: &mut [f32]) {
         let audible = self.sounding && self.started;
+        if !audible && !self.taking {
+            return;
+        }
         if self.removing || self.taking || self.level < self.fade.len() {
             return self.mix_fading(data, audible);
-        }
-        if !audible {
-            return;
         }
         for (output, source_channel) in self.map.iter().enumerate() {
             let Some(source_channel) = source_channel.filter(|_| !self.lost[output]) else {
