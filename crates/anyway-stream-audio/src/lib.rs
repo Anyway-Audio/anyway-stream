@@ -923,10 +923,14 @@ impl Output {
     /// default one itself, and once unplugged it fails
     /// ([`Output::failed`]) rather than play on another. Blocks for as
     /// long as the system takes, which may be seconds (Bluetooth).
+    /// What the ID promises and what it does not: see [`OutputInfo::id`].
     ///
     /// # Errors
     ///
-    /// No output with that ID is there, or the system's error.
+    /// No output with that ID is there; two have it (neither is opened);
+    /// on Linux it is an alias ("default", "pipewire") or a numbered card,
+    /// not tied to a named card; or the system's error, also if the system
+    /// panics while it lists.
     pub fn open_id(id: &str) -> Result<Output> {
         Output::on(outputs::device_by_id(id)?, OutputOptions::default())
     }
