@@ -339,6 +339,7 @@ fn render_against_the_model() {
     let seed0 = env("ATTACK_SEED", 1);
     let (mut cases, mut events, mut starts_n, mut worst) = (0u64, 0u64, 0u64, 0.0f64);
     let (mut close, mut slowest_go, mut quick) = (0u64, 0.0f64, 0u64);
+    let mut began_at_once = 0u64;
     while cases < most {
         let seed = seed0.wrapping_mul(7_000_003).wrapping_add(cases);
         cases += 1;
@@ -376,13 +377,19 @@ fn render_against_the_model() {
         let mut started: HashMap<u32, usize> = HashMap::new();
         let mut kept: Vec<Box<FeedState>> = vec![];
         let kind = 1 + r.next(4);
+        // A card with one buffer size, known to the mixer after 200 ms: half
+        // of the runs. What feeds are given then also began before them.
+        let steady = r
+            .one_in(2)
+            .then(|| block_size(&mut r, 1 + kind % 2).max(16));
+        let (mut at_once, mut joined) = (0u64, HashMap::new());
         let trouble = [0, 10, 60][r.next(3) as usize];
         let mut id = 0u32;
         let total = rate as usize * 3 / 2;
         let mut burst = 0;
         let mut data = vec![];
         while model.at < total {
-            let frames = block_size(&mut r, kind);
+            let frames = steady.unwrap_or_else(|| block_size(&mut r, kind));
             let now_ns = (model.at as i64) * 1_000_000_000 / i64::from(rate);
             let now = media.frame(PTP + now_ns);
             if burst == 0 && r.one_in(1 + (rate as u64 / 25) / frames as u64) {
@@ -432,7 +439,11 @@ fn render_against_the_model() {
                     // The model reads what the playout made: its own channels.
                     let map = feed.map.clone();
                     tx.try_send(MixerCommand::Add(FeedId(id), feed)).unwrap();
-                    let late = if r.one_in(3) {
+                    joined.insert(id, model.at);
+                    let received = r.next(i64::from(stream_rate) as u64) as i64;
+                    let late = if steady.is_some() && !r.one_in(4) {
+                        -received
+                    } else if r.one_in(3) {
                         r.next(stream_rate as u64 / 4) as i64
                     } else {
                         0
@@ -521,6 +532,7 @@ fn render_against_the_model() {
                         close += 1;
                     }
                     started.insert(fid, model.at);
+                    at_once += u64::from(joined.get(&fid) == Some(&at));
                     starts.push(fid);
                     starts_n += 1;
                 }
@@ -571,8 +583,9 @@ fn render_against_the_model() {
             }
         }
         model.peak = 0.0;
+        began_at_once += at_once;
     }
-    println!("render: {cases} cases, {events} events, {starts_n} starts ({close} within a fade of another), worst {worst:e}, gone at most {slowest_go:.2} ms + a block, {quick} in their block");
+    println!("render: {cases} cases, {events} events, {starts_n} starts ({began_at_once} in the feed's first block, {close} within a fade of another), worst {worst:e}, gone at most {slowest_go:.2} ms + a block, {quick} in their block");
 }
 
 /// What the mixing of 64 feeds costs: steady, and all taking over at once.

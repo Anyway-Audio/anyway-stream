@@ -17,6 +17,11 @@
 //! none. The channels are `std::sync::mpsc::sync_channel`s; it takes no lock
 //! only if they are used as [`Mixer::new`] says. Sending and receiving on a
 //! bounded channel asks for no memory.
+//!
+//! A feed added to a card that has run for 200 ms starts at once: the mixer
+//! remembers what the card asks for (see `card.rs`), and the feed counts what
+//! its buffer holds of the stream already. On a card just opened it listens
+//! first, for what is left of the 200 ms.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -27,8 +32,10 @@ use anyway_stream::anchor::{Anchor, MediaAnchor};
 use anyway_stream::clock::{ClockModel, ClockSource, MediaClock};
 use anyway_stream::playout::{LinkOffset, OffsetStep, Playout};
 use anyway_stream::ring::RingReader;
+use anyway_stream::sleep;
 
-use crate::{PlayerStats, NOT_KNOWN, RESERVED_FRAMES};
+use crate::card::{card_need, CardMemory};
+use crate::{FeedStart, PlayerStats, NOT_KNOWN, RESERVED_FRAMES};
 
 /// The most feeds one mixer plays; another is refused.
 pub const MAX_FEEDS: usize = 64;
@@ -150,6 +157,12 @@ pub enum MixerCommand {
     /// takes nothing, or has not begun to sound) goes at once, and gives
     /// its place back in the same block.
     Remove(FeedId),
+    /// Takes a feed out as if it had never been added, if nothing of it has
+    /// been heard yet: the feeds before it keep their outputs. One that has
+    /// begun to sound plays on. Which of the two it was,
+    /// [`PlayerStats::start`] says once the mixer has taken this. Only the
+    /// mixer can tell: a feed may begin in any block.
+    RemoveUnheard(FeedId),
     /// Allows the network of these feeds this many microseconds, if that
     /// makes their delay shorter ([`LinkOffset::can_lower`]). The delay
     /// comes down 1 ms in 2 s, with no gap.
@@ -197,6 +210,8 @@ pub struct FeedState {
     /// The ring's head when it was first seen to have one: every frame
     /// from there on was received after the stream began.
     first_head: Option<u32>,
+    /// Whether the link offset was told what the mixer knows of the card.
+    card_told: bool,
     /// Whether the feed has played audio, and so is fading in.
     started: bool,
     /// Whether this block's play gave the feed its first audio: earlier
@@ -263,8 +278,9 @@ impl FeedState {
     /// Runs one block of the feed's playout into its scratch space: the
     /// per-block logic of [`crate::start_playback`]'s callback, unchanged.
     /// Returns false when there is nothing to play yet (no clock, or the
-    /// card still being learned).
-    fn play(&mut self, frames: usize, play_local: i64, ahead: i64) -> bool {
+    /// card still being learned). `memory` is what the mixer knows of the
+    /// card from the blocks before this one.
+    fn play(&mut self, frames: usize, play_local: i64, ahead: i64, memory: &CardMemory) -> bool {
         // How far the callback's time moved beyond the frames played
         // since the block before: said with a resync made in this block.
         let callback_moved = self
@@ -374,9 +390,32 @@ impl FeedState {
         // What the card needs before audio can be late: its delay to
         // playing this block, the block, and the resampler's reach
         // ahead.
-        let block = (frames as f64 * self.rate_ratio).ceil() as u32;
-        let delay = (ahead as f64 * media.sample_rate as f64 / 1e9).ceil() as u32;
-        let card = delay + block + self.playout.reach_ahead();
+        let reach_ahead = self.playout.reach_ahead();
+        let (card, block) = card_need(
+            ahead,
+            frames,
+            media.sample_rate,
+            self.device_rate,
+            reach_ahead,
+        );
+        // Told at the feed's first block with a clock, not when it is added:
+        // the card may have changed since. A stream's own clock is also
+        // learned while the feed listens: it goes to the earliest packets
+        // as they come, most in its first moments. One that began just now,
+        // or again after a silence, is listened to for the whole time.
+        if !std::mem::replace(&mut self.card_told, true) && !memory.as_before() {
+            let settled = || {
+                let (from, head) = (self.reader.stream_from()?, self.reader.head()?);
+                let step = media.sample_rate / 100; // 10 ms
+                let steps = LinkOffset::SETTLES_MS / 10;
+                // A look every 10 ms is enough to see a silence.
+                let held = |n: u32| self.reader.arrivals(head.wrapping_sub(n * step), 1).0 == 1;
+                Some(head.wrapping_sub(from) >= steps * step && (1..=steps).all(held))
+            };
+            if self.clock.stream_timed() != Some(true) || settled() == Some(true) {
+                memory.tell(&mut self.link_offset, media.sample_rate, reach_ahead);
+            }
+        }
         self.link_offset
             .glide_left(self.playout.stats().glide_frames);
         match self.link_offset.before_block(card, block) {
@@ -411,6 +450,8 @@ impl FeedState {
         let target = (media.timestamp(frame).wrapping_sub(offset), fraction);
 
         self.scratch.resize(frames * stream_channels, 0.0);
+        // Before the block is read: what is held now, it reads.
+        let head = self.reader.head().filter(|_| !self.started);
         self.playout
             .render_timed(&mut self.reader, target, &mut self.scratch, play_local);
         let newest = self.reader.head();
@@ -482,16 +523,29 @@ impl FeedState {
         // resampler's reach behind it, comes from frames received: from
         // here it fades in. Before that the block may be silence read
         // ahead of the stream's first frame, and a fade run over silence
-        // would leave the audio to come in at full gain.
-        if !self.started {
-            if let (Some(first), Some((next, _))) = (self.first_head, self.playout.position()) {
-                let block_start = next.wrapping_sub(block);
-                // Twice the reach ahead: the reach behind is a frame less.
-                let reach = 2 * self.playout.reach_ahead();
-                if block_start.wrapping_sub(first) as i32 >= reach as i32 {
-                    self.started = true;
-                    self.just_started = true;
-                }
+        // would leave the audio to come in at full gain. Frames received
+        // before the feed was added count if the ring holds all the block
+        // needs, of this stream since it last began and of these channels;
+        // those after count by their time alone, so that a stream that has
+        // stopped takes its outputs too.
+        if let (false, Some((next, _))) = (self.started, self.playout.position()) {
+            let block_start = next.wrapping_sub(block);
+            // Twice the reach ahead: the reach behind is a frame less.
+            let after =
+                |first: u32| block_start.wrapping_sub(first) as i32 >= 2 * reach_ahead as i32;
+            let held = || {
+                let head = head?;
+                let first = self.reader.held_from()?;
+                let read = block_start.wrapping_sub(reach_ahead);
+                let frames = block + 2 * reach_ahead;
+                let there = head.wrapping_sub(read.wrapping_add(frames)) as i32 >= 0;
+                Some(after(first) && there && self.reader.arrivals(read, frames).0 == frames)
+            };
+            if self.first_head.is_some_and(after)
+                || (!memory.as_before() && held().unwrap_or(false))
+            {
+                self.started = true;
+                self.just_started = true;
             }
         }
         true
@@ -663,6 +717,7 @@ pub fn feed_state(
         fade: fade_curve(device_rate),
         level: 0,
         first_head: None,
+        card_told: false,
         started: false,
         just_started: false,
         sounding: false,
@@ -695,6 +750,8 @@ pub struct Mixer {
     /// oldest first.
     #[allow(clippy::vec_box)]
     retiring: Vec<Box<FeedState>>,
+    /// What the card asked for lately, whatever played.
+    card: CardMemory,
 }
 
 impl Mixer {
@@ -733,6 +790,7 @@ impl Mixer {
             retired,
             feeds: Vec::with_capacity(MAX_FEEDS),
             retiring: Vec::with_capacity(MAX_FEEDS),
+            card: CardMemory::new(device_rate),
         }
     }
 
@@ -776,6 +834,12 @@ impl Mixer {
             match self.commands.try_recv() {
                 Ok(MixerCommand::Add(id, feed)) => self.add(id, feed),
                 Ok(MixerCommand::Remove(id)) => self.remove(id),
+                Ok(MixerCommand::RemoveUnheard(id)) => {
+                    let mut feeds = self.feeds.iter();
+                    if feeds.any(|feed| feed.id == Some(id) && !feed.started) {
+                        self.remove(id);
+                    }
+                }
                 Ok(MixerCommand::LowerNetwork(set, network_us)) => {
                     self.lower_network(&set, network_us);
                 }
@@ -785,9 +849,13 @@ impl Mixer {
 
         data.fill(0.0);
         let frames = data.len() / self.device_channels;
+        let sleeps = sleep::monitor().poll();
+        self.card
+            .before_block(play_local_ns, ahead_ns, frames, sleeps);
         for feed in &mut self.feeds {
-            feed.sounding = feed.play(frames, play_local_ns, ahead_ns);
+            feed.sounding = feed.play(frames, play_local_ns, ahead_ns, &self.card);
         }
+        self.card.after_block(play_local_ns, ahead_ns, frames);
         self.mix(data);
     }
 
@@ -804,6 +872,7 @@ impl Mixer {
             let feed = &mut self.feeds[index];
             if std::mem::take(&mut feed.just_started) && !feed.removing {
                 feed.taking = true;
+                feed.stats.set_start(FeedStart::Began);
                 self.hand_over(index, FeedState::unheard);
             }
         }
@@ -882,6 +951,9 @@ impl Mixer {
     /// Sends a feed out, or keeps it to send on a later block, behind any
     /// already waiting. The caller makes sure there is room to keep it.
     fn retire(&mut self, feed: Box<FeedState>) {
+        if feed.stats.start() == FeedStart::Waiting {
+            feed.stats.set_start(FeedStart::Never);
+        }
         if !self.retiring.is_empty() {
             self.retiring.push(feed);
             return;
@@ -2578,3 +2650,7 @@ mod tests {
 #[cfg(test)]
 #[path = "mixer_attack.rs"]
 mod attack;
+
+#[cfg(test)]
+#[path = "mixer_start.rs"]
+mod start;

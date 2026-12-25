@@ -18,6 +18,25 @@ under them and stay as written.
 - **Fixed** a change within the fade of the one before it (`anyway-stream-audio`): the sound swelled for some milliseconds. Now each change goes on from what is heard.
 - **Fixed** a feed removed while its stream was held, its interface away or the machine just back from sleep (`anyway-stream-audio`, a feed with an anchor): it kept one of the mixer's 64 places until its stream sounded again, or for good. It is let go at once now; one that is heard still fades out first.
 
+### Changed: a stream switched to sounds at once
+
+- **Changed** (`anyway-stream-audio`): a feed added to an output that has run for 200 ms no longer listens to
+  the sound card for 200 ms first. The mixer remembers what the card asked for in the last 200 ms, and the feed
+  starts from it, at the delay it had before. It also counts what was received before it was added. On a
+  simulated card, a stream received already sounds in the next block (190 to 200 ms before), and a new one
+  timed by PTP once its delay's worth has come: 10 ms and the card's delay. A new one timed by its own packets
+  is still listened to for 200 ms, because its clock is new too.
+- The feed listens as before when the card has just been opened, and for what is missing of 200 ms after an
+  underrun, a sleep, another buffer size, or a delay that moved by more than 5 ms.
+- What is counted begins at the stream's last restart and at the channel's own first audio, and only if the
+  buffer holds all the first block needs: nothing of an older stream or another channel is heard.
+- **`LinkOffset::SETTLES_MS` no longer says how long a feed is silent.** A program that took a feed younger than
+  that for unheard has to ask instead: **Added** `PlayerStats::start()` (`FeedStart`: waiting, began, never),
+  `Output::remove_unheard()` and `MixerCommand::RemoveUnheard`, which take a feed back only if nothing of it
+  has been heard.
+- **Added** (`anyway-stream`) `LinkOffset::card_was()`, `RingReader::stream_from()` and
+  `RingReader::held_from()`.
+
 ### Fixed: a double click in a send when the sound card's thread was held off
 
 - A sound input's block is stamped by the thread that takes it. Held off for more than 2 ms just before

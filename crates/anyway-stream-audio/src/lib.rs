@@ -23,6 +23,7 @@ use anyway_stream::ring::RingReader;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 
+mod card;
 pub mod mixer;
 mod outputs;
 // Public for the allocation tests only: its tuning is not part of the API.
@@ -221,6 +222,22 @@ impl Display for ResyncDetail {
     }
 }
 
+/// Whether a feed has begun to sound ([`PlayerStats::start`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FeedStart {
+    /// Nothing of it has been heard, and the feeds before it still have their
+    /// outputs. It may begin in any block, also before this is acted on.
+    #[default]
+    Waiting,
+    /// It has begun, and takes its outputs from the feeds before it. This
+    /// stays so once it is gone.
+    Began,
+    /// It was let go (or refused) without having begun: the feeds before it
+    /// kept their outputs.
+    Never,
+}
+
 /// What the playout loop is doing, readable from another thread.
 #[derive(Default)]
 pub struct PlayerStats {
@@ -239,6 +256,8 @@ pub struct PlayerStats {
     pub(crate) offset_us: AtomicI64,
     /// Times the offset had to be raised.
     pub(crate) offset_raises: AtomicU64,
+    /// [`FeedStart`], as a number.
+    pub(crate) start: AtomicU8,
     /// Runs of lost audio played, faded at their edges.
     pub(crate) gaps: AtomicU64,
     /// The worst lateness beyond what any delay covers, in microseconds,
@@ -263,6 +282,30 @@ pub struct PlayerStats {
 }
 
 impl PlayerStats {
+    /// Whether the feed has begun to sound. One load.
+    ///
+    /// How long that takes from [`Output::add`] is not fixed: on a card that
+    /// has run for 200 ms, a stream received already begins in the next
+    /// block, one that is new once its delay's worth has come. So don't take
+    /// a young feed for a silent one: to take back a feed nobody has heard,
+    /// use [`Output::remove_unheard`].
+    pub fn start(&self) -> FeedStart {
+        match self.start.load(Ordering::Acquire) {
+            0 => FeedStart::Waiting,
+            1 => FeedStart::Began,
+            _ => FeedStart::Never,
+        }
+    }
+
+    pub(crate) fn set_start(&self, start: FeedStart) {
+        let start = match start {
+            FeedStart::Waiting => 0,
+            FeedStart::Began => 1,
+            FeedStart::Never => 2,
+        };
+        self.start.store(start, Ordering::Release);
+    }
+
     /// (rate correction in ppm, distance from target in ms, resyncs)
     pub fn read(&self) -> (f64, f64, u64) {
         (
@@ -866,6 +909,16 @@ impl Control {
         self.collect();
     }
 
+    /// Whether it was sent.
+    fn remove_unheard(&mut self, id: FeedId) -> bool {
+        self.collect();
+        self.held.contains(&(id, false))
+            && self
+                .commands
+                .try_send(MixerCommand::RemoveUnheard(id))
+                .is_ok()
+    }
+
     /// Feeds sent and not yet retired.
     fn held(&self) -> usize {
         self.held.len()
@@ -1059,6 +1112,11 @@ impl Output {
     /// Starts playing a feed. Refused when the output already holds
     /// [`MAX_FEEDS`], or is too busy to take it. Feeds the output has let
     /// go of are dropped here.
+    ///
+    /// Once the output has run for 200 ms it knows its card, and a feed
+    /// begins as soon as its delay's worth of the stream is there: in the next
+    /// block, if that was received already. Before, or when the card has just
+    /// changed, the feed listens to the card first, for up to 200 ms.
     pub fn add(
         &mut self,
         config: FeedConfig,
@@ -1089,6 +1147,15 @@ impl Output {
     /// this now, it is sent on the next call to this or `add`.
     pub fn remove(&mut self, id: FeedId) {
         self.control.remove(id);
+    }
+
+    /// Takes a feed back if nothing of it has been heard yet; one that has
+    /// begun to sound plays on, as if this had not been called. Which it was,
+    /// its [`PlayerStats::start`] says a block or so later:
+    /// [`FeedStart::Never`] or [`FeedStart::Began`]. False if it was not
+    /// asked, the output being too busy or the feed gone or removed.
+    pub fn remove_unheard(&mut self, id: FeedId) -> bool {
+        self.control.remove_unheard(id)
     }
 }
 

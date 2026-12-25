@@ -981,6 +981,59 @@ impl RingReader {
         self.head_number().map(|_| self.shared.floor.load(ORDER))
     }
 
+    /// The frame from which on what the ring holds is this stream's as it is
+    /// now: not older than the ring holds, or than the stream's last restart
+    /// ([`RingWriter::note_restart`]). The frames from there on may have
+    /// holes. `None` before the first write, and while a restart is being
+    /// noted. A few atomic loads: never waits.
+    pub fn stream_from(&self) -> Option<u32> {
+        self.stream_from_number().map(|(from, _)| from as u32)
+    }
+
+    /// [`RingReader::stream_from`], and the head, as numbers.
+    fn stream_from_number(&self) -> Option<(u64, u64)> {
+        let shared = &*self.shared;
+        let head = self.head_number()?;
+        let [_, ended] = shared.restarts.try_read()?;
+        // A frame's number, if it is behind the head and in the ring.
+        let number = |position: u32| {
+            let age = (head as u32).wrapping_sub(position) as i32;
+            (0..=shared.capacity() as i64)
+                .contains(&i64::from(age))
+                .then(|| head - age as u64)
+        };
+        let mut from = number(shared.floor.load(ORDER)).unwrap_or(head);
+        if ended != NO_HEAD {
+            // Ahead of the head: the old stream's count, which was forgotten
+            // with its frames.
+            from = from.max(number(ended as u32).unwrap_or(0));
+        }
+        Some((from.min(head), head))
+    }
+
+    /// [`RingReader::stream_from`] for the channels this reader gives: not
+    /// older than their own first audio in the ring either, where a lane was
+    /// another channel's before. The newest frame ([`RingReader::head`]) where
+    /// that cannot be told: a channel the ring does not hold, or whose first
+    /// audio is yet to come. A few atomic loads more for each channel.
+    pub fn held_from(&self) -> Option<u32> {
+        let shared = &*self.shared;
+        let (mut from, head) = self.stream_from_number()?;
+        for column in 0..self.channels() {
+            let picked = self.picked.as_deref();
+            let channel = picked.map_or(column, |picked| usize::from(picked[column]));
+            let lane = shared.lane_of.get(channel).map(|lane| lane.load(ORDER));
+            let lane = lane.and_then(|lane| shared.lanes.get(usize::from(lane)));
+            let began = lane.and_then(|lane| {
+                let began = lane.from.load(ORDER);
+                let its_own = channel_of(lane.owner.load(ORDER)) == Some(channel);
+                (its_own && began & NOT_YET == 0).then_some(began)
+            });
+            from = from.max(began.unwrap_or(head));
+        }
+        Some(from.min(head) as u32)
+    }
+
     /// [`RingReader::head`] counted without wrapping, as the slots' marks
     /// count frames.
     fn head_number(&self) -> Option<u64> {
@@ -1508,6 +1561,43 @@ mod tests {
         assert_eq!(reader.oldest(), Some(1_000));
         writer.put(1_064, &block(1_064, 10));
         assert_eq!(reader.oldest(), Some(1_010));
+    }
+
+    #[test]
+    fn what_is_held_counts_from_a_restart_and_from_the_lanes_channel() {
+        let (mut writer, reader) = ring_of(2, 256, ChannelSet::of([0])).unwrap();
+        let channels = writer.channels();
+        let first = reader.of_channels(&[0]);
+        let second = reader.of_channels(&[1]);
+        assert_eq!(first.held_from(), None);
+        let start = u32::MAX - 99; // across the wrap
+        let at = |frame: u32| start.wrapping_add(frame);
+        writer.put(at(0), &block(at(0), 200));
+        assert_eq!(first.held_from(), Some(at(0)));
+        assert_eq!(second.held_from(), writer.head(), "not held: the newest");
+        writer.put(at(200), &block(at(200), 100));
+        assert_eq!(first.held_from(), Some(at(44)), "what was written over");
+        // The other channel, on the same lane: from the next packet on.
+        channels.set(ChannelSet::of([1])).unwrap();
+        assert_eq!(second.held_from(), Some(at(300)), "none has come");
+        writer.put(at(300), &block(at(300), 10));
+        writer.put(at(310), &block(at(310), 10));
+        assert_eq!(second.held_from(), Some(at(300)));
+        assert_eq!(first.held_from(), Some(at(320)));
+        assert_eq!(first.stream_from(), Some(at(64)), "of any channel");
+        assert_eq!(reader.held_from(), Some(at(320)), "all it gives");
+        // A restart that goes on, one that goes forward, one that goes back.
+        writer.note_restart();
+        writer.put(at(320), &block(at(320), 10));
+        assert_eq!(second.held_from(), Some(at(320)));
+        assert_eq!(second.stream_from(), Some(at(320)));
+        for next in [at(350), at(5)] {
+            writer.note_restart();
+            writer.reset();
+            assert_eq!(second.held_from(), None);
+            writer.put(next, &block(next, 10));
+            assert_eq!(second.held_from(), Some(next));
+        }
     }
 
     /// Read at the ring's very end while it is written: whatever comes out
