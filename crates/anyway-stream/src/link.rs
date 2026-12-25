@@ -23,6 +23,24 @@
 //! makes the leave do the work) and the owner told. A join that fails is
 //! tried again at the next check.
 //!
+//! A link that returns with the address kept is another matter. The system
+//! keeps the groups and tells nobody, but a switch that forwards multicast
+//! only where it is asked for (IGMP snooping) forgot, when the link went,
+//! what was asked for on that port. The stream then stays away until the
+//! switch's next question, which can be two minutes. So a membership also
+//! notes when its link returned ([`Returns`]), and if nothing has been
+//! heard on the group for [`QUIET_NS`] it leaves the group and joins it
+//! again [`APART_NS`] later, which makes the system report it. Tried at
+//! once and, while the group stays silent, four times more in half a
+//! minute ([`RENEW_AFTER_NS`]): a switch may not forward from the start. A
+//! group that is heard is left alone. All memberships of the process do so
+//! at the same moment, because the system reports a group only when its
+//! last holder leaves and its first joins; one that another process holds
+//! too is not reported. How a returned link is known: on Linux by the
+//! kernel's own count of carriers found, so that no pull is too short; on
+//! macOS and Windows by a look each second at [`link_up`], so that one
+//! under a second can be missed, and UNTESTED on a real machine there.
+//!
 //! What sends is set up again too: a send opens its sockets again
 //! ([`crate::send_session::SendSession::reopen_attempts`]), a PTP service
 //! sets its sockets' sending interface again
@@ -34,8 +52,8 @@
 //!
 //! - A cable pulled with the address kept (Linux keeps a static address
 //!   on a device with no carrier; NetworkManager and macOS may or may not
-//!   take it away): the memberships are kept too, and the stream comes
-//!   back by itself when the cable does. Its gap is then counted lost.
+//!   take it away): the memberships are kept too, nothing is said, and the
+//!   gap is counted lost. What is done about it is below.
 //! - An interface that comes back with another address: the stream was
 //!   joined on the old one, which is still gone. Start the session again.
 //! - A loss and return between two checks (under a second), or one seen
@@ -63,6 +81,7 @@
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Least time between two looks at the system's addresses: 1 s.
 pub const CHECK_NS: i64 = 1_000_000_000;
@@ -70,6 +89,122 @@ pub const CHECK_NS: i64 = 1_000_000_000;
 /// After a look that missed the address, when it is looked for again
 /// before it is said gone: 250 ms.
 pub const CONFIRM_NS: i64 = 250_000_000;
+
+/// After its link returned, a group not heard for this long is joined
+/// again (see the [module](self) documentation): 200 ms.
+const QUIET_NS: i64 = 200_000_000;
+
+/// Between leaving it and joining it again: 250 ms, in which every other
+/// membership of the process (looked after each 50 ms by a session, each
+/// 100 ms or so by a host's own loop) has left it too.
+const APART_NS: i64 = 250_000_000;
+
+/// When it is, after the return: at once, and while nothing is heard 2, 6,
+/// 14 and 30 s on.
+const RENEW_AFTER_NS: [i64; 5] = [
+    0,
+    2_000_000_000,
+    6_000_000_000,
+    14_000_000_000,
+    30_000_000_000,
+];
+
+/// Interfaces whose links are watched; more are not.
+const RETURNS_KEPT: usize = 16;
+
+/// What the system says of a link: how often it has come up, where it
+/// counts that (Linux), and whether it is up, where it says.
+type LinkReading = (Option<u64>, Option<bool>);
+
+/// One interface's link, as last read.
+#[derive(Debug, Clone, Copy)]
+struct Return {
+    interface: Ipv4Addr,
+    looked_ns: i64,
+    ups: Option<u64>,
+    up: Option<bool>,
+    /// When the link was found to have returned, the last time.
+    returned_ns: Option<i64>,
+}
+
+/// When the link of each interface in use last returned: one reading for
+/// all the memberships on it.
+#[derive(Debug)]
+struct Returns([Option<Return>; RETURNS_KEPT]);
+
+/// Changed with every return, so that all memberships see it at their next
+/// poll and not each at its own second.
+static RETURNED: AtomicU64 = AtomicU64::new(0);
+static RETURNS: Mutex<Returns> = Mutex::new(Returns([None; RETURNS_KEPT]));
+
+impl Returns {
+    /// When `interface`'s link last returned, reading it if the last
+    /// reading is older than half of [`CHECK_NS`]; and whether that was
+    /// found just now. The first reading only says how it is.
+    fn look(
+        &mut self,
+        interface: Ipv4Addr,
+        now_ns: i64,
+        read: impl FnOnce() -> LinkReading,
+    ) -> (Option<i64>, bool) {
+        let kept = |r: &Option<Return>| r.is_some_and(|r| r.interface == interface);
+        let Some(at) = self
+            .0
+            .iter()
+            .position(kept)
+            .or_else(|| self.0.iter().position(Option::is_none))
+        else {
+            return (None, false);
+        };
+        let Some(last) = self.0[at] else {
+            let (ups, up) = read();
+            self.0[at] = Some(Return {
+                interface,
+                looked_ns: now_ns,
+                ups,
+                up,
+                returned_ns: None,
+            });
+            return (None, false);
+        };
+        if now_ns.saturating_sub(last.looked_ns) < CHECK_NS / 2 {
+            return (last.returned_ns, false);
+        }
+        let (ups, up) = read();
+        let returned = match (last.ups, ups) {
+            (Some(before), Some(now)) => now != before,
+            _ => (last.up, up) == (Some(false), Some(true)),
+        };
+        // Counted up but down again already: it has not returned yet.
+        let returned = returned && up != Some(false);
+        self.0[at] = Some(Return {
+            interface,
+            looked_ns: now_ns,
+            ups: if up == Some(false) { last.ups } else { ups },
+            up: up.or(last.up),
+            returned_ns: if returned {
+                Some(now_ns)
+            } else {
+                last.returned_ns
+            },
+        });
+        (self.0[at].and_then(|r| r.returned_ns), returned)
+    }
+}
+
+/// Reads the link of whatever holds `interface`.
+fn read_link(interface: Ipv4Addr) -> LinkReading {
+    let holder = if_addrs::get_if_addrs()
+        .ok()
+        .and_then(|all| all.into_iter().find(|i| i.ip() == interface));
+    match holder {
+        Some(i) => (
+            crate::net::interface_link_ups(&i.name),
+            crate::net::interface_link_up(&i.name, interface),
+        ),
+        None => (None, None),
+    }
+}
 
 /// Readings in a row that must miss the address before it is said gone.
 pub const MISSES_FOR_GONE: u8 = 2;
@@ -499,6 +634,65 @@ pub struct Membership {
     /// Whether the last join for the sources was refused (see
     /// [`Membership::source_refused`]).
     source_refused: bool,
+    renewal: Renewal,
+}
+
+/// A membership's own part in joining again after its link returned (see
+/// the [module](self) documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Renewal {
+    /// When the group was last heard, as told ([`Membership::heard`]).
+    heard_ns: Option<i64>,
+    /// Looked for the first time: a return before that is not one to it.
+    begun: bool,
+    /// [`RETURNED`] at the last look, and when the next is due.
+    seen: u64,
+    next_look_ns: i64,
+    /// The last return it has heard of.
+    returned_ns: Option<i64>,
+    /// How many of [`RENEW_AFTER_NS`] are done.
+    done: usize,
+    /// When the group was left, until it is joined again.
+    left_ns: Option<i64>,
+}
+
+impl Renewal {
+    const NEW: Renewal = Renewal {
+        heard_ns: None,
+        begun: false,
+        seen: 0,
+        next_look_ns: 0,
+        returned_ns: None,
+        done: RENEW_AFTER_NS.len(),
+        left_ns: None,
+    };
+
+    /// Whether it is time to leave the group, given when the link last
+    /// returned.
+    fn leaves(&mut self, returned_ns: Option<i64>, now_ns: i64) -> bool {
+        if !std::mem::replace(&mut self.begun, true) {
+            self.returned_ns = returned_ns;
+        }
+        if returned_ns != self.returned_ns {
+            self.returned_ns = returned_ns;
+            self.done = 0;
+        }
+        let (Some(returned), Some(after)) = (self.returned_ns, RENEW_AFTER_NS.get(self.done))
+        else {
+            return false;
+        };
+        if now_ns < returned.saturating_add(*after) {
+            return false;
+        }
+        self.done += 1;
+        // Who does not say what is heard may be breaking a stream that
+        // plays: once is enough.
+        if self.heard_ns.is_none() {
+            self.done = RENEW_AFTER_NS.len();
+        }
+        self.heard_ns
+            .is_none_or(|heard| now_ns.saturating_sub(heard) >= QUIET_NS)
+    }
 }
 
 impl Membership {
@@ -514,7 +708,15 @@ impl Membership {
             source_count: 0,
             source_specific: false,
             source_refused: false,
+            renewal: Renewal::NEW,
         }
+    }
+
+    /// Tells it that the group was heard at local time `now_ns`: only a
+    /// group gone silent is joined again when the link returns. A few
+    /// instructions, for every packet.
+    pub fn heard(&mut self, now_ns: i64) {
+        self.renewal.heard_ns = Some(now_ns);
     }
 
     /// As [`Membership::joined`], for a group joined as `how` says
@@ -588,6 +790,7 @@ impl Membership {
             self.source_specific,
         );
         self.source_specific = false;
+        self.renewal.left_ns = None;
         self.set_sources(sources);
         if !self.watch.present() {
             return Ok(crate::net::GroupJoin {
@@ -645,7 +848,81 @@ impl Membership {
             return None;
         }
         let change = self.watch.poll(now_ns);
-        self.follow(socket, change)
+        let change = self.follow(socket, change);
+        if change.is_none() && self.watch.present() {
+            self.renew(socket, now_ns, read_link);
+        } else {
+            // Joined afresh, or to be.
+            self.renewal.left_ns = None;
+        }
+        change
+    }
+
+    /// Joins the group again if its link returned and it is not heard (see
+    /// the [module](self) documentation). Never waits for another thread's
+    /// look: it is this one's turn at the next poll.
+    fn renew(
+        &mut self,
+        socket: &UdpSocket,
+        now_ns: i64,
+        read: impl FnOnce(Ipv4Addr) -> LinkReading,
+    ) {
+        let interface = self.watch.interface();
+        if let Some(left) = self.renewal.left_ns {
+            if now_ns.saturating_sub(left) >= APART_NS {
+                self.renewal.left_ns = None;
+                self.join_again(socket);
+            }
+            return;
+        }
+        let epoch = RETURNED.load(Ordering::Acquire);
+        let r = &mut self.renewal;
+        if epoch != r.seen || now_ns >= r.next_look_ns {
+            let Ok(mut returns) = RETURNS.try_lock() else {
+                return;
+            };
+            let (returned_ns, just_now) = returns.look(interface, now_ns, || read(interface));
+            drop(returns);
+            if just_now {
+                RETURNED.fetch_add(1, Ordering::Release);
+            }
+            r.seen = epoch;
+            r.next_look_ns = now_ns.saturating_add(CHECK_NS);
+            if !r.leaves(returned_ns, now_ns) {
+                return;
+            }
+        } else if !r.leaves(r.returned_ns, now_ns) {
+            return;
+        }
+        r.left_ns = Some(now_ns);
+        let _ = crate::net::leave_group(
+            &socket2::SockRef::from(socket),
+            &self.group,
+            &interface,
+            self.source_list(),
+            self.source_specific,
+        );
+    }
+
+    /// Joins the group it has left. Refused, it is tried again as when the
+    /// interface comes back. Whether it was joined.
+    fn join_again(&mut self, socket: &UdpSocket) -> bool {
+        let handle = socket2::SockRef::from(socket);
+        let interface = self.watch.interface();
+        match crate::net::join_group(&handle, &self.group, &interface, self.source_list()) {
+            Ok(how) => {
+                self.rejoins += 1;
+                self.join_error = None;
+                self.source_specific = how.source_specific;
+                self.source_refused = how.warning.is_some();
+                true
+            }
+            Err(error) => {
+                self.join_error = Some((error.kind(), error.raw_os_error()));
+                self.watch.fall_back();
+                false
+            }
+        }
     }
 
     /// As [`Membership::poll`], with a reading given (tests).
@@ -673,21 +950,8 @@ impl Membership {
                     self.source_list(),
                     self.source_specific,
                 );
-                match crate::net::join_group(&handle, &self.group, &interface, self.source_list()) {
-                    Ok(how) => {
-                        self.rejoins += 1;
-                        self.join_error = None;
-                        self.source_specific = how.source_specific;
-                        self.source_refused = how.warning.is_some();
-                        Some(LinkChange::Back)
-                    }
-                    Err(error) => {
-                        // Not yet: still gone, looked at again next time.
-                        self.join_error = Some((error.kind(), error.raw_os_error()));
-                        self.watch.fall_back();
-                        None
-                    }
-                }
+                // Refused: still gone, looked at again next time.
+                self.join_again(socket).then_some(LinkChange::Back)
             }
             None => None,
         }
@@ -1151,5 +1415,114 @@ mod tests {
         assert_eq!((how.source_specific, how.warning), (false, None));
         assert_eq!(membership.source_list(), [sender]);
         assert!(!membership.join_failed());
+    }
+
+    #[test]
+    fn a_return_is_told_by_the_count_or_by_down_then_up_and_read_twice_a_second_at_most() {
+        const MS: i64 = 1_000_000;
+        let at = Ipv4Addr::new(192, 0, 2, 7);
+        let mut returns = Returns([None; RETURNS_KEPT]);
+        let up = |n| (Some(n), Some(true));
+        assert_eq!(returns.look(at, 0, || up(3)), (None, false));
+        // Within half a second: not read.
+        let not_read = || panic!("read again");
+        assert_eq!(returns.look(at, 499 * MS, not_read), (None, false));
+        assert_eq!(returns.look(at, 500 * MS, || up(3)), (None, false));
+        // Down; counted up and down again; then up: one return, at the end.
+        for (t, ups, is_up) in [(1_000, 3, false), (1_500, 4, false)] {
+            let read = || (Some(ups), Some(is_up));
+            assert_eq!(returns.look(at, t * MS, read), (None, false));
+        }
+        let back = Some(2_000 * MS);
+        assert_eq!(returns.look(at, 2_000 * MS, || up(4)), (back, true));
+        assert_eq!(returns.look(at, 2_100 * MS, not_read), (back, false));
+        // Too short to be seen down; a virtual link, which cannot say.
+        let again = Some(3_000 * MS);
+        let read = || (Some(5), None);
+        assert_eq!(returns.look(at, 3_000 * MS, read), (again, true));
+        // Another interface, whose system does not count.
+        let other = Ipv4Addr::new(192, 0, 2, 8);
+        for (t, is_up, want) in [
+            (0, Some(true), (None, false)),
+            (1_000, Some(false), (None, false)),
+            (2_000, None, (None, false)),
+            (3_000, Some(true), (again, true)),
+            (4_000, Some(true), (again, false)),
+        ] {
+            assert_eq!(returns.look(other, t * MS, || (None, is_up)), want, "{t}");
+        }
+        // More interfaces than are kept are not watched.
+        for n in 0..RETURNS_KEPT as u8 + 2 {
+            returns.look(Ipv4Addr::new(198, 51, 100, n), 0, || up(1));
+        }
+        let last = Ipv4Addr::new(198, 51, 100, RETURNS_KEPT as u8 + 1);
+        assert_eq!(returns.look(last, CHECK_NS, || up(2)), (None, false));
+    }
+
+    #[test]
+    fn a_silent_group_is_joined_again_five_times_and_a_heard_one_never() {
+        const S: i64 = 1_000_000_000;
+        // When it leaves, in tenths of a second, the link back at 10 s.
+        let leaves = |heard: &dyn Fn(i64) -> bool| {
+            let mut renewal = Renewal::NEW;
+            let mut at = Vec::new();
+            for tenth in 0..600 {
+                let now = tenth * S / 10;
+                if heard(tenth) {
+                    renewal.heard_ns = Some(now);
+                }
+                let returned = (tenth >= 100).then_some(10 * S);
+                if renewal.leaves(returned, now) {
+                    at.push(tenth);
+                }
+            }
+            at
+        };
+        assert_eq!(leaves(&|t| t < 80), [100, 120, 160, 240, 400]);
+        assert_eq!(leaves(&|t| !(80..=130).contains(&t)), [100, 120]);
+        assert_eq!(leaves(&|_| true), []);
+        // Heard at first, by a switch that floods until it is asked.
+        assert_eq!(leaves(&|t| t < 105), [120, 160, 240, 400]);
+        // Never said: once.
+        assert_eq!(leaves(&|_| false), [100]);
+        // A return from before it was joined is not one to it.
+        let mut late = Renewal::NEW;
+        assert!(!late.leaves(Some(S), 2 * S));
+        assert!(!late.leaves(Some(S), 60 * S));
+    }
+
+    #[test]
+    fn a_membership_whose_link_returned_leaves_and_joins_its_group() {
+        const MS: i64 = 1_000_000;
+        let group = Ipv4Addr::new(239, 255, 83, 209);
+        let Some(pair) = loopback_pair(group) else {
+            return;
+        };
+        let mut membership = Membership::joined(group, Ipv4Addr::LOCALHOST);
+        let mut at = |now_ms: i64, ups: u64| {
+            // Another test's look may hold the table for a moment.
+            let before = membership.renewal;
+            for _ in 0..1_000 {
+                membership.renew(&pair.0, now_ms * MS, |_| (Some(ups), Some(true)));
+                if membership.renewal != before || now_ms % 1_000 != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            membership
+        };
+        // Far ahead of what the other tests' looks at loopback use.
+        let from = 1_000_000_000_000;
+        at(from, 1);
+        at(from + 1_000, 1);
+        assert!(heard(&pair, group, 1));
+        let left = at(from + 2_000, 2);
+        assert!(left.renewal.left_ns.is_some());
+        assert!(!heard(&pair, group, 2), "left");
+        at(from + 2_249, 2);
+        assert!(!heard(&pair, group, 3), "not joined yet");
+        let joined = at(from + 2_250, 2);
+        assert!(heard(&pair, group, 4), "joined again");
+        assert_eq!((joined.rejoins(), joined.present()), (1, true));
     }
 }
