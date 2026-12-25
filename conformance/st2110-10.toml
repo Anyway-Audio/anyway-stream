@@ -90,8 +90,8 @@ id = "6.2-c"
 level = "shall"
 feature = "One stream to a group and port, never two told apart by SSRC"
 answer = "partial"
-evidence = ["test:two_streams_never_share_a_group_and_port"]
-note = "One SSRC a stream, and 32 streams made at once share no group. But the group given by default is a 16-bit number made of the stream's name and address, and nothing looks first whether another stream has it: two names can get the same"
+evidence = ["test:two_streams_never_share_a_group_and_port", "test:two_streams_open_at_once_never_get_one_group_by_default"]
+note = "One SSRC a stream, and no two streams that one program has open get the same group by default. But that group is a 16-bit number made of the stream's name and address, and nothing looks whether another program or device has it"
 
 [[section.statement]]
 id = "6.2-d"

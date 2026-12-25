@@ -48,6 +48,14 @@ under them and stay as written.
 - `Directory::expire()` also returns the sessions that gave way, and `dropped()` counts them.
 - Not solved: a host that forges a thousand sender addresses, with one session each.
 
+### Fixed: two sends of one program could get the same multicast group
+
+- The default group is 16 bits of a hash of the sender's address and the stream's name, so two streams get
+  the same one now and then (of 64 streams, in 3 of 100 programs). The one opened second now gets another,
+  the same each run if they are opened in the same order. A group that is asked for is used as it is.
+- Not looked at: the streams of other programs and devices. Anyway's receivers take only the packets of the
+  sender that the stream's description names.
+
 ### Fixed: a double click in a send when the sound card's thread was held off
 
 - A sound input's block is stamped by the thread that takes it. Held off for more than 2 ms just before

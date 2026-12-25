@@ -9,7 +9,7 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::am824::ChannelStatus;
@@ -272,11 +272,54 @@ impl ResumeGate {
 /// The multicast address a stream is sent to when none is given: in the
 /// range Dante devices accept (239.69.x.x), and settled by the sender's
 /// address and the stream's name, so that it is the same every run and two
-/// streams from one machine do not share an address.
+/// streams from one machine do not share an address: hardly ever, as it is
+/// 16 bits of a hash. Of two streams of one program that do, the one opened
+/// second is sent to another group ([`SendSession::open`]).
 pub fn default_group(interface: Ipv4Addr, name: &str) -> Ipv4Addr {
-    let hash = stream_hash(interface, name);
+    group_of(stream_hash(interface, name))
+}
+
+fn group_of(hash: u64) -> Ipv4Addr {
     let folded = (hash ^ (hash >> 16) ^ (hash >> 32) ^ (hash >> 48)) as u16;
     Ipv4Addr::new(239, 69, (folded >> 8) as u8, folded as u8)
+}
+
+/// The groups this process's open sends are sent to, each with a hash of
+/// whose it is ([`stream_hash`]).
+static GROUPS: Mutex<Vec<(Ipv4Addr, u64)>> = Mutex::new(Vec::new());
+
+/// A group in use, for as long as this lives.
+struct GroupInUse(Ipv4Addr, u64);
+
+impl GroupInUse {
+    /// The group for the stream `name` sent from `interface`: `asked`, or
+    /// its default one, or, when another stream has that, the next of its
+    /// own that none has (the same ones, in the same order, every run).
+    /// Another program's streams are not known here.
+    fn take(asked: Option<Ipv4Addr>, interface: Ipv4Addr, name: &str) -> GroupInUse {
+        let own = stream_hash(interface, name);
+        let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
+        let free = |group: &Ipv4Addr| !groups.iter().any(|(g, of)| g == group && *of != own);
+        let group = asked.unwrap_or_else(|| {
+            let next = |hash: &u64| Some(fnv(*hash, b"+"));
+            std::iter::successors(Some(own), next)
+                .take(1_000)
+                .map(group_of)
+                .find(free)
+                .unwrap_or_else(|| group_of(own))
+        });
+        groups.push((group, own));
+        GroupInUse(group, own)
+    }
+}
+
+impl Drop for GroupInUse {
+    fn drop(&mut self) {
+        let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = groups.iter().position(|held| *held == (self.0, self.1)) {
+            groups.swap_remove(index);
+        }
+    }
 }
 
 /// The number that identifies a sent stream's session (the `o=` line). A
@@ -290,11 +333,16 @@ pub fn session_id(interface: Ipv4Addr, name: &str) -> u64 {
 /// A hash (FNV-1a) of what tells one sent stream from another: the address
 /// it is sent from and its name.
 fn stream_hash(interface: Ipv4Addr, name: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in interface.octets().iter().chain(name.as_bytes()) {
-        hash = (hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    fnv(
+        fnv(0xcbf2_9ce4_8422_2325, &interface.octets()),
+        name.as_bytes(),
+    )
+}
+
+fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// Where a stream's audio comes from.
@@ -378,7 +426,8 @@ pub struct SendConfig {
     /// The stream's name, as announced (the SDP `s=` line).
     pub name: String,
     /// The address to send to; by default a multicast group settled by
-    /// the sender's address and the stream's name (see [default_group]).
+    /// the sender's address and the stream's name (see [default_group]);
+    /// [`SendSession::stream`] says which it is.
     /// A unicast address may be given (ST 2110-10 clause 6.5): the stream
     /// is then not announced over SAP, and its description
     /// ([`SendSession::description`]) has no time to live on its `c=`
@@ -1829,6 +1878,8 @@ pub struct SendSession {
     /// multicast group. A stream to a unicast address is not (its
     /// description is [`SendSession::description`]).
     announce: bool,
+    /// Its groups, kept from this process's other streams.
+    _groups: (GroupInUse, Option<GroupInUse>),
     /// The legs it is sent on: one, or two (SMPTE ST 2022-7), the first
     /// the primary.
     legs: Vec<LegOut>,
@@ -2067,16 +2118,15 @@ impl SendSession {
             None => RefClock::Local,
         };
         let name = config.name;
-        let destination = config
-            .destination
-            .unwrap_or_else(|| default_group(interface, &name));
+        let group = GroupInUse::take(config.destination, interface, &name);
+        let mut second_group = None;
+        let destination = group.0;
         check_destination(destination, interface)?;
         // The second leg's address, group and port.
         let secondary = match &config.secondary {
             Some(leg) => {
-                let to = leg
-                    .destination
-                    .unwrap_or_else(|| default_group(leg.interface, &name));
+                let to = GroupInUse::take(leg.destination, leg.interface, &name);
+                let to = second_group.insert(to).0;
                 check_destination(to, leg.interface)?;
                 if to.is_multicast() != destination.is_multicast() {
                     return Err(SendError::MixedLegs);
@@ -2207,6 +2257,7 @@ impl SendSession {
             announced_version,
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
             announce,
+            _groups: (group, second_group),
             legs: legs_out,
             ttl,
             packetizer,
@@ -5103,6 +5154,43 @@ pub(crate) mod tests {
             a,
             default_group(Ipv4Addr::new(192, 0, 2, 131), "Anyway test")
         );
+    }
+
+    /// Two names whose default groups are one, as 16 bits of a hash meet now and then: the
+    /// second stream open in a program gets another group, and each keeps its own for as long as
+    /// it is open.
+    #[test]
+    fn two_streams_open_at_once_never_get_one_group_by_default() {
+        let here = Ipv4Addr::LOCALHOST;
+        let first = "Groups that meet";
+        let group = default_group(here, first);
+        let second = (0..)
+            .map(|n| format!("Groups that meet {n}"))
+            .find(|name| default_group(here, name) == group)
+            .unwrap();
+        let open = |name: &str, to: Option<Ipv4Addr>| {
+            let mut config = SendConfig::new(name, 2);
+            config.destination = to;
+            SendSession::open(here, config, None, ClockModel::fixed(0, 0)).unwrap()
+        };
+        let a = open(first, None);
+        let b = open(&second, None);
+        assert_eq!(a.stream().destination, group);
+        let moved = b.stream().destination;
+        assert_ne!(moved, group);
+        assert_eq!(moved.octets()[..2], [239, 69]);
+        assert!(b.stream().session_id != a.stream().session_id);
+        // The same stream opened again before it is closed: the same group, and the same one
+        // again the next time.
+        assert_eq!(open(first, None).stream().destination, group);
+        assert_eq!(open(&second, None).stream().destination, moved);
+        // A group that is asked for is what is given.
+        assert_eq!(open("Asked", Some(group)).stream().destination, group);
+        drop((a, b));
+        assert_eq!(open(&second, None).stream().destination, group);
+        // One asked for by a stream is in use too.
+        let _asked = open("Asked", Some(group));
+        assert_ne!(open(first, None).stream().destination, group);
     }
 
     #[test]
