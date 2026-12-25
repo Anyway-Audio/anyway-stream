@@ -13,6 +13,19 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: another sender's audio on the card under the wanted stream's name
+
+`anyway-card-bridge`, and `anyway card`. A description may say which address
+its stream comes from (`a=source-filter`). The card took packets from anybody
+who sent to the same group, so when the wanted sender stopped, another on the
+group was heard in its place. `anyway card` now takes packets only from the
+addresses the description allows; without a filter it plays any sender, as
+before. A program that uses the bridge gives it the addresses:
+`FeedSpec::sources`, `Bridge::describe_feed_from` and
+`Bridge::remember_description_from` (new); with the calls it uses now, nothing
+is filtered. A sender that moves to a new address is followed half a second
+after the old one falls silent, once its new description is known.
+
 ### Fixed: a card input silent for good after its sender came back on another offset
 
 `anyway-card-bridge`, and `anyway card`. A device or program that restarts

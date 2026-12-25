@@ -278,6 +278,14 @@ pub struct FeedSpec {
     /// The stream; `None` while it is not found: the feed is silent
     /// ([`Silence::NotFound`]) until described.
     pub description: Option<StreamInfo>,
+    /// The addresses its description allows the stream to come from (its
+    /// include-mode source filter, RFC 4570): packets from any other are
+    /// not taken. None: any. A [`StreamInfo`] alone cannot say them
+    /// (`Sdp::include_sources` in `anyway_stream::proto::sdp` reads them
+    /// from the description); at most
+    /// `anyway_stream::receive_session::MAX_SOURCES`, or the stream is not
+    /// joined.
+    pub sources: Vec<Ipv4Addr>,
     /// For each stream channel (from 0), the card input it lands on (from
     /// 0), or `None` for a channel not heard. The stream must have exactly
     /// this many channels.
@@ -296,6 +304,7 @@ impl FeedSpec {
         FeedSpec {
             name: name.into(),
             description: None,
+            sources: Vec::new(),
             map,
         }
     }

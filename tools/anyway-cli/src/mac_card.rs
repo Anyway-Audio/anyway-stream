@@ -23,7 +23,8 @@ use anyway_stream::ptp_service::PtpOptions;
 use anyway_stream::send_session;
 
 use crate::card_report::{
-    chosen_feed, clocking, noisy_sends_note, stopped_words, told_line, Named, Streams,
+    allowed_sources, chosen_feed, clocking, noisy_sends_note, stopped_words, told_line, Named,
+    Streams,
 };
 use crate::mapping::{self, Mapping, ReceiveMap, SendMap};
 use anyway_card_bridge::{
@@ -444,7 +445,13 @@ fn main_loop(
                     .zip(&mut told_ambiguous);
                 for ((feed, given), told) in each {
                     // Never the first of several streams named so.
-                    let choice = browser.choose(&feed.name).map(|c| c.map(|(s, _)| s));
+                    let mut text = String::new();
+                    let choice = browser.choose_with_description(&feed.name).map(|choice| {
+                        choice.map(|(stream, _, description)| {
+                            text = description;
+                            stream
+                        })
+                    });
                     let (found, said) = chosen_feed(&feed.name, choice, told);
                     if let Some(said) = said {
                         eprintln!("{said}");
@@ -452,8 +459,9 @@ fn main_loop(
                     // Remembered, not acted on: as before the bridge, a
                     // running stream ends only when its packets stop.
                     if found != *given {
+                        let sources = allowed_sources(&text, found.as_ref());
                         bridge
-                            .remember_description(feed.id, found.clone())
+                            .remember_description_from(feed.id, found.clone(), sources)
                             .map_err(bridge_words)?;
                         *given = found;
                     }

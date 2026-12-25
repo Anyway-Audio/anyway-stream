@@ -374,6 +374,7 @@ impl Network for FakeNet {
     fn start(
         &mut self,
         stream: &StreamInfo,
+        _: &[Ipv4Addr],
         with_ptp: bool,
         options: ReceiveOptions,
     ) -> Result<FakeSession, String> {

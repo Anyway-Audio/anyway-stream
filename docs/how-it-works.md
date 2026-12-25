@@ -529,7 +529,10 @@ followed (counted in `ReceiveSession::refused_source_lists`). A filter in
 exclude mode, or one naming a source by host
 name, is not acted on: the group is joined for any source and nothing is
 dropped on arrival. `anyway receive` takes the filter from a description
-file or one fetched over RTSP, not from a stream found by name. A
+file or one fetched over RTSP, not from a stream found by name; `anyway
+card` takes it from the stream it finds by name, and a program that uses
+the card bridge gives it the sources (`FeedSpec::sources`,
+`Bridge::remember_description_from`). A
 description read again (PTP-timed streams only) that names other sources
 makes the receiver join for them, if it was announced from the address the
 stream's packets are arriving from (as for any announcement of the stream;

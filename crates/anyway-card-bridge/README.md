@@ -74,12 +74,11 @@ yet done** for this behaviour.
 
 ## Limits
 
-- A feed does not follow its stream's media clock anchor (`anyway-stream`'s
-  `MediaAnchor`): it keeps the offset the stream had when the feed was
-  made. After the sender restarts on another offset, or after this
-  machine sleeps, the feed gives silence (the ring's bounds keep stale
-  audio from playing), not wrong audio, until it is removed and added
-  again.
+- The bridge does not look for descriptions itself. After a sender
+  restarts on another media clock offset, its feed gives silence, not
+  wrong audio, until the host gives the new description
+  (`Bridge::remember_description` or `Bridge::describe_feed`); then it is
+  joined again at once.
 
 ## Licence
 

@@ -52,6 +52,7 @@ use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::StreamInfo;
 use anyway_stream::ptp_service::{PtpConfig, PtpService};
 use anyway_stream::receive_session::{OnSyncFailure, ReceiveOptions, ReceiveSession};
+use anyway_stream::redescribe::DescriptionSource;
 use anyway_stream::send_session::{SendConfig, SendSession};
 
 /// How often the main thread makes a pass.
@@ -180,11 +181,13 @@ impl Network for HostNet {
     fn start(
         &mut self,
         stream: &StreamInfo,
+        sources: &[Ipv4Addr],
         with_ptp: bool,
         options: ReceiveOptions,
     ) -> Result<HostReceive, String> {
         let ptp = self.ptp.clone().filter(|_| with_ptp);
-        ReceiveSession::start(self.interface, stream, ptp, options)
+        let given_once = DescriptionSource::Fixed;
+        ReceiveSession::start_filtered(self.interface, stream, ptp, options, given_once, sources)
             .map(|session| HostReceive::new(session, self.interface))
             .map_err(|e| e.to_string())
     }
@@ -215,8 +218,8 @@ impl Network for HostNet {
 /// A host's request, with where its answer goes.
 enum Request {
     AddFeed(FeedSpec, Sender<Result<FeedId, BridgeError>>),
-    DescribeFeed(FeedId, Option<StreamInfo>, Sender<Result<(), BridgeError>>),
-    RememberDescription(FeedId, Option<StreamInfo>, Sender<Result<(), BridgeError>>),
+    DescribeFeed(FeedId, Described, Sender<Result<(), BridgeError>>),
+    RememberDescription(FeedId, Described, Sender<Result<(), BridgeError>>),
     RemoveFeed(FeedId, Sender<Result<(), BridgeError>>),
     AddSend(SendSpec, Sender<Result<SendId, BridgeError>>),
     RemoveSend(SendId, Sender<Result<(), BridgeError>>),
@@ -224,6 +227,10 @@ enum Request {
     SetNames(Names, Names, Sender<Result<(), BridgeError>>),
     Stop,
 }
+
+/// A stream as a host describes it, if it is found, and the addresses its
+/// description allows (none: any).
+type Described = (Option<StreamInfo>, Vec<Ipv4Addr>);
 
 /// Channel names as a host gives them: (channel from 1, name).
 type Names = Vec<(u32, String)>;
@@ -887,6 +894,10 @@ impl<H: CardHost> Bridge<H> {
     /// [`BridgeError::Map`], naming the input and both channels (from 1).
     /// The call may take up to 5 s when the card has to grow.
     ///
+    /// Only packets from [`FeedSpec::sources`] are taken, if it names any:
+    /// without them, whoever sends to the stream's group is heard under its
+    /// name.
+    ///
     /// A feed reads its stream with the media clock offset of the
     /// description it was joined under. When the sender comes back on
     /// another offset, or in another format, the stream is joined again as
@@ -912,7 +923,21 @@ impl<H: CardHost> Bridge<H> {
         id: FeedId,
         description: Option<StreamInfo>,
     ) -> Result<(), BridgeError> {
-        self.ask(|answer| Request::DescribeFeed(id, description, answer))
+        self.describe_feed_from(id, description, Vec::new())
+    }
+
+    /// [`Bridge::describe_feed`], for a description with an include-mode
+    /// source filter: only packets from `sources` are taken
+    /// ([`FeedSpec::sources`]; none: from any address, as
+    /// [`Bridge::describe_feed`] has it). Other sources than the running
+    /// stream's are a change too.
+    pub fn describe_feed_from(
+        &self,
+        id: FeedId,
+        description: Option<StreamInfo>,
+        sources: Vec<Ipv4Addr>,
+    ) -> Result<(), BridgeError> {
+        self.ask(|answer| Request::DescribeFeed(id, (description, sources), answer))
     }
 
     /// Records the latest description of feed `id`'s stream (none: not
@@ -929,7 +954,20 @@ impl<H: CardHost> Bridge<H> {
         id: FeedId,
         description: Option<StreamInfo>,
     ) -> Result<(), BridgeError> {
-        self.ask(|answer| Request::RememberDescription(id, description, answer))
+        self.remember_description_from(id, description, Vec::new())
+    }
+
+    /// [`Bridge::remember_description`], with the sources of the
+    /// description's filter, as [`Bridge::describe_feed_from`] takes them.
+    /// A running stream is joined for other sources once no packet has come
+    /// from those it was joined for in half a second.
+    pub fn remember_description_from(
+        &self,
+        id: FeedId,
+        description: Option<StreamInfo>,
+        sources: Vec<Ipv4Addr>,
+    ) -> Result<(), BridgeError> {
+        self.ask(|answer| Request::RememberDescription(id, (description, sources), answer))
     }
 
     /// Takes feed `id` off the card and leaves its stream.
@@ -1566,12 +1604,12 @@ where
                 let result = self.add_feed(spec);
                 self.reply(answer, result);
             }
-            Request::DescribeFeed(id, description, answer) => {
-                let result = self.main.describe_feed(id, description);
+            Request::DescribeFeed(id, (description, sources), answer) => {
+                let result = self.main.describe_feed(id, description, sources);
                 self.reply(answer, result);
             }
-            Request::RememberDescription(id, description, answer) => {
-                let result = self.main.remember_description(id, description);
+            Request::RememberDescription(id, (description, sources), answer) => {
+                let result = self.main.remember_description(id, description, sources);
                 self.reply(answer, result);
             }
             Request::RemoveFeed(id, answer) => {

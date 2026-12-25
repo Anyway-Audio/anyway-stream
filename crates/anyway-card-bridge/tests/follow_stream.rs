@@ -18,7 +18,7 @@ use anyway_card_bridge::{
     Bridge, BridgeConfig, Capacity, ClockPolicy, ClockState, Event, FeedId, FeedSpec, FeedState,
     Owned, Silence, Told,
 };
-use anyway_stream::clock::{ClockSource, MediaClock};
+use anyway_stream::clock::{ClockModel, ClockSource, MediaClock};
 use anyway_stream::net::{self, local_now_ns};
 use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::ptp::ClockIdentity;
@@ -123,11 +123,13 @@ fn described(to: SocketAddrV4, ref_clock: RefClock, offset: u32, version: u64) -
     stream
 }
 
-/// A bridge on `policy` with one feed of `stream`, heard.
+/// A bridge on `policy` with one feed of `stream` from `sources` (none:
+/// any), heard.
 fn hearing(
     policy: ClockPolicy,
     ptp: Option<Arc<PtpService>>,
     stream: StreamInfo,
+    sources: Vec<Ipv4Addr>,
 ) -> (Bridge<FakeHost>, FakeCardHandle, FeedId) {
     let (host, card) = FakeHost::new();
     // A lead the debug build of a loaded machine can keep to.
@@ -142,6 +144,7 @@ fn hearing(
     .unwrap();
     let mut feed = FeedSpec::new("Desk", vec![Some(0), Some(1)]);
     feed.description = Some(stream);
+    feed.sources = sources;
     let id = bridge.add_feed(feed).unwrap();
     wait_until("the stream heard", 40, || sounding(&card) > 0.9);
     bridge.events();
@@ -198,7 +201,8 @@ fn a_sender_back_on_another_offset_is_heard_again() {
         let to = SocketAddrV4::new(Ipv4Addr::new(239, 69, 214, 1 + n as u8), 5004);
         let first = described(to, names.clone(), 5_000, 1);
         let sender = Sender::start(clock.clone(), LO, to, 5_000, 1, 0.25);
-        let (bridge, card, id) = hearing(ClockPolicy::ptp(None), Some(ptp.clone()), first);
+        let (bridge, card, id) =
+            hearing(ClockPolicy::ptp(None), Some(ptp.clone()), first, Vec::new());
 
         drop(sender);
         std::thread::sleep(Duration::from_millis(1_500));
@@ -237,5 +241,50 @@ fn a_sender_back_on_another_offset_is_heard_again() {
         ));
         assert!(matches!(bridge.state().clock, ClockState::Ptp { .. }));
         bridge.stop().unwrap();
+    }
+}
+
+/// Packets from an address the description's source filter does not name are
+/// not played, whoever sends them to the stream's group; without a filter
+/// they are, as before.
+#[test]
+fn only_the_sources_of_the_description_are_heard() {
+    let other = Ipv4Addr::new(127, 0, 0, 2);
+    if std::net::UdpSocket::bind((other, 0)).is_err() {
+        // macOS has no second loopback address unless it is given one.
+        eprintln!("skipped: no address {other}");
+        return;
+    }
+    let clock: Arc<dyn ClockSource> = Arc::new(Machine(ClockModel::fixed(
+        local_now_ns(),
+        net::system_tai_ns(),
+    )));
+    for (n, sources) in [vec![LO], vec![]].into_iter().enumerate() {
+        let to = SocketAddrV4::new(Ipv4Addr::new(239, 69, 214, 11 + n as u8), 5004);
+        let stream = described(to, RefClock::Local, 0, 1);
+        let wanted = Sender::start(clock.clone(), LO, to, 0, 1, 0.25);
+        let (bridge, card, _id) = hearing(ClockPolicy::StreamClock, None, stream, sources.clone());
+        // The wanted sender stops, and another on the group goes on.
+        drop(wanted);
+        let _other = Sender::start(clock.clone(), other, to, 0, 2, 0.25);
+        std::thread::sleep(Duration::from_millis(1_500));
+        let sound = sounding(&card);
+        match sources.is_empty() {
+            false => assert_eq!(sound, 0.0, "the other sender's audio on the card"),
+            true => assert!(sound > 0.9, "{sound}"),
+        }
+        bridge.stop().unwrap();
+    }
+}
+
+/// This machine's clock.
+struct Machine(ClockModel);
+
+impl ClockSource for Machine {
+    fn clock(&self) -> Option<ClockModel> {
+        Some(self.0)
+    }
+    fn try_clock(&self) -> Option<Option<ClockModel>> {
+        Some(Some(self.0))
     }
 }
