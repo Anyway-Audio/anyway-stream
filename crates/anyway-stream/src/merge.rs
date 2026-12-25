@@ -4010,7 +4010,7 @@ mod tests {
     // Fix 2: the reference under attack on either leg.
     #[test]
     fn the_merger_keeps_its_guarantees_against_a_lying_leg() {
-        for seed in 0..1000 {
+        for seed in crate::seeds::seeds(0, 1_000) {
             check_attack(seed);
         }
     }
@@ -4019,7 +4019,7 @@ mod tests {
     #[test]
     #[ignore]
     fn the_merger_keeps_its_guarantees_against_a_lying_leg_soak() {
-        for seed in 0..20_000 {
+        for seed in crate::seeds::seeds(0, 20_000) {
             check_attack(seed);
         }
     }

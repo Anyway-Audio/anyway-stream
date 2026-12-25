@@ -110,4 +110,6 @@ pub use anyway_stream_proto as proto;
 mod env_alias;
 
 #[cfg(test)]
+mod seeds;
+#[cfg(test)]
 mod stamp_attack;
