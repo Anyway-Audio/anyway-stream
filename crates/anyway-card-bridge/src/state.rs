@@ -446,9 +446,10 @@ pub struct SendState {
     /// The loudest sample sent since the state was last taken.
     pub peak: f32,
     /// Packets sent without (all of) the card's audio: the card had not been
-    /// given it (its sound server restarted, or no program plays to a card
-    /// that one uses), had it no longer, or was settling. Not while no
-    /// program uses the card at all, where the card can tell.
+    /// given it (its sound server restarted; on the Mac also while a program
+    /// uses the card and none plays to it), had it no longer, or was
+    /// settling. Not while no program uses the card at all: the Mac's card
+    /// says so, and PipeWire gives silence to one that nobody plays to.
     pub without_audio: u64,
     /// Opened and on the real-time thread; not while it waits
     /// ([`SendState::waiting`]).

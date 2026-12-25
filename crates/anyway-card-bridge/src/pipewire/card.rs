@@ -1566,6 +1566,34 @@ mod tests {
         }
     }
 
+    /// With no program playing to it, the card's outputs are silence that it
+    /// has, not frames it misses: its sends are not told as without audio
+    /// (`SendState::without_audio`). In the PipeWire daemon the environment
+    /// names; it needs a session manager.
+    #[test]
+    #[ignore = "makes nodes in the real PipeWire graph: run by hand on a bench"]
+    fn a_card_nobody_plays_to_misses_no_frames() {
+        let mut card = PwCard::new(PwCardConfig::named("Anyway Card unplayed")).unwrap();
+        let io = card.io().unwrap();
+        let lag = u64::from(io.output_lag());
+        let mut out = [9.0f32; 2 * 48];
+        let (mut real, mut asked) = (0, 0);
+        for ms in 0..4_000 {
+            let now = local_now_ns();
+            io.tick(now as u64);
+            // The first second starts the streams.
+            if ms >= 1_000 {
+                let from = (io.frame_at(now) as u64).saturating_sub(lag + 48);
+                real += io.read_output(from, &mut out).unwrap();
+                asked += 48;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let head = io.outputs.borrow().head();
+        println!("measured: {real} of {asked} frames, the newest {head:?}, lag {lag}");
+        assert!(real * 100 >= asked * 99, "{real} of {asked}");
+    }
+
     /// The card against the PipeWire daemon of the machine running the
     /// tests: it makes two nodes in the real graph (at 48 kHz, no force),
     /// so it is not run (`--ignored` by hand, on a bench; see
