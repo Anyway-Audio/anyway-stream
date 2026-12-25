@@ -137,26 +137,33 @@ impl LegTime {
     /// moved since it was on the line, by more than a sender's crystal can
     /// be the reason for. Where it did not, the line is wrong, or its rate:
     /// the clock's to learn.
-    fn path_moved(&self, on_line: Option<(i64, i64)>, now_ns: i64) -> i64 {
+    fn path_moved(&self, on_line: OnLine, now_ns: i64) -> i64 {
         let off = self.off_line();
-        let Some((place, at)) = on_line else {
-            return 0;
+        let since = |(place, at): (i64, i64)| {
+            let moved = (self.corrected() - place) * off.signum();
+            let clocks = (now_ns - at) * SENDER_PPM / 1_000_000;
+            if moved > clocks {
+                moved
+            } else {
+                0
+            }
         };
-        let moved = self.corrected() - place;
-        let clocks = (now_ns - at) * SENDER_PPM / 1_000_000;
-        if (moved > 0) != (off > 0) || moved.abs() < clocks {
-            return 0;
-        }
-        moved.abs().min(off.abs()) * off.signum()
+        let moved = on_line.into_iter().flatten().map(since).max();
+        moved.unwrap_or(0).min(off.abs()) * off.signum()
     }
 
     /// That is taken off from now on.
-    fn take_off(&mut self, on_line: Option<(i64, i64)>, now_ns: i64) {
+    fn take_off(&mut self, on_line: OnLine, now_ns: i64) {
         let behind = self.behind.unwrap_or(0) + self.path_moved(on_line, now_ns);
         self.behind = Some(if behind.abs() <= MOST_NS { behind } else { 0 });
         self.off = 0;
     }
 }
+
+/// Where the leg on the line was, with what is known of its path taken off,
+/// and when: when it was last near the line, for a path that moves at once,
+/// and when it was last right on it, for one that takes its time.
+type OnLine = [Option<(i64, i64)>; 2];
 
 /// How late first copies come, second by second, as [`crate::stream_clock`]
 /// reckons it for a stream on one leg.
@@ -226,9 +233,7 @@ pub(crate) struct LegTimes {
     /// near to that the leg on it comes.
     line: Option<i64>,
     near_ns: i64,
-    /// Where the leg on the line was when it was last right on it, with what
-    /// is known of its path taken off, and when.
-    on_line: Option<(i64, i64)>,
+    on_line: OnLine,
     /// The newest timestamp given to the clock, and the newest to come.
     given: Option<u32>,
     newest: Option<u32>,
@@ -251,7 +256,7 @@ impl LegTimes {
             resuming: false,
             line: None,
             near_ns: MOVED_NS,
-            on_line: None,
+            on_line: [None; 2],
             given: None,
             newest: None,
             late: Late::NEW,
@@ -268,7 +273,7 @@ impl LegTimes {
     }
 
     fn begin_again(&mut self) {
-        (self.window, self.line, self.on_line) = (None, None, None);
+        (self.window, self.line, self.on_line) = (None, None, [None; 2]);
         for l in &mut self.legs {
             (l.before, l.off) = (None, 0);
         }
@@ -456,9 +461,10 @@ impl LegTimes {
                 l.holds = true;
                 if l.off_line().abs() < l.moved_ns() {
                     l.off = 0;
+                    self.on_line[0] = Some((l.corrected(), self.now_ns));
                 }
                 if l.off_line().abs() < l.moved_ns() / 3 {
-                    self.on_line = Some((l.corrected(), self.now_ns));
+                    self.on_line[1] = self.on_line[0];
                 }
                 continue;
             }
@@ -488,7 +494,9 @@ impl LegTimes {
             l.behind = l.behind.map(|b| b - off);
         }
         self.line = Some(stands - base + off);
-        self.on_line = self.on_line.map(|(place, at)| (place + off, at));
+        for (place, _) in self.on_line.iter_mut().flatten() {
+            *place += off;
+        }
         self.near_ns = from.moved_ns();
     }
 }
