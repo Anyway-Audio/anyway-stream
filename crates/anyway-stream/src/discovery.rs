@@ -88,8 +88,9 @@ pub struct Session {
     /// announces for another, or in another's name:
     /// [`crate::browse::SessionKey::SapBy`] says what to do with it.
     pub sender: Option<IpAddr>,
-    /// The announcement's 16-bit message id hash (RFC 2974), which with `origin`
-    /// identifies it.
+    /// The announcement's 16-bit message id hash (RFC 2974). It should tell
+    /// the announcements of an origin apart, but two may have the same one:
+    /// what identifies the session is `origin` with [`Session::session_id`].
     pub id_hash: u16,
     /// The description, as announced.
     pub sdp: String,
@@ -396,14 +397,34 @@ impl Directory {
             return None;
         }
         let heard_from = sender.unwrap_or(packet.origin).to_canonical();
-        let same = |s: &Session| s.origin == packet.origin && s.id_hash == packet.id_hash;
-        let known = self
-            .sessions
-            .iter()
-            .position(|s| same(s) && s.heard_from() == heard_from);
 
         if packet.deletion {
-            if let Some(index) = known {
+            // The hash is to name one version of one session of this origin
+            // (RFC 2974 section 6), but two of its sessions may have one:
+            // 16 bits of a hash, or a device that writes 0. Which of them it
+            // is, the packet's `o=` line says; without one, it has to be the
+            // only one. One of an older version than is held (it is sent
+            // when a session changes, under the same hash by such a device)
+            // is not of the session as it is now.
+            let named = origin_line(packet.payload);
+            let same = |s: &&Session| {
+                s.origin == packet.origin
+                    && s.id_hash == packet.id_hash
+                    && named.is_none_or(|(id, version)| {
+                        s.session_id() == id
+                            && origin_line(&s.sdp).is_none_or(|(_, held)| version >= held)
+                    })
+            };
+            let mut known = self
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| same(s) && s.heard_from() == heard_from)
+                .map(|(index, _)| index);
+            if let Some(index) = known.next() {
+                if known.next().is_some() {
+                    return None;
+                }
                 let session = self.sessions.remove(index);
                 self.held_bytes -= session.held_bytes();
                 return Some(Event::Removed(session));
@@ -411,15 +432,20 @@ impl Directory {
             let named = self
                 .sessions
                 .iter()
-                .filter(|s| same(s))
+                .filter(same)
                 .min_by_key(|s| s.announced_by_another().is_some())?;
             return Some(Event::DeletionByAnother {
                 session: named.clone(),
                 sender: heard_from,
             });
         }
-        if let Some(index) = known {
-            let session = &mut self.sessions[index];
+        // The same description again, whatever its hash. The hash alone does
+        // not say so: see above.
+        let repeated = self.sessions.iter_mut().find(|s| {
+            s.origin == packet.origin && s.heard_from() == heard_from && s.sdp == packet.payload
+        });
+        if let Some(session) = repeated {
+            session.id_hash = packet.id_hash;
             session.heard(now_ns);
             return None;
         }
@@ -441,7 +467,7 @@ impl Directory {
             interval_ns: 0,
             gaps: Gaps::default(),
         };
-        // A changed description arrives under a new hash; it replaces the
+        // A changed description, normally under a new hash, replaces the
         // old version of the same session rather than sitting beside it,
         // and keeps its gaps (the sender's own), with the one since the old
         // version was last heard.
@@ -550,6 +576,14 @@ impl Directory {
     }
 }
 
+/// The session id and version of the first `o=` line of a description, or of
+/// a deletion, which may carry that line alone (RFC 2974 section 6).
+fn origin_line(text: &str) -> Option<(u64, u64)> {
+    let origin = text.lines().find_map(|line| line.strip_prefix("o="))?;
+    let mut words = origin.split_whitespace().skip(1);
+    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
+}
+
 /// Whether `name` is `wanted` (already lower case), ignoring case: as it
 /// came, or as it is shown ([`anyway_stream_proto::text::shown`]).
 pub(crate) fn named_exactly(name: &str, wanted: &str) -> bool {
@@ -580,6 +614,76 @@ mod tests {
     use super::*;
     use anyway_stream_proto::sap;
     use std::net::Ipv4Addr;
+
+    /// Two streams of one host whose announcements have one hash (a 16-bit
+    /// hash of the text meets another now and then; an old device writes 0
+    /// in all) are two sessions, each with its own changes and withdrawal.
+    #[test]
+    fn sessions_with_one_hash_are_told_apart_by_their_origin_line() {
+        for hash in [0, 7] {
+            let host = Ipv4Addr::new(192, 0, 2, 7);
+            let sdp = |id: u64, version: u64, group: u8| {
+                format!(
+                    "v=0\r\no=- {id} {version} IN IP4 192.0.2.7\r\ns=Mic {id}\r\n\
+                     c=IN IP4 239.69.0.{group}/32\r\nt=0 0\r\nm=audio 5004 RTP/AVP 97\r\n\
+                     a=rtpmap:97 L24/48000/2\r\n"
+                )
+            };
+            let mut directory = Directory::new();
+            let mut at = 0;
+            let mut hear = |directory: &mut Directory, deletion: bool, text: &str| {
+                at += 2_000_000_000;
+                let packet = sap::write(deletion, hash, host, text);
+                directory.handle_packet_from(&packet, host.into(), at)
+            };
+            let names = |directory: &Directory| {
+                let held = directory.sessions().iter();
+                let mut held: Vec<_> = held.map(|s| s.name().to_string()).collect();
+                held.sort();
+                held
+            };
+            assert!(matches!(
+                hear(&mut directory, false, &sdp(1, 1, 1)),
+                Some(Event::Added(_))
+            ));
+            assert!(matches!(
+                hear(&mut directory, false, &sdp(2, 1, 2)),
+                Some(Event::Added(_))
+            ));
+            assert_eq!(names(&directory), ["Mic 1", "Mic 2"]);
+            // Repeats change nothing.
+            assert!(hear(&mut directory, false, &sdp(1, 1, 1)).is_none());
+            assert!(hear(&mut directory, false, &sdp(2, 1, 2)).is_none());
+
+            // The first moves to another group.
+            match hear(&mut directory, false, &sdp(1, 2, 9)) {
+                Some(Event::Added(session)) => {
+                    assert_eq!(session.streams[0].destination, Ipv4Addr::new(239, 69, 0, 9));
+                }
+                other => panic!("the change is not seen: {other:?}"),
+            }
+            assert_eq!(names(&directory), ["Mic 1", "Mic 2"]);
+
+            // A deletion that says no session, of two: neither goes.
+            assert!(hear(&mut directory, true, "").is_none());
+            // One of a session not held: nothing goes.
+            assert!(hear(&mut directory, true, &sdp(3, 1, 3)).is_none());
+            // The first's old version is withdrawn: it stays as it is now.
+            assert!(hear(&mut directory, true, &sdp(1, 1, 1)).is_none());
+            // The second is withdrawn, by its origin line alone.
+            match hear(&mut directory, true, "o=- 2 1 IN IP4 192.0.2.7\r\n") {
+                Some(Event::Removed(session)) => assert_eq!(session.name(), "Mic 2"),
+                other => panic!("the wrong session goes: {other:?}"),
+            }
+            assert_eq!(names(&directory), ["Mic 1"]);
+            // One left: a deletion that says no more than the hash is its.
+            assert!(matches!(
+                hear(&mut directory, true, ""),
+                Some(Event::Removed(_))
+            ));
+            assert_eq!(directory.held_bytes(), 0);
+        }
+    }
 
     #[test]
     fn debug_output_leaves_out_inline_keys() {

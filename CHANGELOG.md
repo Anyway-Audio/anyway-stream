@@ -13,6 +13,19 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a stream missing from the list on a host with many
+
+`anyway-stream`, and everything that lists streams. Announcements (SAP) carry
+a 16-bit number that is to tell a host's sessions apart. Two may have the same
+one: by chance (in 34 of 400 simulated hosts with 100 streams each), or
+because an older device writes 0 in all. The second stream was then never
+listed, its changes were not seen, and its withdrawal took the first off the
+list. Sessions are now told apart by what their description says (the origin's
+address and the session's number). A program that sends several streams also
+gives each a number of its own now, for receivers that go by it; two programs
+on one computer do not know each other's. No device that writes 0 has been
+tried.
+
 ### Fixed: another sender's audio on the card under the wanted stream's name
 
 `anyway-card-bridge`, and `anyway card`. A description may say which address
