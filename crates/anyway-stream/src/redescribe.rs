@@ -424,7 +424,7 @@ impl DescriptionWatch {
                 let socket = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
                 // Joined again when the interface comes back after going
                 // away (see `crate::link`).
-                let mut membership = Membership::joined(sap::MULTICAST, interface);
+                let mut membership = Membership::joined(sap::MULTICAST, interface).seldom();
                 watch.thread = Some(
                     std::thread::Builder::new()
                         .name("sap-redescribe".into())
@@ -443,7 +443,10 @@ impl DescriptionWatch {
                             while !stop.load(Ordering::Relaxed) {
                                 membership.poll(&socket, net::local_now_ns());
                                 let (length, from) = match socket.recv_from(&mut buf) {
-                                    Ok((length, from)) => (length, from.ip()),
+                                    Ok((length, from)) => {
+                                        membership.heard(net::local_now_ns());
+                                        (length, from.ip())
+                                    }
                                     Err(error)
                                         if net::is_timeout(&error)
                                             || net::is_interrupted(&error)

@@ -1183,6 +1183,18 @@ pub(crate) fn interface_link_up(name: &str, address: Ipv4Addr) -> Option<bool> {
     None
 }
 
+/// How often interface `name` has found a carrier since it was made, where
+/// the system counts that (Linux, `carrier_up_count` in sysfs).
+pub(crate) fn interface_link_ups(name: &str) -> Option<u64> {
+    if !cfg!(any(target_os = "linux", target_os = "android")) || name.contains('/') {
+        return None;
+    }
+    let count = std::path::Path::new("/sys/class/net")
+        .join(name)
+        .join("carrier_up_count");
+    std::fs::read_to_string(count).ok()?.trim().parse().ok()
+}
+
 /// `IFF_UP` of <linux/if.h>: the interface is turned on.
 const IFF_UP: u32 = 1;
 

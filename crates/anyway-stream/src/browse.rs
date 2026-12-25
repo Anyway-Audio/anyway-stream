@@ -340,7 +340,7 @@ impl Browser {
         let (sap, ravenna, ravenna_unavailable) = match lookup {
             Lookup::Multicast => {
                 let sap = net::open_receiver(sap::MULTICAST, sap::PORT, interface, true)?;
-                let membership = Membership::joined(sap::MULTICAST, interface);
+                let membership = Membership::joined(sap::MULTICAST, interface).seldom();
                 match RavennaBrowser::start(interface) {
                     Ok(browser) => (Some((sap, membership)), Some(browser), None),
                     Err(error) => (Some((sap, membership)), None, Some(error.to_string())),
@@ -388,7 +388,10 @@ impl Browser {
                 membership.poll(socket, local_now_ns());
                 let mut buf = [0u8; 4096];
                 let packet = match socket.recv_from(&mut buf) {
-                    Ok((length, from)) => Some((length, from.ip())),
+                    Ok((length, from)) => {
+                        membership.heard(local_now_ns());
+                        Some((length, from.ip()))
+                    }
                     // One datagram's error (Windows: an announcement
                     // longer than the buffer) is not the socket's.
                     Err(error)
