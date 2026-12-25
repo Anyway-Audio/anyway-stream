@@ -204,7 +204,7 @@ impl LegTimes {
     }
 
     fn take_off(&mut self, taken_off: i64) {
-        let was = self.counted().min(self.taken_off);
+        let was = self.counted().min(taken_off);
         self.counted = (was, self.last.unwrap_or(i64::MIN));
         self.taken_off = taken_off;
     }
@@ -588,6 +588,57 @@ mod tests {
             assert!(times.taken_off <= 11 * MS, "{k}: {times:?}");
         }
         assert_eq!(times.taken_off, 9 * MS);
+    }
+
+    /// The faster path is lost for 15 s, back for 5 s, and lost again: what a
+    /// player is to allow is the difference to the other path, once, not
+    /// twice.
+    #[test]
+    fn a_path_lost_again_soon_after_it_came_back_counts_its_difference_once() {
+        use crate::stream_clock::{Heard, StreamClock};
+        for (bound, apart) in [(10, 9), (50, 45)] {
+            let mut arrivals = vec![];
+            let mut rng = Rng(5);
+            for k in 0..60_000i64 {
+                for leg in 0..2usize {
+                    let jitter = rng.below(200_000);
+                    // Leg 0 is the faster, and away 10..15 s and 20..35 s.
+                    if leg == 0 && k > 10_000 && k % 20_000 < 15_000 {
+                        continue;
+                    }
+                    arrivals.push((k * MS + leg as i64 * apart * MS + jitter, leg, k));
+                }
+            }
+            arrivals.sort_unstable();
+            let mut times = LegTimes::new(48_000, bound * MS);
+            let mut clock = StreamClock::new(48_000, false);
+            let mut seen = vec![false; 60_000];
+            let mut most = 0;
+            for (at, leg, k) in arrivals {
+                let timestamp = (k * 48) as u32;
+                let lag = clock.model().map_or(0, |m| {
+                    let media = crate::clock::MediaClock {
+                        sample_rate: 48_000,
+                        offset: 0,
+                    };
+                    i64::from(media.timestamp_at(m.ptp_ns(at)).wrapping_sub(timestamp) as i32)
+                        * 1_000_000_000
+                        / 48_000
+                });
+                let given = times.packet(leg, at, timestamp, lag);
+                if !std::mem::replace(&mut seen[k as usize], true) {
+                    clock.packet_heard(given, timestamp, Heard::default());
+                }
+                if k > 9_000 {
+                    most = most.max(times.allow_ns(clock.lateness_ns()));
+                }
+            }
+            assert!(
+                most < (apart + 1) * MS,
+                "{apart} ms apart: allowed up to {} ms",
+                most / MS
+            );
+        }
     }
 
     /// Hours of wandering with the earlier path lost now and then: what is
