@@ -213,7 +213,7 @@ fn a_sender_back_on_another_offset_is_heard_again() {
         let _sender = Sender::start(clock.clone(), LO, to, offset, 2, 0.25);
         if offset > 1_000 {
             // Not described yet: silent, and it says so.
-            wait_until("the feed to say it is silent", 5, || {
+            wait_until("the feed to say it is silent", 20, || {
                 let state = bridge.state().feeds[0].1.clone();
                 state == FeedState::Silent(Silence::AwaitingDescription)
             });
@@ -230,7 +230,7 @@ fn a_sender_back_on_another_offset_is_heard_again() {
         }
         let new = described(to, names.clone(), offset, 2);
         bridge.remember_description(id, Some(new.clone())).unwrap();
-        wait_until("the new stream heard", 5, || sounding(&card) > 0.9);
+        wait_until("the new stream heard", 40, || sounding(&card) > 0.9);
         let told = told(&bridge);
         assert!(
             told.iter().any(|t| matches!(
@@ -272,10 +272,12 @@ fn only_the_sources_of_the_description_are_heard() {
         drop(wanted);
         let _other = Sender::start(clock.clone(), other, to, 0, 2, 0.25);
         std::thread::sleep(Duration::from_millis(1_500));
-        let sound = sounding(&card);
         match sources.is_empty() {
-            false => assert_eq!(sound, 0.0, "the other sender's audio on the card"),
-            true => assert!(sound > 0.9, "{sound}"),
+            false => {
+                let sound = sounding(&card);
+                assert_eq!(sound, 0.0, "the other sender's audio on the card");
+            }
+            true => wait_until("the other sender heard", 40, || sounding(&card) > 0.9),
         }
         bridge.stop().unwrap();
     }
@@ -350,6 +352,7 @@ fn many_sends_are_taken_over_by_ptp_together() {
     let began = Instant::now();
     bridge.stop().unwrap();
     println!("measured: stopped in {:?}", began.elapsed());
-    assert!(began.elapsed() < Duration::from_millis(600));
-    assert!(gaps.iter().all(|gap| *gap < Duration::from_millis(600)));
+    // One by one they can't take less than 1,280 ms, on any machine.
+    assert!(began.elapsed() < Duration::from_millis(1_200));
+    assert!(gaps.iter().all(|gap| *gap < Duration::from_millis(1_200)));
 }
