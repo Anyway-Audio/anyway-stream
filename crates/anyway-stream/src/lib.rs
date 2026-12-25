@@ -88,6 +88,7 @@ pub mod ring;
 pub mod send_session;
 pub mod sender;
 pub mod sleep;
+mod stamp_line;
 pub mod steadiness;
 // The SRTP packet transform, not yet used by any session (feature `srtp`).
 #[cfg(feature = "srtp")]

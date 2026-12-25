@@ -18,6 +18,18 @@ under them and stay as written.
 - **Fixed** a change within the fade of the one before it (`anyway-stream-audio`): the sound swelled for some milliseconds. Now each change goes on from what is heard.
 - **Fixed** a feed removed while its stream was held, its interface away or the machine just back from sleep (`anyway-stream-audio`, a feed with an anchor): it kept one of the mixer's 64 places until its stream sounded again, or for good. It is let go at once now; one that is heard still fades out first.
 
+### Fixed: a double click in a send when the sound card's thread was held off
+
+- A sound input's block is stamped by the thread that takes it. Held off for more than 2 ms just before
+  that (a busy computer), it stamped one block late, and the send jumped back in the audio and forward
+  again 10 ms later: two clicks at every receiver, and nothing counted them. Now a stamp more than 1 ms
+  from where the blocks before put it is not believed until the next ones agree with it.
+- **Changed:** when the card really lost audio (its buffer ran over) or the clock jumped, that is followed
+  at the fourth block after it and 30 ms after it at the soonest, not at once; within about 250 ms when
+  the stamps are too rough to agree.
+- **Added** (`anyway-stream`) `CaptureReader::stamp_counts()`: how many late stamps were not believed
+  (`late`), and how many steps were (`steps`), since the input was opened.
+
 ### Added: the list of sound outputs, and opening one by its ID
 
 `anyway-stream-audio`. `outputs()` gives the computer's sound outputs (the
