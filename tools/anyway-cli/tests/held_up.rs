@@ -100,3 +100,46 @@ fn a_status_line_not_read_does_not_stop_the_stream() {
     }
     assert!(began.elapsed() > Duration::from_millis(800), "{text}");
 }
+
+/// `receive` whose recording meets a full disk says so once, receives on,
+/// and ends with an error.
+#[test]
+fn a_recording_that_cannot_go_on_does_not_end_the_receive() {
+    let sdp = std::env::temp_dir().join(format!("anyway-held-up-{}.sdp", std::process::id()));
+    let path = sdp.to_str().unwrap();
+    let _sender = sender(
+        "Full disk",
+        "239.69.216.2",
+        &["--sdp-out", path],
+        Stdio::null(),
+    );
+    let began = Instant::now();
+    while !std::fs::read_to_string(&sdp).is_ok_and(|text| text.contains("m=audio")) {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_anyway"))
+        .args(["--interface", "127.0.0.1", "receive", "--sdp", path])
+        .args(["--wav", "/dev/full", "--seconds", "5"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&sdp);
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(
+        err.matches("The stream is still received").count(),
+        1,
+        "{err}"
+    );
+    assert!(err.contains("error: the recording stopped after"), "{err}");
+    let receiving = out
+        .lines()
+        .filter(|line| line.contains(" pkt/s") && !line.contains("| 0 pkt/s"))
+        .count();
+    assert!(receiving >= 3, "{out}\n{err}");
+    assert!(err.contains("Done: "), "{err}");
+    assert_eq!(output.status.code(), Some(1), "{err}");
+}

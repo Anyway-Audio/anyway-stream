@@ -3299,6 +3299,8 @@ fn receive(
     let mut resyncs_said = 0u64;
     // Why the session ended by itself, if it did.
     let mut ended = None;
+    // Why the recording ended before the stream did, if it did.
+    let mut unrecorded: Option<String> = None;
     // Not printed here: the card's cycles, and the recording, are this
     // thread's (see `lines`). Before it asks for real-time scheduling.
     let mut lines = lines::Lines::start()?;
@@ -3486,7 +3488,12 @@ fn receive(
                          most 4 GiB. The stream is still received.",
                         file.seconds(rate)
                     )),
-                    Err(error) => return Err(error.into()),
+                    // The sound goes on: only the recording ends.
+                    Err(error) => {
+                        let why = recording_failed(file.seconds(rate), &error);
+                        lines.say(format!("receive: {why}. The stream is still received."));
+                        (wav, unrecorded) = (None, Some(why));
+                    }
                 }
             }
             frames_written += frames as u64;
@@ -3682,7 +3689,11 @@ fn receive(
             // The recording's lengths, so it reads whole up to here if
             // the program is killed.
             if let Some(file) = &mut wav {
-                file.sync()?;
+                if let Err(error) = file.sync() {
+                    let why = recording_failed(file.seconds(rate), &error);
+                    lines.say(format!("receive: {why}. The stream is still received."));
+                    (wav, unrecorded) = (None, Some(why));
+                }
             }
             last_report_ns = now;
             // Every leg's interface, for a stream sent twice: one alone
@@ -3729,7 +3740,10 @@ fn receive(
             frames_written,
             held_frames,
             rate,
-            wav_path.as_ref().map(|(path, _)| path.as_path()),
+            wav_path
+                .as_ref()
+                .filter(|_| unrecorded.is_none())
+                .map(|(path, _)| path.as_path()),
         )
     );
     if last_faded > 0 {
@@ -3789,10 +3803,11 @@ fn receive(
     if let Some(wav) = wav {
         wav.finish()?;
     }
-    match ended {
-        Some(reason) => Err(format!("stopped receiving: {reason}").into()),
-        None if nobody_reads => Err(NOBODY_READS.into()),
-        None => Ok(()),
+    match (ended, unrecorded) {
+        (Some(reason), _) => Err(format!("stopped receiving: {reason}").into()),
+        (None, Some(why)) => Err(why.into()),
+        (None, None) if nobody_reads => Err(NOBODY_READS.into()),
+        (None, None) => Ok(()),
     }
 }
 
@@ -5196,6 +5211,11 @@ fn send(
 /// Why `send` and `receive` end by themselves when a pipe they print to is
 /// closed, as they always have. (One that is only not read stops nothing.)
 const NOBODY_READS: &str = "whoever read this command's output is gone";
+
+/// What a recording that ran into `error` after `seconds` says.
+fn recording_failed(seconds: f64, error: &std::io::Error) -> String {
+    format!("the recording stopped after {seconds:.1} s: {error}")
+}
 
 /// What the status line adds once the sending thread has stalled past the
 /// point where the stream rejoins the present: the packets never sent

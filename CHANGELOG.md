@@ -13,6 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a full disk ended `anyway receive`, and the sound with it
+
+`anyway-cli`. When a recording (`--wav`) could not be written any more, `receive
+--play --wav` ended, and the loudspeakers fell silent. It now says once that
+the recording stopped, and why, and plays on; the command ends with an error
+when the stream or its time is over. The file reads up to its last second or
+so. `anyway link --wav` does the same.
+
 ### Fixed: `anyway send` stopped when its terminal was paused
 
 `anyway-cli`. The thread that sends the packets also printed the status line.
