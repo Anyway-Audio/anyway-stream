@@ -10,7 +10,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyway_card_bridge::fake::{FakeCardHandle, FakeHost};
@@ -29,6 +29,9 @@ use anyway_stream::sender::Packetizer;
 const LO: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const RATE: u32 = 48_000;
 const FRAMES: i64 = 48;
+
+/// One PTP clock at a time: they have one group, ports and identity.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn wait_until(what: &str, seconds: u64, mut done: impl FnMut() -> bool) {
     let give_up = Instant::now() + Duration::from_secs(seconds);
@@ -188,6 +191,7 @@ fn a_sender_back_on_another_offset_is_heard_again() {
         eprintln!("skipped: set ANYWAY_STREAM_PTP_TESTS=1 to run");
         return;
     }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let ptp = ptp_on_loopback();
     let clock: Arc<dyn ClockSource> = ptp.clone();
     let names = RefClock::Ptp {
@@ -299,6 +303,7 @@ fn many_sends_are_taken_over_by_ptp_together() {
         eprintln!("skipped: set ANYWAY_STREAM_PTP_TESTS=1 to run");
         return;
     }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let ptp = ptp_on_loopback();
     let (host, card) = FakeHost::new();
     card.set_timing(RATE * 50 / 1000, RATE / 1000);
