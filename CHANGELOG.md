@@ -56,6 +56,12 @@ under them and stay as written.
 - Not looked at: the streams of other programs and devices. Anyway's receivers take only the packets of the
   sender that the stream's description names.
 
+### Fixed: `anyway send` and `receive` hung when standard error was not read from the start
+
+- What they say as they start waited for a paused terminal, or a pipe that nobody reads, before anything was
+  sent or received. It is written by a thread of its own now, like what they say later, and the errors of a
+  sound input too. So are the first lines of the other commands.
+
 ### Fixed: a double click in a send when the sound card's thread was held off
 
 - A sound input's block is stamped by the thread that takes it. Held off for more than 2 ms just before
