@@ -410,9 +410,7 @@ pub enum FeedState {
         /// Packets that came too late to be played, in all: too old to be
         /// kept, or kept but after the card had taken some of their frames
         /// (which it took as silence). The second kind is not counted
-        /// between a restart of the stream (its sender's) and the feed's
-        /// next description (the bridge reads by the old stream's positions
-        /// until then), so the count stays put meanwhile.
+        /// for up to 50 ms after a restart of the stream (its sender's).
         late: u64,
         /// The loudest sample put on the card since the state was last
         /// taken, measured before the guard that clamps what reaches the

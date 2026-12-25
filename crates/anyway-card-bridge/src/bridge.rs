@@ -887,13 +887,18 @@ impl<H: CardHost> Bridge<H> {
     /// [`BridgeError::Map`], naming the input and both channels (from 1).
     /// The call may take up to 5 s when the card has to grow.
     ///
-    /// **Limit.** A feed keeps the media clock offset its stream had when
-    /// the feed was made: it does not follow the receive session's anchor
-    /// (`anyway_stream::anchor::MediaAnchor`). After the sender
-    /// restarts on another offset, or after this machine sleeps, the feed
-    /// gives silence (the ring's bounds keep stale audio from playing), not
-    /// wrong audio, until it is removed ([`Bridge::remove_feed`]) and added
-    /// again.
+    /// A feed reads its stream with the media clock offset of the
+    /// description it was joined under. When the sender comes back on
+    /// another offset, or in another format, the stream is joined again as
+    /// soon as the host has given the new description, by
+    /// [`Bridge::describe_feed`] or [`Bridge::remember_description`]; until
+    /// then the feed gives silence, not wrong audio, and, about a second
+    /// after the sender is back, says so
+    /// ([`Silence::AwaitingDescription`](crate::Silence::AwaitingDescription)).
+    ///
+    /// **Limit.** The bridge does not look for descriptions itself. A new
+    /// offset within a second of the old one is silent too, or late, without
+    /// that reason: only [`FeedState::Receiving`]'s `late` may rise.
     pub fn add_feed(&self, spec: FeedSpec) -> Result<FeedId, BridgeError> {
         self.ask(|answer| Request::AddFeed(spec, answer))
     }
@@ -913,6 +918,9 @@ impl<H: CardHost> Bridge<H> {
     /// Records the latest description of feed `id`'s stream (none: not
     /// found) and leaves a running stream alone: only its packets stopping
     /// end it, and it is joined again from the description remembered then.
+    /// A stream whose sender restarted, and that only the description
+    /// remembered can read (another media clock offset or format), is
+    /// joined again under it at once.
     /// Use it to follow a browser whose listings may lag or drop while the
     /// packets still come; for a feed not running it is the same as
     /// [`Bridge::describe_feed`].
@@ -1632,7 +1640,7 @@ where
                 continue;
             };
             let state = match &receive.running {
-                Some(running) if running.fed => {
+                Some(running) if running.fed && !running.held => {
                     let stats = running.session.stats();
                     FeedState::Receiving {
                         packets: stats.packets,

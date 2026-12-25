@@ -236,6 +236,7 @@ pub fn silence_words(silence: &Silence) -> String {
         Silence::ClockSettling => "its clock is settling; the card will follow it".to_string(),
         Silence::Stopped => "its packets stopped; it is joined again when it returns".to_string(),
         Silence::Failed(error) => format!("could not join it: {error}; tried again until it joins"),
+        Silence::AwaitingDescription => "its sender came back on another media clock offset; heard again once its new description arrives".to_string(),
         other => format!("{other:?}"),
     }
 }

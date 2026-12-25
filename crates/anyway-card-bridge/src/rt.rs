@@ -1667,6 +1667,14 @@ impl Session for HostReceive {
         self.away.away(present, failing)
     }
 
+    fn restarts(&self) -> u64 {
+        self.session.reader().restarts_settled().0
+    }
+
+    fn held(&self) -> bool {
+        !self.session.anchor().read().playing
+    }
+
     fn clock(&self) -> Arc<dyn ClockSource> {
         self.session.clock()
     }

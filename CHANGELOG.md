@@ -13,6 +13,19 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a card input silent for good after its sender came back on another offset
+
+`anyway-card-bridge`, and `anyway card`. A device or program that restarts
+within 5 s may come back with another media clock offset (`a=mediaclk`). The
+card's inputs were silent from then on, while the feed said it was receiving.
+Now the feed is joined again as soon as the new description is known, and
+until then it says that it waits for one (`Silence::AwaitingDescription`, new).
+A host that gives descriptions with `Bridge::remember_description` or
+`Bridge::describe_feed` has nothing to change. A new format after a restart is
+followed in the same way. Tested on loopback with the fake card, not with the
+card of a Mac. An offset less than a second from the old one is followed too,
+but until the new description comes only the count of late packets may tell.
+
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
