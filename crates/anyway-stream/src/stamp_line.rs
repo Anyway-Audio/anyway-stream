@@ -22,10 +22,12 @@
 //! **After the line**: late, or the card lost frames, or the clock jumped on.
 //! One stamp back at the line (or before it) says late. The line steps to the
 //! least late of them when [`AGREE`] agree with each other to [`DOUBT_NS`],
-//! over [`CONFIRM_NS`]; sooner, as what a send holds runs out, over
-//! [`SAME_FOR_NS`] when all are over [`LARGE_NS`] off and agree to [`SAME_NS`]
-//! after a time of [`CALM_NS`] with none off (a thread is not held off twice
-//! for the same time); and after [`GIVE_IN_NS`] in any case.
+//! over [`CONFIRM_NS`]; or to the last ones in a row, when they do (a card
+//! loses frames while its thread is held off, so the one before them was late
+//! by another time). Sooner, as what a send holds runs out, those in a row are
+//! believed over [`SAME_FOR_NS`] when they are over [`LARGE_NS`] off and agree
+//! to [`SAME_NS`], after a time of [`CALM_NS`] with none off (a thread is not
+//! held off twice for the same time); and after [`GIVE_IN_NS`] in any case.
 //!
 //! **Before the line**: the card gave more frames, the clock was set back, or
 //! the line stands on late stamps. Stamps at the line or after it say
@@ -87,9 +89,20 @@ struct Off {
     /// The least off, and how many agree with it.
     by_ns: i64,
     agree: u32,
-    /// None was off the line for [`CALM_NS`] before, and each was as far off as the first of them.
-    same: bool,
     blocks: u64,
+    /// None was off the line for [`CALM_NS`] before.
+    calm: bool,
+    row: Row,
+}
+
+/// The last blocks in a row that agree with each other.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    since_ns: i64,
+    by_ns: i64,
+    blocks: u32,
+    /// They agree to [`SAME_NS`].
+    same: bool,
 }
 
 /// What came of the stamps so far.
@@ -238,12 +251,19 @@ impl StampLine {
 
     /// A block `off_ns` after the line, which has it at `due_ns`: how far the line steps, if it does.
     fn doubt(&mut self, due_ns: i64, off_ns: i64) -> Option<i64> {
+        let new = Row {
+            since_ns: due_ns,
+            by_ns: off_ns,
+            blocks: 0,
+            same: true,
+        };
         let mut off = self.off.unwrap_or(Off {
             since_ns: due_ns,
             by_ns: off_ns,
-            same: self.calm_ns >= CALM_NS && off_ns > LARGE_NS,
             agree: 0,
             blocks: 0,
+            calm: self.calm_ns >= CALM_NS,
+            row: new,
         });
         off.blocks += 1;
         if off_ns < off.by_ns.saturating_sub(DOUBT_NS) {
@@ -251,14 +271,25 @@ impl StampLine {
         } else if off_ns <= off.by_ns.saturating_add(DOUBT_NS) {
             off.agree = off.agree.saturating_add(1);
         }
-        off.same &= off_ns.abs_diff(off.by_ns) <= SAME_NS;
         off.by_ns = off.by_ns.min(off_ns);
-        let for_ns = due_ns.saturating_sub(off.since_ns);
-        if off.same && for_ns >= SAME_FOR_NS {
-            return Some(off.by_ns);
+        // The block that was being taken when the card lost frames may be less late than those
+        // after the loss: they are judged by themselves too.
+        if off_ns.abs_diff(off.row.by_ns) > DOUBT_NS.unsigned_abs() {
+            off.row = new;
         }
+        off.row.same &= off_ns.abs_diff(off.row.by_ns) <= SAME_NS;
+        off.row.by_ns = off.row.by_ns.min(off_ns);
+        off.row.blocks = off.row.blocks.saturating_add(1);
+        let (for_ns, row_ns) = (
+            due_ns.saturating_sub(off.since_ns),
+            due_ns.saturating_sub(off.row.since_ns),
+        );
         if (off.agree >= AGREE && for_ns >= CONFIRM_NS) || for_ns >= GIVE_IN_NS {
             return Some(off.by_ns);
+        }
+        let soon = off.calm && off.row.same && off.row.by_ns > LARGE_NS && row_ns >= SAME_FOR_NS;
+        if soon || (off.row.blocks >= AGREE && row_ns >= CONFIRM_NS) {
+            return Some(off.row.by_ns);
         }
         self.off = Some(off);
         None
@@ -415,6 +446,37 @@ mod tests {
         (0..3).for_each(|_| assert_eq!(card.stamp(0), -22 * MS));
         assert_eq!(card.stamp(0), 0);
         assert_eq!(card.line.counts.steps, 1);
+    }
+
+    /// How a card loses frames: the thread is held off, so a stamp is late, and while it is, the
+    /// buffer runs over, by about as much or by more. That stamp does not hold up the others.
+    #[test]
+    fn a_loss_after_a_late_stamp_is_followed_in_time() {
+        for (late_ms, lost_ms) in [
+            (60, 62),
+            (60, 60),
+            (20, 62),
+            (12, 22),
+            (3, 5),
+            (9, 3),
+            (40, 22),
+        ] {
+            for (block, within_ms) in [(64, 45), (480, 45), (1_024, 90)] {
+                let mut card = Card::new(48_000, 0.0, &[block]);
+                while card.now_ns < 6e9 {
+                    assert_eq!(card.stamp(0), 0);
+                }
+                card.stamp(late_ms * MS);
+                card.now_ns += (lost_ms * MS) as f64;
+                let begun = card.now_ns;
+                while card.stamp(0).abs() > 1_000 {
+                    let took = card.now_ns - begun - f64::from(block) / 48e-6;
+                    let what = format!("{late_ms} ms late, {lost_ms} ms lost, {block}: {took} ns");
+                    assert!(took <= (within_ms * MS) as f64, "{what}");
+                }
+                assert_eq!(card.line.counts.steps, 1);
+            }
+        }
     }
 
     /// It began at a late stamp: the next one that is not says where it is, and that is no step.

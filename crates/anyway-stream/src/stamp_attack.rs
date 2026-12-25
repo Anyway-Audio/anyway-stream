@@ -44,6 +44,11 @@ fn env(n: &str, d: u64) -> u64 {
         .unwrap_or(d)
 }
 
+/// More than the short run is asked for.
+fn long() -> bool {
+    env("ANYWAY_STAMP_CASES", 20) > 20
+}
+
 /// How late stamps are, in ms.
 #[derive(Clone, Copy, Debug)]
 struct Late {
@@ -395,6 +400,7 @@ fn a_step_back_under_load() {
 /// Two inputs of one sound: how far apart, raw and new.
 #[test]
 fn two_inputs_in_step() {
+    let length = if long() { 600_000 } else { 60_000 };
     for (what, late) in [
         (
             "quiet, 0.05 ms",
@@ -438,13 +444,13 @@ fn two_inputs_in_step() {
                     block: 0,
                 };
                 let dur = f64::from(frames) / 48.0 / (1.0 + ppm * 1e-6);
-                let (mut raw, mut new) = (vec![0.0f64; 600_000], vec![0.0f64; 600_000]);
+                let (mut raw, mut new) = (vec![0.0f64; length], vec![0.0f64; length]);
                 let (mut t, mut filled) = (1e4f64, 0usize);
-                while filled < 600_000 {
+                while filled < length {
                     let l = ls.next(&late, &mut r, dur);
                     let e = line.block(((t + l) * 1e6) as i64, frames) as f64 / 1e6 - t;
                     t += dur;
-                    while filled < 600_000 && (filled as f64) < t - 1e4 {
+                    while filled < length && (filled as f64) < t - 1e4 {
                         raw[filled] = l;
                         new[filled] = e;
                         filled += 1;
@@ -541,9 +547,20 @@ fn send(
 
 #[test]
 fn what_a_card_that_loses_audio_sounds_like() {
-    for frames in [64, 480, 512, 960] {
-        for delay in [25.0, 40.0, 60.0] {
-            for lost in [2.0, 5.0, 10.0, 22.0, 43.0] {
+    let delays: &[f64] = if long() { &[25.0, 40.0, 60.0] } else { &[25.0] };
+    let losses: &[f64] = if long() {
+        &[2.0, 5.0, 10.0, 22.0, 43.0]
+    } else {
+        &[5.0, 22.0]
+    };
+    let blocks: &[usize] = if long() {
+        &[64, 480, 512, 960]
+    } else {
+        &[480, 960]
+    };
+    for &frames in blocks {
+        for &delay in delays {
+            for &lost in losses {
                 let a = send(true, frames, delay, lost, |_| 0.0, false);
                 let b = send(false, frames, delay, lost, |_| 0.0, false);
                 // Large ones are believed at the second block (or after 8 ms), others at the fourth.
