@@ -862,10 +862,10 @@ fn main() {
         // A command line `--conformance` refuses: said as the setting
         // says it, exit status 2 (Anyway Base's docs/design/conformance.md, 3.3).
         if let Some(refused) = error.downcast_ref::<conformance::Refused>() {
-            eprintln!("{refused}");
+            lines::last_words(refused.to_string());
             std::process::exit(2);
         }
-        eprintln!("error: {error}");
+        lines::last_words(format!("error: {error}"));
         std::process::exit(1);
     }
 }
@@ -3748,66 +3748,63 @@ fn receive(
     }
 
     let nobody_reads = lines.closed();
-    lines.finish();
+    // Not printed here, at the end either: an output that is not read must
+    // not keep the command from ending.
+    lines.settle();
     let stats = session.stats();
-    eprintln!(
-        "{}",
-        done_text(
-            &stats,
-            stream.frames_per_packet as i64 * 1_000_000_000 / stream.sample_rate.max(1) as i64,
-            frames_written,
-            held_frames,
-            rate,
-            wav_path
-                .as_ref()
-                .filter(|_| unrecorded.is_none())
-                .map(|(path, _)| path.as_path()),
-        )
-    );
+    lines.say(done_text(
+        &stats,
+        stream.frames_per_packet as i64 * 1_000_000_000 / stream.sample_rate.max(1) as i64,
+        frames_written,
+        held_frames,
+        rate,
+        wav_path
+            .as_ref()
+            .filter(|_| unrecorded.is_none())
+            .map(|(path, _)| path.as_path()),
+    ));
     if last_faded > 0 {
-        eprintln!("{last_faded} gaps in the audio played were faded at their edges.");
+        lines.say(format!(
+            "{last_faded} gaps in the audio played were faded at their edges."
+        ));
     }
     if session.leg_count() > 1 {
         let counts: Vec<_> = (0..session.leg_count())
             .map(|leg| session.leg_counts(leg).unwrap_or_default())
             .collect();
         for line in redundant::summary_lines(&counts) {
-            eprintln!("{line}");
+            lines.say(line);
         }
     }
     // The dropouts not yet said, the part of a second since the last
     // status line, then the totals.
     let final_totals = totals(&player);
     if let Some(watch) = &mut dropouts {
-        watch.drain(|line| eprintln!("{line}"));
+        watch.drain(|line| lines.say(line));
     }
+    lines.settle();
     if !nobody_reads {
-        println!(
-            "{}",
-            delivery_report::last_interval_text(
-                &last_totals,
-                &final_totals,
-                played_rate,
-                (local_now_ns() - last_report_ns) as f64 / 1e9
-            )
-        );
+        lines.print(delivery_report::last_interval_text(
+            &last_totals,
+            &final_totals,
+            played_rate,
+            (local_now_ns() - last_report_ns) as f64 / 1e9,
+        ));
     }
-    eprintln!(
-        "{}",
-        delivery_report::summary_text(&final_totals, played_rate)
-    );
+    lines.settle();
+    lines.say(delivery_report::summary_text(&final_totals, played_rate));
     let counts = session.counts();
     let float = float_status(counts.non_finite, counts.subnormal);
     if !float.is_empty() {
-        eprintln!("{}.", float.trim_start_matches(" | "));
+        lines.say(format!("{}.", float.trim_start_matches(" | ")));
     }
     if let Some(watch) = &card_watch {
         for line in rate_match::closing(watch) {
-            eprintln!("{line}");
+            lines.say(line);
         }
     }
     if let Some(c) = &counts.am824 {
-        eprintln!(
+        lines.say(format!(
             "AES3: {} blocks, {} data frames, {} ST 337 bursts ({} unconfirmed matches), {} \
              fallbacks;{}.",
             c.blocks,
@@ -3816,8 +3813,9 @@ fn receive(
             c.st337_unconfirmed,
             c.fallbacks,
             am824_status(Some(c)).trim_start_matches(" | AES3:")
-        );
+        ));
     }
+    lines.finish();
     if let Some(wav) = wav {
         wav.finish()?;
     }
@@ -4467,7 +4465,8 @@ impl DescriptionWriter {
         slot.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         wake.notify_one();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // Standard output (`--sdp-out -`) may not be read.
+            lines::let_finish(thread);
         }
     }
 }
@@ -5173,33 +5172,33 @@ fn send(
     // The listing's goodbye, and the server stops.
     drop(serving);
     let nobody_reads = lines.closed();
-    lines.finish();
+    lines.settle();
     if let Some(writer) = &mut description_writer {
         if writer.owed() {
             writer.offer(session.description());
         }
         writer.finish();
     }
-    eprintln!(
+    lines.say(format!(
         "Stopped after {} packets; announcement withdrawn.",
         session.sent()
-    );
+    ));
     if session.stalled_packets() > 0 {
-        eprintln!(
+        lines.say(format!(
             "{}.",
             stalled_status(session.stalled_packets(), session.stalls(), late_burst())
                 .trim_start_matches(" | ")
-        );
+        ));
     }
     let float = float_status(session.non_finite(), session.subnormal());
     if !float.is_empty() {
-        eprintln!("{}.", float.trim_start_matches(" | "));
+        lines.say(format!("{}.", float.trim_start_matches(" | ")));
     }
     if two_legs {
-        eprintln!(
+        lines.say(format!(
             "{}.",
             legs_status(&legs_of(&session)).trim_start_matches(" | ")
-        );
+        ));
     }
     let failed = if two_legs {
         failed
@@ -5207,14 +5206,15 @@ fn send(
         refused(failed, session.away_packets())
     };
     if !two_legs && session.away_packets() > 0 {
-        eprintln!(
+        lines.say(format!(
             "{}.",
             away_status(session.away_packets()).trim_start_matches(" | ")
-        );
+        ));
     }
     if let Some(line) = failed_summary(session.sent(), failed) {
-        eprintln!("{line}");
+        lines.say(line);
     }
+    lines.finish();
     if send_failed_entirely(session.sent(), failed) {
         return Err("no packet could be sent. Check that \
                     the interface is up and has a route to the destination"

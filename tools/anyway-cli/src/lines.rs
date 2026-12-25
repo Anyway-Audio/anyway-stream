@@ -17,8 +17,39 @@ use std::time::{Duration, Instant};
 /// and are counted.
 const MOST_LINES: usize = 256;
 
-/// How long the end of a command waits for what was said to be written.
+/// How long the end of a command waits in all for what was said to be
+/// written.
 const FINISH: Duration = Duration::from_secs(1);
+
+/// Waits until `done`, by `give_up` at the latest: whether it was.
+fn wait_until(give_up: Instant, mut done: impl FnMut() -> bool) -> bool {
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= give_up {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Waits for a thread that writes to end, for [`FINISH`]: one whose output
+/// is not taken is left to end with the program.
+pub fn let_finish(thread: JoinHandle<()>) {
+    if wait_until(Instant::now() + FINISH, || thread.is_finished()) {
+        let _ = thread.join();
+    }
+}
+
+/// Says a program's last words on standard error, waiting for them as
+/// [`let_finish`] does.
+pub fn last_words(line: String) {
+    if let Ok(mut output) = Output::start("stderr", io::stderr()) {
+        output.push(line, false);
+        output.finish(Instant::now() + FINISH);
+    }
+}
 
 #[derive(Default)]
 struct Waiting {
@@ -28,6 +59,8 @@ struct Waiting {
     status: Option<String>,
     /// Lines let go since the last was written.
     missed: u64,
+    /// What was taken from here is being written.
+    writing: bool,
     stop: bool,
 }
 
@@ -102,7 +135,23 @@ impl Output {
         self.shared.wake.notify_one();
     }
 
-    fn finish(&mut self) {
+    /// Whether all it was given is written.
+    fn written(&self) -> bool {
+        let waiting = self.shared.lock();
+        self.owed.is_empty() && waiting.is_empty() && !waiting.writing
+    }
+
+    /// Hands over what is owed, for the lock is free soon.
+    fn hand_over(&mut self) {
+        let mut waiting = self.shared.lock();
+        for (line, status) in self.owed.drain(..) {
+            waiting.push(line, status);
+        }
+        drop(waiting);
+        self.shared.wake.notify_one();
+    }
+
+    fn finish(&mut self, give_up: Instant) {
         let Some(thread) = self.thread.take() else {
             return;
         };
@@ -113,21 +162,16 @@ impl Output {
         waiting.stop = true;
         drop(waiting);
         self.shared.wake.notify_one();
-        let give_up = Instant::now() + FINISH;
-        while !thread.is_finished() {
-            if Instant::now() >= give_up {
-                // Its output is not taken: left to end with the program.
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        // One whose output is not taken is left to end with the program.
+        if wait_until(give_up, || thread.is_finished()) {
+            let _ = thread.join();
         }
-        let _ = thread.join();
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        self.finish();
+        self.finish(Instant::now() + FINISH);
     }
 }
 
@@ -137,6 +181,7 @@ impl Drop for Output {
 fn write_out(shared: &Shared, to: &mut impl Write) {
     loop {
         let mut waiting = shared.lock();
+        waiting.writing = false;
         while waiting.is_empty() && !waiting.stop {
             waiting = shared
                 .wake
@@ -149,6 +194,7 @@ fn write_out(shared: &Shared, to: &mut impl Write) {
         let lines = std::mem::take(&mut waiting.lines);
         let missed = std::mem::take(&mut waiting.missed);
         let status = waiting.status.take();
+        waiting.writing = true;
         drop(waiting);
         let missed = (missed > 0)
             .then(|| format!("({missed} lines before this are left out: the output was not read)"));
@@ -158,6 +204,7 @@ fn write_out(shared: &Shared, to: &mut impl Write) {
                 .and_then(|()| to.flush());
             if written.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe) {
                 shared.closed.store(true, Ordering::Relaxed);
+                shared.lock().writing = false;
                 return;
             }
         }
@@ -170,6 +217,8 @@ fn write_out(shared: &Shared, to: &mut impl Write) {
 pub struct Lines {
     out: Output,
     err: Output,
+    /// What is left of [`FINISH`] to wait at the end.
+    patience: Duration,
 }
 
 impl Lines {
@@ -177,6 +226,7 @@ impl Lines {
         Ok(Lines {
             out: Output::start("stdout", io::stdout())?,
             err: Output::start("stderr", io::stderr())?,
+            patience: FINISH,
         })
     }
 
@@ -204,11 +254,32 @@ impl Lines {
             .any(|output| output.shared.closed.load(Ordering::Relaxed))
     }
 
-    /// Waits until what was said is written, for up to a second an output
-    /// that is not taken, so that what the program prints itself comes after.
+    /// A line on standard output that is not a status line: never left out
+    /// for a newer one.
+    pub fn print(&mut self, line: String) {
+        self.out.push(line, false);
+    }
+
+    /// For the end, when no time is kept any more: waits until what was
+    /// said is written, so that what comes next on the other output comes
+    /// after it. For a second in all, [`Lines::finish`] included: an output
+    /// that is not taken does not keep the command from ending.
+    pub fn settle(&mut self) {
+        let began = Instant::now();
+        for output in [&mut self.err, &mut self.out] {
+            output.hand_over();
+        }
+        let written = || self.err.written() && self.out.written();
+        wait_until(began + self.patience, || self.closed() || written());
+        self.patience = self.patience.saturating_sub(began.elapsed());
+    }
+
+    /// [`Lines::settle`], and the writers end.
     pub fn finish(mut self) {
-        self.err.finish();
-        self.out.finish();
+        self.settle();
+        let give_up = Instant::now() + self.patience;
+        self.err.finish(give_up);
+        self.out.finish(give_up);
     }
 }
 
@@ -282,7 +353,7 @@ mod tests {
         assert!(began.elapsed() < Duration::from_millis(500));
         assert_eq!(output.shared.lock().lines.len(), MOST_LINES);
         gate.open.store(true, Ordering::Relaxed);
-        output.finish();
+        output.finish(Instant::now() + FINISH);
         let text = gate.text();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
@@ -303,7 +374,7 @@ mod tests {
         let mut output = Output::start("test", gate.clone()).unwrap();
         output.push("never read".into(), false);
         let began = Instant::now();
-        output.finish();
+        output.finish(began + FINISH);
         let took = began.elapsed();
         assert!(took >= FINISH && took < FINISH * 3, "{took:?}");
         gate.open.store(true, Ordering::Relaxed);
@@ -323,7 +394,7 @@ mod tests {
             let mut output = Output::start("test", gate.clone()).unwrap();
             output.push("a".into(), false);
             output.push("b".into(), false);
-            output.finish();
+            output.finish(Instant::now() + FINISH);
             assert_eq!(output.shared.closed.load(Ordering::Relaxed), closed);
             assert_eq!(gate.text(), text);
         }

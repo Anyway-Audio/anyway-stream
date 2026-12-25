@@ -46,15 +46,19 @@ fn packets(socket: &UdpSocket, time: Duration) -> u32 {
     count
 }
 
-/// A pipe that is full already, so that the first line written to it holds
-/// up its writer: (the end to read, the end to write).
-fn full_pipe() -> (std::fs::File, OwnedFd) {
+/// A pipe: (the end to read, the end to write).
+fn pipe() -> (std::fs::File, OwnedFd) {
     let mut ends = [0; 2];
     // SAFETY: two descriptors are written, and owned from here on.
     let (read, write) = unsafe {
         assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC), 0);
         (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]))
     };
+    (read.into(), write)
+}
+
+/// Fills the pipe, so that the next line written to it holds up its writer.
+fn fill(write: &OwnedFd) {
     let blocking = |on: bool| {
         let flags = if on { 0 } else { libc::O_NONBLOCK };
         // SAFETY: a flag of a descriptor this holds.
@@ -63,11 +67,10 @@ fn full_pipe() -> (std::fs::File, OwnedFd) {
             0
         );
     };
-    let mut fill = std::fs::File::from(write.try_clone().unwrap());
+    let mut to = std::fs::File::from(write.try_clone().unwrap());
     blocking(false);
-    while fill.write(b"\n").is_ok() {}
+    while to.write(b"\n").is_ok() {}
     blocking(true);
-    (read.into(), write)
 }
 
 /// `send` whose status lines nobody takes sends on, and gives the newest
@@ -82,7 +85,8 @@ fn a_status_line_not_read_does_not_stop_the_stream() {
     socket
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
-    let (mut read, write) = full_pipe();
+    let (mut read, write) = pipe();
+    fill(&write);
     let _sender = sender("Held up", &group.to_string(), &[], write.into());
     // Past the first status lines.
     packets(&socket, Duration::from_millis(3_500));
@@ -99,6 +103,72 @@ fn a_status_line_not_read_does_not_stop_the_stream() {
         text.push_str(&String::from_utf8_lossy(&some[..n]));
     }
     assert!(began.elapsed() > Duration::from_millis(800), "{text}");
+}
+
+/// Ends at once when it is told to, though an output of it is not read: what
+/// it has to say last is given up after a moment. `receive` with its standard
+/// output held up, `send` with its standard error.
+#[test]
+fn a_command_whose_output_is_not_read_ends_when_told_to() {
+    let sdp = std::env::temp_dir().join(format!("anyway-held-end-{}.sdp", std::process::id()));
+    let path = sdp.to_str().unwrap();
+    let _sender = sender(
+        "Held end",
+        "239.69.216.3",
+        &["--sdp-out", path],
+        Stdio::null(),
+    );
+    let began = Instant::now();
+    while !std::fs::read_to_string(&sdp).is_ok_and(|text| text.contains("m=audio")) {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let send = [
+        "send",
+        "--free-run",
+        "--name",
+        "Held",
+        "--dest",
+        "239.69.216.4",
+    ];
+    for (what, args, held_err) in [
+        ("receive", vec!["receive", "--sdp", path], false),
+        ("send", send.to_vec(), true),
+    ] {
+        let (read, write) = pipe();
+        let filling = write.try_clone().unwrap();
+        let (out, err) = match held_err {
+            true => (Stdio::null(), write.into()),
+            false => (write.into(), Stdio::null()),
+        };
+        let mut child = Reap(
+            Command::new(env!("CARGO_BIN_EXE_anyway"))
+                .args(["--interface", "127.0.0.1"])
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(err)
+                .spawn()
+                .unwrap(),
+        );
+        // Running, past what it says at the start; then the pipe is full.
+        std::thread::sleep(Duration::from_millis(1_500));
+        fill(&filling);
+        std::thread::sleep(Duration::from_millis(2_500));
+        // SAFETY: a signal to the child this test started.
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) };
+        let told = Instant::now();
+        while child.0.try_wait().unwrap().is_none() {
+            let since = told.elapsed();
+            assert!(
+                since < Duration::from_secs(5),
+                "{what} goes on after {since:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(read);
+    }
+    let _ = std::fs::remove_file(&sdp);
 }
 
 /// `receive` whose recording meets a full disk says so once, receives on,

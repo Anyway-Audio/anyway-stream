@@ -53,7 +53,8 @@ held it up, and the stream stopped at every receiver without a word. `send`
 and `receive` now print from threads of their own: while the output is not
 read the stream goes on, and when it is read again the newest status line
 comes, not one for each second missed. More than 256 messages held up are left
-out, and counted. An output that is closed still ends the command, now with
+out, and counted. Told to end (Ctrl-C), a command whose output is not read
+does so within about a second or two. An output that is closed still ends the command, now with
 the stream withdrawn, and a log on a full disk no longer does. Tested on
 Linux; selecting text in a Windows console was not tried.
 
@@ -94,8 +95,9 @@ listed, its changes were not seen, and its withdrawal took the first off the
 list. Sessions are now told apart by what their description says (the origin's
 address and the session's number). A program that sends several streams also
 gives each a number of its own now, for receivers that go by it; two programs
-on one computer do not know each other's. No device that writes 0 has been
-tried.
+on one computer do not know each other's. A device that writes 0 and gives all
+its streams one session number as well still shows one of them. No device that
+writes 0 has been tried.
 
 ### Fixed: another sender's audio on the card under the wanted stream's name
 
@@ -121,7 +123,8 @@ A host that gives descriptions with `Bridge::remember_description` or
 `Bridge::describe_feed` has nothing to change. A new format after a restart is
 followed in the same way. Tested on loopback with the fake card, not with the
 card of a Mac. An offset less than a second from the old one is followed too,
-but until the new description comes only the count of late packets may tell.
+if the new description comes within 10 s of the restart; until then only the
+count of late packets may tell.
 
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
