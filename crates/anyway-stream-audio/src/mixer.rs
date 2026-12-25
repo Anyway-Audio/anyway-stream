@@ -146,7 +146,9 @@ pub enum MixerCommand {
     /// Starts playing a feed. One whose id is already playing, one beyond
     /// [`MAX_FEEDS`], or one made for another device is retired at once.
     Add(FeedId, Box<FeedState>),
-    /// Fades a feed out and then retires it.
+    /// Fades a feed out and then retires it. A feed that is silent (it
+    /// takes nothing, or has not begun to sound) goes at once, and gives
+    /// its place back in the same block.
     Remove(FeedId),
     /// Allows the network of these feeds this many microseconds, if that
     /// makes their delay shorter ([`LinkOffset::can_lower`]). The delay
