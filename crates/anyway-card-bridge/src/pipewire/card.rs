@@ -75,11 +75,16 @@
 //! names a stream's ports by their positions; the names given are kept);
 //! it does not come back after PipeWire restarts (its trouble says so);
 //! it does not write PipeWire's driver clock (`spa_io_clock`: the graph's
-//! followers see the trigger's time and a `rate_diff` of 1). Whether the
-//! graph's rate a driving stream reads (`pw_time.rate`) is the graph's
-//! own when the card writes no clock is not known: bench step L3. None
-//! of it was run against a PipeWire daemon: see
-//! `docs/linux-sound-card.md` for the bench steps.
+//! followers see the trigger's time and a `rate_diff` of 1).
+//!
+//! What was run against a PipeWire daemon (1.6.12, by 2026-12-17; the
+//! steps are in `docs/linux-sound-card.md`): the card made and taken down
+//! (L1), a feed and a send with programs on it (L2), the move to a
+//! stream's rate (B7), and the graph's rate that a driving stream reads
+//! (`pw_time.rate`), which is the graph's own though the card writes no
+//! clock (L3). Not run yet: a graph that stays at its rate (L3b), and the
+//! remake and the resize with a sound card in the group (L4) and with a
+//! send running (B4).
 
 use std::cell::{BorrowMutError, Cell, RefCell, RefMut};
 use std::collections::{BTreeMap, VecDeque};
@@ -1559,6 +1564,34 @@ mod tests {
             println!("measured: the newest is {ahead} frames ahead of the present, cycle {cycle}");
             assert!(ahead.abs() <= 4 * cycle, "{ahead}");
         }
+    }
+
+    /// With no program playing to it, the card's outputs are silence that it
+    /// has, not frames it misses: its sends are not told as without audio
+    /// (`SendState::without_audio`). In the PipeWire daemon the environment
+    /// names; it needs a session manager.
+    #[test]
+    #[ignore = "makes nodes in the real PipeWire graph: run by hand on a bench"]
+    fn a_card_nobody_plays_to_misses_no_frames() {
+        let mut card = PwCard::new(PwCardConfig::named("Anyway Card unplayed")).unwrap();
+        let io = card.io().unwrap();
+        let lag = u64::from(io.output_lag());
+        let mut out = [9.0f32; 2 * 48];
+        let (mut real, mut asked) = (0, 0);
+        for ms in 0..4_000 {
+            let now = local_now_ns();
+            io.tick(now as u64);
+            // The first second starts the streams.
+            if ms >= 1_000 {
+                let from = (io.frame_at(now) as u64).saturating_sub(lag + 48);
+                real += io.read_output(from, &mut out).unwrap();
+                asked += 48;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let head = io.outputs.borrow().head();
+        println!("measured: {real} of {asked} frames, the newest {head:?}, lag {lag}");
+        assert!(real * 100 >= asked * 99, "{real} of {asked}");
     }
 
     /// The card against the PipeWire daemon of the machine running the

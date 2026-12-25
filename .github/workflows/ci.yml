@@ -143,6 +143,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test send_two_legs
           cargo test -p anyway-stream --features test-hooks --test redundant_receive --test redundant_end_to_end
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- $CI_LONG_SKIPS
+          cargo test -p anyway-card-bridge --features test-hooks --test follow_stream
         env:
           ANYWAY_STREAM_TEST_INTERFACE: 127.0.0.1
       # Every pair of rates through the playout's resampler (halfbands and
@@ -197,6 +198,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --test relay -- --ignored --nocapture a_received_stream_is_sent_on
           cargo test -p anyway-stream --features test-hooks --test relay_no_alloc -- --nocapture
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- --ignored --nocapture
+          cargo test -p anyway-card-bridge --features test-hooks --test follow_stream -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test ravenna_loopback -- --ignored --nocapture
           # A pull request runs the bench's quick plan only (about 20 s of

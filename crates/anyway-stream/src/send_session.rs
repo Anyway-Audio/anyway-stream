@@ -953,7 +953,8 @@ pub struct Sent {
     /// apart from resyncs.
     pub resynced: bool,
     /// The clock service follows another grandmaster now, or its time
-    /// became or ceased to be traceable (ST 2110-10 clause 8.2): the
+    /// became or ceased to be traceable (ST 2110-10 clause 8.2), as when the
+    /// grandmaster is gone and none has taken over: the
     /// stream's description says so, and has been announced again.
     pub grandmaster_changed: bool,
     /// The packet could not be handed to the network, and was not counted
@@ -1112,6 +1113,9 @@ struct Announcement {
     /// How much of `live` is the packet.
     len: usize,
     hash: u16,
+    /// The hashes of the process's open streams, which this one's is kept
+    /// apart from once it is given them ([`Announcement::share`]).
+    hashes: Option<&'static Hashes>,
     /// How many new descriptions did not fit, and were not announced.
     overflows: u64,
     /// The clock (and whether traceable) whose description did not fit,
@@ -1266,6 +1270,7 @@ impl Announcement {
             spare: vec![0; size].into_boxed_slice(),
             len: 0,
             hash: 0,
+            hashes: None,
             overflows: 0,
             refused: None,
             domain,
@@ -1295,11 +1300,26 @@ impl Announcement {
         }
         let written_len = writer.len;
         let length = drop_unicast_ttl(&mut self.spare[sap::HEADER_LEN..], written_len);
-        let hash = sap::id_hash_of_bytes(&self.spare[sap::HEADER_LEN..][..length]);
+        let mut hash = sap::id_hash_of_bytes(&self.spare[sap::HEADER_LEN..][..length]);
+        if let Some(hashes) = self.hashes {
+            // Before the old one is let go: a new version has another hash
+            // (RFC 2974 section 6).
+            hash = hashes.take(hash);
+            hashes.let_go(self.hash);
+        }
         sap::write_header(&mut self.spare, false, hash, self.interface);
         std::mem::swap(&mut self.live, &mut self.spare);
         (self.len, self.hash) = (sap::HEADER_LEN + length, hash);
         true
+    }
+
+    /// Keeps the announcement's hash, now and at each new version, apart
+    /// from those of the other streams that share `hashes`. Once, before it
+    /// is first announced.
+    fn share(&mut self, hashes: &'static Hashes) {
+        self.hash = hashes.take(self.hash);
+        self.hashes = Some(hashes);
+        sap::write_header(&mut self.live, false, self.hash, self.interface);
     }
 
     /// Gives every leg the stream's session version and PTP clock (its
@@ -1397,6 +1417,50 @@ impl Announcement {
         sap::set_deletion(&mut self.live[..self.len], true);
         send(&self.live[..self.len]);
         sap::set_deletion(&mut self.live[..self.len], false);
+    }
+}
+
+impl Drop for Announcement {
+    fn drop(&mut self) {
+        if let Some(hashes) = self.hashes {
+            hashes.let_go(self.hash);
+        }
+    }
+}
+
+/// The message id hashes in use by a process's announcements, one bit each:
+/// RFC 2974 section 6 asks for another one for each session of an
+/// announcer, and 16 bits of a hash of the text meet now and then (in 34 of
+/// 400 simulated hosts with 100 streams each). A listener that knows a
+/// session by its hash alone never lists the second of such a pair.
+///
+/// Wait-free, allocating nothing: a stream takes one as it sends, when its
+/// grandmaster changes. Another process's streams are not known here.
+struct Hashes([AtomicU64; 1024]);
+
+/// Those of this process.
+static HASHES: Hashes = Hashes::new();
+
+impl Hashes {
+    const fn new() -> Hashes {
+        Hashes([const { AtomicU64::new(0) }; 1024])
+    }
+
+    /// Takes `hash`, or the next one free after it; never 0. If none is
+    /// free, `hash`.
+    fn take(&self, hash: u16) -> u16 {
+        (0..=u16::MAX)
+            .map(|n| hash.wrapping_add(n))
+            .filter(|&hash| hash != 0)
+            .find(|&hash| {
+                let bit = 1 << (hash % 64);
+                self.0[usize::from(hash / 64)].fetch_or(bit, Ordering::Relaxed) & bit == 0
+            })
+            .unwrap_or(hash)
+    }
+
+    fn let_go(&self, hash: u16) {
+        self.0[usize::from(hash / 64)].fetch_and(!(1 << (hash % 64)), Ordering::Relaxed);
     }
 }
 
@@ -2137,6 +2201,7 @@ impl SendSession {
         if traceable {
             announcement.traceable_from_the_start();
         }
+        announcement.share(&HASHES);
         Ok(SendSession {
             announcement,
             announced_version,
@@ -2875,11 +2940,7 @@ impl SendSession {
         // what its Announce says, means a new version of the session,
         // announced straight away. Looked at on every packet: a few atomic
         // loads.
-        let grandmaster = self
-            .ptp
-            .as_ref()
-            .and_then(|ptp| ptp.try_status_snapshot())
-            .and_then(|status| status.grandmaster);
+        let status = self.ptp.as_ref().and_then(|ptp| ptp.try_status_snapshot());
         if let Some(quality) = self
             .ptp
             .as_ref()
@@ -2887,7 +2948,16 @@ impl SendSession {
         {
             self.traceable = describe_traceable(quality, self.name_grandmaster);
         }
-        let traceable = self.traceable;
+        // With no grandmaster any more the stream runs on this computer's own
+        // clock: the last one stays named, as whose time it was, but that is
+        // not traceable time.
+        let (grandmaster, traceable) = match status {
+            None => (None, self.traceable),
+            Some(status) => match (status.grandmaster, &self.announcement.stream.ref_clock) {
+                (None, RefClock::Ptp { grandmaster, .. }) => (Some(*grandmaster), false),
+                (followed, _) => (followed, self.traceable),
+            },
+        };
         if grandmaster.is_some_and(|g| {
             self.announcement
                 .follow_clock(g, traceable, &self.announced_version)
@@ -2926,26 +2996,62 @@ impl SendSession {
     /// a Dante device's does: Dante Controller ignores one that carries
     /// only the origin line. Done once; on drop if not before. A stream
     /// that was never announced is not withdrawn.
+    ///
+    /// It takes 40 ms, for the pauses between. To withdraw several streams:
+    /// [`SendSession::withdraw_all`].
     pub fn withdraw(&mut self) {
-        if self.withdrawn {
+        if !self.leave() {
             return;
         }
-        self.withdrawn = true;
-        // Never announced: nothing to take back.
-        if self.announcements == 0 {
+        for n in 0..WITHDRAWALS {
+            pause_before(n);
+            self.say_withdrawn();
+        }
+    }
+
+    /// Withdraws several streams at once, as [`SendSession::withdraw`] does
+    /// one: the pauses are shared, so it takes 40 ms for any number of them.
+    /// Those withdrawn already, or never announced, are passed over; none
+    /// is withdrawn again as it drops.
+    pub fn withdraw_all<'a>(sessions: impl IntoIterator<Item = &'a mut SendSession>) {
+        let mut going: Vec<&mut SendSession> = sessions
+            .into_iter()
+            .filter_map(|session| session.leave().then_some(session))
+            .collect();
+        if going.is_empty() {
             return;
         }
+        for n in 0..WITHDRAWALS {
+            pause_before(n);
+            for session in &mut going {
+                session.say_withdrawn();
+            }
+        }
+    }
+
+    /// The stream is withdrawn from now on: whether that is to be said (not
+    /// a second time, nor for one never announced).
+    fn leave(&mut self) -> bool {
+        !std::mem::replace(&mut self.withdrawn, true) && self.announcements > 0
+    }
+
+    /// Sends the withdrawal once, on every leg.
+    fn say_withdrawn(&mut self) {
         let (legs, to) = (&self.legs, self.sap_to);
         self.announcement.withdrawal(|withdrawal| {
-            for n in 0..3 {
-                if n > 0 {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                for leg in legs {
-                    let _ = leg.sap_socket.send_to(withdrawal, to);
-                }
+            for leg in legs {
+                let _ = leg.sap_socket.send_to(withdrawal, to);
             }
         });
+    }
+}
+
+/// How often a withdrawal is said, and the pause between two.
+const WITHDRAWALS: u32 = 3;
+
+fn pause_before(n: u32) {
+    if n > 0 {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -4211,6 +4317,51 @@ pub(crate) mod tests {
             sap::write(false, sap::id_hash(&sdp), stream.origin, &sdp)
         );
         assert_eq!(announcement.hash, sap::id_hash(&sdp));
+    }
+
+    /// Two open streams of a process never have one hash, though their
+    /// descriptions would give them the same, and a hash is free again once
+    /// its stream is gone.
+    #[test]
+    fn two_open_streams_never_share_a_hash() {
+        static SHARED: Hashes = Hashes::new();
+        let mut seen = HashMap::new();
+        let (one, two, own) = (0u64..)
+            .find_map(|id| {
+                let mut stream = ptp_stream(1, 5);
+                stream.session_id = id;
+                let hash = sap::id_hash(&stream.to_sdp());
+                let other = seen.insert(hash, stream.clone())?;
+                Some((other, stream, hash))
+            })
+            .unwrap();
+        let open = |stream: &StreamInfo| {
+            let mut announcement = Announcement::new(stream.origin, stream.clone());
+            announcement.share(&SHARED);
+            announcement
+        };
+        let (mut first, second) = (open(&one), open(&two));
+        assert_eq!(first.hash, own);
+        assert_ne!(second.hash, own);
+        // The packet says it, and carries the description as it is.
+        assert_eq!(
+            second.packet(),
+            sap::write(false, second.hash, two.origin, &two.to_sdp())
+        );
+        // A new version leaves its old hash free.
+        assert!(first.follow_grandmaster(ClockIdentity([2; 8]), &AtomicU64::new(0)));
+        assert_ne!(first.hash, own);
+        let third = open(&one);
+        assert_eq!(third.hash, own);
+        // Not freed: held by the third now.
+        drop(first);
+        assert_ne!(open(&two).hash, own);
+        drop((second, third));
+        assert!(SHARED.0.iter().all(|w| w.load(Ordering::Relaxed) == 0));
+
+        // Past the end it goes on at 1: never 0.
+        assert_eq!(SHARED.take(u16::MAX), u16::MAX);
+        assert_eq!(SHARED.take(u16::MAX), 1);
     }
 
     #[test]

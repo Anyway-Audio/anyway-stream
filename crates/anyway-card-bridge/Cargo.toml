@@ -36,6 +36,10 @@ name = "linux_bridge"
 required-features = ["test-support"]
 
 [[test]]
+name = "follow_stream"
+required-features = ["test-hooks"]
+
+[[test]]
 name = "in_memory"
 required-features = ["test-support"]
 

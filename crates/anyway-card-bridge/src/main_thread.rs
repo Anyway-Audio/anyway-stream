@@ -64,6 +64,15 @@ pub(crate) const JOIN_MOST_WAIT_NS: i64 = 30_000_000_000;
 /// library's watch alone.
 pub(crate) const AWAY_MOST_NS: i64 = 60_000_000_000;
 
+/// How long after a restart of a stream another description is taken to be
+/// what its sender sends now. Later, only a stream that cannot be played as
+/// it was joined ([`Session::held`]) is joined again for one.
+pub(crate) const RESTARTED_NS: i64 = 10_000_000_000;
+
+/// How long the packets of the addresses a stream was joined for have to be
+/// gone before it is joined for others its description names now.
+pub(crate) const SOURCES_MOVED_NS: i64 = 500_000_000;
+
 /// What the main thread uses of the network: the PTP service (if there is
 /// one), the streams found, and the sessions it starts.
 pub(crate) trait Network {
@@ -91,10 +100,12 @@ pub(crate) trait Network {
     /// The host's description of the stream for receive `slot` (none: not
     /// found), which [`Network::find`] gives from now on.
     fn describe(&mut self, slot: usize, description: Option<StreamInfo>);
-    /// Starts receiving `stream`, timed by the PTP service if `with_ptp`.
+    /// Starts receiving `stream` from `sources` (none: from any), timed by
+    /// the PTP service if `with_ptp`.
     fn start(
         &mut self,
         stream: &StreamInfo,
+        sources: &[Ipv4Addr],
         with_ptp: bool,
         options: ReceiveOptions,
     ) -> Result<Self::Session, String>;
@@ -131,6 +142,13 @@ pub(crate) trait Session {
     /// library's own watch of it says (it rejoins the stream's group by
     /// itself when the interface is back, retrying a failed join).
     fn interface_away(&mut self) -> bool;
+    /// How often its stream restarted, as its ring counts it
+    /// (`RingReader::restarts`).
+    fn restarts(&self) -> u64;
+    /// Its packets come, but their audio cannot be played as it was started:
+    /// their timestamps cannot be read with its offset, or they are in
+    /// another format.
+    fn held(&mut self) -> bool;
     /// Its own clock.
     fn clock(&self) -> Arc<dyn ClockSource>;
     /// Its place on the card: each of its channels on the input `map`
@@ -144,6 +162,14 @@ pub(crate) trait Superseded {
     /// carries the same session id as the newer announcement, and could
     /// make a receiver drop that.
     fn leave_announced(&mut self);
+    /// Lets go of sends no longer driven, withdrawing them all in the time
+    /// one takes. By default each is withdrawn as it drops.
+    fn withdraw_together(sends: Vec<Self>)
+    where
+        Self: Sized,
+    {
+        drop(sends);
+    }
 }
 
 /// A send about to be handed to the real-time thread.
@@ -327,6 +353,22 @@ pub enum Told {
         grandmaster: String,
         /// There are sends, withdrawn to be announced again.
         has_sends: bool,
+    },
+    /// The PTP lock the card's clock followed is gone (its grandmaster was
+    /// `grandmaster`), and no other has taken over: the card, its feeds and
+    /// its sends run on from the last model of it, on this machine's own
+    /// clock ([`ClockState::Held`](crate::ClockState::Held)).
+    #[non_exhaustive]
+    PtpLost {
+        /// The last grandmaster's clock identity, as printed.
+        grandmaster: String,
+    },
+    /// PTP is locked again, to `grandmaster`, after [`Told::PtpLost`]: the
+    /// card follows it.
+    #[non_exhaustive]
+    PtpAgain {
+        /// The grandmaster's clock identity, as printed.
+        grandmaster: String,
     },
     /// The old sends did not come back from the real-time thread within
     /// 2 s: the new ones are opened anyway.
@@ -519,6 +561,8 @@ pub(crate) struct Receive<S> {
     /// The input each of its channels lands on (from 0), or [`NO_INPUT`]:
     /// the stream must have as many channels.
     pub(crate) map: Box<[u16]>,
+    /// The addresses the description the host gave allows (none: any).
+    pub(crate) sources: Vec<Ipv4Addr>,
     pub(crate) running: Option<Running<S>>,
     pub(crate) silence: Silence,
     /// The stream last refused and what it was refused under: asked again
@@ -575,6 +619,7 @@ impl<S> Receive<S> {
             name,
             range,
             map,
+            sources: Vec::new(),
             running: None,
             silence: Silence::NotFound,
             refused: None,
@@ -611,8 +656,9 @@ impl<S> Receive<S> {
 
 pub(crate) struct Running<S> {
     pub(crate) session: S,
-    /// The stream it receives.
+    /// The stream it receives, and from which addresses (none: any).
     pub(crate) stream: StreamInfo,
+    pub(crate) sources: Vec<Ipv4Addr>,
     pub(crate) started_ns: i64,
     /// On the card.
     pub(crate) fed: bool,
@@ -625,6 +671,36 @@ pub(crate) struct Running<S> {
     pub(crate) away_seen_ns: Option<i64>,
     /// Since when its interface has been away without a break.
     pub(crate) away_since_ns: Option<i64>,
+    /// The stream's restarts as last looked at ([`Session::restarts`]), and
+    /// when they last grew, if they did since it was joined.
+    pub(crate) restarts: u64,
+    pub(crate) restarted_ns: Option<i64>,
+    /// [`Session::held`], as last looked at.
+    pub(crate) held: bool,
+}
+
+/// Whether a stream received as `old` says cannot be read when its sender
+/// sends as `new` says: another format or, for one timed by PTP (`ptp`),
+/// another media clock offset or no more PTP of ours. Not another group or
+/// port: the packets that come are not that stream's.
+fn reads_otherwise(old: &StreamInfo, new: &StreamInfo, ptp: bool, domain: u8) -> bool {
+    let format = |s: &StreamInfo| {
+        (
+            s.payload_type,
+            s.encoding,
+            s.sample_rate,
+            s.channels,
+            s.frames_per_packet,
+        )
+    };
+    let clock = |s: &StreamInfo| {
+        (
+            s.media_clock_offset.unwrap_or(0),
+            names_our_ptp(&s.ref_clock, domain),
+        )
+    };
+    (old.destination, old.port) == (new.destination, new.port)
+        && (format(old) != format(new) || (ptp && clock(old) != clock(new)))
 }
 
 /// One of the host's sends.
@@ -709,6 +785,10 @@ pub(crate) struct Main<N: Network> {
     /// if given: counted again in the card's frames each time its format
     /// changes ([`Main::set_format`]), into `options`.
     pub(crate) link_offset_ms: Option<f64>,
+    /// The card is on PTP, and PTP gives no model now ([`Told::PtpLost`]).
+    pub(crate) ptp_lost: bool,
+    /// The grandmaster it followed when PTP last gave one.
+    followed: String,
     next_feed: u32,
     next_send: u32,
 }
@@ -790,6 +870,8 @@ impl<N: Network> Main<N> {
             not_driving: 0,
             rerate: None,
             link_offset_ms: None,
+            ptp_lost: false,
+            followed: String::new(),
             next_feed,
             next_send: 0,
         }
@@ -832,48 +914,57 @@ impl<N: Network> Main<N> {
     /// the sends when due, opens the host's sends that waited for a clock,
     /// and sends what the outbox holds.
     pub(crate) fn housekeeping(&mut self, returned: &Receiver<Returned<N::Send>>, now: i64) {
-        while let Ok(item) = returned.try_recv() {
-            self.take_back(item);
-        }
+        self.take_back(returned.try_iter());
         self.watch_late_ptp(now);
+        self.watch_ptp();
         self.reopen_sends(now);
         self.open_waiting_sends(now);
         self.outbox.flush(&self.to_engine);
     }
 
-    /// Drops something the real-time thread let go of. A send removed (by
-    /// the host) is withdrawn as it drops. Old sends superseded in a
-    /// takeover that come back while the new ones are awaited are withdrawn
-    /// as they drop; those that come back after the new ones were opened
+    /// Drops what the real-time thread let go of. Sends removed (by the
+    /// host), and old sends superseded in a takeover that come back while the
+    /// new ones are awaited, are withdrawn, all of them together
+    /// ([`Superseded::withdraw_together`]): the streams of a takeover are
+    /// silent until that is done, and one by one each takes 40 ms. Those that come back after the new ones were opened
     /// are kept, not withdrawn (their withdrawal could take the new
     /// announcement down), until the end of the run. The real-time thread
     /// hands sends back one by one, in slot order ([`Returned::Send`]); a
     /// list of them is taken in its order too.
-    pub(crate) fn take_back(&mut self, item: Returned<N::Send>) {
-        match item {
-            Returned::Send {
-                slot,
-                send,
-                why: LetGo::Superseded,
-            } => self.take_back_send(slot, send),
-            Returned::Send {
-                slot,
-                send,
-                why: LetGo::Removed,
-            } => {
-                // Withdrawn here, as it drops; then a send of its stream may open.
-                drop(send);
-                if let Some(at) = self.withdrawing.iter().position(|(was, _)| *was == slot) {
-                    self.withdrawing.remove(at);
-                    self.relabel_withdrawn();
+    pub(crate) fn take_back(&mut self, items: impl Iterator<Item = Returned<N::Send>>) {
+        let (mut gone, mut removed) = (Vec::new(), Vec::new());
+        for item in items {
+            match item {
+                Returned::Send {
+                    slot,
+                    send,
+                    why: LetGo::Superseded,
+                } => gone.extend(self.superseded_send(slot, send)),
+                Returned::Send {
+                    slot,
+                    send,
+                    why: LetGo::Removed,
+                } => {
+                    gone.push(send);
+                    removed.push(slot);
                 }
-            }
-            Returned::Sends(old) => {
-                for old in old {
-                    self.take_back_send(self.superseded.len(), old);
+                Returned::Sends(old) => {
+                    for old in old {
+                        gone.extend(self.superseded_send(self.superseded.len(), old));
+                    }
                 }
+                Returned::Feed(_) | Returned::Clock(_) => {}
             }
-            Returned::Feed(_) | Returned::Clock(_) => {}
+        }
+        if !gone.is_empty() {
+            N::Send::withdraw_together(gone);
+        }
+        // Withdrawn now: a send of a removed one's stream may open.
+        for slot in removed {
+            if let Some(at) = self.withdrawing.iter().position(|(was, _)| *was == slot) {
+                self.withdrawing.remove(at);
+                self.relabel_withdrawn();
+            }
         }
     }
 
@@ -892,12 +983,18 @@ impl<N: Network> Main<N> {
         }
     }
 
-    fn take_back_send(&mut self, slot: usize, old: N::Send) {
+    /// An old send back from the takeover: given again to be withdrawn, or
+    /// kept.
+    fn superseded_send(&mut self, slot: usize, old: N::Send) -> Option<N::Send> {
         match self.reopen {
             Reopen::Withdrawing { .. } => self.reopen = Reopen::due_now(i64::MIN),
             Reopen::Due { .. } => {}
-            Reopen::No => self.superseded.push((slot, old)),
+            Reopen::No => {
+                self.superseded.push((slot, old));
+                return None;
+            }
         }
+        Some(old)
     }
 
     /// At the end of the run, once the real-time thread has dropped (and so
@@ -930,6 +1027,22 @@ impl<N: Network> Main<N> {
                 kept: self.clock,
             }),
             LateLock::Wait => {}
+        }
+    }
+
+    /// While the card is on PTP: tells when the lock is lost, and when it is
+    /// back.
+    fn watch_ptp(&mut self) {
+        let lost = self.clock == CardClock::Ptp && self.net.ptp_model().is_none();
+        if !lost && self.clock == CardClock::Ptp {
+            self.followed = self.net.ptp_grandmaster();
+        }
+        if lost != std::mem::replace(&mut self.ptp_lost, lost) {
+            let grandmaster = self.followed.clone();
+            self.to_tell.push(match lost {
+                true => Told::PtpLost { grandmaster },
+                false => Told::PtpAgain { grandmaster },
+            });
         }
     }
 
@@ -1216,6 +1329,7 @@ impl<N: Network> Main<N> {
         self.next_feed += 1;
         let mut receive = Receive::mapped(spec.name, map);
         receive.id = Some(id);
+        receive.sources = spec.sources;
         self.receives[slot] = receive;
         self.net.describe(slot, spec.description);
         Ok(id)
@@ -1230,12 +1344,12 @@ impl<N: Network> Main<N> {
         &mut self,
         id: FeedId,
         description: Option<StreamInfo>,
+        sources: Vec<Ipv4Addr>,
     ) -> Result<(), BridgeError> {
         let slot = self.feed_slot(id)?;
-        let changed = self.receives[slot]
-            .running
-            .as_ref()
-            .is_some_and(|running| Some(&running.stream) != description.as_ref());
+        let changed = self.receives[slot].running.as_ref().is_some_and(|running| {
+            Some(&running.stream) != description.as_ref() || running.sources != sources
+        });
         if changed {
             self.leave(slot);
             let receive = &mut self.receives[slot];
@@ -1246,13 +1360,16 @@ impl<N: Network> Main<N> {
             receive.join_wait = JOIN_FIRST_WAIT_NS;
             receive.join_failed = None;
         }
+        self.receives[slot].sources = sources;
         self.net.describe(slot, description);
         Ok(())
     }
 
     /// Records the latest description of a host's feed's stream (none: not
     /// found) and leaves a running stream alone: only its packets stopping
-    /// ends it, and it is joined again from the description remembered then.
+    /// ends it, and it is joined again from the description remembered
+    /// then; or its sender starting afresh in a way that only the
+    /// description remembered can read ([`Main::follow_sender`]).
     /// For a host that follows a browser and wants a stream heard for as
     /// long as its packets come (as `anyway card` does); for a feed not
     /// running it does what [`Main::describe_feed`] does.
@@ -1260,8 +1377,12 @@ impl<N: Network> Main<N> {
         &mut self,
         id: FeedId,
         description: Option<StreamInfo>,
+        sources: Vec<Ipv4Addr>,
     ) -> Result<(), BridgeError> {
         let slot = self.feed_slot(id)?;
+        if description.is_some() {
+            self.receives[slot].sources = sources;
+        }
         self.net.describe(slot, description);
         Ok(())
     }
@@ -1771,7 +1892,8 @@ impl<N: Network> Main<N> {
             self.fix_rate(Some(self.receives[slot].name.clone()), None);
         }
         let with_ptp = self.net.has_ptp() && names_our_ptp(&stream.ref_clock, self.domain);
-        let session = match self.net.start(&stream, with_ptp, self.options) {
+        let sources = self.receives[slot].sources.clone();
+        let session = match self.net.start(&stream, &sources, with_ptp, self.options) {
             Ok(session) => session,
             // Never final: tried again after a wait that grows.
             Err(error) => {
@@ -1792,6 +1914,7 @@ impl<N: Network> Main<N> {
             self.receives[slot].hold_until = now + HOLD_OFF_NS;
             return;
         }
+        let restarts = session.restarts();
         let receive = &mut self.receives[slot];
         receive.last = session.stats();
         receive.refused = None;
@@ -1817,12 +1940,16 @@ impl<N: Network> Main<N> {
         receive.running = Some(Running {
             session,
             stream: stream.clone(),
+            sources,
             started_ns: now,
             fed: feed.is_some(),
             as_clock,
             interface_away: false,
             away_seen_ns: None,
             away_since_ns: None,
+            restarts,
+            restarted_ns: None,
+            held: false,
         });
         receive.silence = if as_clock {
             Silence::ClockSettling
@@ -1832,6 +1959,79 @@ impl<N: Network> Main<N> {
         if let Some(feed) = feed {
             self.tell(ToEngine::Feed { slot, feed });
         }
+    }
+
+    /// Follows the sender of the running receive `slot` through a restart.
+    ///
+    /// Its packets come on, so nothing else would end the receive, but they
+    /// may be read only by another description (a new media clock offset,
+    /// or a new format): if the host has remembered such a one, the stream
+    /// is left here, to be joined under it (true). The description alone is
+    /// not enough: the stream must have restarted lately ([`RESTARTED_NS`]), or
+    /// be one its session cannot play ([`Session::held`]), so that one that comes early, or is wrong, does
+    /// not end a stream that plays. Nor does one that names other sources:
+    /// the packets of those it was joined for must have stopped, for
+    /// [`SOURCES_MOVED_NS`].
+    ///
+    /// Otherwise the feed is made again, so that how far it reads is said
+    /// again (`InputFeed`), and a held stream is told as silent, once.
+    fn follow_sender(&mut self, slot: usize, now: i64) -> bool {
+        let found = self.net.find(slot);
+        let receive = &mut self.receives[slot];
+        let Some(running) = &mut receive.running else {
+            return false;
+        };
+        let restarts = running.session.restarts();
+        let held = running.session.held();
+        let ptp = running.session.timing_is_ptp();
+        let again = restarts != std::mem::replace(&mut running.restarts, restarts);
+        if again {
+            running.restarted_ns = Some(now);
+        }
+        let lately = |at| now.saturating_sub(at) <= RESTARTED_NS;
+        let moved = held || running.restarted_ns.is_some_and(lately);
+        let heard = running.session.last_packet_ns();
+        let elsewhere = receive.sources != running.sources
+            && heard.is_some_and(|heard| now - heard > SOURCES_MOVED_NS);
+        let other = |new: &StreamInfo| reads_otherwise(&running.stream, new, ptp, self.domain);
+        if found.is_some_and(|new| elsewhere || (moved && other(&new))) {
+            self.leave(slot);
+            let receive = &mut self.receives[slot];
+            receive.silence = Silence::NotFound;
+            receive.rejoining = false;
+            receive.told = None;
+            receive.hold_until = 0;
+            return true;
+        }
+        let mut feed = None;
+        if running.fed && again {
+            feed = Some(
+                running
+                    .session
+                    .feed(&receive.map)
+                    .with_packet_frames(running.stream.frames_per_packet),
+            );
+        }
+        if held != std::mem::replace(&mut running.held, held) {
+            let (stream, as_clock) = (running.stream.clone(), running.as_clock);
+            let told = if held {
+                receive.silent(Silence::AwaitingDescription, Some(&stream))
+            } else {
+                receive.told = None;
+                receive.silence = Silence::NotFound;
+                receive.id.map(|feed| Told::Receiving {
+                    feed,
+                    stream,
+                    range: receive.range,
+                    as_clock,
+                })
+            };
+            self.to_tell.extend(told);
+        }
+        if let Some(feed) = feed {
+            self.tell(ToEngine::Feed { slot, feed });
+        }
+        false
     }
 
     fn check_running(&mut self, slot: usize, now: i64) {
@@ -1878,6 +2078,11 @@ impl<N: Network> Main<N> {
                     name: receive.name.clone(),
                 });
             }
+        }
+        if self.follow_sender(slot, now) {
+            // Joined again at once, under what the host remembered.
+            self.look_after(slot, now);
+            return;
         }
         let Some(running) = &self.receives[slot].running else {
             return;
@@ -1954,6 +2159,9 @@ mod tests {
         settled: bool,
         /// The library says the interface it comes in on is away.
         away: bool,
+        /// The stream's restarts, and whether the library holds its audio.
+        restarts: u64,
+        held: bool,
     }
 
     struct FakeSession {
@@ -1983,6 +2191,12 @@ mod tests {
         }
         fn interface_away(&mut self) -> bool {
             self.state.borrow().away
+        }
+        fn restarts(&self) -> u64 {
+            self.state.borrow().restarts
+        }
+        fn held(&mut self) -> bool {
+            self.state.borrow().held
         }
         fn clock(&self) -> Arc<dyn ClockSource> {
             self.clock.clone()
@@ -2048,6 +2262,8 @@ mod tests {
         send_opens: Vec<(String, bool, ClockModel)>,
         /// Each session started: (stream name, timed by the PTP service).
         starts: Vec<(String, bool)>,
+        /// The sources each start tried was for.
+        sources: Vec<Vec<Ipv4Addr>>,
         /// Each session's state, in the order started.
         sessions: Vec<Rc<RefCell<SessionState>>>,
         /// The clock of each stream-timed session, in the order started.
@@ -2112,9 +2328,11 @@ mod tests {
         fn start(
             &mut self,
             stream: &StreamInfo,
+            sources: &[Ipv4Addr],
             with_ptp: bool,
             options: ReceiveOptions,
         ) -> Result<FakeSession, String> {
+            self.sources.push(sources.to_vec());
             self.start_tries += 1;
             if self.failing_starts > 0 {
                 self.failing_starts -= 1;
@@ -2300,6 +2518,7 @@ mod tests {
         FeedSpec {
             name: name.into(),
             description: Some(stream(name, 2, version, RefClock::PtpTraceable)),
+            sources: vec![],
             map: vec![Some(0), Some(1)],
         }
     }
@@ -2462,7 +2681,7 @@ mod tests {
         assert_eq!(b.sent(), ["feed 0"]);
         b.main.take_told();
         // Lost from the browser while its packets come: it runs on.
-        b.main.remember_description(id, None).unwrap();
+        b.main.remember_description(id, None, vec![]).unwrap();
         for s in 1..4 {
             b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(T0 + s * S);
             b.pass(T0 + s * S);
@@ -2483,7 +2702,7 @@ mod tests {
         // Found again: joined quietly from the remembered description, and
         // its packets said to arrive again.
         b.main
-            .remember_description(id, feed_of("A", 1).description)
+            .remember_description(id, feed_of("A", 1).description, vec![])
             .unwrap();
         b.pass(T0 + 11 * S);
         assert_eq!(b.starts(), 2);
@@ -2498,9 +2717,197 @@ mod tests {
             }]
         );
         assert_eq!(
-            b.main.remember_description(FeedId(9), None),
+            b.main.remember_description(FeedId(9), None, vec![]),
             Err(BridgeError::UnknownId)
         );
+    }
+
+    /// A sender that comes back on another offset before the feed gives it
+    /// up is joined again from the description remembered: once it has
+    /// restarted, not for the description alone.
+    #[test]
+    fn a_running_feed_follows_its_sender_to_another_offset() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Ptp, Capacity { feeds: 1, sends: 0 });
+        let id = b.main.add_feed(feed_of("A", 1)).unwrap();
+        b.pass(T0);
+        assert_eq!(b.sent(), ["feed 0"]);
+        b.main.take_told();
+        let heard = |b: &Bench, n: usize, at: i64| {
+            b.main.net.sessions[n].borrow_mut().last_packet_ns = Some(at);
+        };
+
+        // The description comes before the sender restarts: played on.
+        let mut new = feed_of("A", 1).description.unwrap();
+        new.media_clock_offset = Some(77);
+        b.main
+            .remember_description(id, Some(new.clone()), vec![])
+            .unwrap();
+        heard(&b, 0, T0 + S);
+        b.pass(T0 + S);
+        assert_eq!((b.starts(), b.sent().len()), (1, 0));
+
+        // It restarts: joined again in the same pass, and told.
+        heard(&b, 0, T0 + 2 * S);
+        b.main.net.sessions[0].borrow_mut().restarts = 1;
+        b.pass(T0 + 2 * S);
+        assert_eq!(b.starts(), 2);
+        assert_eq!(b.sent(), ["unfeed 0", "feed 0"]);
+        assert!(matches!(
+            &b.main.take_told()[..],
+            [Told::Receiving { stream, .. }] if *stream == new
+        ));
+
+        // A restart on the same offset: the feed is made again, no more.
+        heard(&b, 1, T0 + 3 * S);
+        b.main.net.sessions[1].borrow_mut().restarts = 1;
+        b.pass(T0 + 3 * S);
+        b.pass(T0 + 3 * S + 1);
+        assert_eq!((b.starts(), b.sent()), (2, vec!["feed 0".to_string()]));
+        assert!(b.main.take_told().is_empty());
+
+        // Held with no other description: silent, told once.
+        heard(&b, 1, T0 + 4 * S);
+        b.main.net.sessions[1].borrow_mut().held = true;
+        b.pass(T0 + 4 * S);
+        b.pass(T0 + 4 * S + 1);
+        assert_eq!(b.main.receives[0].silence, Silence::AwaitingDescription);
+        assert!(matches!(
+            &b.main.take_told()[..],
+            [Told::Silent {
+                silence: Silence::AwaitingDescription,
+                ..
+            }]
+        ));
+        // One of another group is not the stream whose packets come.
+        let mut elsewhere = new.clone();
+        elsewhere.media_clock_offset = Some(78);
+        elsewhere.port += 2;
+        b.main
+            .remember_description(id, Some(elsewhere), vec![])
+            .unwrap();
+        b.pass(T0 + 4 * S + 2);
+        assert_eq!(b.starts(), 2);
+        // Its timestamps agree again: heard, and told.
+        b.main.net.sessions[1].borrow_mut().held = false;
+        b.pass(T0 + 4 * S + 3);
+        assert!(matches!(
+            &b.main.take_told()[..],
+            [Told::Receiving { stream, .. }] if *stream == new
+        ));
+        assert!(b.sent().is_empty());
+    }
+
+    #[test]
+    fn a_ptp_lock_lost_and_back_is_told_once_each() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Ptp, Capacity { feeds: 0, sends: 0 });
+        let grandmaster = b.main.net.ptp_grandmaster();
+        b.pass(T0);
+        assert!(b.main.take_told().is_empty());
+        b.main.net.ptp.as_mut().unwrap().locked = false;
+        b.pass(T0 + S);
+        b.pass(T0 + 2 * S);
+        assert!(b.main.ptp_lost);
+        let told = Told::PtpLost {
+            grandmaster: grandmaster.clone(),
+        };
+        assert_eq!(b.main.take_told(), [told]);
+        b.main.net.ptp.as_mut().unwrap().locked = true;
+        b.pass(T0 + 3 * S);
+        b.pass(T0 + 4 * S);
+        assert!(!b.main.ptp_lost);
+        assert_eq!(b.main.take_told(), [Told::PtpAgain { grandmaster }]);
+        // Not a card on another clock.
+        let net = FakeNet {
+            ptp: ptp(false, 0.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Mac, Capacity { feeds: 0, sends: 0 });
+        b.pass(T0);
+        assert!(!b.main.ptp_lost && b.main.take_told().is_empty());
+    }
+
+    /// One harmless restart does not leave a stream open to any description
+    /// that comes later: only for [`RESTARTED_NS`] is it taken for the
+    /// restarted sender's.
+    #[test]
+    fn a_description_long_after_a_restart_ends_no_stream_that_plays() {
+        for (after, starts) in [(RESTARTED_NS, 2), (RESTARTED_NS + 1, 1), (3_600 * S, 1)] {
+            let net = FakeNet {
+                ptp: ptp(true, 1_000.0),
+                ..FakeNet::default()
+            };
+            let mut b = host_bench(net, CardClock::Ptp, Capacity { feeds: 1, sends: 0 });
+            let id = b.main.add_feed(feed_of("A", 1)).unwrap();
+            b.pass(T0);
+            let pass = |b: &mut Bench, at: i64| {
+                b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(at);
+                b.pass(at);
+            };
+            b.main.net.sessions[0].borrow_mut().restarts = 1;
+            pass(&mut b, T0 + S);
+            let mut other = feed_of("A", 1).description.unwrap();
+            other.media_clock_offset = Some(4);
+            b.main
+                .remember_description(id, Some(other), vec![])
+                .unwrap();
+            pass(&mut b, T0 + S + after);
+            assert_eq!(b.starts(), starts, "{after} ns after");
+        }
+    }
+
+    /// The sources of the description go with it to each join, and are kept
+    /// while the stream is not found; the stream is joined for others only
+    /// once those it was joined for have gone quiet.
+    #[test]
+    fn a_feed_is_joined_for_the_sources_of_its_description() {
+        let net = FakeNet {
+            ptp: ptp(true, 1_000.0),
+            ..FakeNet::default()
+        };
+        let mut b = host_bench(net, CardClock::Ptp, Capacity { feeds: 1, sends: 0 });
+        let (one, two) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let stream = feed_of("A", 1).description;
+        let mut spec = feed_of("A", 1);
+        spec.sources = vec![one];
+        let id = b.main.add_feed(spec).unwrap();
+        b.pass(T0);
+        assert_eq!(b.main.net.sources, [vec![one]]);
+        let heard = |b: &Bench, n: usize, at: i64| {
+            b.main.net.sessions[n].borrow_mut().last_packet_ns = Some(at);
+        };
+
+        // Remembered: another source, while the first still sends.
+        let found = stream.clone();
+        b.main.remember_description(id, found, vec![two]).unwrap();
+        heard(&b, 0, T0 + S);
+        b.pass(T0 + S);
+        b.pass(T0 + S + SOURCES_MOVED_NS);
+        assert_eq!(b.starts(), 1);
+        // Not found for a moment, and the first quiet.
+        b.main.remember_description(id, None, vec![]).unwrap();
+        b.pass(T0 + S + SOURCES_MOVED_NS + 1);
+        assert_eq!(b.starts(), 1);
+        let found = stream.clone();
+        b.main.remember_description(id, found, vec![two]).unwrap();
+        b.pass(T0 + S + SOURCES_MOVED_NS + 2);
+        assert_eq!(b.main.net.sources, [vec![one], vec![two]]);
+
+        // Described: at once.
+        heard(&b, 1, T0 + 2 * S);
+        b.main.describe_feed(id, stream.clone(), vec![two]).unwrap();
+        b.pass(T0 + 2 * S);
+        assert_eq!(b.starts(), 2);
+        b.main.describe_feed(id, stream, vec![one, two]).unwrap();
+        b.pass(T0 + 2 * S);
+        assert_eq!(b.main.net.sources[2], [one, two]);
     }
 
     #[test]
@@ -2542,6 +2949,7 @@ mod tests {
         let spec = FeedSpec {
             name: "the host's A".into(),
             description: None,
+            sources: vec![],
             map: vec![Some(5), None],
         };
         let id = b.main.add_feed(spec).unwrap();
@@ -2557,7 +2965,7 @@ mod tests {
         let mut a = stream("A", 2, 1, RefClock::PtpTraceable);
         // Sent in 4 ms packets: the feed is told (its least delay follows).
         a.frames_per_packet = 192;
-        b.main.describe_feed(id, Some(a.clone())).unwrap();
+        b.main.describe_feed(id, Some(a.clone()), vec![]).unwrap();
         b.pass(T0 + 3 * S);
         assert_eq!(b.main.net.starts, [("A".to_string(), true)]);
         let commands: Vec<_> = std::iter::from_fn(|| b.commands.try_recv().ok()).collect();
@@ -2573,7 +2981,7 @@ mod tests {
             [Told::Receiving { stream, .. }] if *stream == a
         ));
         assert_eq!(
-            b.main.describe_feed(FeedId(7), None),
+            b.main.describe_feed(FeedId(7), None, vec![]),
             Err(BridgeError::UnknownId)
         );
     }
@@ -2592,13 +3000,13 @@ mod tests {
         b.main.net.sessions[0].borrow_mut().last_packet_ns = Some(T0);
         // The same description again changes nothing.
         let same = feed_of("A", 1).description;
-        b.main.describe_feed(id, same).unwrap();
+        b.main.describe_feed(id, same, vec![]).unwrap();
         b.pass(T0 + 1);
         assert!(b.sent().is_empty());
         assert_eq!(b.starts(), 1);
         // A new version: off the card and the stream left at once.
         b.main
-            .describe_feed(id, feed_of("A", 2).description)
+            .describe_feed(id, feed_of("A", 2).description, vec![])
             .unwrap();
         assert_eq!(b.sent(), ["unfeed 0"]);
         assert_eq!(Rc::strong_count(&b.main.net.sessions[0]), 1);
@@ -2684,6 +3092,7 @@ mod tests {
         let spec = |name: &str, map: Vec<Option<u16>>| FeedSpec {
             name: name.into(),
             description: None,
+            sources: vec![],
             map,
         };
         let refused = b.main.add_feed(spec("B", vec![None, Some(2), Some(1)]));
@@ -2748,6 +3157,7 @@ mod tests {
         let past = FeedSpec {
             name: "past".into(),
             description: None,
+            sources: vec![],
             map: vec![Some(16)],
         };
         assert_eq!(
@@ -4131,6 +4541,7 @@ mod tests {
         let wide = FeedSpec {
             name: "wide".into(),
             description: None,
+            sources: vec![],
             map: vec![Some(9), None, Some(4)],
         };
         let a = b.main.add_feed(wide).unwrap();
@@ -4154,6 +4565,7 @@ mod tests {
         let silent = FeedSpec {
             name: "silent".into(),
             description: None,
+            sources: vec![],
             map: vec![None, None],
         };
         b.main.add_feed(silent).unwrap();

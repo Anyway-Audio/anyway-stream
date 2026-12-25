@@ -60,6 +60,121 @@ serial number, two identical ones, iOS). `Output::open(Some(..))` stays as it
 was; `open_id()` is the strict one. Tests no longer open real sound devices
 or the microphone by default.
 
+### Changed: `anyway receive NAME` plays only the sender the stream names
+
+`anyway-cli`. A stream found by name was taken from any address that sent to
+its group, also where its description names the sender (`a=source-filter`), as
+`--sdp` and `--rtsp` already kept to. It is now taken from that sender only, as
+`anyway card` does from this release, and so is each leg of a stream sent
+twice. When nothing comes from there and another host sends to the group, one
+line says who: "Packets come to 239.69.1.1:5004 from 192.0.2.9, but the
+stream's description names 192.0.2.5 as its sender: they are not played." (Not
+on Windows, nor for a unicast stream.) A stream that goes through a gateway
+which passes its announcement on unchanged was heard before and is not now:
+receive it from a description file without that line
+(`docs/linking-sites.md`). A stream without a source filter is received as
+before. Tested on loopback on Linux.
+
+### Fixed: card sends without audio that were not counted
+
+`anyway-card-bridge`. When the card's outputs were given nothing more (after a
+restart of PipeWire, say), its sends went on with silence and
+`SendState::without_audio` stayed where it was: only the card's trouble told.
+Those packets are counted now, though not while no program uses the card. The
+audio does not change. On Linux a card that no program plays to misses nothing
+(measured in PipeWire 1.6.12: 144,000 of 144,000 frames), so nothing is
+counted then. The rest is tested with the fake card, not with a restart of
+PipeWire or on a Mac.
+
+### Fixed: a full disk ended `anyway receive`, and the sound with it
+
+`anyway-cli`. When a recording (`--wav`) could not be written any more, `receive
+--play --wav` ended, and the loudspeakers fell silent. It now says once that
+the recording stopped, and why, and plays on; the command ends with an error
+when the stream or its time is over. The file reads up to its last second or
+so. `anyway link --wav` does the same.
+
+### Fixed: `anyway send` stopped when its terminal was paused
+
+`anyway-cli`. The thread that sends the packets also printed the status line.
+Ctrl-S in the terminal, or a program that stops reading the command's output,
+held it up, and the stream stopped at every receiver without a word. `send`
+and `receive` now print from threads of their own: while the output is not
+read the stream goes on, and when it is read again the newest status line
+comes, not one for each second missed. More than 256 messages held up are left
+out, and counted. Told to end (Ctrl-C), a command whose output is not read
+does so within about a second or two. An output that is closed still ends the command, now with
+the stream withdrawn, and a log on a full disk no longer does. Tested on
+Linux; selecting text in a Windows console was not tried.
+
+### Fixed: more than a second of silence with many card sends when PTP takes over
+
+`anyway-stream`, `anyway-card-bridge`, and `anyway card`. When PTP locked
+after the card had started, its streams were withdrawn one after another, 40
+ms each, before the first was sent again: with 32 of them each was silent for
+1.3 to 1.4 s. They are withdrawn together now: 90 to 170 ms (measured on
+loopback). Stopping the card, and removing many sends at once, is faster in
+the same way (32 streams: 50 ms, from 1.3 s). A program that sends without the
+bridge has `SendSession::withdraw_all` (new).
+
+### Fixed: a card said to be on PTP after PTP was gone
+
+`anyway-card-bridge`, and `anyway card`. With the PTP lock lost, the card ran
+on from its last time, and its state went on saying PTP, with a grandmaster
+of zeros and a jitter of 0: the best reading there is. The state is now
+`ClockState::Held`, and the loss and the return are told (`Told::PtpLost` and
+`Told::PtpAgain`, new). What is heard does not change.
+
+### Fixed: "traceable time" said on after the grandmaster was gone
+
+`anyway-stream`, `anyway send`. When the PTP grandmaster disappeared and no
+other took over, a stream ran on, on the computer's own clock, and its
+description went on saying that its time is traceable (to GPS, say). It now
+drops that line at once, as a new version, announced again. The last
+grandmaster is still named: the time was taken from it. Tested between two
+processes on loopback; no real traceable grandmaster has been tried.
+
+### Fixed: a stream missing from the list on a host with many
+
+`anyway-stream`, and everything that lists streams. Announcements (SAP) carry
+a 16-bit number that is to tell a host's sessions apart. Two may have the same
+one: by chance (in 34 of 400 simulated hosts with 100 streams each), or
+because an older device writes 0 in all. The second stream was then never
+listed, its changes were not seen, and its withdrawal took the first off the
+list. Sessions are now told apart by what their description says (the origin's
+address and the session's number). A program that sends several streams also
+gives each a number of its own now, for receivers that go by it; two programs
+on one computer do not know each other's. A device that writes 0 and gives all
+its streams one session number as well still shows one of them. No device that
+writes 0 has been tried.
+
+### Fixed: another sender's audio on the card under the wanted stream's name
+
+`anyway-card-bridge`, and `anyway card`. A description may say which address
+its stream comes from (`a=source-filter`). The card took packets from anybody
+who sent to the same group, so when the wanted sender stopped, another on the
+group was heard in its place. `anyway card` now takes packets only from the
+addresses the description allows; without a filter it plays any sender, as
+before. A program that uses the bridge gives it the addresses:
+`FeedSpec::sources`, `Bridge::describe_feed_from` and
+`Bridge::remember_description_from` (new); with the calls it uses now, nothing
+is filtered. A sender that moves to a new address is followed half a second
+after the old one falls silent, once its new description is known.
+
+### Fixed: a card input silent for good after its sender came back on another offset
+
+`anyway-card-bridge`, and `anyway card`. A device or program that restarts
+within 5 s may come back with another media clock offset (`a=mediaclk`). The
+card's inputs were silent from then on, while the feed said it was receiving.
+Now the feed is joined again as soon as the new description is known, and
+until then it says that it waits for one (`Silence::AwaitingDescription`, new).
+A host that gives descriptions with `Bridge::remember_description` or
+`Bridge::describe_feed` has nothing to change. A new format after a restart is
+followed in the same way. Tested on loopback with the fake card, not with the
+card of a Mac. An offset less than a second from the old one is followed too,
+if the new description comes within 10 s of the restart; until then only the
+count of late packets may tell.
+
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

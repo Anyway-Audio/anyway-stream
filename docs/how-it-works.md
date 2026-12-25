@@ -155,7 +155,9 @@ timescale, timeTraceable and a clockAccuracy of 250 ns or better, the
 description has a second line, `a=ts-refclk:ptp=IEEE1588-2008:traceable`,
 after the one naming the grandmaster and domain (which AES67-2018 clause
 8.2 requires, and receivers built to it read), and drops it when that
-ends; each change is a new version, announced at once (and written again
+ends, also when the grandmaster is gone and none takes over (the last one
+stays named: the stream runs on from its time, on the computer's own
+clock); each change is a new version, announced at once (and written again
 by `--sdp-out`). AES67 devices and computers do not say traceable, so
 with them nothing changes. `send --name-grandmaster` leaves the second
 line out, for receivers that take only one. Tested on loopback, with
@@ -528,8 +530,15 @@ such a description is refused at start, and one read again is not
 followed (counted in `ReceiveSession::refused_source_lists`). A filter in
 exclude mode, or one naming a source by host
 name, is not acted on: the group is joined for any source and nothing is
-dropped on arrival. `anyway receive` takes the filter from a description
-file or one fetched over RTSP, not from a stream found by name. A
+dropped on arrival. `anyway receive` and `anyway card` take the filter
+from the description however they come by it, for a stream found by name
+too. `receive` listens for a moment who else sends when nothing comes from
+the addresses named, and says so (`Packets come to ... from ..., but the
+stream's description names ... as its sender: they are not played.`; not
+on Windows, nor for a unicast stream). A program that finds streams with
+the library's `Browser` reads the sources from the description's text
+(`StreamDescription::from_sdp`), and one that uses the card bridge gives
+it the sources (`FeedSpec::sources`, `Bridge::remember_description_from`). A
 description read again (PTP-timed streams only) that names other sources
 makes the receiver join for them, if it was announced from the address the
 stream's packets are arriving from (as for any announcement of the stream;

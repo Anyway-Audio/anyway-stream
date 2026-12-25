@@ -1053,7 +1053,7 @@ impl<C: CardIo, S> Engine<C, S> {
         while from < to && outputs > 0 {
             let n = ((to - from) as usize).min(MAX_BLOCK);
             let out = &mut self.out[..n * outputs];
-            self.card.read_output(from, out)?;
+            let real = self.card.read_output(from, out)?;
             let lost = match late {
                 true => self.card.oldest_output(from).saturating_sub(from),
                 false => 0,
@@ -1063,7 +1063,20 @@ impl<C: CardIo, S> Engine<C, S> {
                 self.history.push_lost(from, outputs, lost as usize);
             }
             let read = &out[lost as usize * outputs..];
+            // What the card did not have yet, at the end: not its audio
+            // either, unless no program plays to it, when there is none to
+            // miss.
+            let missing = (n - real.min(n)).saturating_sub(lost as usize);
+            let missing = match missing > 0 && !self.card.health().idle {
+                true => silent_at_end(read, outputs, missing),
+                false => 0,
+            };
+            let (read, gone) = read.split_at(read.len() - missing * outputs);
             self.history.push(from + lost, outputs, read);
+            if !gone.is_empty() {
+                let at = from + (n - missing) as u64;
+                self.history.push_lost(at, outputs, missing);
+            }
             from += n as u64;
         }
         self.next_out = Some(from);
@@ -1138,6 +1151,15 @@ impl<'a> Cutter<'a> {
             counters: self.counters,
         }
     }
+}
+
+/// How many frames at the end of `read` (`channels` wide) are silent, at
+/// most `most`. Of the frames a card says it did not have, those that can be
+/// told to be at the end: a card may count others it missed in between, and
+/// no frame with audio is taken for one.
+fn silent_at_end(read: &[f32], channels: usize, most: usize) -> usize {
+    let rows = read.chunks_exact(channels).rev().take(most);
+    rows.take_while(|row| row.iter().all(|&s| s == 0.0)).count()
 }
 
 /// Cuts a send's packets from the card's output history.
@@ -1219,6 +1241,14 @@ pub(crate) trait Sending {
     /// for its packet's time); gives how many it has sent, and how late
     /// that packet left.
     fn send_next(&mut self, cutter: &Cutter<'_>) -> SendProgress;
+    /// Withdraws the sends together, before they are dropped: one by one
+    /// each takes 40 ms. Off real-time scheduling. By default each is
+    /// withdrawn as it drops.
+    fn withdraw_all(_: &mut [Option<Self>])
+    where
+        Self: Sized,
+    {
+    }
     /// How many of its calls held so far: sent nothing and waited a
     /// packet's time (the library's `SendSession::held`, after a sleep of
     /// the machine). By default none.
@@ -1324,6 +1354,10 @@ impl Sending for SendSlot {
             sent: self.session.sent(),
             late_ns: sent.late_ns,
         }
+    }
+
+    fn withdraw_all(sends: &mut [Option<SendSlot>]) {
+        SendSession::withdraw_all(sends.iter_mut().flatten().map(|send| &mut send.session));
     }
 
     fn held(&self) -> u64 {
@@ -1490,6 +1524,7 @@ fn run_engine_on<C: CardIo + Reattach, S: Sending>(
     }
     engine.card.off_card();
     leave_real_time();
+    S::withdraw_all(&mut engine.sends);
     for send in &mut engine.sends {
         drop(send.take());
     }
@@ -1584,6 +1619,7 @@ pub(crate) struct HostReceive {
     /// Where its events were read up to.
     cursor: u64,
     away: AwayWatch,
+    misread: Misread,
 }
 
 impl HostReceive {
@@ -1593,7 +1629,38 @@ impl HostReceive {
             interface,
             cursor: 0,
             away: AwayWatch::default(),
+            misread: Misread::default(),
         }
+    }
+}
+
+/// Tells a stream that comes in another format than it is described in
+/// from a stray packet that does: its packets left out for that
+/// (`ReceiveCounts::misframed`) grow all the time for a second.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Misread {
+    count: u64,
+    /// When they began to grow, and when they last had.
+    growing: Option<(i64, i64)>,
+}
+
+impl Misread {
+    /// How long they have to grow, and with what pauses at most (the main
+    /// thread looks every 50 ms).
+    const FOR_NS: i64 = 1_000_000_000;
+    const PAUSE_NS: i64 = 200_000_000;
+
+    /// Whether it does, with `count` such packets by `now`.
+    fn look(&mut self, count: u64, now: i64) -> bool {
+        let kept = self
+            .growing
+            .filter(|(_, last)| now - last <= Self::PAUSE_NS);
+        self.growing = match count != std::mem::replace(&mut self.count, count) {
+            true => Some((kept.map_or(now, |(since, _)| since), now)),
+            false => kept,
+        };
+        self.growing
+            .is_some_and(|(since, _)| now - since >= Self::FOR_NS)
     }
 }
 
@@ -1667,6 +1734,16 @@ impl Session for HostReceive {
         self.away.away(present, failing)
     }
 
+    fn restarts(&self) -> u64 {
+        self.session.reader().restarts_settled().0
+    }
+
+    fn held(&mut self) -> bool {
+        let misframed = self.session.counts().misframed;
+        let misread = self.misread.look(misframed, local_now_ns());
+        misread || !self.session.anchor().read().playing
+    }
+
     fn clock(&self) -> Arc<dyn ClockSource> {
         self.session.clock()
     }
@@ -1712,6 +1789,10 @@ impl anyway_stream::send_session::PacketSource for Silence {
 impl Superseded for SendSlot {
     fn leave_announced(&mut self) {
         self.session.leave_announced();
+    }
+
+    fn withdraw_together(mut sends: Vec<SendSlot>) {
+        SendSession::withdraw_all(sends.iter_mut().map(|send| &mut send.session));
     }
 }
 
@@ -2014,6 +2095,8 @@ mod tests {
         epoch: u32,
         /// The oldest frame of its outputs it still has.
         oldest: u64,
+        /// One past the newest frame its outputs were given, if they stopped.
+        head: Option<u64>,
     }
 
     /// The Mac card's input lead and output lag, the fake card's by default
@@ -2046,6 +2129,7 @@ mod tests {
                     health: CardHealth::default(),
                     epoch: 0,
                     oldest: 0,
+                    head: None,
                 }),
             }
         }
@@ -2147,14 +2231,18 @@ mod tests {
                 .reads
                 .push((frame, out.len() / outputs));
             self.state.borrow_mut().read_samples.push(out.len());
-            let oldest = self.state.borrow().oldest;
+            let (oldest, head) = (self.state.borrow().oldest, self.state.borrow().head);
             for (at, row) in (frame..).zip(out.chunks_exact_mut(outputs)) {
                 for (c, sample) in row.iter_mut().enumerate() {
-                    *sample = if at < oldest { 0.0 } else { output(at, c) };
+                    let held = at >= oldest && head.is_none_or(|head| at < head);
+                    *sample = if held { output(at, c) } else { 0.0 };
                 }
             }
             // As PipeWire's card: only what is not there yet is not real.
-            Ok(out.len() / outputs)
+            let frames = out.len() / outputs;
+            Ok(head.map_or(frames, |head| {
+                (head.saturating_sub(frame) as usize).min(frames)
+            }))
         }
         fn oldest_output(&self, _: u64) -> u64 {
             self.state.borrow().oldest
@@ -2419,6 +2507,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_in_another_format_is_told_from_a_stray_packet() {
+        let mut misread = Misread::default();
+        // One stray packet a second is none.
+        for s in 1..10 {
+            for look in 0..20 {
+                assert!(!misread.look(s, s as i64 * 1_000 * MS + look * 50 * MS));
+            }
+        }
+        // All of them, looked at every 50 ms: after a second.
+        let began = 20_000 * MS;
+        for look in 0..40 {
+            let now = began + look * 50 * MS;
+            assert_eq!(
+                misread.look(100 + look as u64 * 50, now),
+                look >= 20,
+                "{look}"
+            );
+        }
+        // It is over soon after the last.
+        assert!(!misread.look(100 + 39 * 50, began + 2_200 * MS));
+    }
+
+    #[test]
     fn a_send_cuts_its_channels_from_the_history_and_is_silent_while_settling() {
         let model = model(-30e-6);
         let mut bench = Bench::new(Clock::Fixed(model), 0, 1);
@@ -2498,6 +2609,39 @@ mod tests {
             }
             assert_eq!(count(&bench) - before, with_silence, "{what}");
             assert_eq!(with_silence, silent, "{what}");
+        }
+    }
+
+    /// A card whose outputs come no more (its sound server restarted, say):
+    /// each packet cut from then on is counted, those before keep their
+    /// audio, and nothing is counted while no program uses the card.
+    #[test]
+    fn a_packet_past_what_the_card_was_given_is_counted_as_without_audio() {
+        for idle in [false, true] {
+            let mut bench = Bench::new(Clock::Fixed(model(0.0)), 0, 1);
+            bench.settle(None);
+            bench.run(300, None);
+            // Within a tick's read.
+            let last = bench.engine.next_out.unwrap() + 20;
+            bench.engine.card.state.borrow_mut().head = Some(last);
+            bench.engine.card.state.borrow_mut().health.idle = idle;
+            bench.run(100, None);
+            let end = bench.engine.next_out.unwrap();
+            let mut samples = [9.0f32; 2];
+            for frame in last - 100..end {
+                let real = bench
+                    .engine
+                    .history
+                    .take_each(frame as i64, 1, &[1, 2], &mut samples);
+                let held = frame < last;
+                assert_eq!(real == 1, held || idle, "frame {frame} of {last}");
+                let audio = if held {
+                    [output(frame, 1), output(frame, 2)]
+                } else {
+                    [0.0; 2]
+                };
+                assert_eq!(samples, audio, "frame {frame}");
+            }
         }
     }
 

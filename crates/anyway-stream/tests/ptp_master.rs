@@ -1637,6 +1637,79 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
     drop(server);
 }
 
+/// The grandmaster goes and none follows: the stream runs on, and says no
+/// more that its time is traceable, as a new version, announced again. The
+/// last grandmaster is still named: whose time it was.
+#[test]
+#[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
+fn a_live_sender_says_traceable_time_no_more_once_its_grandmaster_is_gone() {
+    use anyway_stream::proto::sap;
+    use anyway_stream::send_session::{SendConfig, SendSession, Tone};
+    if !enabled() {
+        return;
+    }
+    let base = 42080;
+    let server = Server::spawn_traceable(SERVER, base, 90, 127, 90);
+    server.wait_serving(15);
+    let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
+    config.profile = PtpProfile::St2059_2;
+    let follower = Arc::new(start(base, config, FOLLOWER));
+    wait_locked(&follower, 10).expect("locked within 10 s");
+    let model = follower.clock().expect("locked");
+
+    let mut send = SendConfig::new("holdover test", 2);
+    send.destination = Some(Ipv4Addr::new(239, 69, 232, 3));
+    send.domain = 127;
+    let mut session =
+        SendSession::open(Ipv4Addr::LOCALHOST, send, Some(follower.clone()), model).unwrap();
+    let named = format!(
+        "a=ts-refclk:ptp=IEEE1588-2008:{}:127\r\n",
+        ClockIdentity([SERVER; 8])
+    );
+    let traceable = "a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n";
+    let heard =
+        anyway_stream::net::open_receiver(sap::MULTICAST, sap::PORT, Ipv4Addr::LOCALHOST, true)
+            .unwrap();
+    heard.set_nonblocking(true).unwrap();
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let mut send_until = |session: &mut SendSession, done: &dyn Fn(&SendSession) -> bool| {
+        let until = local_now_ns() + 20 * SECOND;
+        let mut changed = 0;
+        while local_now_ns() < until && !done(session) {
+            changed += session.send_next(&mut tone).grandmaster_changed as u32;
+        }
+        assert!(done(session), "not within 20 s:\n{}", session.description());
+        changed
+    };
+    send_until(&mut session, &|s| s.description().contains(traceable));
+    let version = session.stream().session_version;
+
+    drop(server);
+    let gone = |_: &SendSession| follower.status().grandmaster().is_none();
+    send_until(&mut session, &gone);
+    let sent = session.sent();
+    let changed = send_until(&mut session, &|s| s.sent() >= sent + 500);
+    let description = session.description().to_string();
+    assert!(!description.contains(traceable), "{description}");
+    assert!(description.contains(&named), "{description}");
+    assert_eq!(session.stream().session_version, version + 1);
+    assert!(changed <= 1, "said once");
+
+    // Announced so: the last heard is the new version.
+    let mut last = None;
+    let mut packet = [0; 2048];
+    while let Ok(len) = heard.recv(&mut packet) {
+        let text = sap::SapPacket::parse(&packet[..len])
+            .unwrap()
+            .payload
+            .to_string();
+        if text.contains("s=holdover test\r\n") {
+            last = Some(text);
+        }
+    }
+    assert_eq!(last.as_deref(), Some(&*description));
+}
+
 #[test]
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn a_clock_with_an_allow_list_does_not_follow_an_unlisted_master_until_the_list_is_off() {
