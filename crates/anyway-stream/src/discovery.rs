@@ -3,6 +3,7 @@
 
 //! The set of streams currently announced over SAP.
 
+use std::cmp::Ordering;
 use std::net::IpAddr;
 
 use anyway_stream_proto::sap::SapPacket;
@@ -439,12 +440,34 @@ impl Directory {
                 sender: heard_from,
             });
         }
-        // The same description again, whatever its hash. The hash alone does
-        // not say so: see above.
-        let repeated = self.sessions.iter_mut().find(|s| {
-            s.origin == packet.origin && s.heard_from() == heard_from && s.sdp == packet.payload
-        });
-        if let Some(session) = repeated {
+        // The same description again, whatever its hash; or the same version
+        // of the same session under the same hash, whatever the text (a
+        // device may change it each time and not say so). The hash alone
+        // does not say so: see above. An older version under the hash of
+        // the one held is not taken, nor for a repeat: it is another stream
+        // of a device that gives all of them one id, which would take turns
+        // with this one for ever, or a session begun again, which is found
+        // once this one has gone unheard.
+        let said = origin_line(packet.payload);
+        for session in &mut self.sessions {
+            if session.origin != packet.origin || session.heard_from() != heard_from {
+                continue;
+            }
+            let same_text = session.sdp == packet.payload;
+            let version = match (said, origin_line(&session.sdp)) {
+                (Some((id, new)), Some((held_id, held)))
+                    if id == held_id && session.id_hash == packet.id_hash =>
+                {
+                    Some(new.cmp(&held))
+                }
+                _ => None,
+            };
+            match version {
+                _ if same_text => {}
+                Some(Ordering::Equal) => {}
+                Some(Ordering::Less) => return None,
+                _ => continue,
+            }
             session.id_hash = packet.id_hash;
             session.heard(now_ns);
             return None;
@@ -614,6 +637,59 @@ mod tests {
     use super::*;
     use anyway_stream_proto::sap;
     use std::net::Ipv4Addr;
+
+    /// A device that writes 0 for the hash may not say much else that is
+    /// right: a description whose text changes each time, or the same session
+    /// id for all its streams. Neither is found again and again.
+    #[test]
+    fn an_old_device_is_not_found_at_every_announcement() {
+        let host = Ipv4Addr::new(192, 0, 2, 7);
+        let sdp = |version: u64, name: &str, more: &str| {
+            format!(
+                "v=0\r\no=- 0 {version} IN IP4 192.0.2.7\r\ns={name}\r\n\
+                 c=IN IP4 239.69.0.1/32\r\nt=0 0\r\n{more}m=audio 5004 RTP/AVP 97\r\n\
+                 a=rtpmap:97 L24/48000/2\r\n"
+            )
+        };
+        let hear = |directory: &mut Directory, at_s: i64, text: &str| {
+            let packet = sap::write(false, 0, host, text);
+            let now = at_s * 1_000_000_000;
+            assert!(directory.expire(now).is_empty(), "at {at_s} s");
+            directory.handle_packet_from(&packet, host.into(), now)
+        };
+
+        // The text changes, the session and its version do not.
+        let mut directory = Directory::new();
+        let found = (0..100)
+            .filter(|n| {
+                let text = sdp(1, "Mic", &format!("a=x-uptime:{n}\r\n"));
+                hear(&mut directory, n * 30, &text).is_some()
+            })
+            .count();
+        assert_eq!(found, 1);
+
+        // Two streams of one session id, of one version and of two.
+        for (one, two) in [(1, 1), (1, 2), (2, 1)] {
+            let mut directory = Directory::new();
+            let found = (0..100)
+                .map(|n| {
+                    let first = hear(&mut directory, n * 30, &sdp(one, "Mic", ""));
+                    let second = hear(&mut directory, n * 30 + 1, &sdp(two, "Line", ""));
+                    u32::from(first.is_some()) + u32::from(second.is_some())
+                })
+                .sum::<u32>();
+            assert!(found <= 2, "versions {one} and {two}: {found}");
+        }
+
+        // One that starts again from a lower version is found once the old
+        // one has gone unheard.
+        let mut directory = Directory::new();
+        assert!(hear(&mut directory, 0, &sdp(9, "Mic", "")).is_some());
+        assert!(hear(&mut directory, 30, &sdp(1, "Mic", "")).is_none());
+        let later = 400 * 1_000_000_000;
+        assert_eq!(directory.expire(later).len(), 1);
+        assert!(hear(&mut directory, 400, &sdp(1, "Mic", "")).is_some());
+    }
 
     /// Two streams of one host whose announcements have one hash (a 16-bit
     /// hash of the text meets another now and then; an old device writes 0
