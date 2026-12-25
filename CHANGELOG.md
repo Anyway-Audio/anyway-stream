@@ -13,6 +13,31 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a path lost or back bent the pitch of a stream on two paths
+
+`anyway-stream`. A stream sent twice (SMPTE ST 2022-7) and timed from its own
+packets (no PTP), whose paths are up to 20 ms apart, played up to 0.05 % too
+fast or too slow for some seconds after a path was lost or came back, most in
+its first minute, and could end in a jump of a few milliseconds. The clock
+recovered from the packets took the difference between the paths for the
+sender's rate. It now follows one path and takes the difference to the other
+into account when it has to change over. Nothing changes for a stream on one
+path. The delay is as before; where a host lowers it
+(`MixerCommand::LowerNetwork`), it now stays long enough for the slower path.
+How it behaves, and what a second path costs in delay:
+[docs/st2022-7.md](docs/st2022-7.md).
+
+### Fixed: up to half a minute of silence after a cable was out for a moment
+
+`anyway-stream`. A switch that sends multicast only where it is asked for
+forgets, when a cable is pulled, what was asked for there, and the system asks
+again only when the switch next wants to know. A group that stays silent after
+its link returned is now left and joined again, at once and up to four times
+more in half a minute; one that is heard is left alone. A returned link is told
+by the kernel on Linux; on macOS and Windows a pull under a second can be
+missed, and neither is tested on a real machine. New: `Membership::heard`, for
+a program that keeps a `Membership` of its own.
+
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

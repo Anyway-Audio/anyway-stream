@@ -3166,9 +3166,8 @@ fn receive(
     }
     if legs.is_some() && stream_timed {
         eprintln!(
-            "receive: timed from its own packets, a stream sent twice is not yet seamless \
-             when its faster leg fails: the delay is raised to cover the slower leg then (a \
-             short gap). Timed by PTP it is."
+            "receive: timed from its own packets, the network is allowed {STREAM_ALLOWANCE_MS} ms: \
+             that covers the slower leg, so losing either is not heard."
         );
     }
     if hold_delay && !stream_timed {

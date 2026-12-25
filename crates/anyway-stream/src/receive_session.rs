@@ -18,6 +18,7 @@ use crate::anchor::{
     Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, Retime, SourceKind,
 };
 use crate::clock::{ClockModel, ClockSource, MediaClock};
+use crate::leg_times::LegTimes;
 use crate::leg_watch::LegWatch;
 use crate::link::{LinkChange, Membership};
 use crate::media_clock::MediaClockKind;
@@ -281,6 +282,20 @@ struct Clocks {
 }
 
 impl Clocks {
+    /// A packet of the stream for whichever clock is kept. Whether the one
+    /// played by changed.
+    fn heard(&mut self, arrival_ns: i64, timestamp: u32, heard: Heard) -> bool {
+        // Timed by PTP, the stream's own clock is kept following it all the
+        // same, not published: should a sync failure retime it, it is
+        // settled already.
+        if let Some(spare) = &mut self.spare {
+            spare.packet_heard(arrival_ns, timestamp, heard);
+        }
+        self.recovering
+            .as_mut()
+            .is_some_and(|clock| clock.packet_heard(arrival_ns, timestamp, heard))
+    }
+
     /// The stream is retimed: from its packets' arrival (`arrival`), with
     /// the clock that followed it as it is (`kept`, the sender's clock
     /// being the same) or started again; or by PTP, the clock kept
@@ -1025,11 +1040,13 @@ impl LegSocket {
             && (leg.destination.is_multicast() || bound_to_own)
             && net::enable_destination_address(&socket))
         .then_some(leg.destination);
-        let membership = if ssm {
+        let mut membership = if ssm {
             Membership::joined_from(leg.destination, leg.interface, &allowed, &how)
         } else {
             Membership::joined(leg.destination, leg.interface)
         };
+        // It will be told of every packet: silent until the first.
+        membership.heard(i64::MIN);
         Ok((
             LegSocket {
                 socket,
@@ -1112,6 +1129,13 @@ struct Merging {
     last_look: i64,
     /// The slower leg's transit against the network allowance.
     allowance: AllowanceCheck,
+    /// How far apart the legs bring the stream, for its recovered clock.
+    times: LegTimes,
+    /// The SSRC of the last packet the receiver took: only copies of it
+    /// are the stream's.
+    playing_ssrc: Option<u32>,
+    /// The sender restarted, and the recovered clock is yet to be told.
+    restarted: bool,
 }
 
 /// How long after both legs are first heard their transits are measured
@@ -1219,7 +1243,47 @@ impl AllowanceCheck {
     }
 }
 
+/// A packet's timestamp and SSRC.
+fn stamp_and_ssrc(packet: &[u8]) -> Option<(u32, u32)> {
+    let word = |at: usize| Some(u32::from_be_bytes(packet.get(at..at + 4)?.try_into().ok()?));
+    Some((word(4)?, word(8)?))
+}
+
 impl Merging {
+    /// A packet the merger took, the first copy (`taken`: what the
+    /// receiver made of it) or a later one, from leg `leg`: what the
+    /// stream's recovered clock is to be told of it, if anything, as its
+    /// arrival, its timestamp and what is known of it (see
+    /// [`crate::leg_times`]).
+    fn for_the_clock(
+        &mut self,
+        leg: usize,
+        packet: &[u8],
+        arrival_ns: i64,
+        taken: Option<Heard>,
+    ) -> Option<(i64, u32, Heard)> {
+        let (timestamp, ssrc) = stamp_and_ssrc(packet)?;
+        match taken {
+            Some(heard) => {
+                self.playing_ssrc = Some(ssrc);
+                if heard.restarted {
+                    self.restarted = true;
+                    self.times.restarted();
+                }
+            }
+            // A copy of a stream the receiver has not taken (yet).
+            None if self.playing_ssrc != Some(ssrc) => return None,
+            None => {}
+        }
+        let silent_ns = self.merger.silent_ns();
+        let arrival = self.times.packet(leg, arrival_ns, timestamp, silent_ns)?;
+        let heard = Heard {
+            restarted: std::mem::take(&mut self.restarted),
+            late: taken.is_some_and(|heard| heard.late),
+        };
+        Some((arrival, timestamp, heard))
+    }
+
     /// Leg `leg`'s counts, published.
     fn publish(&self, leg: usize) {
         let mut counts = self.merger.leg_counts(leg);
@@ -2057,7 +2121,8 @@ impl ReceiveSession {
             });
             let watch = LegWatch::new(legs.len(), redundancy.class.pd_bound_ns(false));
             let allowance = AllowanceCheck::new(redundancy.network_allowance_ms(), rate);
-            (merger, watch, allowance)
+            let times = LegTimes::new(rate, redundancy.class.pd_bound_ns(false));
+            (merger, watch, allowance, times)
         });
         let shared_legs = merging.as_ref().map(|_| {
             Arc::new(Legs {
@@ -2183,10 +2248,13 @@ impl ReceiveSession {
             let refused_sources = refused_sources.clone();
             let foreign = foreign.clone();
             let source_warnings = source_warnings.clone();
-            let mut merging = merging.map(|(merger, watch, allowance)| Merging {
+            let mut merging = merging.map(|(merger, watch, allowance, times)| Merging {
                 merger,
                 watch,
                 allowance,
+                times,
+                playing_ssrc: None,
+                restarted: false,
                 shared: shared_legs.clone().expect("made with the merger"),
                 foreign: [0; MAX_LEGS],
                 senders: [None; MAX_LEGS],
@@ -2328,6 +2396,19 @@ impl ReceiveSession {
                     let mut sync_offset = None;
                     let mut ptp_state = None;
                     let mut stalled_record = false;
+                    // The clock played by was told of a packet: published,
+                    // with how late packets run and what the paths need.
+                    let tell = |clocks: &Clocks, merging: Option<&Merging>| {
+                        let Some(recovering) = &clocks.recovering else {
+                            return;
+                        };
+                        recovered.publish(recovering.model());
+                        settled.store(recovering.settled(), Ordering::Relaxed);
+                        let late = recovering.lateness_ns();
+                        let late = merging.map_or(late, |m| m.times.allow_ns(late));
+                        let late = late * rate as i64 / 1_000_000_000;
+                        running_late.store(late as u32, Ordering::Relaxed);
+                    };
                     'receiving: while !stop.load(Ordering::Relaxed) {
                         if let Some(reanchoring) = &mut reanchoring {
                             let now = net::local_now_ns();
@@ -2569,6 +2650,7 @@ impl ReceiveSession {
                             }
                         };
                         let (length, arrival) = (received.length, received.arrival_ns);
+                        legs[read_from].membership.heard(now);
                         if length >= buf.len() {
                             // Longer than any datagram taken: cut short
                             // by the read, so refused rather than taken as
@@ -2615,6 +2697,19 @@ impl ReceiveSession {
                                 reanchoring.as_mut(),
                             );
                             if !matches!(offer, Offer::First | Offer::Pass) {
+                                // The recovered clock follows one leg,
+                                // whether its copies come first or not.
+                                let copy = matches!(offer, Offer::Copy)
+                                    .then(|| {
+                                        let packet = &buf[..length];
+                                        merging.for_the_clock(read_from, packet, arrival, None)
+                                    })
+                                    .flatten();
+                                if let Some((at, timestamp, heard)) = copy {
+                                    if clocks.heard(at, timestamp, heard) {
+                                        tell(&clocks, Some(merging));
+                                    }
+                                }
                                 continue;
                             }
                         }
@@ -2726,21 +2821,21 @@ impl ReceiveSession {
                                 break 'receiving;
                             }
                         }
-                        if let (Some(recovering), Ok(Some(timestamp))) =
-                            (&mut clocks.recovering, taken)
-                        {
-                            if recovering.packet_heard(arrival, timestamp, heard) {
-                                recovered.publish(recovering.model());
-                                settled.store(recovering.settled(), Ordering::Relaxed);
-                                let late = recovering.lateness_ns() * rate as i64 / 1_000_000_000;
-                                running_late.store(late as u32, Ordering::Relaxed);
+                        if let Ok(Some(timestamp)) = taken {
+                            let told = match &mut merging {
+                                Some(merging) => merging.for_the_clock(
+                                    read_from,
+                                    &buf[..length],
+                                    arrival,
+                                    Some(heard),
+                                ),
+                                None => Some((arrival, timestamp, heard)),
+                            };
+                            if let Some((at, timestamp, heard)) = told {
+                                if clocks.heard(at, timestamp, heard) {
+                                    tell(&clocks, merging.as_ref());
+                                }
                             }
-                        }
-                        // Timed by PTP, the stream's own clock is kept
-                        // following it all the same, not published: should
-                        // a sync failure retime it, it is settled already.
-                        if let (Some(spare), Ok(Some(timestamp))) = (&mut clocks.spare, taken) {
-                            spare.packet_heard(arrival, timestamp, heard);
                         }
                     }
                 })?
@@ -3783,6 +3878,9 @@ pub(crate) mod tests {
             all_away_since: None,
             last_look: i64::MIN,
             allowance: AllowanceCheck::new(20.0, 48_000),
+            times: LegTimes::new(48_000, 10_000_000),
+            playing_ssrc: None,
+            restarted: false,
         };
         let mut reanchoring = Reanchoring::new(&stream, SourceKind::Fixed, 480);
         let events = Mutex::new(EventLog::default());
@@ -3988,6 +4086,9 @@ pub(crate) mod tests {
             all_away_since: None,
             last_look: i64::MIN,
             allowance: AllowanceCheck::new(20.0, 48_000),
+            times: LegTimes::new(48_000, 10_000_000),
+            playing_ssrc: None,
+            restarted: false,
         };
         let mut buf = [0u8; 16];
         // Both have a datagram: each is read in turn.

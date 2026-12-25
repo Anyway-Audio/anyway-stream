@@ -709,6 +709,46 @@ fn a_leg_cut_for_two_seconds_and_back_leaves_no_gap() {
     });
 }
 
+/// Timed from its packets, the paths 9 ms apart, the first lost for six
+/// seconds and back: the recovered clock keeps the sender's rate, where it
+/// took the difference between the paths for one of up to 500 ppm.
+#[test]
+fn a_leg_cut_does_not_bend_the_clock_recovered_from_the_packets() {
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(43), group(44)], [LO, LO]) else {
+            return;
+        };
+        let clock = pair.session.clock();
+        let running_late = pair.session.running_late();
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                let (mut most, mut allowed) = (0.0f64, 0);
+                while !done.load(Ordering::Relaxed) {
+                    let drift = clock.clock().map_or(0.0, |model| model.drift);
+                    most = most.max(drift.abs() * 1e6);
+                    allowed = allowed.max(running_late.load(Ordering::Relaxed));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                (most, allowed)
+            }
+        });
+        let mut script = Script::new(16_000, 9);
+        script.drop_a = (8_000..14_000).collect();
+        let gaps = pair.send(&script);
+        done.store(true, Ordering::Relaxed);
+        let (ppm, allowed) = watcher.join().unwrap();
+        println!("measured: at most {ppm:.0} ppm off, {allowed} frames allowed");
+        assert_eq!(gaps, []);
+        assert!(ppm < 100.0, "{ppm} ppm");
+        assert!(allowed >= 9 * 48 - 24, "{allowed} frames for 9 ms");
+    });
+}
+
 /// Design test 4, first half.
 #[test]
 fn a_leg_later_than_its_class_is_said_and_does_not_protect() {

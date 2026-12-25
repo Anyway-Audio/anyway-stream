@@ -100,8 +100,9 @@ answer = "partial"
 evidence = [
   "test:a_cut_with_the_other_leg_too_late_is_late_and_raises_no_offset",
   "test:a_measured_need_beyond_the_allowance_is_capped_and_said_once",
+  "test:the_slower_path_is_allowed_for_while_both_come_and_one_beyond_the_class_is_not",
 ]
-note = "Timed by PTP: fixed by the class at the start and never raised. Timed from the stream's own packets: raised once, when the faster leg fails"
+note = "Timed by PTP: fixed by the class at the start and never raised. Timed from the stream's own packets: 60 ms for the network from the start, which covers class A and B; raised only if packets themselves come later than that"
 
 [[section.statement]]
 id = "7-b"
@@ -119,8 +120,10 @@ answer = "partial"
 evidence = [
   "test:a_leg_at_the_edge_of_class_a_fills_a_cut_of_the_other",
   "test:a_leg_cut_for_two_seconds_and_back_leaves_no_gap",
+  "test:a_leg_cut_does_not_bend_the_clock_recovered_from_the_packets",
+  "test:a_path_lost_or_back_moves_neither_the_rate_nor_the_line",
 ]
-note = "Seamless when timed by PTP: a leg 10 ms behind fills a cut of the other. Timed from the stream's own packets (no PTP lock, or a sender that keeps its own clock), one short gap is heard when the faster leg fails"
+note = "Timed by PTP or from the stream's own packets: a leg 10 ms behind fills a cut of the other. Tried on loopback and between virtual interfaces of one machine, not on two real networks"
 
 [[section.statement]]
 id = "7-B"
