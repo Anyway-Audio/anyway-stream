@@ -454,13 +454,18 @@ impl Directory {
                 continue;
             }
             let same_text = session.sdp == packet.payload;
-            let version = match (said, origin_line(&session.sdp)) {
-                (Some((id, new)), Some((held_id, held)))
-                    if id == held_id && session.id_hash == packet.id_hash =>
-                {
-                    Some(new.cmp(&held))
+            // The held o= line is read only for one that has the same hash
+            // and is not the same text: with many sessions from one host
+            // it would otherwise be read for each of them.
+            let version = if same_text || session.id_hash != packet.id_hash {
+                None
+            } else {
+                match (said, origin_line(&session.sdp)) {
+                    (Some((id, new)), Some((held_id, held))) if id == held_id => {
+                        Some(new.cmp(&held))
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             match version {
                 _ if same_text => {}
