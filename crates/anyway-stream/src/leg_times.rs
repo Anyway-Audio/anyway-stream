@@ -389,4 +389,23 @@ mod tests {
         assert_eq!(times.legs[1].behind, Some(5 * MS));
         assert_eq!(times.legs[1].recent, [5 * MS; 3]);
     }
+
+    /// Not a check: what it costs a packet.
+    /// `cargo test --release -p anyway-stream --lib what_a_packet_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_a_packet_costs() {
+        let mut times = LegTimes::new(48_000, 10 * MS);
+        let from = std::time::Instant::now();
+        let packets = 8_000_000i64;
+        for k in 0..packets / 2 {
+            for leg in 0..2i64 {
+                let at = std::hint::black_box(k * MS / 8 + leg * 4 * MS);
+                let given = times.packet(leg as usize, at, (k * 6) as u32, SILENT);
+                std::hint::black_box(given);
+            }
+        }
+        let ns = from.elapsed().as_nanos() as f64 / packets as f64;
+        println!("measured: {ns:.1} ns a packet");
+    }
 }

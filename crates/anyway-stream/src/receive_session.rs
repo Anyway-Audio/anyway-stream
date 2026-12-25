@@ -3906,6 +3906,7 @@ pub(crate) mod tests {
                     sources[0],
                     Some(&mut reanchoring),
                 );
+                merging.for_the_clock(0, p, at, Some(Heard::default()));
             }
             merging.offer(
                 1,
@@ -3915,6 +3916,10 @@ pub(crate) mod tests {
                 sources[1],
                 Some(&mut reanchoring),
             );
+            let first = (1000..2000).contains(&i).then(Heard::default);
+            let told = merging.for_the_clock(1, p, at + 2 * MS, first);
+            // Silent for more than 50 ms, leg 0 is followed no longer.
+            assert_eq!(told.is_some(), i > 1047, "{i}");
             merging.look(at + 2 * MS, &events);
         }
         COUNTING.with(|c| c.set(false));
