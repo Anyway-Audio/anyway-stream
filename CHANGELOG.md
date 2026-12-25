@@ -13,6 +13,17 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: the list of sound outputs, and opening one by its ID
+
+`anyway-stream-audio`. `outputs()` gives the computer's sound outputs (the
+system's ID, name, channels and rate of each), `default_output()` the ID of
+the one the system uses, and `Output::open_id()` opens one by its ID. What is
+opened so stays on that device: it does not move with the system's default
+output, and when the device is unplugged it fails and is silent.
+`Output::open(None)` still follows the default on macOS and Windows.
+`output_holds()` says whether a combined output (macOS) plays on a device
+among others. Not yet tried on macOS or Windows.
+
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

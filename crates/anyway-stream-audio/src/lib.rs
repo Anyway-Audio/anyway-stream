@@ -24,6 +24,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 
 pub mod mixer;
+mod outputs;
 // Public for the allocation tests only: its tuning is not part of the API.
 #[doc(hidden)]
 pub mod pace;
@@ -33,6 +34,8 @@ use pace::{Direction, Pacer};
 pub use mixer::{
     feed_state, FeedConfig, FeedId, FeedSet, FeedState, Mixer, MixerCommand, MAX_FEEDS,
 };
+
+pub use outputs::{default_output, output_holds, outputs, OutputInfo};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -911,6 +914,24 @@ impl Output {
                 .default_output_device()
                 .ok_or("no default output device")?,
         };
+        Output::on(device, options)
+    }
+
+    /// Opens the output with the ID `id`, of those [`outputs`] lists, as
+    /// [`Output::open`] does. That device and no other: it stays there
+    /// when the system's default output changes, also when it is the
+    /// default one itself, and once unplugged it fails
+    /// ([`Output::failed`]) rather than play on another. Blocks for as
+    /// long as the system takes, which may be seconds (Bluetooth).
+    ///
+    /// # Errors
+    ///
+    /// No output with that ID is there, or the system's error.
+    pub fn open_id(id: &str) -> Result<Output> {
+        Output::on(outputs::device_by_id(id)?, OutputOptions::default())
+    }
+
+    fn on(device: cpal::Device, options: OutputOptions) -> Result<Output> {
         let supported = device.default_output_config()?;
         let format = supported.sample_format();
         let config = stream_config(supported);

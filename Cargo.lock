@@ -245,6 +245,8 @@ version = "0.1.0-beta.14"
 dependencies = [
  "anyway-stream",
  "cpal",
+ "objc2-core-audio",
+ "objc2-core-foundation",
 ]
 
 [[package]]
