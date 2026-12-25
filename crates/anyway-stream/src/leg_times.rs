@@ -750,9 +750,8 @@ mod tests {
     }
 
     /// Never worse than by the first copies alone, but for a bound: a rate
-    /// 150 ppm further off, a line that goes 5 ms further. (Most in 1,500
-    /// runs: 118 ppm and 3.1 ms, on paths that got 1 to 3 ms longer each
-    /// second.) And far better over all.
+    /// 150 ppm further off, a line that goes 5 ms further. (Most in
+    /// 6,000 runs: 137 ppm and 4.8 ms.) And far better over all.
     #[test]
     fn on_random_paths_the_clock_is_never_much_worse_and_mostly_better() {
         let (mut bent, mut before) = (0, 0);
