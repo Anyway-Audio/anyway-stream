@@ -24,9 +24,13 @@ under them and stay as written.
   that (a busy computer), it stamped one block late, and the send jumped back in the audio and forward
   again 10 ms later: two clicks at every receiver, and nothing counted them. Now a stamp more than 1 ms
   from where the blocks before put it is not believed until the next ones agree with it.
-- **Changed:** when the card really lost audio (its buffer ran over) or the clock jumped, that is followed
-  at the fourth block after it and 30 ms after it at the soonest, not at once; within about 250 ms when
-  the stamps are too rough to agree.
+- **Changed:** when the card really lost audio (its buffer ran over), that is followed a little later than
+  before, and a send is silent for longer. At the default delay of 25 ms, 22 ms lost are 16 ms of silence
+  instead of 8 with blocks of 10 ms, and 36 instead of 18 with blocks of 20 ms; on a computer that was busy
+  just before, 32 and 72. A loss of 8 ms or less is followed at the fourth block and 30 ms after it at the
+  soonest: silent only with long blocks (5 ms lost, blocks of 20 ms: 4 ms instead of 1).
+- A card that gives too much, or a clock set back, is followed 30 ms after it with punctual stamps, and
+  under load at the first punctual stamp from 250 ms on.
 - **Added** (`anyway-stream`) `CaptureReader::stamp_counts()`: how many late stamps were not believed
   (`late`), and how many steps were (`steps`), since the input was opened.
 

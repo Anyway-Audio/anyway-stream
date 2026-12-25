@@ -122,15 +122,23 @@ pub struct CaptureWriter {
 }
 
 impl CaptureWriter {
+    /// With the stamp as it is, to compare with.
+    #[cfg(test)]
+    pub(crate) fn write_raw(&mut self, samples: &[f32], at_ns: i64) {
+        self.anchor.write([1, self.head as u64, at_ns as u64]);
+        self.ring.put(self.head, samples);
+        self.head = self.ring.head().unwrap_or(self.head);
+    }
+
     /// Appends a block (interleaved) whose first frame was captured at
     /// `first_frame_local_ns`. Never waits and never asks for memory.
     ///
     /// The stamp may be late, as when the thread that takes the block is
     /// held off before it reads the clock. One over 1 ms from where the
     /// block before and its frames put it is not believed until the next
-    /// blocks agree with it, for 30 ms and four blocks (250 ms where they
-    /// do not agree with each other); until then the block follows the one
-    /// before. See [`CaptureReader::stamp_counts`].
+    /// blocks agree with it, for 30 ms and four blocks (two blocks for one
+    /// over 8 ms late after a quiet time; 250 ms where they do not agree
+    /// with each other); until then the block follows the one before. See [`CaptureReader::stamp_counts`].
     pub fn write(&mut self, samples: &[f32], first_frame_local_ns: i64) {
         let frames = (samples.len() / self.channels) as u32;
         let captured_ns = self.line.block(first_frame_local_ns, frames);

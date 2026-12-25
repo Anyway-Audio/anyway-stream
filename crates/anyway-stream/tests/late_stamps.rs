@@ -31,8 +31,21 @@ fn sent(
     late_ms: impl Fn(usize) -> f64,
     lost: impl Fn(usize) -> usize,
 ) -> Sent {
+    sent_after(60.0, rate, ppm, sizes, seconds, late_ms, lost)
+}
+
+/// The same, `delay_ms` after the capture.
+fn sent_after(
+    delay_ms: f64,
+    rate: u32,
+    ppm: f64,
+    sizes: &[usize],
+    seconds: f64,
+    late_ms: impl Fn(usize) -> f64,
+    lost: impl Fn(usize) -> usize,
+) -> Sent {
     let (mut writer, reader) = capture::buffer(1, rate, 2 * rate as usize);
-    let mut source = CaptureSource::new(reader.clone(), 1, rate, &[0], 60.0).unwrap();
+    let mut source = CaptureSource::new(reader.clone(), 1, rate, &[0], delay_ms).unwrap();
     let (model, media) = (
         ClockModel::fixed(0, 0),
         MediaClock {
@@ -141,4 +154,16 @@ fn frames_the_card_lost_are_followed() {
     assert_eq!((s.steps, s.late), (1, 0));
     assert!(s.margin > 0.0, "{}", s.margin);
     assert!((1..=4).contains(&s.broken), "{}", s.broken);
+}
+
+/// At the delay a send has unless told otherwise too.
+#[test]
+fn late_stamps_are_not_heard_at_the_default_delay() {
+    for late in [2.3, 6.0, 12.0] {
+        let now_and_then = |b| if b % 40 == 30 { late } else { 0.0 };
+        let delay = capture::DEFAULT_CAPTURE_DELAY_MS;
+        let s = sent_after(delay, 48_000, 0.0, &[480], 3.0, now_and_then, NONE);
+        assert_eq!((s.broken, s.steps), (0, 0), "{late} ms late");
+        assert!(s.margin > 0.0, "{late} ms late: {}", s.margin);
+    }
 }

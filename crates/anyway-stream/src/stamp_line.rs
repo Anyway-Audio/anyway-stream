@@ -16,15 +16,30 @@
 //! * A block's time is its stamp, and [`CLOSE_NS`] after the line at most: what
 //!   late stamps can add to the mean.
 //! * A stamp more than [`DOUBT_NS`] off the line is not believed, and its
-//!   block follows the one before. The blocks after it say what it was: one
-//!   back at the line, and it was late; or [`AGREE`] that agree with each other
-//!   to [`DOUBT_NS`], over [`CONFIRM_NS`], and the card did lose or gain frames, or the clock did
-//!   jump: the line steps there. Blocks that stay off it and do not agree
-//!   are believed after [`GIVE_IN_NS`], at the one nearest the line.
+//!   block follows the one before. The blocks after it say what it was, and
+//!   the two sides differ, as a stamp can be late and never early.
 //!
-//! So a real step is followed 30 ms after it with blocks of 10 ms or less, with
-//! longer ones at the fourth, and 250 ms after it (or at the next block)
-//! where the stamps are too rough to agree.
+//! **After the line**: late, or the card lost frames, or the clock jumped on.
+//! One stamp back at the line (or before it) says late. The line steps to the
+//! least late of them when [`AGREE`] agree with each other to [`DOUBT_NS`],
+//! over [`CONFIRM_NS`]; sooner, as what a send holds runs out, over
+//! [`SAME_FOR_NS`] when all are over [`LARGE_NS`] off and agree to [`SAME_NS`]
+//! after a time of [`CALM_NS`] with none off (a thread is not held off twice
+//! for the same time); and after [`GIVE_IN_NS`] in any case.
+//!
+//! **Before the line**: the card gave more frames, the clock was set back, or
+//! the line stands on late stamps. Stamps at the line or after it say
+//! nothing against that: they may be the late ones. So the line steps to the
+//! earliest when [`AGREE`] agree with it over [`CONFIRM_NS`], and at the
+//! latest after [`GIVE_IN_NS`]. Only where [`ALONE`] times as many are at the line are they
+//! strays (a card that said now and then that too much waits): they are held for
+//! more to come until [`STRAY_NS`], and then dropped.
+//!
+//! So with punctual stamps a real step is followed 30 ms after it with blocks
+//! of 10 ms or less, with longer ones at the fourth, and one of over 8 ms
+//! forward at the second (blocks of 8 ms or more, on a computer that was
+//! not busy); and under any load after 250 ms, or at the next
+//! punctual stamp after that.
 
 /// More than this off the line is in doubt.
 pub(crate) const DOUBT_NS: i64 = 1_000_000;
@@ -39,8 +54,32 @@ const AGREE: u32 = 4;
 const CONFIRM_NS: i64 = 30_000_000;
 /// Off the line for this long is a step in any case.
 const GIVE_IN_NS: i64 = 250_000_000;
+/// Blocks in a row this far after the line,
+const LARGE_NS: i64 = 8_000_000;
+/// this close to each other,
+const SAME_NS: u64 = 100_000;
+/// over this long at least,
+const SAME_FOR_NS: i64 = 8_000_000;
+/// with none off the line for this long before them, are a step.
+const CALM_NS: i64 = 500_000_000;
+/// This many times as many at the line as before it, and those before it are strays,
+const ALONE: u32 = 10;
+/// so long after the first of them.
+const STRAY_NS: i64 = 1_000_000_000;
 
-/// Blocks off the line, to one side, and not one on it since the first.
+/// Blocks before the line. Those at it or after it meanwhile change nothing.
+#[derive(Clone, Copy, Debug)]
+struct Early {
+    /// How long ago, by the frames, the first of them was.
+    for_ns: i64,
+    /// The earliest, how many agree with it, and how many blocks were at the line.
+    by_ns: i64,
+    agree: u32,
+    on_line: u32,
+    blocks: u32,
+}
+
+/// Blocks after the line, and not one on it since the first.
 #[derive(Clone, Copy, Debug)]
 struct Off {
     /// By the line, when the first of them was captured.
@@ -48,6 +87,8 @@ struct Off {
     /// The least off, and how many agree with it.
     by_ns: i64,
     agree: u32,
+    /// None was off the line for [`CALM_NS`] before, and each was as far off as the first of them.
+    same: bool,
     blocks: u64,
 }
 
@@ -65,6 +106,9 @@ pub(crate) struct StampLine {
     /// Where the line has the last block, and its frames.
     last: Option<(i64, u32)>,
     off: Option<Off>,
+    early: Option<Early>,
+    /// How long no block has been off the line, up to [`CALM_NS`].
+    calm_ns: i64,
     /// The least that a stamp was after the line since it last rose, and the time since then.
     after: Option<(i64, i64)>,
     /// The blocks on the line, up to [`AGREE`]: until then it may have begun at a late stamp,
@@ -79,6 +123,8 @@ impl StampLine {
             rate: f64::from(rate.max(1)),
             last: None,
             off: None,
+            early: None,
+            calm_ns: 0,
             after: None,
             begun: 0,
             counts: Counts::default(),
@@ -96,30 +142,48 @@ impl StampLine {
         let due_ns = before_ns.saturating_add(passed_ns);
         let off_ns = stamp_ns.saturating_sub(due_ns);
         let begins = self.begun < AGREE && off_ns < -DOUBT_NS;
-        let line_ns = if begins {
+        if let Some(early) = &mut self.early {
+            early.for_ns = early.for_ns.saturating_add(passed_ns);
+        }
+        let step = if begins {
             self.begun = 0;
-            (self.off, self.after) = (None, None);
-            stamp_ns
-        } else if off_ns.saturating_abs() <= DOUBT_NS {
+            Some(off_ns)
+        } else if off_ns < -DOUBT_NS {
+            self.was_late();
+            self.doubt_early(off_ns)
+        } else if off_ns <= DOUBT_NS {
             self.begun = (self.begun + 1).min(AGREE);
-            if let Some(off) = self.off.take() {
-                self.counts.late += off.blocks;
+            self.was_late();
+            if let Some(early) = &mut self.early {
+                early.on_line = early.on_line.saturating_add(1);
             }
-            due_ns.saturating_add(self.moves(off_ns, passed_ns))
+            self.early_in_time()
         } else {
-            match self.doubt(due_ns, off_ns) {
-                None => {
-                    self.last = Some((due_ns, frames));
-                    return due_ns;
-                }
-                Some(by_ns) => {
-                    self.after = None;
-                    due_ns.saturating_add(by_ns)
-                }
-            }
+            let back = self.early_in_time();
+            back.or_else(|| self.doubt(due_ns, off_ns))
+        };
+        let line_ns = if let Some(by_ns) = step {
+            self.counts.steps += u64::from(!begins);
+            (self.off, self.early, self.after) = (None, None, None);
+            self.calm_ns = 0;
+            due_ns.saturating_add(by_ns)
+        } else if off_ns.saturating_abs() > DOUBT_NS || self.early.is_some() {
+            self.calm_ns = 0;
+            self.last = Some((due_ns, frames));
+            return due_ns;
+        } else {
+            self.calm_ns = self.calm_ns.saturating_add(passed_ns).min(CALM_NS);
+            due_ns.saturating_add(self.moves(off_ns, passed_ns))
         };
         self.last = Some((line_ns, frames));
         stamp_ns.min(line_ns.saturating_add(CLOSE_NS))
+    }
+
+    /// The blocks in doubt after the line were late.
+    fn was_late(&mut self) {
+        if let Some(off) = self.off.take() {
+            self.counts.late += off.blocks;
+        }
     }
 
     /// How far the line moves for a stamp in no doubt, `off_ns` off it, `passed_ns` after the block
@@ -139,40 +203,61 @@ impl StampLine {
         least
     }
 
-    /// A block `off_ns` off the line, which has it at `due_ns`: how far the line steps, if it does.
+    /// A block `off_ns` before the line: how far the line steps, if it does.
+    fn doubt_early(&mut self, off_ns: i64) -> Option<i64> {
+        let early = self.early.get_or_insert(Early {
+            for_ns: 0,
+            by_ns: off_ns,
+            agree: 0,
+            on_line: 0,
+            blocks: 0,
+        });
+        early.blocks = early.blocks.saturating_add(1);
+        if off_ns < early.by_ns.saturating_sub(DOUBT_NS) {
+            early.agree = 1;
+        } else if off_ns <= early.by_ns.saturating_add(DOUBT_NS) {
+            early.agree = early.agree.saturating_add(1);
+        }
+        early.by_ns = early.by_ns.min(off_ns);
+        self.early_in_time()
+    }
+
+    /// How far back the line steps, if it is time. A stray is dropped.
+    fn early_in_time(&mut self) -> Option<i64> {
+        let early = self.early?;
+        let agreed = early.agree >= AGREE && early.for_ns >= CONFIRM_NS;
+        let alone = early.on_line >= AGREE.max(early.blocks.saturating_mul(ALONE));
+        if (agreed || early.for_ns >= GIVE_IN_NS) && !alone {
+            return Some(early.by_ns);
+        }
+        if early.for_ns >= STRAY_NS {
+            self.early = None;
+        }
+        None
+    }
+
+    /// A block `off_ns` after the line, which has it at `due_ns`: how far the line steps, if it does.
     fn doubt(&mut self, due_ns: i64, off_ns: i64) -> Option<i64> {
-        let new = Off {
+        let mut off = self.off.unwrap_or(Off {
             since_ns: due_ns,
             by_ns: off_ns,
-            agree: 1,
-            blocks: 1,
-        };
-        let off = match self.off {
-            Some(mut off) if (off.by_ns < 0) == (off_ns < 0) => {
-                let agrees = off_ns.saturating_sub(off.by_ns).saturating_abs() <= DOUBT_NS;
-                let nearer = off_ns.saturating_abs() < off.by_ns.saturating_abs();
-                off.agree = match (agrees, nearer) {
-                    (true, _) => off.agree + 1,
-                    (false, true) => 1,
-                    (false, false) => off.agree,
-                };
-                if nearer {
-                    off.by_ns = off_ns;
-                }
-                off.blocks += 1;
-                off
-            }
-            // To the other side: those before were not a step.
-            Some(off) => {
-                self.counts.late += off.blocks;
-                new
-            }
-            None => new,
-        };
-        let for_ns = due_ns - off.since_ns;
+            same: self.calm_ns >= CALM_NS && off_ns > LARGE_NS,
+            agree: 0,
+            blocks: 0,
+        });
+        off.blocks += 1;
+        if off_ns < off.by_ns.saturating_sub(DOUBT_NS) {
+            off.agree = 1;
+        } else if off_ns <= off.by_ns.saturating_add(DOUBT_NS) {
+            off.agree = off.agree.saturating_add(1);
+        }
+        off.same &= off_ns.abs_diff(off.by_ns) <= SAME_NS;
+        off.by_ns = off.by_ns.min(off_ns);
+        let for_ns = due_ns.saturating_sub(off.since_ns);
+        if off.same && for_ns >= SAME_FOR_NS {
+            return Some(off.by_ns);
+        }
         if (off.agree >= AGREE && for_ns >= CONFIRM_NS) || for_ns >= GIVE_IN_NS {
-            self.off = None;
-            self.counts.steps += 1;
             return Some(off.by_ns);
         }
         self.off = Some(off);
@@ -313,6 +398,23 @@ mod tests {
             card.stamp(late);
         }
         assert!(card.now_ns - begun <= 270e6);
+    }
+
+    /// A stamp before the line that is wrong (the card said that too much waits) moves
+    /// nothing, and a real step forward meanwhile is followed as ever.
+    #[test]
+    fn a_stray_before_the_line_is_not_followed() {
+        let mut card = Card::new(48_000, 0.0, &[480]);
+        (0..100).for_each(|_| assert_eq!(card.stamp(0), 0));
+        assert_eq!(card.stamp(-9 * MS), 0);
+        (0..200).for_each(|_| assert_eq!(card.stamp(0), 0));
+        assert_eq!(card.line.counts.steps, 0);
+        card.stamp(-9 * MS);
+        (0..60).for_each(|_| assert_eq!(card.stamp(0), 0));
+        card.now_ns += 22e6;
+        (0..3).for_each(|_| assert_eq!(card.stamp(0), -22 * MS));
+        assert_eq!(card.stamp(0), 0);
+        assert_eq!(card.line.counts.steps, 1);
     }
 
     /// It began at a late stamp: the next one that is not says where it is, and that is no step.

@@ -107,3 +107,6 @@ pub use anyway_stream_proto as proto;
 // Test settings read under their new and old names (shared with other crates).
 #[cfg(any(test, feature = "test-hooks"))]
 mod env_alias;
+
+#[cfg(test)]
+mod stamp_attack;
