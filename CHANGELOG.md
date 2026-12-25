@@ -13,6 +13,21 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: `anyway receive NAME` plays only the sender the stream names
+
+`anyway-cli`. A stream found by name was taken from any address that sent to
+its group, also where its description names the sender (`a=source-filter`), as
+`--sdp` and `--rtsp` already kept to. It is now taken from that sender only, as
+`anyway card` does from this release, and so is each leg of a stream sent
+twice. When nothing comes from there and another host sends to the group, one
+line says who: "Packets come to 239.69.1.1:5004 from 192.0.2.9, but the
+stream's description names 192.0.2.5 as its sender: they are not played." (Not
+on Windows, nor for a unicast stream.) A stream that goes through a gateway
+which passes its announcement on unchanged was heard before and is not now:
+receive it from a description file without that line
+(`docs/linking-sites.md`). A stream without a source filter is received as
+before. Tested on loopback on Linux.
+
 ### Fixed: card sends without audio that were not counted
 
 `anyway-card-bridge`. When the card's outputs were given nothing more (after a

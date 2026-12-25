@@ -24,6 +24,7 @@ mod ptp_query;
 mod ptp_sys;
 mod rate_match;
 mod redundant;
+mod strangers;
 mod wav;
 
 use std::error::Error;
@@ -3000,10 +3001,7 @@ fn receive(
         Ok((stream, described))
     };
     // Where its description came from is where it is read again, should
-    // the sender restart on a new media clock offset. A stream found by
-    // name is joined for any source, its media clock read from the
-    // description it was heard in.
-    let named = matches!(source, StreamSource::Named(..));
+    // the sender restart on a new media clock offset.
     let (mut stream, mut described, text) = match source {
         StreamSource::SdpFile(path) => {
             let text = std::fs::read_to_string(&path)?;
@@ -3020,11 +3018,15 @@ fn receive(
                 sdp,
             )
         }
-        StreamSource::Named(name, lookup) => find_stream(interface, &name, &lookup)?,
+        StreamSource::Named(name, lookup) => {
+            // The browser leaves the sources to be read from the text.
+            let (stream, found, text) = find_stream(interface, &name, &lookup)?;
+            let described = StreamDescription::from_sdp(&Sdp::parse(&text)?, &stream);
+            (stream, described.read_again_from(found.source), text)
+        }
     };
-    // A stream sent twice (ST 2022-7) is received on each of its legs.
-    // Found by name, a leg is joined for any source, as one leg is, unless
-    // its sources are what tell it from another leg.
+    // A stream sent twice (ST 2022-7) is received on each of its legs,
+    // each from its own section's sources.
     let sdp = Sdp::parse(&text)?;
     let plan = redundant::plan(
         &sdp,
@@ -3032,7 +3034,6 @@ fn receive(
         interface,
         two_legs.secondary,
         two_legs.primary_only,
-        named,
     );
     if let Some(note) = &plan.note {
         eprintln!("{note}");
@@ -3040,10 +3041,7 @@ fn receive(
     // The group's first leg, where the stream chosen is another of its
     // legs: what is received alone, and what a fallback to one leg takes.
     if let Some(primary) = plan.primary.filter(|p| *p != stream) {
-        if !named {
-            described =
-                described.sources(sdp.include_sources(primary.destination).unwrap_or_default());
-        }
+        described = described.sources(sdp.include_sources(primary.destination).unwrap_or_default());
         stream = primary;
     }
     let one_leg = (stream.clone(), described.clone());
@@ -3118,6 +3116,7 @@ fn receive(
         },
         None => None,
     };
+    let sources = described.sources.clone();
     let session = match two {
         Some(session) => session,
         None => ReceiveSession::start_with(
@@ -3138,6 +3137,19 @@ fn receive(
             }
         }
     }
+    let path = |interface, stream: &StreamInfo, sources: &[Ipv4Addr]| strangers::Path {
+        interface,
+        group: stream.destination,
+        port: stream.port,
+        sources: sources.to_vec(),
+    };
+    let mut strangers = strangers::Strangers::new(match &legs {
+        Some(legs) => legs
+            .iter()
+            .map(|leg| path(leg.interface, &leg.stream, &leg.sources))
+            .collect(),
+        None => vec![path(interface, &stream, &sources)],
+    });
     if let Some(warning) = session.source_warning() {
         eprintln!("receive: {warning}");
     }
@@ -3362,6 +3374,7 @@ fn receive(
         for event in session.events(&mut session_events) {
             lines.say(format!("{event}"));
             match event {
+                ReceiveEvent::SourcesFollowed { sources } => strangers.followed(&sources),
                 ReceiveEvent::InterfaceGone => interface_away = true,
                 ReceiveEvent::InterfaceBack { .. } => interface_away = false,
                 ReceiveEvent::RetimedFromPackets { .. }
@@ -3705,7 +3718,12 @@ fn receive(
                         .all(|leg| !anyway_stream::link::interface_present(leg.interface)),
                     None => !anyway_stream::link::interface_present(interface),
                 };
-            if let Some(line) = quiet.second(stats.packets - last.packets, interface_away) {
+            if let Some(line) = strangers.second(packets_now) {
+                lines.say(line);
+            }
+            // Not "check the sender" as well, where another one was named.
+            let line = quiet.second(packets_now, interface_away);
+            if let Some(line) = line.filter(|_| !strangers.told()) {
                 lines.say(line);
             }
             if let Some(ptp) = &ptp {
