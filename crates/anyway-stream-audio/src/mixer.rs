@@ -500,6 +500,10 @@ impl FeedState {
     /// output the feed plays on is gone over by itself, for the same bits.
     fn mix_into(&mut self, data: &mut [f32]) {
         let audible = self.sounding && self.started;
+        if !audible && self.removing {
+            // Silent (its stream held, say), it has nothing left to fade.
+            self.level = 0;
+        }
         if !audible && !self.taking {
             return;
         }
@@ -769,11 +773,7 @@ impl Mixer {
         while self.retiring.len() < self.retiring.capacity() {
             match self.commands.try_recv() {
                 Ok(MixerCommand::Add(id, feed)) => self.add(id, feed),
-                Ok(MixerCommand::Remove(id)) => {
-                    if let Some(feed) = self.feeds.iter_mut().find(|f| f.id == Some(id)) {
-                        feed.removing = true;
-                    }
-                }
+                Ok(MixerCommand::Remove(id)) => self.remove(id),
                 Ok(MixerCommand::LowerNetwork(set, network_us)) => {
                     self.lower_network(&set, network_us);
                 }
@@ -821,9 +821,7 @@ impl Mixer {
         let mut index = 0;
         while index < self.feeds.len() {
             if self.feeds[index].finished() && self.retiring.len() < self.retiring.capacity() {
-                let mut feed = self.feeds.remove(index);
-                feed.playout.end_silence();
-                self.retire(feed);
+                self.let_go(index);
             } else {
                 index += 1;
             }
@@ -840,6 +838,30 @@ impl Mixer {
                 *lost |= feed.map[output].is_some() && !feed.lost[output];
             }
         }
+    }
+
+    /// Lets a feed go: once it has faded out if it is heard, or else at
+    /// once, so that its place is free for a feed added right after. The
+    /// caller makes sure there is room to keep it.
+    fn remove(&mut self, id: FeedId) {
+        let Some(index) = self.feeds.iter().position(|f| f.id == Some(id)) else {
+            return;
+        };
+        let feed = &mut self.feeds[index];
+        feed.removing = true;
+        if !feed.sounding {
+            feed.level = 0;
+        }
+        if feed.finished() {
+            self.let_go(index);
+        }
+    }
+
+    /// Takes out the feed at `index`, which is done with.
+    fn let_go(&mut self, index: usize) {
+        let mut feed = self.feeds.remove(index);
+        feed.playout.end_silence();
+        self.retire(feed);
     }
 
     fn add(&mut self, id: FeedId, mut feed: Box<FeedState>) {
@@ -1607,6 +1629,95 @@ mod tests {
         }
         assert!(largest_step(&rest) <= curve_step(240), "{rest:?}");
         assert!(rest[121..].iter().all(|s| *s == 0.0));
+    }
+
+    /// Every place taken by feeds that have sounded and are silent now, their
+    /// streams held, their interface away or the machine having slept: all
+    /// removed, one added in the same breath plays.
+    #[test]
+    fn silent_feeds_removed_leave_their_places_at_once() {
+        use anyway_stream::anchor::AnchorWriter;
+        use anyway_stream::sleep::SleepMonitor;
+        for silence in ["held", "away", "asleep"] {
+            if silence == "asleep" && !cfg!(feature = "test-hooks") {
+                continue; // A sleep cannot be made up without them.
+            }
+            let sleeps: &'static SleepMonitor = Box::leak(Box::new(SleepMonitor::new()));
+            sleeps.poll();
+            let mut bench = Bench::new(MAX_FEEDS);
+            let mut anchors = Vec::new();
+            for id in 0..MAX_FEEDS {
+                let map = (0..MAX_FEEDS).map(|o| (o == id).then_some(0)).collect();
+                let config = bench.config(1000.0, 0.5, 1, map);
+                let mut feed = feed_state(config, RATE, MAX_FEEDS).unwrap();
+                let anchor = AnchorWriter::watching(MEDIA.offset, &sleeps.cursor());
+                feed.anchor_to(anchor.reader());
+                anchors.push(anchor);
+                let add = MixerCommand::Add(FeedId(id as u32), feed);
+                bench.commands.try_send(add).unwrap();
+            }
+            bench.run(SETTLED);
+            assert!(bench.mixer.feeds.iter().all(|f| f.started && f.sounding));
+            match silence {
+                "held" => anchors.iter_mut().for_each(|a| a.hold(MEDIA.offset)),
+                "away" => anchors.iter_mut().for_each(|a| a.set_away(true)),
+                #[cfg(feature = "test-hooks")]
+                _ => sleeps.fake_sleep_for_test(2_000_000_000),
+                #[cfg(not(feature = "test-hooks"))]
+                _ => unreachable!(),
+            }
+            bench.run(2);
+            assert!(bench.mixer.feeds.iter().all(|f| f.started && !f.sounding));
+            (0..MAX_FEEDS).for_each(|id| bench.remove(id as u32));
+            let map = (0..MAX_FEEDS).map(|o| (o == 0).then_some(0)).collect();
+            bench.add(1_000, 2000.0, 0.25, 1, map);
+            bench.run(SETTLED);
+            let gone = bench.retired.try_iter().count();
+            assert_eq!(gone, MAX_FEEDS, "{silence}: feeds given back");
+            let last = &bench.out[0][bench.out[0].len() - 10 * BLOCK..];
+            let error = db(amplitude(last, 2000.0)) - db(0.25);
+            assert!(
+                error.abs() < 0.1,
+                "{silence}: the new feed is {error} dB off"
+            );
+        }
+    }
+
+    /// Held in the very block of its removal, or removed while held in the
+    /// middle of taking an output: what is still heard there fades to its
+    /// end, and only then is the feed let go.
+    #[test]
+    fn a_silent_feed_removed_cuts_off_nothing_still_heard() {
+        let mut hand = Hand::new(RATE, 1);
+        hand.add(&[0], 0, NEVER, |_| 1.0);
+        hand.add(&[0], 960, NEVER, |_| 0.0);
+        let before = hand.play(1_080, 120)[0][1_079];
+        let mut rest = Vec::from([before]);
+        for block in 0..8 {
+            if let Some(feed) = hand.mixer.feeds.get_mut(1) {
+                feed.sounding = false;
+                feed.just_started = false;
+                feed.scratch = vec![9.0; 60];
+                assert!(block <= 2, "still there after block {block}");
+            }
+            if block == 0 {
+                hand.mixer.remove(FeedId(1));
+                assert_eq!(hand.mixer.feeds.len(), 2, "gone within its takeover");
+            }
+            hand.mixer.feeds[0].just_started = false;
+            hand.mixer.feeds[0].scratch = vec![1.0; 60];
+            let mut data = [0.0; 60];
+            hand.mixer.mix(&mut data);
+            rest.extend(data);
+        }
+        assert!(largest_step(&rest) <= curve_step(240), "{rest:?}");
+        assert!(rest[121..].iter().all(|s| *s == 0.0));
+        // One that sounds is faded, however soon after a silence.
+        let mut hand = Hand::new(RATE, 1);
+        hand.add(&[0], 0, NEVER, |_| 1.0);
+        hand.play(480, 48);
+        hand.mixer.remove(FeedId(0));
+        assert_eq!(hand.mixer.feeds.len(), 1, "a feed that sounds was cut off");
     }
 
     #[test]

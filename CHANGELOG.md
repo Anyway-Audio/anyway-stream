@@ -16,6 +16,7 @@ under them and stay as written.
 - **Fixed** the licence notices of the prebuilt programs (`scripts/third-party-notices.py`): a crate's licence files are read from below its top folder too (a vendored part under its own licence was missing), each text once; the Rust standard library is named, and, for a musl target (no release builds one yet), musl libc with its licence text.
 - **Changed** how one stream changes over to another on an output, and how a stream starts and stops (`anyway-stream-audio`, every take, no setting): a smooth 5 ms crossfade (a raised cosine) in place of a straight 10 ms. Between two tones, what the change adds above 5 kHz is 106 dB below full scale at worst, where it was 85 (measured in the mixer, no sound card). The two gains add up to 1, as before: the same programme on both is heard unchanged, unrelated sounds dip by 3 dB for a moment.
 - **Fixed** a change within the fade of the one before it (`anyway-stream-audio`): the sound swelled for some milliseconds. Now each change goes on from what is heard.
+- **Fixed** a feed removed while its stream was held, its interface away or the machine just back from sleep (`anyway-stream-audio`, a feed with an anchor): it kept one of the mixer's 64 places until its stream sounded again, or for good. It is let go at once now; one that is heard still fades out first.
 
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
