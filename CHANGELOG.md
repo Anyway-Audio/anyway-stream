@@ -13,6 +13,42 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.16 (2026-12-26)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.16. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1, and is built and tested with 0.1.0-beta.15. Nothing breaks (checked
+with `cargo semver-checks` against 0.1.0-beta.15: no break found). Update
+from 0.1.0-beta.15 as it is.
+
+What is in it, what one hears and sees first:
+
+- **A stream that plays goes on playing until the one that replaces it is
+  there.** A stream added to an output no longer cuts off what plays while
+  its own audio is not there yet, and a stream that is already being
+  received sounds in the next block. A program that took a young feed for
+  an unheard one has to ask `PlayerStats::start()` instead, and Anyway
+  Route needs its next version for that (see "Changed: a stream switched to
+  sounds at once").
+- **A computer in two networks hears only the network it listens in.** With
+  the same multicast group in both, a receive could play, or list, a device
+  of the wrong one. Linux; Windows and macOS keep the networks apart by
+  themselves.
+- **A moved or replugged network port is followed.** A receive or a PTP
+  clock whose interface was made again within a second, or whose address
+  moved to another interface, goes on within about a second.
+- **A stranger on the second path of a redundant pair is not played** when
+  the true sender is silent for a moment; a pair goes by the address the
+  packets come from.
+- **A full list of streams (SAP) leaves room for new devices:** one sender
+  with very many announcements no longer keeps every new device off it.
+- **A sound input's thread asks for real-time priority** (Linux), so a busy
+  computer holds it off less: fewer late stamps and double clicks.
+
+Known limits are given in each entry, as the branches say them.
+
 ### Changed: a stream switched to sounds at once, and what plays goes on until it is there
 
 - **Changed** (`anyway-stream-audio`): a feed added to an output that has run for 200 ms no longer listens to

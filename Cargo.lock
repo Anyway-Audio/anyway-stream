@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-bench"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 dependencies = [
  "anyway-stream",
  "clap",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-card-bridge"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 dependencies = [
  "anyway-card",
  "anyway-card-layout",
@@ -167,7 +167,7 @@ version = "0.1.0-alpha.6"
 
 [[package]]
 name = "anyway-cli"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 dependencies = [
  "anyway-card",
  "anyway-card-bridge",
@@ -218,7 +218,7 @@ checksum = "4a478302bee9796047af2d2e09edc9270b8c35bb0d122659891e1dcd2eb45332"
 
 [[package]]
 name = "anyway-stream"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-audio"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 dependencies = [
  "anyway-stream",
  "cpal",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "anyway-wincapture"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 dependencies = [
  "clap",
  "windows",
