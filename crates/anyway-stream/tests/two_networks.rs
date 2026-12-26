@@ -35,6 +35,7 @@ use anyway_stream::net;
 use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::sap;
 use anyway_stream::proto::sdp::{RefClock, StreamInfo};
+use anyway_stream::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use anyway_stream::receive_session::{
     Leg, LegState, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiverClass, RedundancyOptions,
     StreamDescription,
@@ -573,6 +574,48 @@ fn with_no_interface_named_every_network_is_heard() {
 /// put in a bridge, as a virtual machine host does), and another program
 /// listens there: the stream goes on. Named to run last: it changes the
 /// first network's interface, and puts it back.
+/// Two programs, or two parts of one, each on the PTP of its own network:
+/// each hears its clock, whichever ports the system gives them.
+#[test]
+#[ignore = "in network namespaces: scripts/two-networks.sh"]
+fn a_clock_in_each_network_is_heard_by_the_one_that_listens_there() {
+    let Some(networks) = networks() else {
+        return;
+    };
+    let leader = |pid, address| {
+        inside(pid, move || {
+            let mut options = PtpOptions::follow(110);
+            options.grandmaster = true;
+            options.priority1 = 100;
+            PtpService::start(address, options).unwrap()
+        })
+    };
+    let leaders = [leader(networks.a, SENDER_A), leader(networks.b, SENDER_B)];
+    let serving = Instant::now() + Duration::from_secs(20);
+    while !leaders.iter().all(|leader| leader.status().serving()) {
+        assert!(Instant::now() < serving, "no leader");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Which socket was given whose packets went by chance: 12 of these 16
+    // clocks were deaf before the ports were shared as they are.
+    let mut deaf = Vec::new();
+    for start in 1..=8 {
+        let here = [HERE_A, HERE_B]
+            .map(|address| PtpService::start_with(address, PtpConfig::follow(110)).unwrap());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !here.iter().all(|clock| clock.status().locked()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (clock, leader) in here.iter().zip(&leaders) {
+            if clock.status().grandmaster() != Some(leader.status().identity) {
+                deaf.push((start, clock.receive_counts()));
+            }
+            assert!(!clock.status().serving());
+        }
+    }
+    assert!(deaf.is_empty(), "{} of 16 deaf: {deaf:?}", deaf.len());
+}
+
 #[test]
 #[ignore = "needs namespaces: scripts/two-networks.sh"]
 fn z_a_stream_goes_on_when_its_address_moves_to_another_interface() {
