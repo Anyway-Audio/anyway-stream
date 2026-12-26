@@ -5,7 +5,8 @@
 //!
 //! With ALSA that thread is cpal's, of ordinary priority: a busy computer holds it off, its
 //! blocks are stamped late, and past the card's buffer audio is lost. So it is made real-time
-//! from its own callback, by [`promote_current_thread`], as the threads that keep time are.
+//! from its own callback, by [`promote_current_thread_below`]: under the threads that send, play
+//! and keep the clock, which interrupt it, however much it has to do.
 //!
 //! Not every such thread may be. It waits in `poll` for the device, and some devices are always
 //! ready (ALSA's `null`) or ready with nothing to give: the thread then never waits, and a
@@ -19,29 +20,47 @@
 //! * [`WATCHES`] times running: longer than [`Pacer`](crate::pace::Pacer) takes to find a device
 //!   with no clock. One that was found so is never promoted, though its thread waits then.
 //!
-//! A device can change later, so a promoted thread is watched on, every [`CHECK_NS`]: twice
-//! running without a wait, or with over half the time used, and it gets its ordinary priority
-//! back for good. So it does at the third error in a row with no audio between them, as cpal
-//! goes round without waiting then. What is not seen: a device whose `poll` says ready, for ever,
-//! with neither audio nor an error (no callback runs). Linux keeps 5 % of a processor for the
-//! others in that case, unless told not to.
+//! A device can change later, so a promoted thread is watched on:
+//!
+//! * every [`CHECK_NS`], from its callback: twice running without a wait, or with over half the
+//!   time used, and it gets its ordinary priority back for good;
+//! * at the third error in a row with no audio between them, as cpal goes round without waiting
+//!   then. A card that only had a bad moment does that too, so after [`WATCHES_AGAIN`] good
+//!   looks it is promoted again;
+//! * every [`DOG_NS`], from a thread of ordinary priority ([`Watchdog`]): twice running over half
+//!   the time used and no callback, and it is put back for good. So is found a device whose
+//!   `poll` says ready, for ever, with neither audio nor an error.
+//!
+//! On a computer with one processor nothing could see that, or run beside it, so there the
+//! thread stays as it is.
 
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use anyway_stream::net::local_now_ns;
 use anyway_stream::realtime::{
-    current_thread_use, demote_current_thread, promote_current_thread, ThreadUse,
+    current_thread_use, demote_current_thread, promote_current_thread_below, ThreadUse,
 };
 
 /// One look at a thread of ordinary priority.
 const WATCH_NS: i64 = 500_000_000;
 /// So many good looks running before it is promoted.
 const WATCHES: u8 = 6;
+/// And so many before it is again, after errors: ten seconds.
+const WATCHES_AGAIN: u8 = 20;
 /// One look at a real-time thread, over at least [`CHECK_BLOCKS`].
 const CHECK_NS: i64 = 20_000_000;
 const CHECK_BLOCKS: u32 = 4;
 /// So many errors with no audio between them, and the thread is going round.
 const ERRORS: u32 = 3;
+/// One look of the [`Watchdog`]: two are well under the 200 ms after which a real-time thread
+/// that never waits may be the program's end.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DOG_NS: i64 = 50_000_000;
 
 /// The priority of the thread that takes an input's audio (see [`Input::priority`]).
 ///
@@ -62,27 +81,55 @@ pub enum InputPriority {
     NeverWaits,
     /// Not asked for: left to the system's own sound threads (all but Linux).
     System,
+    /// Ordinary, for good: this program has one processor, which a real-time thread could keep
+    /// from everything else.
+    OneProcessor,
 }
 
-const STATES: [InputPriority; 5] = [
+const STATES: [InputPriority; 6] = [
     InputPriority::Watching,
     InputPriority::RealTime,
     InputPriority::Refused,
     InputPriority::NeverWaits,
     InputPriority::System,
+    InputPriority::OneProcessor,
 ];
 
-/// What the audio callback, the error callback and the input's owner share.
+/// What the audio callback, the error callback, the watchdog and the input's owner share.
 #[derive(Clone, Default)]
-pub(crate) struct Shared(Arc<(AtomicU8, AtomicU32)>);
+pub(crate) struct Shared(Arc<State>);
+
+#[derive(Default)]
+struct State {
+    priority: AtomicU8,
+    /// Errors since the last callback.
+    errors: AtomicU32,
+    /// Put back after errors: the watch begins again.
+    again: AtomicBool,
+    /// Callbacks so far, and the number of the thread they came on when it was promoted.
+    blocks: AtomicU32,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    thread: AtomicI32,
+    dog: OnceLock<std::thread::Thread>,
+}
 
 impl Shared {
     pub fn get(&self) -> InputPriority {
-        STATES[self.0 .0.load(Ordering::Relaxed) as usize]
+        STATES[self.0.priority.load(Ordering::Acquire) as usize]
     }
 
     fn set(&self, priority: InputPriority) {
-        self.0 .0.store(priority as u8, Ordering::Relaxed);
+        self.0.priority.store(priority as u8, Ordering::Release);
+    }
+
+    /// From real-time to `priority`: whether it was real-time, so that one of the audio's thread
+    /// and the watchdog puts it back.
+    fn put_back(&self, priority: InputPriority) -> bool {
+        let (from, to) = (InputPriority::RealTime as u8, priority as u8);
+        let state = &self.0.priority;
+        state
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Told of each error the device reports, on the thread that takes its audio (as cpal does
@@ -92,12 +139,116 @@ impl Shared {
     }
 
     fn error_on(&self, thread: &impl Thread) {
-        let errors = self.0 .1.load(Ordering::Relaxed).saturating_add(1);
-        self.0 .1.store(errors, Ordering::Relaxed);
-        if errors >= ERRORS && self.get() == InputPriority::RealTime {
+        let errors = self.0.errors.load(Ordering::Relaxed).saturating_add(1);
+        self.0.errors.store(errors, Ordering::Relaxed);
+        if errors >= ERRORS && self.put_back(InputPriority::Watching) {
             thread.demote();
-            self.set(InputPriority::NeverWaits);
+            self.0.again.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// Watches over an input's thread from one of ordinary priority, for as long as this lives. Let
+/// go after the input's stream.
+#[derive(Default)]
+pub(crate) struct Watchdog(Option<(Arc<AtomicBool>, JoinHandle<()>)>);
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.0.take() {
+            stop.store(true, Ordering::Release);
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The parts for an input about to be opened: what is shared, its callback's watch, and the
+/// watchdog. Where there is no watchdog, nothing is promoted.
+pub(crate) fn start() -> (Shared, Watch, Watchdog) {
+    let shared = Shared::default();
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let dog = if !cfg!(target_os = "linux") {
+        shared.set(InputPriority::System);
+        Watchdog::default()
+    } else if processors < 2 {
+        shared.set(InputPriority::OneProcessor);
+        Watchdog::default()
+    } else {
+        watch_over(&shared).unwrap_or_else(|_| {
+            shared.set(InputPriority::System);
+            Watchdog::default()
+        })
+    };
+    (shared.clone(), Watch::new(shared), dog)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn watch_over(_: &Shared) -> std::io::Result<Watchdog> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "linux")]
+fn watch_over(shared: &Shared) -> std::io::Result<Watchdog> {
+    use anyway_stream::realtime::{demote_thread, thread_cpu_ns};
+    let stop = Arc::new(AtomicBool::new(false));
+    let (shared, stopped) = (shared.clone(), stop.clone());
+    let state = shared.0.clone();
+    let thread = std::thread::Builder::new()
+        .name("input-watch".into())
+        .spawn(move || {
+            let mut looks = Looks::default();
+            while !stopped.load(Ordering::Acquire) {
+                match shared.get() {
+                    // Woken by the promotion.
+                    InputPriority::Watching => {
+                        looks = Looks::default();
+                        std::thread::park_timeout(Duration::from_secs(1));
+                    }
+                    InputPriority::RealTime => {
+                        let id = shared.0.thread.load(Ordering::Relaxed);
+                        let blocks = shared.0.blocks.load(Ordering::Relaxed);
+                        let spins = thread_cpu_ns(id)
+                            .is_some_and(|cpu_ns| looks.look(local_now_ns(), blocks, cpu_ns));
+                        if spins && shared.put_back(InputPriority::NeverWaits) {
+                            demote_thread(id);
+                        }
+                        std::thread::park_timeout(Duration::from_nanos(DOG_NS as u64));
+                    }
+                    _ => return,
+                }
+            }
+        })?;
+    let _ = state.dog.set(thread.thread().clone());
+    Ok(Watchdog(Some((stop, thread))))
+}
+
+/// What the watchdog has seen.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Default)]
+struct Looks {
+    /// When it last looked, the callbacks and the processor time by then.
+    last: Option<(i64, u32, u64)>,
+    bad: u8,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Looks {
+    /// Whether the thread goes round: twice running over half the time used, and no callback.
+    fn look(&mut self, now_ns: i64, blocks: u32, cpu_ns: u64) -> bool {
+        let Some((then_ns, before, used_ns)) = self.last else {
+            self.last = Some((now_ns, blocks, cpu_ns));
+            return false;
+        };
+        let passed_ns = now_ns.saturating_sub(then_ns);
+        if (0..DOG_NS / 2).contains(&passed_ns) {
+            return false; // Woken early.
+        }
+        self.last = Some((now_ns, blocks, cpu_ns));
+        let used_ns = cpu_ns.saturating_sub(used_ns);
+        let bad = passed_ns > 0 && blocks == before && used_ns > passed_ns as u64 / 2;
+        self.bad = if bad { self.bad + 1 } else { 0 };
+        self.bad >= 2
     }
 }
 
@@ -119,7 +270,7 @@ impl Thread for Calling {
 
     fn promote(&self) -> bool {
         // The usual block and far more than it takes. Linux does not ask.
-        promote_current_thread(10_000_000, 1_000_000)
+        promote_current_thread_below(10_000_000, 1_000_000)
     }
 
     fn demote(&self) {
@@ -136,15 +287,18 @@ pub(crate) struct Watch {
     blocks: u32,
     /// Good looks running, or bad ones once it is real-time.
     running: u8,
+    /// So many good ones and it is promoted.
+    needed: u8,
 }
 
 impl Watch {
-    pub fn new(shared: Shared) -> Watch {
+    fn new(shared: Shared) -> Watch {
         Watch {
             shared,
             from: None,
             blocks: 0,
             running: 0,
+            needed: WATCHES,
         }
     }
 
@@ -155,14 +309,23 @@ impl Watch {
     }
 
     fn block_on(&mut self, thread: &impl Thread, now_ns: i64, paced: bool) {
-        self.shared.0 .1.store(0, Ordering::Relaxed);
+        let state = &self.shared.0;
+        state.errors.store(0, Ordering::Relaxed);
+        let blocks = state.blocks.load(Ordering::Relaxed);
+        state
+            .blocks
+            .store(blocks.wrapping_add(1), Ordering::Relaxed);
+        if state.again.swap(false, Ordering::Relaxed) {
+            (self.from, self.blocks, self.running) = (None, 0, 0);
+            self.needed = WATCHES_AGAIN;
+        }
         let real_time = match self.shared.get() {
             InputPriority::Watching => false,
             InputPriority::RealTime => true,
             _ => return,
         };
         if paced {
-            return self.never(thread, real_time);
+            return self.never(thread);
         }
         self.blocks = self.blocks.saturating_add(1);
         if let Some((from_ns, _)) = self.from {
@@ -194,24 +357,33 @@ impl Watch {
             let spins = !waited || cpu_ns > passed_ns / 2;
             self.running = if spins { self.running + 1 } else { 0 };
             if self.running >= 2 {
-                self.never(thread, true);
+                self.never(thread);
             }
             return;
         }
         let good = waited && cpu_ns < passed_ns / 4;
         self.running = if good { self.running + 1 } else { 0 };
-        if self.running >= WATCHES {
+        if self.running >= self.needed {
             self.running = 0;
-            self.shared.set(if thread.promote() {
+            #[cfg(target_os = "linux")]
+            state.thread.store(
+                anyway_stream::realtime::current_thread_id(),
+                Ordering::Relaxed,
+            );
+            let state = if thread.promote() {
                 InputPriority::RealTime
             } else {
                 InputPriority::Refused
-            });
+            };
+            self.shared.set(state);
+            if let Some(dog) = self.shared.0.dog.get() {
+                dog.unpark();
+            }
         }
     }
 
-    fn never(&self, thread: &impl Thread, real_time: bool) {
-        if real_time {
+    fn never(&self, thread: &impl Thread) {
+        if self.shared.put_back(InputPriority::NeverWaits) {
             thread.demote();
         }
         self.shared.set(InputPriority::NeverWaits);
@@ -353,20 +525,76 @@ mod tests {
         assert_eq!(card.asked(), (1, 1));
     }
 
+    /// Three errors with no audio between them, as after a bad moment: put back, and promoted again
+    /// after ten seconds, as often as it happens. A device that spins then is not.
     #[test]
-    fn errors_with_no_audio_between_them_put_it_back() {
+    fn errors_with_no_audio_between_them_put_it_back_for_a_while() {
         let mut card = Run::new(Fake::default());
         (0..5).for_each(|_| card.watch.shared.error_on(&card.thread));
-        card.run(4_000, 10 * MS, 20_000, 1);
+        assert_eq!(card.run(4_000, 10 * MS, 20_000, 1), InputPriority::RealTime);
         for _ in 0..10 {
             card.watch.shared.error_on(&card.thread);
             card.watch.shared.error_on(&card.thread);
             card.run(10, 10 * MS, 20_000, 1);
         }
         assert_eq!(card.asked(), (1, 0));
-        (0..5).for_each(|_| card.watch.shared.error_on(&card.thread));
-        assert_eq!(card.asked(), (1, 1));
-        assert_eq!(card.watch.shared.get(), InputPriority::NeverWaits);
+        for time in 1..4 {
+            (0..5).for_each(|_| card.watch.shared.error_on(&card.thread));
+            assert_eq!(card.asked(), (time, time));
+            assert_eq!(card.run(9_900, 10 * MS, 20_000, 1), InputPriority::Watching);
+            assert_eq!(card.run(700, 10 * MS, 20_000, 1), InputPriority::RealTime);
+            assert_eq!(card.asked(), (time + 1, time));
+        }
+        (0..3).for_each(|_| card.watch.shared.error_on(&card.thread));
+        assert_eq!(card.run(60_000, MS, MS, 0), InputPriority::Watching);
+        assert_eq!(card.asked(), (4, 4));
+    }
+
+    #[test]
+    fn the_watchdog_tells_going_round_from_a_long_block_and_from_waiting() {
+        let looks = |blocks: &[u32], cpu_ms: &[u64]| {
+            let mut looks = Looks::default();
+            let mut used = 0;
+            (0..blocks.len()).any(|n| {
+                used += cpu_ms[n % cpu_ms.len()] * 1_000_000;
+                looks.look(n as i64 * DOG_NS, blocks[n], used)
+            })
+        };
+        assert!(looks(&[7, 7, 7], &[50]));
+        assert!(!looks(&[7, 7], &[50]), "once is not enough");
+        assert!(!looks(&[7, 7, 8, 8, 9, 9], &[50]), "it gives audio");
+        assert!(!looks(&[7; 50], &[1]), "it waits");
+        assert!(!looks(&[7; 50], &[50, 1]), "a long block now and then");
+    }
+
+    /// With real threads: one that waits for three seconds, and then goes round with no callback,
+    /// is put back by the watchdog (where the system lets it be promoted at all).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_real_thread_that_goes_round_in_silence_is_put_back() {
+        let (shared, mut watch, dog) = start();
+        let policy = std::thread::spawn({
+            let shared = shared.clone();
+            move || {
+                let begun = std::time::Instant::now();
+                while shared.get() == InputPriority::Watching && begun.elapsed().as_secs() < 20 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    watch.block(local_now_ns(), false);
+                }
+                let was = shared.get();
+                let begun = std::time::Instant::now();
+                while shared.get() == InputPriority::RealTime && begun.elapsed().as_secs() < 5 {}
+                (was, shared.get(), begun.elapsed())
+            }
+        });
+        let (was, is, took) = policy.join().unwrap();
+        eprintln!("{was:?}, then {is:?} after {took:?}");
+        match was {
+            InputPriority::RealTime => assert_eq!(is, InputPriority::NeverWaits),
+            InputPriority::Refused | InputPriority::OneProcessor => assert_eq!(is, was),
+            _ => panic!("{was:?}"),
+        }
+        drop(dog);
     }
 
     #[test]
@@ -399,8 +627,7 @@ mod tests {
     fn a_real_thread_is_told_by_what_it_does() {
         let run = |sleeps: bool| {
             std::thread::spawn(move || {
-                let shared = Shared::default();
-                let mut watch = Watch::new(shared.clone());
+                let (shared, mut watch, _dog) = start();
                 let begun = std::time::Instant::now();
                 while begun.elapsed().as_millis() < 4_500 {
                     if sleeps {
@@ -414,9 +641,16 @@ mod tests {
         let (sleeps, spins) = (run(true), run(false));
         let sleeps = sleeps.join().unwrap();
         assert!(
-            matches!(sleeps, InputPriority::RealTime | InputPriority::Refused),
+            matches!(
+                sleeps,
+                InputPriority::RealTime | InputPriority::Refused | InputPriority::OneProcessor
+            ),
             "{sleeps:?}"
         );
-        assert_eq!(spins.join().unwrap(), InputPriority::Watching);
+        let spins = spins.join().unwrap();
+        assert!(
+            matches!(spins, InputPriority::Watching | InputPriority::OneProcessor),
+            "{spins:?}"
+        );
     }
 }

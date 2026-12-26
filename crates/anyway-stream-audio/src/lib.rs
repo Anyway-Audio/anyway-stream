@@ -1262,6 +1262,7 @@ fn start(
 /// A running input stream. Capture stops when this is dropped.
 pub struct Recorder {
     _stream: cpal::Stream,
+    _watchdog: input_priority::Watchdog,
     priority: input_priority::Shared,
     /// Where the captured audio is read from, at `device_rate`.
     pub buffer: CaptureReader,
@@ -1305,8 +1306,7 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         capture::buffer(stream_channels, device_rate, device_rate as usize * 2);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
     let mut pacer = Pacer::new(device_rate, Direction::Input);
-    let priority = input_priority::Shared::default();
-    let mut watch = input_priority::Watch::new(priority.clone());
+    let (priority, mut watch, watchdog) = input_priority::start();
     let failing = priority.clone();
 
     let stream = input_stream(
@@ -1335,6 +1335,7 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
     stream.play()?;
     Ok(Recorder {
         _stream: stream,
+        _watchdog: watchdog,
         priority,
         buffer,
         device_rate,
@@ -1453,6 +1454,7 @@ pub struct Input {
     reader: CaptureReader,
     failure: DeviceFailure,
     paced: Arc<AtomicBool>,
+    _watchdog: input_priority::Watchdog,
     priority: input_priority::Shared,
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
@@ -1611,8 +1613,7 @@ impl Input {
         let paced = Arc::new(AtomicBool::new(false));
         let marked = paced.clone();
         let mut pacer = Pacer::new(rate, Direction::Input);
-        let priority = input_priority::Shared::default();
-        let mut watch = input_priority::Watch::new(priority.clone());
+        let (priority, mut watch, watchdog) = input_priority::start();
         let failing = priority.clone();
         let mut reported = reporting(recorded, report);
         let stream = input_stream(
@@ -1638,6 +1639,7 @@ impl Input {
             reader,
             failure,
             paced,
+            _watchdog: watchdog,
             priority,
             description,
             channels,
@@ -1658,8 +1660,9 @@ impl Input {
     }
 
     /// The priority of the thread that takes the device's audio. On Linux it is made real-time
-    /// some three seconds after the input is opened, if the system allows it and the thread is
-    /// seen to wait for the device; nothing else changes when it is not. It can change later.
+    /// some three seconds after the input is opened, under the threads that send, play and keep
+    /// the clock, if the system allows it, there is more than one processor and the thread is seen
+    /// to wait for the device; nothing else changes when it is not. It can change later.
     pub fn priority(&self) -> InputPriority {
         self.priority.get()
     }
