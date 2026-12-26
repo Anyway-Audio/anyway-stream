@@ -3027,6 +3027,7 @@ mod tests {
         let from = net::Addressing {
             source: Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 319)),
             destination: Some(Ipv4Addr::new(224, 0, 1, 129)),
+            ..Default::default()
         };
         let mut arrivals = Arrivals {
             index: Some(3),
@@ -3073,6 +3074,7 @@ mod tests {
         let from = |a, b, c, d| net::Addressing {
             source: Some(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), 319)),
             destination: Some(Ipv4Addr::new(224, 0, 1, 129)),
+            ..Default::default()
         };
         // The default: the arriving interface only. A device that fell
         // back to a link-local address beside a host with a DHCP one, or a
@@ -4813,6 +4815,7 @@ mod tests {
         let to = |destination| net::Addressing {
             source: Some(follower),
             destination,
+            ..Default::default()
         };
         let here = Ipv4Addr::new(192, 0, 2, 10);
         let general = ptp::GENERAL_PORT;
@@ -4843,6 +4846,7 @@ mod tests {
             let from = |source| net::Addressing {
                 source: Some(source),
                 destination,
+                ..Default::default()
             };
             assert_eq!(
                 reply_to(&management, from(follower), general),
@@ -4853,11 +4857,13 @@ mod tests {
         let unknown = net::Addressing {
             source: None,
             destination: Some(ptp::MULTICAST),
+            ..Default::default()
         };
         assert_eq!(reply_to(&management, unknown, general), None);
         let no_port = net::Addressing {
             source: Some(SocketAddrV4::new(*manager.ip(), 0)),
             destination: Some(here),
+            ..Default::default()
         };
         assert_eq!(reply_to(&management, no_port, general), None);
         assert_eq!(to_unicast(management)[6] & 0x04, 0x04);

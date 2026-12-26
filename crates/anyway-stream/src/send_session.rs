@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::am824::ChannelStatus;
 use crate::clock::{ClockModel, MediaClock};
 use crate::net::{self, local_now_ns};
+use crate::passed_on::PassedOn;
 use crate::proto::fmtp::FormatParameters;
 use crate::proto::pcm::Encoding;
 use crate::proto::ptp::ClockIdentity;
@@ -529,6 +530,10 @@ pub struct SendConfig {
     /// as long as the step was (`docs/how-it-works.md`). Free-running, the packets are numbered from
     /// the model given.
     pub numbered: Option<u32>,
+    /// The mark of a stream this computer passes on from another network
+    /// (see [`crate::passed_on`]): one more line at the end of the
+    /// description. `None` unless changed: the description is as ever.
+    pub passed_on: Option<PassedOn>,
 }
 
 /// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
@@ -599,6 +604,7 @@ impl SendConfig {
             late_burst: true,
             fragments: true,
             numbered: None,
+            passed_on: None,
         }
     }
 }
@@ -1129,6 +1135,8 @@ struct Announcement {
     traceable: bool,
     /// The `a=fmtp` parameters, written into every description.
     parameters: FormatParameters,
+    /// The mark of a stream passed on, written into every description.
+    passed_on: Option<PassedOn>,
 }
 
 /// Takes the time to live off each `c=` line of the description in
@@ -1197,24 +1205,31 @@ impl Announcement {
     /// grandmaster in place of any other named clock's text.
     #[cfg(test)]
     fn new(interface: Ipv4Addr, stream: StreamInfo) -> Announcement {
-        Announcement::described(interface, stream, None, FormatParameters::default())
+        Announcement::described(interface, stream, None, FormatParameters::default(), None)
     }
 
     /// As [`Announcement::new`], for a stream sent on the legs given,
     /// described together; `stream` is the first leg's.
     #[cfg(test)]
     fn duplicated(interface: Ipv4Addr, stream: StreamInfo, legs: Duplicates) -> Announcement {
-        Announcement::described(interface, stream, Some(legs), FormatParameters::default())
+        Announcement::described(
+            interface,
+            stream,
+            Some(legs),
+            FormatParameters::default(),
+            None,
+        )
     }
 
     /// As [`Announcement::new`], for a stream sent on the legs given
     /// (`stream` the first leg's, described together) or once, with the
-    /// `a=fmtp` parameters given.
+    /// `a=fmtp` parameters and the mark given.
     fn described(
         interface: Ipv4Addr,
         stream: StreamInfo,
         legs: Option<Duplicates>,
         parameters: FormatParameters,
+        passed_on: Option<PassedOn>,
     ) -> Announcement {
         let mut length = Length(0);
         match &legs {
@@ -1230,7 +1245,8 @@ impl Announcement {
                 let _ = biggest.write_sdp_traceable(&mut length, &parameters);
             }
         }
-        Announcement::make(interface, stream, legs, parameters, length.0)
+        let capacity = length.0 + passed_on.as_ref().map_or(0, PassedOn::line_len);
+        Announcement::make(interface, stream, legs, parameters, passed_on, capacity)
             .expect("the description fits the largest it can come to be")
     }
 
@@ -1246,6 +1262,7 @@ impl Announcement {
             stream,
             None,
             FormatParameters::default(),
+            None,
             capacity,
         )
     }
@@ -1255,6 +1272,7 @@ impl Announcement {
         stream: StreamInfo,
         legs: Option<Duplicates>,
         parameters: FormatParameters,
+        passed_on: Option<PassedOn>,
         capacity: usize,
     ) -> Option<Announcement> {
         let size = sap::HEADER_LEN + capacity;
@@ -1276,6 +1294,7 @@ impl Announcement {
             domain,
             traceable: false,
             parameters,
+            passed_on,
         };
         announcement.render().then_some(announcement)
     }
@@ -1295,6 +1314,10 @@ impl Announcement {
                 .stream
                 .write_sdp_traceable(&mut writer, &self.parameters),
         };
+        let written = written.and_then(|()| match &self.passed_on {
+            Some(mark) => mark.write(&mut writer),
+            None => Ok(()),
+        });
         if written.is_err() {
             return false;
         }
@@ -2192,8 +2215,13 @@ impl SendSession {
             .as_ref()
             .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
             .cursor();
-        let mut announcement =
-            Announcement::described(interface, stream, legs, config.format_parameters);
+        let mut announcement = Announcement::described(
+            interface,
+            stream,
+            legs,
+            config.format_parameters,
+            config.passed_on,
+        );
         let quality = ptp
             .as_ref()
             .and_then(|ptp| ptp.try_grandmaster_quality().flatten());
@@ -2331,7 +2359,8 @@ impl SendSession {
     /// another channel than SAP (ST 2110-10 clause 8.1), such as a file. It
     /// changes with each new version (a new grandmaster: see
     /// [`Sent::grandmaster_changed`]). For a multicast stream sent once it
-    /// is what [`StreamInfo::to_sdp`] writes of [`SendSession::stream`];
+    /// is what [`StreamInfo::to_sdp`] writes of [`SendSession::stream`],
+    /// with [`SendConfig::passed_on`]'s line after it, if there is one;
     /// a stream to a unicast address has no time to live on its `c=` line,
     /// and one sent on two legs is [`SendSession::duplicates`]'s. No
     /// allocation.
@@ -4486,6 +4515,7 @@ pub(crate) mod tests {
             stream,
             Some(legs),
             FormatParameters::default(),
+            None,
         );
         announcement.traceable_from_the_start();
         assert_eq!(announcement.stream.session_version, 41);
@@ -4568,7 +4598,7 @@ pub(crate) mod tests {
         parameters.timestamp_delay_us = Some(1000);
         let stream = ptp_stream(1, 9);
         let mut announcement =
-            Announcement::described(stream.origin, stream, None, parameters.clone());
+            Announcement::described(stream.origin, stream, None, parameters.clone(), None);
         let line = "a=fmtp:97 channel-order=SMPTE2110.(ST); TSMODE=NEW; TSDELAY=1000\r\n";
         for n in 2..=20u8 {
             let sdp = std::str::from_utf8(&announcement.packet()[sap::HEADER_LEN..]).unwrap();
@@ -4580,6 +4610,57 @@ pub(crate) mod tests {
         announcement.stream.session_version = u64::MAX - 1;
         assert!(announcement.follow_grandmaster(ClockIdentity([0xff; 8]), &AtomicU64::new(0)));
         assert_eq!(announcement.overflows, 0);
+    }
+
+    /// Without the mark a description is what it was, byte for byte; with
+    /// it, that and one line more, in every version, on one leg and two,
+    /// and what is read of it is the same stream.
+    #[test]
+    fn the_mark_of_a_stream_passed_on_is_one_line_more_and_nothing_else() {
+        let mark = PassedOn::from_network("theatre-1").unwrap();
+        let line = "a=anyway-passed-on:theatre-1\r\n";
+        let text =
+            |a: &Announcement| String::from_utf8(a.packet()[sap::HEADER_LEN..].to_vec()).unwrap();
+        let stream = ptp_stream(1, 9);
+        let mut second = stream.clone();
+        second.destination = Ipv4Addr::new(239, 1, 2, 99);
+        second.source = Some(Ipv4Addr::new(203, 0, 113, 9));
+        let mids = LEG_MIDS.iter().map(|mid| mid.to_string()).collect();
+        let legs = Duplicates::new(mids, vec![stream.clone(), second]).unwrap();
+        for legs in [None, Some(legs)] {
+            let make = |mark| {
+                Announcement::described(
+                    stream.origin,
+                    stream.clone(),
+                    legs.clone(),
+                    FormatParameters::default(),
+                    mark,
+                )
+            };
+            let (mut plain, mut marked) = (make(None), make(Some(mark.clone())));
+            let written = match &legs {
+                None => stream.to_sdp(),
+                Some(legs) => legs.to_sdp(),
+            };
+            assert_eq!(text(&plain), written);
+            for n in 2..=20u8 {
+                assert_eq!(text(&marked), text(&plain) + line);
+                let streams =
+                    |a: &Announcement| crate::proto::sdp::Sdp::parse(&text(a)).unwrap().streams();
+                assert_eq!(streams(&marked), streams(&plain));
+                assert_eq!(
+                    crate::passed_on::passed_on(&text(&marked)),
+                    Some(mark.clone())
+                );
+                assert!(!crate::passed_on::is_passed_on(&text(&plain)));
+                for one in [&mut plain, &mut marked] {
+                    assert!(one.follow_grandmaster(ClockIdentity([n; 8]), &AtomicU64::new(0)));
+                }
+            }
+            marked.stream.session_version = u64::MAX - 1;
+            assert!(marked.follow_grandmaster(ClockIdentity([0xff; 8]), &AtomicU64::new(0)));
+            assert_eq!(marked.overflows, 0);
+        }
     }
 
     #[test]
@@ -5003,6 +5084,7 @@ pub(crate) mod tests {
             stream,
             Some(legs.clone()),
             FormatParameters::default(),
+            None,
             exact,
         )
         .unwrap();

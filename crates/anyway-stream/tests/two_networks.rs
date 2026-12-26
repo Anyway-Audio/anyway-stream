@@ -36,8 +36,8 @@ use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::sap;
 use anyway_stream::proto::sdp::{RefClock, StreamInfo};
 use anyway_stream::receive_session::{
-    Leg, LegState, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiverClass, RedundancyOptions,
-    StreamDescription,
+    Leg, LegState, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget, ReceiverClass,
+    RedundancyOptions, StreamDescription,
 };
 use anyway_stream::redescribe::DescriptionSource;
 use anyway_stream::sender::Packetizer;
@@ -547,6 +547,119 @@ fn a_unicast_stream_and_this_computers_own_are_heard() {
         let mut right = Device::new(sender, 0xA, RIGHT);
         play(&mut [&mut right], GROUP, 100);
         assert!(heard.counts().packets > 90, "{own}: {:?}", heard.counts());
+    }
+}
+
+/// A session held to its interface, on a stream sent to that one's own
+/// address: a device of the second network reaches that address too,
+/// through the second interface, and is left out; the first network's and
+/// this computer's own are heard. Not held, it hears all, as ever.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn a_unicast_stream_held_to_its_interface_is_taken_from_there_only() {
+    let Some(n) = networks() else { return };
+    let far = |words: &str| {
+        let done = Command::new("nsenter")
+            .args(["-t", &n.b.to_string(), "-n", "ip"])
+            .args(words.split(' '))
+            .status()
+            .unwrap();
+        assert!(done.success(), "ip {words}");
+    };
+    let start = |held: bool, to: Ipv4Addr| {
+        let mut target = ReceiveTarget::one(HERE_A, &stream(to));
+        if held {
+            target = target.by_its_interface_only();
+        }
+        let description = StreamDescription::of(&stream(to));
+        ReceiveSession::start_with(
+            target,
+            ReceiveClock::Ptp(None),
+            ReceiveOptions::default(),
+            description,
+        )
+    };
+    far("route add 198.51.100.2/32 dev far src 203.0.113.1");
+    let mut taken = Vec::new();
+    for held in [false, true] {
+        let heard = start(held, HERE_A).unwrap();
+        // As the first network's device, by its address too.
+        for from in [SENDER_B, SENDER_A] {
+            let mut wrong = Device::at(n.b, from, 0xB, WRONG);
+            play(&mut [&mut wrong], HERE_A, 100);
+        }
+        taken.push((heard.counts().packets, heard.foreign_packets()));
+    }
+    far("route del 198.51.100.2/32 dev far");
+    println!(
+        "measured: taken and left out, not held {:?}, held {:?}",
+        taken[0], taken[1]
+    );
+    assert!(taken[0].0 > 190 && taken[1].0 == 0 && taken[1].1 > 190);
+
+    let heard = start(true, HERE_A).unwrap();
+    let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+    play(&mut [&mut right], HERE_A, 1200);
+    assert!(heard.counts().packets > 1190, "{:?}", heard.counts());
+    drop(heard);
+    let heard = start(true, HERE_A).unwrap();
+    let mut own = Device::new(net::open_sender(HERE_A, 8, 0).unwrap(), 0xA, RIGHT);
+    play(&mut [&mut own], HERE_A, 1200);
+    assert!(heard.counts().packets > 1190, "{:?}", heard.counts());
+    drop(heard);
+    let refused = start(true, HERE_B)
+        .err()
+        .expect("not that interface's address");
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+/// The same stream in all that names one, in both networks at once: name,
+/// session, origin, sender's address, group and port. Each session and each
+/// browser has its own network's, to the last packet.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn two_streams_alike_in_all_but_their_network_are_never_mixed_up() {
+    let Some(n) = networks() else { return };
+    let heard = [session(HERE_A, GROUP), session(HERE_B, GROUP)];
+    let mut browsers =
+        [HERE_A, HERE_B].map(|here| Browser::start(here, &Lookup::Multicast).unwrap());
+    let mut a = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+    let mut b = Device::at(n.b, SENDER_A, 0xA, WRONG);
+    for (device, payload_type) in [(&a, 97), (&b, 98)] {
+        // The one thing that tells the two descriptions apart here.
+        let mut described = stream(GROUP);
+        described.payload_type = payload_type;
+        let packet = sap::write(false, 7, SENDER_A, &described.to_sdp());
+        for _ in 0..3 {
+            device
+                .socket
+                .send_to(&packet, (sap::MULTICAST, sap::PORT))
+                .unwrap();
+        }
+    }
+    let listed = browsers.each_mut().map(|browser| {
+        let mut events = Vec::new();
+        for _ in 0..12 {
+            browser.poll(&mut events).unwrap();
+        }
+        let types = events.iter().filter_map(|event| match event {
+            StreamEvent::Found { stream, .. } => Some(stream.payload_type),
+            _ => None,
+        });
+        types.collect::<Vec<_>>()
+    });
+    assert_eq!(listed, [vec![97], vec![98]]);
+    play(&mut [&mut a, &mut b], GROUP, 400);
+    let audio = heard.each_ref().map(|session| audio(session, 400));
+    println!(
+        "measured: audio (right, wrong) in A {:?}, in B {:?}",
+        audio[0], audio[1]
+    );
+    assert!(audio[0].0 > 390 && audio[0].1 == 0);
+    assert!(audio[1].0 == 0 && audio[1].1 > 390);
+    for session in &heard {
+        let counts = session.counts();
+        assert_eq!((counts.other_senders, counts.duplicates), (0, 0));
     }
 }
 

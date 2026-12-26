@@ -2490,6 +2490,9 @@ pub(crate) struct Addressing {
     pub source: Option<SocketAddrV4>,
     /// Given only once [`enable_destination_address`] has been agreed to.
     pub destination: Option<Ipv4Addr>,
+    /// The system's index of the interface it came in on, where the system
+    /// says: given with the destination.
+    pub interface: Option<u32>,
 }
 
 /// Asks the system to say, with each datagram, the address it was sent to
@@ -2869,6 +2872,7 @@ mod stamps {
         let addressing = Addressing {
             source,
             destination,
+            interface,
         };
         Ok((received, addressing, interface))
     }
@@ -3050,6 +3054,7 @@ mod stamps {
             Addressing {
                 source,
                 destination: None,
+                interface: None,
             },
         ))
     }

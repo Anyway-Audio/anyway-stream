@@ -628,6 +628,12 @@ impl LinkWatch {
         self.moved_from.take()
     }
 
+    /// The system's index of the interface that held the address at the
+    /// last look that found it, where the system says.
+    pub(crate) fn index(&self) -> Option<u32> {
+        self.index
+    }
+
     /// The address watched.
     pub fn interface(&self) -> Ipv4Addr {
         self.interface
