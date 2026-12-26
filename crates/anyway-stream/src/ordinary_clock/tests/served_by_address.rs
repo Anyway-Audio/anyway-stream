@@ -888,6 +888,27 @@ fn what_forged_requests_in_one_name_bring_it() {
     }
 }
 
+/// Who forges a neighbour's address from beyond the link does not know this
+/// clock's name, however often it asks. Before, on 2026-12-26: the second
+/// message brought 75 kB, or 144 kB at 16 Syncs a second.
+#[test]
+fn asking_again_without_the_name_brings_announces_only() {
+    for wants in [&ALL, &FAST] {
+        let mut net = leading(&[], vec![]);
+        let blind = unnamed(request(identity(9), wants));
+        for _ in 0..20 {
+            let granted = granted(&net.ask(&blind, near(77)));
+            assert_eq!(granted, [FIRST_GRANT_S, 0, 0]);
+            net.run(6.0);
+        }
+        net.run(100.0);
+        let out = net.sent_to(near(77));
+        println!("20 blind messages in 120 s: {out} octets");
+        // An Announce a second, and the answers.
+        assert!(out < 130 * 92 + 20 * 108, "{out}");
+    }
+}
+
 /// Somebody on the link who asks again and again in many names: every place
 /// not kept for a listed one is held, no more goes out than is stated, who
 /// was served keeps its time, and a listed one finds its place.

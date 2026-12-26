@@ -396,7 +396,8 @@ fn of_a_change_in_one_direction_half_stays() {
 
 /// Hours in which the ways change by up to 9 ms again and again, with loss,
 /// noise, restarts and other addresses. Before, in 60 runs of 2 h: up to
-/// 8.9 ms off while locked, and over 1 ms in 11,139 s of 432,000.
+/// 8.9 ms off while locked, and over 1 ms in 11,139 s of 432,000; with the
+/// rules but without [`crate::follower`]'s tracking 3.9 ms, and 792 s.
 #[test]
 fn long_random_runs_over_ways_that_change() {
     let runs = std::env::var("ANYWAY_STREAM_UNICAST_RUNS")
@@ -452,8 +453,251 @@ fn long_random_runs_over_ways_that_change() {
         all.wrong_s,
         all.worst_ns as f64 / 1e6
     );
-    // Changes within the lock's bound, which noise widens, take up to
-    // sixteen path delays to be followed.
-    assert!(all.wrong_s < seconds / 200.0, "{all:?}");
-    assert!(all.worst_ns < 5 * MS, "{all:?}");
+    assert!(all.wrong_s < seconds / 2_000.0, "{all:?}");
+    assert!(all.worst_ns < 3 * MS, "{all:?}");
+}
+
+/// A better clock whose way is about as long as is taken, beside a good one.
+/// Before: 213 of 3600 s without a time, 56 losses of the lock.
+#[test]
+fn a_better_clock_at_the_limit_does_not_take_turns() {
+    for (way_us, noise_us) in [(10_100, 20), (10_500, 20), (10_900, 300), (9_900, 300)] {
+        let mut net = two();
+        net.servers[0].path_ns = way_us * US;
+        net.wander_ns = noise_us as u64 * 1_000;
+        for server in &mut net.servers {
+            server.drift = 20e-6;
+        }
+        net.run(120.0);
+        let without_s = net.see(3_600.0).without_s;
+        println!("better one {way_us} us away, noise {noise_us} us: {without_s:.1} s without");
+        assert!(without_s < 10.0, "{way_us} us: {without_s} s");
+    }
+}
+
+/// What is given over ways that change several times, or creep, at three
+/// rates of Syncs, from ten moments each: the most time wrong by over 1 ms,
+/// and the most it was wrong by.
+fn while_changing(sync_log: i8, way: impl Fn(f64) -> i64) -> Seen {
+    let mut most = Seen::default();
+    for moment in 0..10u64 {
+        let mut net = one();
+        net.seed = (moment + 5).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        net.servers[0].log[Service::Sync as usize] = Some(sync_log);
+        net.servers[0].path_ns = way(0.0) * US;
+        net.servers[0].drift = 20e-6;
+        net.wander_ns = 20_000;
+        net.run(90.0 + moment as f64 * 0.137);
+        let mut seen = Seen::default();
+        for step in 0..7_000 {
+            net.servers[0].path_ns = way(f64::from(step) / 100.0) * US;
+            let now = net.see(0.01);
+            seen.without_s += now.without_s;
+            seen.wrong_s += now.wrong_s;
+            seen.worst_ns = seen.worst_ns.max(now.worst_ns);
+        }
+        most.without_s = most.without_s.max(seen.without_s);
+        most.wrong_s = most.wrong_s.max(seen.wrong_s);
+        most.worst_ns = most.worst_ns.max(seen.worst_ns);
+    }
+    most
+}
+
+/// Before, at 8 Syncs a second: creeping, up to 7.6 ms off, and over 1 ms for
+/// 16 s; twice 1.5 ms, 4.4 ms.
+#[test]
+fn a_way_that_creeps_or_changes_twice_is_followed() {
+    let creep = |step_us: i64, every: f64| {
+        move |at: f64| 300 + step_us * ((at / every) as i64).min(8_100 / step_us)
+    };
+    let twice = |at: f64| 300 + 1_500 * (i64::from(at >= 5.0) + i64::from(at >= 6.0));
+    for log in [0, -3, -4] {
+        for (name, seen, most_ns) in [
+            (
+                "0.9 ms every 2 s",
+                while_changing(log, creep(900, 2.0)),
+                3_500_000,
+            ),
+            (
+                "0.3 ms every 1 s",
+                while_changing(log, creep(300, 1.0)),
+                3_000_000,
+            ),
+            ("twice 1.5 ms", while_changing(log, twice), 2_000_000),
+        ] {
+            println!("Sync 2^{log} s, {name}: {seen:?}");
+            assert!(seen.worst_ns < most_ns, "2^{log} s, {name}: {seen:?}");
+        }
+    }
+}
+
+/// One change is right as it was, at every rate.
+#[test]
+fn one_change_is_right_at_every_rate_of_syncs() {
+    for log in [0, -3, -4] {
+        for (from, to) in [(300, 3_300), (300, 8_300)] {
+            let seen = while_changing(log, |at| if at < 5.0 { from } else { to });
+            println!("Sync 2^{log} s, {from} -> {to} us: {seen:?}");
+            assert!(seen.wrong_s < 0.1, "2^{log} s, {from} -> {to}: {seen:?}");
+            assert!(seen.without_s < 12.0, "{seen:?}");
+        }
+    }
+}
+
+/// This side's own line is busy for ten seconds: its Delay_Reqs wait 6 ms,
+/// the Syncs do not. That is not another way, and the time stays.
+#[test]
+fn delay_reqs_held_up_alone_move_no_time() {
+    let mut net = settled(one());
+    net.servers[0].back_ns = Some(300 * US);
+    for _ in 0..10 {
+        net.servers[0].path_ns = 6_300 * US;
+        let busy = net.see(10.0);
+        net.servers[0].path_ns = 300 * US;
+        let after = net.see(30.0);
+        assert_eq!(busy.without_s + after.without_s, 0.0);
+        assert!(
+            busy.worst_ns.max(after.worst_ns) < 200_000,
+            "{busy:?} {after:?}"
+        );
+    }
+}
+
+/// Before: locked at once and 5.9 ms off, or 9.4, for up to 1.5 s.
+#[test]
+fn a_way_that_was_too_long_and_is_short_again_starts_in_doubt() {
+    for (from, to) in [(12_000, 300), (19_000, 300), (11_000, 8_000)] {
+        let mut most = Seen::default();
+        for moment in 0..40u64 {
+            let mut net = settled(one());
+            net.servers[0].path_ns = from * US;
+            net.run(30.0 + moment as f64 * 0.137);
+            net.servers[0].path_ns = to * US;
+            let seen = net.see(40.0);
+            assert!(net.follows(0));
+            most.wrong_s = most.wrong_s.max(seen.wrong_s);
+            most.without_s = most.without_s.max(seen.without_s);
+        }
+        println!("{from} -> {to} us: at most {most:?}");
+        assert_eq!(most.wrong_s, 0.0, "{from} -> {to}");
+        assert!(most.without_s < 6.0, "{most:?}");
+    }
+}
+
+/// The better clock was barred again and again; now it is good, and the only
+/// one. Before: 28 s without a time on average, 56 s at worst.
+#[test]
+fn a_barred_clock_that_is_the_only_one_left_is_heard() {
+    for how in [
+        "no Sync comes",
+        "no Delay_Resp comes",
+        "the way is too long",
+    ] {
+        let mut worst = 0.0f64;
+        for moment in 0..20 {
+            let mut net = settled(two());
+            half_dead(&mut net.servers[0], how);
+            net.run(600.0 + f64::from(moment) * 2.9);
+            net.servers[0].mute.clear();
+            net.servers[0].path_ns = 300 * US;
+            net.servers[1].running = false;
+            // Its last Announce holds for 6 s, and is no fault of the bar.
+            worst = worst.max(net.see(100.0).without_s);
+            assert!(net.follows(0));
+        }
+        println!("{how}, then the only one: {worst:.1} s without at worst");
+        assert!(worst < 8.0, "{how}: {worst}");
+    }
+    // Two that both give none do not take turns by the second.
+    let mut net = two();
+    for server in &mut net.servers {
+        server.mute = vec![ptp::DELAY_RESP];
+    }
+    net.run(600.0);
+    let asked = net.servers.iter().map(|s| s.requests.len()).sum::<usize>();
+    println!("both without Delay_Resps, 600 s: {asked} services asked for");
+    assert!(asked < 1_200, "{asked}");
+}
+
+/// Queueing of up to 4 ms each way, with no change of the way: the lock
+/// stays, though the time may be off by as much as the queues differ.
+#[test]
+fn an_evenly_noisy_way_costs_no_lock() {
+    let mut all = Seen::default();
+    for run in 1..=4u64 {
+        let mut net = one();
+        net.seed = run.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        net.servers[0].drift = 20e-6;
+        net.wander_ns = 4_000_000;
+        net.run(60.0);
+        let seen = net.see(1_800.0);
+        all.without_s += seen.without_s;
+        all.wrong_s += seen.wrong_s;
+        all.worst_ns = all.worst_ns.max(seen.worst_ns);
+    }
+    println!("noise 0 to 4 ms each way, 7200 s: {all:?}");
+    assert!(all.without_s < 20.0, "{all:?}");
+    assert!(all.worst_ns < 2_500_000, "{all:?}");
+}
+
+struct Silence;
+
+impl crate::playout::FrameSource for Silence {
+    fn read_frames(&mut self, _: u32, out: &mut [f32]) {
+        out.fill(0.0);
+    }
+}
+
+/// How often a player that goes by the client's clock jumps, over 20 minutes
+/// of a way: 10 ms blocks, the last time given carried on while there is none.
+fn jumps(way: impl Fn(f64) -> i64) -> u64 {
+    let mut net = one();
+    net.servers[0].drift = 20e-6;
+    net.wander_ns = 50_000;
+    net.run(60.0);
+    let mut playout = crate::playout::Playout::new(1, 48_000, 48_000);
+    let mut out = vec![0.0; 480];
+    let (from, mut held, mut block) = (net.now, None, net.now);
+    while net.now - from < 1_200 * S {
+        net.servers[0].path_ns = way((net.now - from) as f64 / 1e9) * US;
+        net.run(0.01);
+        held = net.client.clock().or(held);
+        let Some(model) = held else { continue };
+        while block <= net.now {
+            let frame = i128::from(model.ptp_ns(block) - 10 * MS) * 48_000;
+            let second = i128::from(S);
+            let (whole, part) = (frame.div_euclid(second), frame.rem_euclid(second));
+            let target = (whole as u32, part as f64 / 1e9);
+            playout.render(&mut Silence, target, &mut out);
+            block += 10 * MS;
+        }
+    }
+    playout.stats().resyncs
+}
+
+/// Before: 20 jumps in 20 minutes of a way that creeps, 25 of one that goes
+/// to and fro by 1.5 ms.
+#[test]
+fn a_player_does_not_jump_as_the_way_changes() {
+    let creeps = |at: f64| {
+        let step = ((at % 60.0) / 2.0) as i64;
+        300 + 900 * if step < 20 { step.min(9) } else { 0 }
+    };
+    let swings = |by: i64| move |at: f64| 300 + by * ((at / 10.0) as i64 % 2);
+    let too_far = |at: f64| {
+        if (100.0..300.0).contains(&at) {
+            12_000
+        } else {
+            300
+        }
+    };
+    for (name, jumped) in [
+        ("creeps to 8.4 ms and back", jumps(creeps)),
+        ("1.5 ms every 10 s", jumps(swings(1_500))),
+        ("3 ms every 10 s", jumps(swings(3_000))),
+        ("too far for 200 s", jumps(too_far)),
+    ] {
+        println!("a player, the way {name}: {jumped} jumps");
+        assert_eq!(jumped, 0, "{name}");
+    }
 }
