@@ -13,20 +13,32 @@
 //! anywhere else gets no answer at all.
 //!
 //! **How much.** One message is answered with one of about its size, 4 a
-//! second to an address and 64 in all. A neighbour that is new gets Syncs
-//! only when it asks this clock by its name, which it knows from the first
-//! grant: whoever forges a neighbour's address from beyond the link, and
-//! does not see the answer, gets it ten Announces. Neighbours that are not
-//! listed are granted 10 s at first, and more once they ask again; at most
-//! 16 such first grants stand at a time, so however many requests are
-//! forged, that many machines get messages at the most. [`MAX_CLIENTS`] are
-//! served in all; places for the listed are kept free, and a client that is
-//! served is never put out for another: a full table refuses.
+//! second to an address, and 64 in all to neighbours. A neighbour that is
+//! new gets Syncs only when it asks this clock by its name, which it knows
+//! from the first grant: whoever forges a neighbour's address from beyond
+//! the link, and does not see the answer, gets it ten Announces.
+//!
+//! A neighbour that is not listed is granted 10 s at first, and then 60 s
+//! at a time once it has asked again 3 s later or more. That second message
+//! proves nothing, as it can be forged like the first. So, for somebody on
+//! the link who sends two messages of 102 octets in a neighbour's name, that
+//! neighbour gets up to 61 s of messages: some 80 kB at 8 Syncs a second,
+//! 150 kB at 16, the most that is granted. For one message it is 10 s. At
+//! most 16 first grants stand at a time; by asking again, such a forger can
+//! hold every place but those kept for the listed, [`MAX_CLIENTS`] in all,
+//! and new neighbours are refused meanwhile. All of it stays on the link.
+//!
+//! An address that is listed is taken at its word: 300 s at once, by name or
+//! not. Where the network lets forged sources through, one message of 102
+//! octets in its name brings it some 375 kB at 8 Syncs a second, 720 kB at
+//! 16, and across the routers. PTP has nothing against that.
 //!
 //! **What it can't prevent.** On its link, somebody can forge a client's
 //! cancel, take the free places for neighbours, or spend the answers of an
 //! address. A client that is served has answers of its own, asks again
-//! when it is cancelled, and a listed one has its place.
+//! when it is cancelled, and a listed one has its place. A client that asks
+//! for Announces only (the second choice of a follower) is heard only as it
+//! renews, so two others at its address can have its place meanwhile.
 
 use super::*;
 use crate::ordinary_clock::Bucket;
@@ -46,10 +58,15 @@ pub(crate) const FIRST_GRANT_S: u32 = 10;
 /// A neighbour is no longer new once it asked again this long after its
 /// first grant.
 const PROVEN_NS: i64 = 3 * S;
+/// The longest later grant to such a neighbour: how long what somebody
+/// forges in its name goes on.
+pub(crate) const NEIGHBOUR_GRANT_S: u32 = 60;
+/// The shortest interval granted, 2^-4 s: 16 Syncs a second.
+const FASTEST_LOG: i8 = -4;
 /// First grants to neighbours standing at a time.
 pub(crate) const MAX_NEW: usize = 16;
-/// Answers a second, and at once, to one address, in all, and kept for each
-/// client that is served, whatever the others ask.
+/// Answers a second, and at once, to one address, to all neighbours, and
+/// kept for each client that is served, whatever the others ask.
 pub(crate) const REPLY_RATE_SOURCE: i64 = 4;
 const REPLY_BURST_SOURCE: i64 = 8;
 pub(crate) const REPLY_RATE_ALL: i64 = 64;
@@ -216,7 +233,8 @@ pub(crate) struct Grantor {
     next_id: u32,
     all: Bucket,
     sources: Vec<(Ipv4Addr, Bucket)>,
-    leads: bool,
+    /// The same for the listed, each its own: no neighbour takes from it.
+    listed_sources: Vec<(UnicastAddress, Bucket)>,
     left: bool,
     rng: u64,
     counts: UnicastServing,
@@ -240,7 +258,10 @@ impl Grantor {
             next_id: 0,
             all: Bucket::full(REPLY_BURST_ALL, 0),
             sources: Vec::with_capacity(SOURCES),
-            leads: false,
+            listed_sources: listed
+                .iter()
+                .map(|address| (address, Bucket::full(REPLY_BURST_SOURCE, 0)))
+                .collect(),
             left: false,
             rng: seed,
             counts: UnicastServing::default(),
@@ -279,6 +300,17 @@ impl Grantor {
                 kept.take();
                 return true;
             }
+        }
+        if let Some((_, bucket)) = self
+            .listed_sources
+            .iter_mut()
+            .find(|(address, _)| address.ip() == IpAddr::V4(from))
+        {
+            let ready = bucket.ready(REPLY_RATE_SOURCE, REPLY_BURST_SOURCE, now_ns);
+            if ready {
+                bucket.take();
+            }
+            return ready;
         }
         let known = self.sources.iter().position(|(ip, _)| *ip == from);
         let n = match known {
@@ -461,7 +493,8 @@ impl Grantor {
             return 0;
         }
         let service = Service::of(message_type)
-            .filter(|&service| asked_s > 0 && super::allowed(&self.ranges, service, log));
+            .filter(|_| asked_s > 0 && log >= FASTEST_LOG)
+            .filter(|&service| super::allowed(&self.ranges, service, log));
         let Some(service) = service else {
             self.counts.refused_not_offered += 1;
             return 0;
@@ -480,10 +513,10 @@ impl Grantor {
         let client = &mut self.clients[n];
         client.heard_ns = now_ns;
         client.proven |= now_ns.saturating_sub(client.since_ns) >= PROVEN_NS;
-        let most = if client.is_new() {
-            FIRST_GRANT_S
-        } else {
-            MAX_GRANT_S
+        let most = match (client.listed, client.proven) {
+            (true, _) => MAX_GRANT_S,
+            (false, true) => NEIGHBOUR_GRANT_S,
+            (false, false) => FIRST_GRANT_S,
         };
         let until_ns = now_ns + i64::from(asked_s.min(most)) * S;
         let slot = &mut client.grants[service as usize];
@@ -544,13 +577,17 @@ impl Grantor {
         if self.clients.len() >= MAX_CLIENTS {
             return None;
         }
-        if !listed {
-            // A place for each listed client that is not here now.
-            let here = |a: &UnicastAddress| self.clients.iter().any(|c| c.to.ip() == a.ip());
-            let kept = self.listed.iter().filter(|a| !here(a)).count();
-            if self.clients.len() + kept >= MAX_CLIENTS || self.new_clients(now_ns) >= MAX_NEW {
+        // A place for each listed client that is not here now: neither a
+        // neighbour takes it nor a second one at a listed address.
+        let here = |ip: IpAddr| self.clients.iter().any(|c| c.to.ip() == ip);
+        if !listed || here(to.ip()) {
+            let kept = self.listed.iter().filter(|a| !here(a.ip())).count();
+            if self.clients.len() + kept >= MAX_CLIENTS {
                 return None;
             }
+        }
+        if !listed && self.new_clients(now_ns) >= MAX_NEW {
+            return None;
         }
         let random = self.random();
         self.next_id = self.next_id.wrapping_add(1);
@@ -618,7 +655,8 @@ impl Grantor {
         if self.left {
             return (due, Vec::new());
         }
-        if self.leads && !leads {
+        // Whatever it granted since the last pass too, if it led in between.
+        if !leads {
             for client in &mut self.clients {
                 for (grant, cancels) in client.grants.iter_mut().zip(&mut client.cancels) {
                     if grant.take().is_some_and(|grant| now_ns < grant.until_ns) {
@@ -627,7 +665,6 @@ impl Grantor {
                 }
             }
         }
-        self.leads = leads;
         for client in &mut self.clients {
             for service in [Service::Announce, Service::Sync] {
                 let slot = &mut client.grants[service as usize];
@@ -690,7 +727,6 @@ impl Grantor {
     /// The last messages: every grant cancelled, once. No answer is waited
     /// for.
     pub(crate) fn leave(&mut self, now_ns: i64) -> Vec<(Destination, Vec<u8>)> {
-        self.leads = true;
         let (_, out) = self.poll(false, now_ns);
         self.left = true;
         self.clients.clear();

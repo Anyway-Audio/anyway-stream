@@ -11,7 +11,9 @@ use std::net::IpAddr;
 use anyway_stream_proto::ptp::signaling::{self, Tlv};
 
 use super::*;
-use crate::ptp_unicast::serve::{FIRST_GRANT_S, MAX_NEW, REPLY_RATE_ALL, REPLY_RATE_SOURCE};
+use crate::ptp_unicast::serve::{
+    FIRST_GRANT_S, MAX_NEW, NEIGHBOUR_GRANT_S, REPLY_RATE_ALL, REPLY_RATE_SOURCE,
+};
 use crate::ptp_unicast::{UnicastClients, UnicastServing, UnicastState, UnicastTable, MAX_CLIENTS};
 
 const S: i64 = 1_000_000_000;
@@ -327,10 +329,16 @@ fn a_neighbour_is_served_without_being_listed_and_nothing_leaves_the_link() {
     assert_eq!(granted(&replies), [FIRST_GRANT_S; 3]);
     assert_eq!(replies[0].to.unwrap().ttl(), 1);
     net.run(4.0);
-    assert_eq!(granted(&net.ask(&request(from, &ALL), near(9))), [300; 3]);
+    assert_eq!(
+        granted(&net.ask(&request(from, &ALL), near(9))),
+        [NEIGHBOUR_GRANT_S; 3]
+    );
     // A renewal never takes anything away (16.1.3).
     let less = [(ptp::SYNC, -3, 10)];
-    assert_eq!(granted(&net.ask(&request(from, &less), near(9))), [300]);
+    assert_eq!(
+        granted(&net.ask(&request(from, &less), near(9))),
+        [NEIGHBOUR_GRANT_S]
+    );
 }
 
 /// IEEE 1588-2019 13.3.2.8, Table 42, 7.3.7 and 16.1.1, as sent.
@@ -623,10 +631,10 @@ fn at_one_address_two_clients_and_a_restarted_one_finds_a_place() {
     };
     assert_eq!(ask(&mut net, 10), FIRST_GRANT_S);
     net.run(4.0);
-    assert_eq!(ask(&mut net, 10), 300);
+    assert_eq!(ask(&mut net, 10), NEIGHBOUR_GRANT_S);
     assert_eq!(ask(&mut net, 11), FIRST_GRANT_S);
     net.run(4.0);
-    assert_eq!(ask(&mut net, 11), 300);
+    assert_eq!(ask(&mut net, 11), NEIGHBOUR_GRANT_S);
     // Both were heard just now.
     assert_eq!(ask(&mut net, 12), 0);
     assert_eq!(net.serving().refused_full, 3, "three services");
@@ -821,7 +829,7 @@ fn a_full_table_refuses_and_keeps_places_for_the_listed() {
     // would.
     let all: Vec<u8> = (10..10 + (MAX_CLIENTS - 10) as u8).collect();
     for some in all.chunks(MAX_NEW) {
-        for expected in [FIRST_GRANT_S, 300] {
+        for expected in [FIRST_GRANT_S, NEIGHBOUR_GRANT_S] {
             for &last in some {
                 let replies = net.ask(&request(identity(last), &ALL), near(last));
                 assert_eq!(granted(&replies), [expected; 3], "{last}");
@@ -841,6 +849,138 @@ fn a_full_table_refuses_and_keeps_places_for_the_listed() {
         net.run(0.1);
     }
     assert_eq!(net.serving().clients, MAX_CLIENTS);
+}
+
+/// The most that is granted.
+const FAST: [(u8, i8, u32); 3] = [
+    (ptp::ANNOUNCE, 0, 300),
+    (ptp::SYNC, -4, 300),
+    (ptp::DELAY_RESP, -3, 300),
+];
+
+/// The figures in `docs/trust-and-the-network.md`. Before, on 2026-12-26,
+/// two messages brought a neighbour 377 kB, or 727 kB at 16 Syncs a second.
+#[test]
+fn what_forged_requests_in_one_name_bring_it() {
+    let octets = |listed: &[Ipv4Addr], at: Ipv4Addr, messages: u32, wants: &[_]| {
+        let mut net = leading(listed, vec![]);
+        for _ in 0..messages {
+            net.ask(&request(identity(9), wants), at);
+            net.run(3.1);
+        }
+        net.run(400.0);
+        net.sent_to(at)
+    };
+    for (messages, wants, most) in [
+        (1, &ALL, 13_000),
+        (1, &FAST, 25_000),
+        (2, &ALL, 80_000),
+        (2, &FAST, 155_000),
+    ] {
+        let out = octets(&[], near(77), messages, wants);
+        println!("{messages} in a neighbour's name, 2^{}: {out}", wants[1].1);
+        assert!(out < most && out > most * 9 / 10, "{out}, {most}");
+    }
+    for (wants, most) in [(&ALL, 380_000), (&FAST, 725_000)] {
+        let out = octets(&[FAR], FAR, 1, wants);
+        println!("1 in a listed one's name, 2^{}: {out}", wants[1].1);
+        assert!(out < most && out > most * 9 / 10, "{out}, {most}");
+    }
+}
+
+/// Somebody on the link who asks again and again in many names: every place
+/// not kept for a listed one is held, no more goes out than is stated, who
+/// was served keeps its time, and a listed one finds its place.
+#[test]
+fn the_table_held_by_a_forger_costs_what_is_stated() {
+    let mut net = leading(
+        &[FAR],
+        vec![
+            (near(9), client(9, &[SERVER]), 0),
+            (FAR, client(8, &[SERVER]), 0),
+        ],
+    );
+    net.nodes[2].up = false;
+    net.run(30.0);
+    assert!(net.locked_to(1, 0));
+    let names: Vec<u8> = (10..10 + MAX_CLIENTS as u8).collect();
+    for some in names.chunks(MAX_NEW) {
+        for _ in 0..2 {
+            for &last in some {
+                net.ask(&request(identity(last), &FAST), near(last));
+            }
+            net.run(3.1);
+        }
+    }
+    // All but the listed one's, which was there for a moment.
+    assert_eq!(net.serving().clients, MAX_CLIENTS);
+    let sum = |net: &Routed| net.to_one.values().map(|sent| sent.1).sum::<u64>();
+    let (before, from) = (sum(&net), net.now);
+    for round in 0..10 {
+        for &last in &names {
+            net.ask(&request(identity(last), &FAST), near(last));
+            net.run(0.1);
+        }
+        net.run(40.0);
+        assert!(net.locked_to(1, 0), "{round}");
+        if round == 5 {
+            net.nodes[2].up = true;
+        }
+    }
+    let second = (sum(&net) - before) / ((net.now - from) / S) as u64;
+    println!("a full table: {second} octets a second");
+    assert!((140_000..160_000).contains(&second), "{second}");
+    assert!(net.locked_to(2, 0), "the listed one");
+    assert_eq!(net.nodes[1].clock.status().generation, 0);
+    // A minute after the last of it, only the two are served.
+    net.run(61.0);
+    assert_eq!(net.serving().clients, 2);
+}
+
+/// A listed client that starts again has another identity, and its old
+/// grants still stand: it does not take the place of another listed one.
+#[test]
+fn a_listed_ones_place_is_not_taken_by_anothers_second_client() {
+    let (a, b) = (
+        Ipv4Addr::new(198, 51, 100, 1),
+        Ipv4Addr::new(198, 51, 100, 2),
+    );
+    let mut net = leading(&[a, b], vec![]);
+    for some in (10..72u8).collect::<Vec<_>>().chunks(MAX_NEW) {
+        for _ in 0..2 {
+            for &last in some {
+                net.ask(&request(identity(last), &ALL), near(last));
+            }
+            net.run(3.1);
+        }
+    }
+    assert_eq!(net.serving().clients, MAX_CLIENTS - 2);
+    let ask = |net: &mut Routed, last, at| granted(&net.ask(&request(identity(last), &ALL), at));
+    assert_eq!(ask(&mut net, 201, a), [300; 3]);
+    assert_eq!(ask(&mut net, 202, a), [0; 3], "the last is b's");
+    assert_eq!(ask(&mut net, 203, b), [300; 3]);
+}
+
+#[test]
+fn what_was_granted_between_two_passes_goes_with_the_lead() {
+    use crate::ptp_unicast::Grantor;
+    let mut grantor = Grantor::new(
+        identity(1),
+        0,
+        PtpProfile::Aes67Media,
+        UnicastClients::default(),
+        1,
+    );
+    grantor.set_subnets(vec![(SERVER, MASK)]);
+    grantor.poll(false, 0);
+    let bytes = request(identity(9), &ALL);
+    let message = signaling::parse(&bytes).unwrap();
+    // It led for a moment.
+    let from = Some(IpAddr::V4(near(9)));
+    assert!(grantor.signaling(&message, from, true, 1_000_000).is_some());
+    let (due, cancels) = grantor.poll(false, 2_000_000);
+    assert_eq!((due.len(), cancels.len()), (0, 1));
+    assert_eq!(grantor.status(3_000_000).clients, 0);
 }
 
 #[test]
