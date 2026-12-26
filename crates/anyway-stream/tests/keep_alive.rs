@@ -42,6 +42,7 @@ fn open(port: u16, change: impl FnOnce(&mut SendConfig)) -> SendSession {
     let mut config = SendConfig::new("keep-alive", 2);
     config.destination = Some(HERE);
     config.port = port;
+    config.keep_alive = KeepAlive::Stop;
     change(&mut config);
     let model = ClockModel::fixed(net::local_now_ns(), net::system_tai_ns());
     SendSession::open(HERE, config, None, model).expect("a unicast stream opens")
@@ -95,17 +96,23 @@ fn a_unicast_stream_ends_with_its_receiver_and_goes_on_with_the_next() {
     assert!(stopped.is_some(), "a goodbye ends it");
     assert!(session.stopped());
 
-    // What goes out now: a silent packet every 2 s, whose number and time
-    // say that the stream went on. It is no failure.
+    // Something listens there now, and sends no reports: what goes out is
+    // silent, and its numbers and times say that the stream went on. It is
+    // no failure. Where this system lets us ping, the stream then goes on.
     let raw = UdpSocket::bind((HERE, session.stream().port)).unwrap();
     raw.set_nonblocking(true).unwrap();
-    let (sent, held) = (session.sent(), session.leg_stopped_packets(0));
+    let held = session.leg_stopped_packets(0);
     let (mut packets, mut silent) = (Vec::new(), true);
-    for _ in 0..5_000 {
-        let sent = session.send_next(&mut tone);
-        assert!(!sent.failed);
+    for _ in 0..12_000 {
+        if !session.stopped() {
+            break;
+        }
+        assert!(!session.send_next(&mut tone).failed);
         let mut buffer = [0u8; 1500];
         while let Ok(length) = raw.recv(&mut buffer) {
+            if !session.stopped() {
+                break;
+            }
             silent &= buffer[12..length].iter().all(|byte| *byte == 0);
             packets.push((
                 u16::from_be_bytes([buffer[2], buffer[3]]),
@@ -114,15 +121,18 @@ fn a_unicast_stream_ends_with_its_receiver_and_goes_on_with_the_next() {
         }
     }
     drop(raw);
-    assert!((2..=3).contains(&packets.len()), "{packets:?}");
-    assert!(silent);
-    let (first, last) = (packets[0], packets[packets.len() - 1]);
-    assert_eq!(
-        u32::from(last.0.wrapping_sub(first.0)) * 48,
-        last.1.wrapping_sub(first.1)
-    );
-    assert_eq!(session.sent() - sent, packets.len() as u64);
-    assert!(session.leg_stopped_packets(0) - held > 4_900);
+    assert!(session.leg_stopped_packets(0) - held > 2_000);
+    if session.keep_alive(0).unwrap().status().can_ping {
+        assert!(!session.stopped() && silent);
+        assert!((35..=80).contains(&packets.len()), "{}", packets.len());
+        let (first, last) = (packets[0], packets[packets.len() - 1]);
+        assert_eq!(
+            u32::from(last.0.wrapping_sub(first.0)) * 48,
+            last.1.wrapping_sub(first.1)
+        );
+    } else {
+        assert!(packets.is_empty() && session.stopped());
+    }
 
     let _receiver = receive(&session);
     let back = until(&mut session, &mut tone, Duration::from_secs(10), reporting);
@@ -149,6 +159,14 @@ fn a_closed_port_ends_the_stream_after_half_a_minute() {
         assert!(stopped >= Duration::from_secs(29), "{stopped:?}");
         assert!(stopped <= Duration::from_secs(40), "{stopped:?}");
     }
+}
+
+/// Unless a program asks for it, nothing stops.
+#[test]
+fn by_default_the_receiver_is_only_watched() {
+    let config = SendConfig::new("default", 2);
+    assert_eq!(config.keep_alive, KeepAlive::Watch);
+    assert!(config.reports);
 }
 
 #[test]

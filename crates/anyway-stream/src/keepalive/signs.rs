@@ -316,12 +316,13 @@ impl Refusals {
 /// table says. The stream itself keeps the table fresh: the system asks
 /// again for an address it sends to, and gives it up when nobody answers.
 pub(super) struct Neighbours {
+    interface: Ipv4Addr,
     to: Ipv4Addr,
 }
 
 impl Neighbours {
-    pub(super) fn new(to: Ipv4Addr) -> Neighbours {
-        Neighbours { to }
+    pub(super) fn new(interface: Ipv4Addr, to: Ipv4Addr) -> Neighbours {
+        Neighbours { interface, to }
     }
 
     /// `Some(false)`: asked for and not found. `None`: not on the own
@@ -329,23 +330,30 @@ impl Neighbours {
     pub(super) fn read(&self, unresolved: bool) -> Option<bool> {
         #[cfg(target_os = "linux")]
         if let Ok(table) = std::fs::read_to_string("/proc/net/arp") {
-            return in_table(&table, self.to);
+            let device = crate::net::interfaces()
+                .into_iter()
+                .find(|(_, address)| *address == self.interface)?
+                .0;
+            return in_table(&table, self.to, &device);
         }
-        let _ = self.to;
+        let _ = (self.interface, self.to);
         unresolved.then_some(false)
     }
 }
 
-/// What `/proc/net/arp` says of `address`: complete on any interface, or
-/// asked for in vain. An entry set by hand (permanent) says nothing.
+/// What `/proc/net/arp` says of `address` on the interface `device`:
+/// complete, or asked for in vain. An entry set by hand (permanent) says
+/// nothing.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn in_table(table: &str, address: Ipv4Addr) -> Option<bool> {
+fn in_table(table: &str, address: Ipv4Addr, device: &str) -> Option<bool> {
     const COMPLETE: u32 = 2;
     const PERMANENT: u32 = 4;
     let mut found = None;
     for line in table.lines().skip(1) {
         let mut words = line.split_ascii_whitespace();
-        if words.next().and_then(|w| w.parse().ok()) != Some(address) {
+        if words.next().and_then(|w| w.parse().ok()) != Some(address)
+            || line.split_ascii_whitespace().nth(5) != Some(device)
+        {
             continue;
         }
         let Some(flags) = words
@@ -358,7 +366,7 @@ fn in_table(table: &str, address: Ipv4Addr) -> Option<bool> {
         if flags & PERMANENT != 0 {
             continue;
         }
-        found = Some(found == Some(true) || flags & COMPLETE != 0);
+        found = Some(flags & COMPLETE != 0);
     }
     found
 }
@@ -513,11 +521,15 @@ IP address       HW type     Flags       HW address            Mask     Device
 broken
 192.0.2.5        0x1
 ";
-        let said = |last: u8| in_table(table, Ipv4Addr::new(192, 0, 2, last));
+        let on = |last: u8, device| in_table(table, Ipv4Addr::new(192, 0, 2, last), device);
+        let said = |last: u8| on(last, "eth0");
         assert_eq!(said(1), Some(true));
         assert_eq!(said(2), Some(false));
         assert_eq!(said(3), None);
-        assert_eq!(said(4), Some(true));
+        // Each card for itself.
+        assert_eq!(said(4), Some(false));
+        assert_eq!(on(4, "eth1"), Some(true));
+        assert_eq!(on(1, "eth1"), None);
         assert_eq!(said(5), None);
         assert_eq!(said(20), None);
     }

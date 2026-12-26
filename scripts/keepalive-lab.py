@@ -8,8 +8,11 @@ off, firewalled, moved and forged. Nothing leaves the namespaces.
     unshare -Urnm --pid --fork --mount-proc python3 scripts/keepalive-lab.py \\
         target/release/anyway [SCENARIO ...]
 
+Beside `anyway` stands examples/unicast_sends (cargo build --release -p
+anyway-stream --example unicast_sends), for many streams of one program.
+
 Needs ip, nft, tc with sch_netem, and python3. Every scenario has two
-computers on a switch of its own; they run side by side, in about 8 minutes.
+computers on a switch of its own; they run side by side, in about 12 minutes.
 Prints one line for each and ends with 1 when one failed.
 """
 
@@ -73,20 +76,33 @@ class Program:
 
 
 class Lab:
-    def __init__(self, name, ping=True):
+    def __init__(self, name, ping=True, routed=False):
         self.a, self.b, self.sw = (f"{name}-{x}" for x in ("a", "b", "sw"))
         self.name = name
-        self.sdp = os.path.join(tempfile.mkdtemp(), "stream.sdp")
+        self.to = "198.51.100.2" if routed else RECEIVER
+        self.dir = tempfile.mkdtemp()
+        self.sdp = os.path.join(self.dir, "stream.sdp")
         self.programs = []
         for ns in (self.a, self.b, self.sw):
             sh(f"ip netns add {ns}; ip -n {ns} link set lo up")
-        sh(f"ip -n {self.sw} link add sw0 type bridge; ip -n {self.sw} link set sw0 up")
-        for ns, port, address in ((self.a, "pa", SENDER), (self.b, "pb", RECEIVER)):
+        if not routed:
+            sh(f"ip -n {self.sw} link add sw0 type bridge; ip -n {self.sw} link set sw0 up")
+        for ns, port, address in ((self.a, "pa", SENDER), (self.b, "pb", self.to)):
             sh(
                 f"ip link add eth0 netns {ns} type veth peer name {port} netns {self.sw};"
-                f"ip -n {self.sw} link set {port} master sw0 up;"
                 f"ip -n {ns} addr add {address}/24 dev eth0; ip -n {ns} link set eth0 up"
             )
+            if routed:
+                router = address.rsplit(".", 1)[0] + ".254"
+                sh(
+                    f"ip -n {self.sw} addr add {router}/24 dev {port};"
+                    f"ip -n {self.sw} link set {port} up;"
+                    f"ip -n {ns} route add default via {router}"
+                )
+            else:
+                sh(f"ip -n {self.sw} link set {port} master sw0 up")
+        if routed:
+            self.on(self.sw, "sysctl -qw net.ipv4.ip_forward=1")
         # A new namespace lets nobody ping: "1 0".
         if ping:
             self.on(self.a, 'sysctl -qw net.ipv4.ping_group_range="0 0"')
@@ -94,20 +110,20 @@ class Lab:
     def on(self, ns, command):
         return sh(f"ip netns exec {ns} sh -ec '{command}'")
 
-    def send(self, *more, before=()):
+    def send(self, *more, before=(), sdp=None):
         program = Program(
             self.a, ANYWAY, *before, "--interface", SENDER, "send", "--free-run",
-            "--dest", RECEIVER, "--sdp-out", self.sdp, *more,
+            "--dest", self.to, "--sdp-out", sdp or self.sdp, *more,
         )
         self.programs.append(program)
-        while not os.path.exists(self.sdp):
+        while not os.path.exists(sdp or self.sdp):
             assert program.process.poll() is None, program.lines
             time.sleep(0.05)
         return program
 
-    def receive(self, *more):
+    def receive(self, *more, sdp=None):
         program = Program(
-            self.b, ANYWAY, "--interface", RECEIVER, "receive", "--sdp", self.sdp, *more
+            self.b, ANYWAY, "--interface", self.to, "receive", "--sdp", sdp or self.sdp, *more
         )
         self.programs.append(program)
         return program
@@ -121,6 +137,19 @@ class Lab:
         before, at = count(), time.monotonic()
         time.sleep(seconds)
         return (count() - before) / (time.monotonic() - at)
+
+    def sink(self, port=5004):
+        """Another program that receives there and says nothing of it."""
+        program = Program(
+            self.b, sys.executable, "-c",
+            "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            f"s.bind(('', {port}))\nwhile True: s.recv(2000)",
+        )
+        self.programs.append(program)
+        return program
+
+    def rates(self, seconds, step=10):
+        return [round(self.rate(step)) for _ in range(seconds // step)]
 
     def silence(self, ns):
         """A firewall that drops everything the machine sends but ARP."""
@@ -145,7 +174,7 @@ def stopped(send, most, why=""):
 
 def quiet(lab):
     rate = lab.rate()
-    assert rate < 10, f"{rate:.0f} packets/s while stopped"
+    assert rate < 25, f"{rate:.0f} packets/s while stopped"
     return rate
 
 
@@ -203,14 +232,16 @@ def closed(lab):
 
 def restarted(lab):
     send = lab.send()
-    for _ in range(8):
+    for _ in range(24):
         receive = lab.receive()
         time.sleep(6)
         receive.end()
     lab.receive()
     never(send, 60)
     flows(lab)
-    return "8 restarts, never stopped"
+    assert not send.said(STOPPED), "stopped at a restart"
+    assert not send.said("sends no reports"), "a report was missed"
+    return "24 restarts, never stopped"
 
 
 def cut(lab):
@@ -250,7 +281,7 @@ def others(lab):
     after = stopped(send, 60, "nothing receives on that port")
     quiet(lab)
     lab.receive("--rtcp", "off")
-    back = send.wait_for(AGAIN, 20)
+    back = send.wait_for(AGAIN, 25)
     assert back is not None, "not sent again"
     flows(lab)
     sh(f"ip -n {lab.b} link set eth0 down")
@@ -259,14 +290,14 @@ def others(lab):
 
 
 def nobody(lab):
-    sh(f"ip -n {lab.b} addr del {RECEIVER}/24 dev eth0")
+    sh(f"ip -n {lab.b} addr del {lab.to}/24 dev eth0")
     send = lab.send()
     after = stopped(send, 60, "nobody on the network has the address")
     rate = quiet(lab)
     time.sleep(10)
     # A machine that answers nothing but ARP comes.
     lab.silence(lab.b)
-    sh(f"ip -n {lab.b} addr add {RECEIVER}/24 dev eth0")
+    sh(f"ip -n {lab.b} addr add {lab.to}/24 dev eth0")
     back = send.wait_for(AGAIN, 15)
     assert back is not None, "not sent again"
     flows(lab)
@@ -297,16 +328,283 @@ def walled_strict(lab):
 
 
 def walled_later(lab):
+    """ARP still shows the machine: the stream goes on, with the warning."""
     send = lab.send()
     lab.receive()
     time.sleep(20)
     lab.silence(lab.b)
+    said = send.wait_for("^Nothing heard from the receiver", 70)
+    assert said is not None, "no warning"
+    never(send, 240)
+    flows(lab)
+    return f"warned after {said} s, never stopped"
+
+
+def walled_later_routed(lab):
+    """Behind a router nothing shows it any more: stopped, and it says how."""
+    send = lab.send()
+    lab.receive()
+    time.sleep(20)
+    lab.silence(lab.b)
+    after = stopped(send, 60, ".* goes on when it is heard .*--keep-alive watch")
+    never_again(send, 120)
+    lab.on(lab.b, "nft delete table ip w")
+    back = send.wait_for(AGAIN, 15)
+    assert back is not None, "not sent again"
+    flows(lab)
+    return f"stopped after {after} s, back in {back} s once it is let through"
+
+
+def never_again(send, seconds):
+    after = send.wait_for(AGAIN, seconds)
+    assert after is None, f"sent again after {after} s"
+
+
+def eight(lab, reports, how, apart=False):
+    """Eight streams to one machine, whose refusals they share: none is sent
+    to for long once all receivers have ended."""
+    # Linux's own limit: one a second for each address.
+    lab.on(lab.b, "sysctl -qw net.ipv4.icmp_ratelimit=1000")
+    more = () if reports else ("--rtcp", "off")
+    names = [f"{lab.dir}/{n}.sdp" for n in range(8)]
+    if apart:
+        for n, name in enumerate(names):
+            lab.send("--port", str(5004 + 2 * n), "--name", f"s{n}", sdp=name)
+    else:
+        lab.programs.append(Program(
+            lab.a, os.path.join(os.path.dirname(ANYWAY), "examples", "unicast_sends"),
+            SENDER, lab.to, "8", lab.dir,
+        ))
+        while not all(os.path.exists(name) for name in names):
+            time.sleep(0.05)
+    receivers = [lab.receive(*more, sdp=name) for name in names]
+    time.sleep(25)
+    before = lab.rate(5)
+    assert before > 7500, f"{before:.0f} packets/s before"
+    for receiver in receivers:
+        receiver.process.send_signal(how)
+    rates = lab.rates(300)
+    head, sent = [
+        l.split() for l in lab.on(lab.b, "cat /proc/net/snmp").splitlines() if l.startswith("Icmp:")
+    ]
+    refusals = sent[head.index("OutDestUnreachs")]
+    # Stopped within 60 s; one that started on trial may be on for a second.
+    most = 200 if apart else 60
+    after = sum(rates[6:]) / len(rates[6:])
+    assert after < most, f"{after:.0f} packets/s: {rates}"
+    lab.receive(*more, sdp=names[3])
+    since = time.monotonic()
+    while lab.rate(1) < 800:
+        assert time.monotonic() - since < 330, "the one opened again is not sent to"
+    back = time.monotonic() - since
+    return f"{after:.0f} packets/s from 60 to 300 s ({rates}), {refusals} refusals; one opened again: back in {back:.0f} s"
+
+
+def eight_closed(lab):
+    return eight(lab, True, signal.SIGTERM)
+
+
+def eight_killed(lab):
+    return eight(lab, True, signal.SIGKILL)
+
+
+def eight_others_killed(lab):
+    return eight(lab, False, signal.SIGKILL)
+
+
+def eight_closed_apart(lab):
+    return eight(lab, True, signal.SIGTERM, apart=True)
+
+
+def eight_others_killed_apart(lab):
+    return eight(lab, False, signal.SIGKILL, apart=True)
+
+
+def closed_then_off(lab, ping=True):
+    if not ping:
+        lab.on(lab.b, "sysctl -qw net.ipv4.icmp_echo_ignore_all=1")
+    send, receive = lab.send(), lab.receive()
+    assert send.wait_for("reports", 10) is not None
+    time.sleep(8)
+    receive.end()
+    after = stopped(send, 15)
+    time.sleep(14)
+    sh(f"ip -n {lab.sw} link set pb down")
+    rates = lab.rates(240)
+    assert max(rates) < 25, rates
+    return f"closed: stopped after {after} s; then switched off: at most {max(rates)} packets/s"
+
+
+def closed_then_off_routed(lab):
+    return closed_then_off(lab)
+
+
+def closed_then_off_routed_no_ping(lab):
+    return closed_then_off(lab, ping=False)
+
+
+def gone_routed(lab):
+    send = lab.send()
+    lab.receive("--rtcp", "off")
+    time.sleep(20)
+    sh(f"ip -n {lab.sw} link set pb down")
     after = stopped(send, 60)
-    back = send.wait_for(AGAIN, 330)
-    assert back is not None, "cut off for good"
+    rates = lab.rates(120)
+    assert max(rates) < 25, rates
+    return f"stopped after {after} s, then at most {max(rates)} packets/s"
+
+
+def overlap(lab):
+    """The second receiver opens before the first closes, as Route has it."""
+    send, first = lab.send(), lab.receive()
+    assert send.wait_for("reports", 10) is not None
+    second = lab.receive()
+    time.sleep(4)
+    first.end()
+    never(send, 90)
+    flows(lab)
+    second.end()
+    after = stopped(send, 15, "the receiver at .* said goodbye")
+    return f"never stopped; its own goodbye heard: stopped {after} s after it"
+
+
+def successor(lab, how, start):
+    send, first = lab.send(), lab.receive()
+    assert send.wait_for("reports", 10) is not None
+    time.sleep(5)
+    first.end(how)
+    start()
+    began, silent = time.monotonic(), 0
+    while time.monotonic() - began < 150:
+        silent += lab.rate(1) < 500
+    flows(lab)
+    assert silent <= 20, f"silent for {silent} s"
+    return f"silent for {silent} s in all"
+
+
+def to_old(lab):
+    return successor(lab, signal.SIGTERM, lambda: lab.receive("--rtcp", "off"))
+
+
+def to_other(lab):
+    return successor(lab, signal.SIGTERM, lab.sink)
+
+
+def to_other_late(lab):
+    return successor(lab, signal.SIGTERM, lambda: (time.sleep(3), lab.sink()))
+
+
+def crash_to_old(lab):
+    return successor(lab, signal.SIGKILL, lambda: lab.receive("--rtcp", "off"))
+
+
+def port_beside(lab):
+    """A second stream is sent to the port the first one's reports use."""
+    send, _ = lab.send(), lab.receive()
+    assert send.wait_for("reports", 10) is not None
+    second = lab.send("--port", "5005", "--name", "beside", sdp=lab.sdp + "2")
+    receive = lab.receive(sdp=lab.sdp + "2")
+    never(send, 200)
+    assert not second.said(STOPPED), second.lines[-3:]
+    assert send.said("reports") and not send.said("sends no reports"), "reports lost"
+    receive.end()
+    lost = [l for _, l in receive.lines if "lost" in l][-1]
+    return f"never stopped, both report ({re.search('[0-9]+ lost', lost).group()} by the second)"
+
+
+def static_arp(lab):
+    """The address is entered by hand on the right card, and asked for in vain
+    on another card in the same network."""
+    mac = lab.on(lab.b, "cat /sys/class/net/eth0/address").strip()
+    sh(
+        f"ip -n {lab.a} neigh replace {lab.to} lladdr {mac} dev eth0 nud permanent;"
+        f"ip -n {lab.a} link add eth1 type dummy;"
+        f"ip -n {lab.a} addr add 192.0.2.77/24 dev eth1 noprefixroute;"
+        f"ip -n {lab.a} link set eth1 arp on up"
+    )
+    send = lab.send()
+    lab.receive()
+    asker = Program(lab.a, "ping", "-I", "eth1", "-i", "1", lab.to)
+    lab.programs.append(asker)
+    never(send, 100)
+    table = lab.on(lab.a, "cat /proc/net/arp")
+    assert re.search("0x0 .*eth1", table), table
+    return "never stopped"
+
+
+def from_elsewhere(lab, count, interval, seconds):
+    """A stranger, with an address of its own, sends RTP to the reports' port."""
+    ns = f"{lab.name}-c"
+    sh(
+        f"ip netns add {ns}; ip link add eth0 netns {ns} type veth peer name pc netns {lab.sw};"
+        f"ip -n {lab.sw} link set pc master sw0 up; ip -n {ns} addr add 192.0.2.9/24 dev eth0;"
+        f"ip -n {ns} link set eth0 up"
+    )
+    send = lab.send()
+    lab.receive()
+    assert send.wait_for("reports", 10) is not None
+    time.sleep(3)
+    lab.programs.append(Program(
+        ns, sys.executable, "-c",
+        "import socket, time\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        f"for n in range({count}):\n"
+        f"    s.sendto(bytes([128, 97]) + bytes(300), ('{lab.to}', 5005)); time.sleep({interval})",
+    ))
+    never(send, seconds)
+    flows(lab)
+    assert not send.said("sends no reports"), "reports lost"
+
+
+def forged_rtp(lab):
+    from_elsewhere(lab, 4, 0.01, 200)
+    return "4 packets: never stopped, still reports"
+
+
+def forged_rtp_always(lab):
+    from_elsewhere(lab, 10**9, 0.005, 200)
+    return "200 a second all the time: never stopped, still reports"
+
+
+def reflected(lab):
+    """A report with a forged address, to a receiver whose description names no
+    source: what the named address gets."""
+    send = lab.send()
+    send.end()
+    text = open(lab.sdp).read()
+    with open(lab.sdp, "w") as sdp:
+        sdp.write("".join(l for l in text.splitlines(True) if "source-filter" not in l))
+    lab.receive()
+    time.sleep(3)
+    report = struct.pack("!BBHI", 0x80, 200, 6, 9) + bytes(range(20)) + struct.pack(
+        "!BBHIBB", 0x81, 202, 9, 9, 1, 28) + b"f" * 28 + bytes(2)
+    got = []
+    with open("/proc/self/ns/net") as home, open(f"/run/netns/{lab.a}") as ns:
+        os.setns(ns.fileno(), os.CLONE_NEWNET)
+        named = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        os.setns(home.fileno(), os.CLONE_NEWNET)
+    named.bind((SENDER, 7000))
+    named.sendto(report, (lab.to, 5005))
+    named.settimeout(1)
+    began = time.monotonic()
+    while time.monotonic() - began < 90:
+        try:
+            got.append(len(named.recv(2000)))
+        except socket.timeout:
+            pass
+    assert len(got) == 1 and got[0] <= len(report), f"{got} for {len(report)}"
+    return f"{len(report)} bytes in, {got[0]} back, once"
+
+
+def frozen(lab):
+    send = lab.send()
+    lab.receive()
+    assert send.wait_for("reports", 10) is not None
+    send.process.send_signal(signal.SIGSTOP)
+    time.sleep(60)
+    send.process.send_signal(signal.SIGCONT)
     never(send, 60)
     flows(lab)
-    return f"stopped after {after} s, sent again after {back} s for good"
+    return "the sender stood still for 60 s: never stopped"
 
 
 def lossy(lab):
@@ -324,12 +622,12 @@ def moved(lab):
     time.sleep(10)
     sh(
         f"ip -n {lab.b} addr add 192.0.2.3/24 dev eth0;"
-        f"ip -n {lab.b} addr del {RECEIVER}/24 dev eth0;"
+        f"ip -n {lab.b} addr del {lab.to}/24 dev eth0;"
         f"ip -n {lab.a} neigh flush dev eth0"
     )
     after = stopped(send, 60)
     quiet(lab)
-    sh(f"ip -n {lab.b} addr add {RECEIVER}/24 dev eth0")
+    sh(f"ip -n {lab.b} addr add {lab.to}/24 dev eth0")
     back = send.wait_for(AGAIN, 20)
     assert back is not None, "not sent again"
     # The sender's own address goes and comes, as DHCP may have it.
@@ -443,7 +741,11 @@ def rtcp_forged(lab):
 
 ALL = [
     killed, closed, restarted, cut, own_cut, others, nobody, walled, walled_strict,
-    walled_later, lossy, moved, no_ping, icmp_forged, rtcp_forged,
+    walled_later, walled_later_routed, lossy, moved, no_ping, icmp_forged, rtcp_forged,
+    eight_closed, eight_killed, eight_others_killed, eight_closed_apart,
+    eight_others_killed_apart, closed_then_off, closed_then_off_routed,
+    closed_then_off_routed_no_ping, gone_routed, overlap, to_old, to_other, to_other_late,
+    crash_to_old, port_beside, static_arp, forged_rtp, forged_rtp_always, reflected, frozen,
 ]
 
 
@@ -456,7 +758,11 @@ def main():
     def one(n, scenario):
         lab = None
         try:
-            lab = Lab(f"k{n}", ping=scenario is not no_ping)
+            lab = Lab(
+                f"k{n}",
+                ping=scenario is not no_ping,
+                routed="routed" in scenario.__name__,
+            )
             print(f"ok    {scenario.__name__}: {scenario(lab)}", flush=True)
         except BaseException as error:
             failed.append(scenario.__name__)

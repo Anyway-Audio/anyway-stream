@@ -10,10 +10,12 @@
 //! * a **receiver report** (RTCP, RFC 3550 section 6) that names one of the
 //!   sender's own reports, so that nobody who has not seen that report can
 //!   write it. This crate's receivers send them
-//!   ([`crate::receive_session::ReceiveOptions::no_reports`]); a goodbye in
-//!   one ends the stream 5 s later;
+//!   ([`crate::receive_session::ReceiveOptions::no_reports`]), and a goodbye
+//!   as they close. That ends this receiver, not the stream for another
+//!   that has the port by then;
 //! * **"port unreachable"** from the receiver's machine, for 30 s without a
-//!   report: nothing receives there;
+//!   report: nothing receives there. That none comes says nothing: a machine
+//!   sends about one a second for all its ports together;
 //! * an **answered ping**, with 16 random bytes: the machine is there. That
 //!   is all other makers' receivers are asked for;
 //! * the system's own **ARP table**, on the own network (Linux): an address
@@ -22,20 +24,23 @@
 //! No answer is needed to go on: a firewall that drops them all looks the
 //! same as a device that is not there. A receiver never heard is sent the
 //! stream with a standing warning ([`KeepAliveState::Unheard`]), and only
-//! [`KeepAlive::Strict`] stops it. One that *was* heard and falls silent is
-//! stopped.
+//! [`KeepAlive::Strict`] stops it. One that *was* heard is stopped once
+//! nothing at all is heard of its machine any more.
 //!
-//! While stopped, one silent packet of the stream, one report and one ping
-//! go out every 2 s, to the receiver only: nothing that comes in makes
-//! anything go anywhere else, nor makes more go out.
+//! While stopped, a report and a ping go out every 2 s. A receiver that
+//! reports has the stream back at once. For one that does not, silent
+//! packets look whether its port is open, 3.5 s long, while its machine
+//! answers pings; they end at the first refusal. All of it goes to the
+//! receiver only: nothing that comes in makes anything go anywhere else.
+//! The whole of the rules is at the top of `keepalive/judge.rs`.
 //!
 //! None of it is authentication. Whoever can read the traffic between the
 //! two machines can forge any sign.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -47,7 +52,7 @@ mod judge;
 pub(crate) mod reporter;
 mod signs;
 
-use judge::{Judge, LOOK_NS};
+use judge::{Judge, Machine, Sending, ASK_NS};
 use signs::{Neighbours, Ping, Refusals};
 
 /// What a sender does about a unicast receiver that is gone, for
@@ -59,12 +64,15 @@ pub enum KeepAlive {
     /// Nothing is watched, no report and no ping sent.
     Off,
     /// The receiver is watched and its state told; the stream never stops.
-    /// For a host with a rule of its own for ending a stream.
+    /// The default: a program that does not look at the state would only
+    /// see its stream fall silent.
+    #[default]
     Watch,
     /// The stream stops when a receiver that was heard is gone. One never
     /// heard is sent to, with a warning (`aes67.unicast-keepalive` in
-    /// `docs/conformance`).
-    #[default]
+    /// `docs/conformance`). For a program that shows
+    /// [`crate::send_session::SendSession::keep_alive`]; `anyway send` asks
+    /// for it.
     Stop,
     /// As [`KeepAlive::Stop`], and a receiver that gives no sign of life
     /// is taken to be gone too, within 60 s, as AES67-2023 6.3 has it.
@@ -75,9 +83,10 @@ pub enum KeepAlive {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StopReason {
-    /// The receiver was heard and has not been for 45 s.
+    /// The receiver was heard, and nothing has been for 45 s, not of its
+    /// machine either.
     Silent,
-    /// It said goodbye.
+    /// It said goodbye, and no other receives on the port.
     Goodbye,
     /// Its machine is there, and says that nothing receives on the port.
     Refused,
@@ -101,7 +110,7 @@ pub enum KeepAliveState {
     /// Sending, and nothing is heard from the receiver: it may be behind a
     /// firewall, or not there.
     Unheard,
-    /// Not sending, but looking for the receiver every 2 s.
+    /// Not sending, but asking for the receiver every 2 s.
     Stopped(StopReason),
 }
 
@@ -171,7 +180,7 @@ impl KeepAliveState {
                         format!("nothing was ever heard from the receiver at {receiver}")
                     }
                 };
-                format!("stopped: {why}. Looking for it every 2 s; goes on when it is back")
+                format!("stopped: {why}. Asking for it every 2 s; goes on when it is heard")
             }
         }
     }
@@ -235,12 +244,47 @@ const MEDIA_WORDS: usize = 4;
 struct Shared {
     to: SocketAddrV4,
     interface: Ipv4Addr,
-    /// Whether the stream is sent now: read for every packet.
-    sending: AtomicBool,
+    /// What is done with the packets now, a [`Sending`]: read for each.
+    sending: AtomicU8,
     /// The port the stream is sent from, 0 until known.
     from_port: AtomicU16,
     media: Snapshot<MEDIA_WORDS>,
     status: Snapshot<STATUS_WORDS>,
+}
+
+impl Shared {
+    fn sending(&self) -> Sending {
+        match self.sending.load(Ordering::Relaxed) {
+            0 => Sending::All,
+            1 => Sending::Look,
+            _ => Sending::None,
+        }
+    }
+}
+
+/// The machines this process sends unicast streams to, each with the
+/// interface: what one stream learns of a machine counts for all. An entry
+/// goes with its last stream.
+static MACHINES: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+/// The interface, the machine's address, and what is known of it.
+type Known = (Ipv4Addr, Ipv4Addr, Weak<Mutex<Machine>>);
+
+fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn machine_at(interface: Ipv4Addr, address: Ipv4Addr) -> Arc<Mutex<Machine>> {
+    let mut all = locked(&MACHINES);
+    all.retain(|(_, _, machine)| machine.strong_count() > 0);
+    let known = all
+        .iter()
+        .find(|(from, to, _)| (*from, *to) == (interface, address))
+        .and_then(|(_, _, machine)| machine.upgrade());
+    known.unwrap_or_else(|| {
+        let new = Arc::new(Mutex::new(Machine::default()));
+        all.push((interface, address, Arc::downgrade(&new)));
+        new
+    })
 }
 
 /// How a thread is told to end while it waits.
@@ -252,13 +296,13 @@ struct Bell {
 
 impl Bell {
     fn ring(&self) {
-        *self.rung.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *locked(&self.rung) = true;
         self.changed.notify_all();
     }
 
     /// Waits for `time`, or until rung: whether it was.
     fn wait(&self, time: Duration) -> bool {
-        let rung = self.rung.lock().unwrap_or_else(|e| e.into_inner());
+        let rung = locked(&self.rung);
         let (rung, _) = self
             .changed
             .wait_timeout_while(rung, time, |rung| !*rung)
@@ -280,6 +324,15 @@ const QUEUE_BYTES: usize = 1 << 20;
 const SLOW_NS: i64 = 1_000_000_000;
 /// Between two pings while the stream is sent.
 const PING_NS: i64 = 5_000_000_000;
+/// Between two packets that look whether the port is open.
+const LOOK_PACKET_NS: i64 = 50_000_000;
+/// A tick later than this found this machine asleep, or the program
+/// stopped: what it did not hear meanwhile says nothing.
+const STOOD_STILL_NS: i64 = 3_000_000_000;
+/// The ports that a receiver's reports come from, and may be answered on
+/// besides the one after the stream's; and for how long after the last.
+const MOST_PORTS: usize = 3;
+const PORT_KEPT_NS: i64 = 45_000_000_000;
 
 /// The time to the next report: 5 s, by chance from half to one and a half
 /// times that and made up for as RFC 3550 6.3.1 has it (2.05 to 6.16 s).
@@ -318,8 +371,8 @@ pub(crate) struct Watcher {
     bell: Arc<Bell>,
     thread: Option<JoinHandle<()>>,
     /// Packets to go until the next one that is sent though stopped.
-    until_probe: i64,
-    probe_every: i64,
+    until_look: i64,
+    look_every: i64,
     sent: (u32, u32),
 }
 
@@ -338,7 +391,7 @@ impl Watcher {
         let shared = Arc::new(Shared {
             to,
             interface,
-            sending: AtomicBool::new(true),
+            sending: AtomicU8::new(0),
             from_port: AtomicU16::new(0),
             media: Snapshot::new([0; MEDIA_WORDS]),
             status: Snapshot::new([0, i64::MIN as u64, 0]),
@@ -358,8 +411,8 @@ impl Watcher {
             shared,
             bell,
             thread: Some(thread),
-            until_probe: 0,
-            probe_every: (LOOK_NS / packet_ns.max(1)).max(1),
+            until_look: 0,
+            look_every: (LOOK_PACKET_NS / packet_ns.max(1)).max(1),
             sent: (0, 0),
         })
     }
@@ -382,22 +435,24 @@ impl Watcher {
 
     /// Whether the stream is stopped. One atomic load.
     pub(crate) fn stopped(&self) -> bool {
-        !self.shared.sending.load(Ordering::Relaxed)
+        self.shared.sending() != Sending::All
     }
 
     /// Whether the packet due now is sent: every one while the stream is
-    /// sent, one every 2 s while it is stopped. Called once for each.
+    /// sent; while it is stopped, one every 50 ms in a look, else none.
+    /// Called once for each.
     pub(crate) fn admits(&mut self) -> bool {
-        if !self.stopped() {
-            self.until_probe = self.probe_every;
-            return true;
+        match self.shared.sending() {
+            Sending::All => return true,
+            Sending::None => return false,
+            Sending::Look => {}
         }
-        self.until_probe -= 1;
-        let probe = self.until_probe <= 0;
-        if probe {
-            self.until_probe = self.probe_every;
+        self.until_look -= 1;
+        let look = self.until_look <= 0;
+        if look {
+            self.until_look = self.look_every;
         }
-        probe
+        look
     }
 
     /// `packet` left at local time `now`.
@@ -431,6 +486,8 @@ impl Drop for Watcher {
 struct Watch {
     shared: Arc<Shared>,
     judge: Judge,
+    id: u64,
+    machine: Arc<Mutex<Machine>>,
     rate: u32,
     /// The RTCP socket, on a port of its own; `None` when reports are off
     /// or it could not be opened (tried again).
@@ -439,36 +496,42 @@ struct Watch {
     cname: [u8; 28],
     next_report: i64,
     last_report: i64,
+    /// Where reports came from last, and when.
+    ports: Vec<(u16, i64)>,
     ping: Ping,
     next_ping: i64,
+    last_ping: i64,
     refusals: Refusals,
     neighbours: Neighbours,
     next_slow: i64,
     /// Time with no working interface of our own is not the receiver's
-    /// silence: the judge's clock stands still meanwhile.
+    /// silence.
     link_down: bool,
-    stood_still: i64,
     last_tick: Option<i64>,
 }
 
 impl Watch {
     fn new(shared: Arc<Shared>, policy: KeepAlive, reports: bool, rate: u32) -> Watch {
-        let now = local_now_ns();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (now, id) = (local_now_ns(), NEXT.fetch_add(1, Ordering::Relaxed));
         Watch {
-            judge: Judge::new(policy, now),
+            judge: Judge::new(id, policy, now),
+            id,
+            machine: machine_at(shared.interface, *shared.to.ip()),
             rate,
             rtcp: None,
             reports,
             cname: random_cname(),
             next_report: now,
             last_report: i64::MIN,
+            ports: Vec::with_capacity(MOST_PORTS),
             ping: Ping::new(shared.interface, *shared.to.ip()),
             next_ping: now,
+            last_ping: now,
             refusals: Refusals::new(shared.interface, shared.to),
-            neighbours: Neighbours::new(*shared.to.ip()),
+            neighbours: Neighbours::new(shared.interface, *shared.to.ip()),
             next_slow: now,
             link_down: false,
-            stood_still: 0,
             last_tick: None,
             shared,
         }
@@ -480,49 +543,61 @@ impl Watch {
             self.next_slow = now + SLOW_NS;
             self.link_down = crate::link::link_up(self.shared.interface) == Some(false);
         }
-        if let Some(last) = self.last_tick.replace(now) {
-            if self.link_down {
-                self.stood_still += now - last;
-            }
+        let last = self.last_tick.replace(now);
+        if self.link_down || last.is_some_and(|last| now - last > STOOD_STILL_NS) {
+            self.judge.stood_still(now);
         }
-        let time = now - self.stood_still;
         if !self.link_down {
-            self.look(now, time, slow);
+            self.look(now, slow);
         }
-        let state = self.judge.judge(time);
-        let was = self
-            .shared
-            .sending
-            .swap(!state.is_stopped(), Ordering::Relaxed);
-        if was == state.is_stopped() {
-            // Stopped or going on: the schedule of the new state at once.
+        let packets = self.shared.media.read()[2] as u32;
+        let was = self.judge.stopped();
+        let (state, sending, sign) = {
+            let mut machine = locked(&self.machine);
+            let (state, sending) = self.judge.judge(&mut machine, packets, now);
+            (state, sending, self.judge.last_sign(&machine))
+        };
+        let mode = match sending {
+            Sending::All => 0,
+            Sending::Look => 1,
+            Sending::None => 2,
+        };
+        self.shared.sending.store(mode, Ordering::Relaxed);
+        if was != self.judge.stopped() {
+            // The schedule of the new state, at once.
             (self.next_report, self.next_ping) = (now, now);
+        } else if sending == Sending::Look {
+            // A look ends well only with a ping asked for at its end.
+            self.next_ping = self.next_ping.min(self.last_ping + SLOW_NS);
         }
-        let sign = self
-            .judge
-            .last_sign()
-            .map_or(i64::MIN, |at| at + self.stood_still);
         let cannot = if self.ping.allowed() { 0 } else { CANNOT_PING };
-        self.shared
-            .status
-            .write([state.word() | cannot, sign as u64, self.judge.stops()]);
+        self.shared.status.write([
+            state.word() | cannot,
+            sign.unwrap_or(i64::MIN) as u64,
+            self.judge.stops(),
+        ]);
     }
 
     /// Asks what is due, and reads what came.
-    fn look(&mut self, now: i64, time: i64, slow: bool) {
+    fn look(&mut self, now: i64, slow: bool) {
         // Read first: an answer is judged by what was asked before it.
-        self.read_reports(now, time);
-        self.ping.read(|asked| self.judge.answered(asked));
+        self.read_reports(now);
         let (port, ssrc) = (
             self.shared.from_port.load(Ordering::Relaxed),
             (self.shared.media.read()[0] >> 32) as u32,
         );
-        if self.refusals.read(port, ssrc) {
-            self.judge.refused(time);
-        }
+        let refused = self.refusals.read(port, ssrc);
+        let hush = {
+            let mut machine = locked(&self.machine);
+            self.ping.read(|asked| machine.answered(asked));
+            if refused {
+                self.judge.refused(&mut machine, now);
+            }
+            machine.looked_at(now)
+        };
         if slow {
             let there = self.neighbours.read(self.ping.unresolved());
-            self.judge.neighbour(there, time);
+            self.judge.neighbour(there, now);
         }
         // After a goodbye, one a second: a receiver that is only started
         // again answers the first it hears.
@@ -530,21 +605,24 @@ impl Watch {
             let soon = self.last_report.saturating_add(SLOW_NS);
             self.next_report = self.next_report.min(soon);
         }
-        // The first one as soon as the first packet has left.
-        if now >= self.next_report && self.info(now).is_some() {
-            self.report(now, time, None);
+        // The first one as soon as the first packet has left; none while a
+        // stream looks at a port of that machine: a report to a closed port
+        // would use up the refusal it waits for.
+        if now >= self.next_report && !hush && self.info(now).is_some() {
+            self.report(now);
             self.next_report = now
                 + if self.judge.stopped() {
-                    LOOK_NS
+                    ASK_NS
                 } else {
                     report_interval_ns()
                 };
         }
         if now >= self.next_ping {
-            self.ping.send(time);
+            self.ping.send(now);
+            self.last_ping = now;
             self.next_ping = now
                 + if self.judge.stopped() {
-                    LOOK_NS
+                    ASK_NS
                 } else {
                     PING_NS
                 };
@@ -588,9 +666,10 @@ impl Watch {
         Some((ssrc, info))
     }
 
-    /// Sends a sender report to the port after the stream's, and to
-    /// `also`, a port of the receiver's machine that asked.
-    fn report(&mut self, now: i64, time: i64, also: Option<u16>) {
+    /// Sends a sender report to the port after the stream's, and to those
+    /// of the receiver's machine that reports came from lately: a receiver
+    /// that finds the first taken has only one of its own.
+    fn report(&mut self, now: i64) {
         let Some((ssrc, info)) = self.info(now) else {
             return;
         };
@@ -599,11 +678,15 @@ impl Watch {
         let length = Outgoing::new(ssrc, &self.cname)
             .sender(&info)
             .write(&mut out);
+        self.ports.retain(|(_, at)| now - at < PORT_KEPT_NS);
+        let ports = self.ports.clone();
         let Some(socket) = self.open() else {
             return;
         };
         let mut gone = false;
-        for port in [port.checked_add(1), also].into_iter().flatten() {
+        let next = port.checked_add(1);
+        let asked = ports.iter().map(|(port, _)| *port);
+        for port in next.into_iter().chain(asked.filter(|p| Some(*p) != next)) {
             if let Err(error) = socket.send_to(&out[..length], (to, port)) {
                 gone |= crate::link::is_gone(&error);
             }
@@ -613,16 +696,16 @@ impl Watch {
             self.rtcp = None;
         }
         self.last_report = now;
-        self.judge.report_sent(info.middle(), time);
+        self.judge.report_sent(info.middle(), now);
     }
 
-    fn read_reports(&mut self, now: i64, time: i64) {
+    fn read_reports(&mut self, now: i64) {
         let Some(socket) = &self.rtcp else {
             return;
         };
         let ssrc = (self.shared.media.read()[0] >> 32) as u32;
         let mut buffer = [0u8; 1500];
-        let mut asked = None;
+        let mut asked = false;
         for _ in 0..MOST_READ {
             let (length, from) = match socket.recv_from(&mut buffer) {
                 Ok(read) => read,
@@ -641,25 +724,27 @@ impl Watch {
             let Some(about) = report.about(ssrc) else {
                 continue;
             };
-            let proven = self
-                .judge
-                .report(about.last_sr, report.says_goodbye(), time);
-            if !proven || report.says_goodbye() {
-                asked = Some(from.port());
+            let goodbye = report.says_goodbye();
+            let proven = self.judge.report(about.last_sr, goodbye, now);
+            asked |= !proven || goodbye;
+            self.ports.retain(|(port, _)| *port != from.port());
+            if !goodbye {
+                if self.ports.len() == MOST_PORTS {
+                    self.ports.remove(0);
+                }
+                self.ports.push((from.port(), now));
             }
         }
         // It has none of our reports yet, or says goodbye and may be
         // started again: one goes out now, not more than one a second.
-        if let Some(port) = asked {
-            if now - self.last_report >= SLOW_NS {
-                let also = Some(port).filter(|p| Some(*p) != self.shared.to.port().checked_add(1));
-                self.report(now, time, also);
-            }
+        if asked && now - self.last_report >= SLOW_NS {
+            self.next_report = now;
         }
     }
 
     /// The stream ends: said to the receiver.
     fn goodbye(&mut self) {
+        locked(&self.machine).leave(self.id, local_now_ns());
         let Some((ssrc, info)) = self.info(local_now_ns()) else {
             return;
         };

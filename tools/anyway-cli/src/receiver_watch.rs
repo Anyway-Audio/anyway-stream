@@ -14,8 +14,8 @@ use clap::ValueEnum;
 /// What `--keep-alive` takes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum KeepAliveArg {
-    /// Stop when a receiver that was heard is gone, look for it every 2 s,
-    /// and go on when it is back
+    /// Stop when a receiver that was heard is gone, ask for it every 2 s,
+    /// and go on when it is heard
     #[default]
     Stop,
     /// Say what is known of the receiver, and never stop
@@ -95,21 +95,21 @@ impl Receivers {
 
 fn change(reader: &KeepAliveReader, was: KeepAliveState, now: KeepAliveStatus, at: i64) -> String {
     let words = now.state.describe(reader.receiver());
-    let words = capital(&words);
-    match (was, now.state) {
-        (KeepAliveState::Stopped(_), KeepAliveState::Stopped(_)) => format!("{words}."),
-        (KeepAliveState::Stopped(_), _) => {
-            format!("Sending again: {}.", now.state.describe(reader.receiver()))
-        }
-        (_, KeepAliveState::Stopped(_)) => match now.last_sign_ns {
-            Some(sign) => format!(
-                "{words}. It was last heard {:.0} s ago.",
-                (at - sign).max(0) as f64 / 1e9
-            ),
-            None => format!("{words}."),
-        },
-        _ => format!("{words}."),
+    if !now.state.is_stopped() {
+        return match was {
+            KeepAliveState::Stopped(_) => format!("Sending again: {words}."),
+            _ => format!("{}.", capital(&words)),
+        };
     }
+    let heard = match now.last_sign_ns {
+        Some(sign) => format!(" (last {:.0} s ago)", (at - sign).max(0) as f64 / 1e9),
+        None => String::new(),
+    };
+    // The way out stands beside what is promised.
+    format!(
+        "{}{heard}; --keep-alive watch would send all the same.",
+        capital(&words)
+    )
 }
 
 /// The text with a capital at its front.

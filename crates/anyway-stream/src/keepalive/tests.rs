@@ -124,11 +124,13 @@ fn two_ports() -> u16 {
 
 #[test]
 fn the_two_ends_find_each_other_and_a_goodbye_ends_it() {
-    let port = two_ports();
-    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-    let _media = UdpSocket::bind(to).unwrap();
-    let (reporter, _tally) =
-        reporter::Reporter::start(Ipv4Addr::LOCALHOST, to, Vec::new(), 48_000).unwrap();
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, two_ports());
+    let receiver = || {
+        let media = UdpSocket::bind(to).unwrap();
+        let reporter = reporter::Reporter::start(*to.ip(), to, vec![*to.ip()], 48_000).unwrap();
+        (reporter, media)
+    };
+    let first = receiver();
     let mut sending = Sending::start(to, KeepAlive::Stop);
     let reports = |s: KeepAliveStatus| s.state == KeepAliveState::Reporting;
     let found = sending.until(Duration::from_secs(10), reports);
@@ -139,7 +141,7 @@ fn the_two_ends_find_each_other_and_a_goodbye_ends_it() {
     );
     assert!(sending.watcher.reader().status().last_sign_ns.is_some());
     // The program ends: 5 s later so does the stream.
-    drop(reporter);
+    drop(first);
     let stopped = sending
         .until(Duration::from_secs(20), |s| s.state.is_stopped())
         .expect("stopped");
@@ -148,16 +150,49 @@ fn the_two_ends_find_each_other_and_a_goodbye_ends_it() {
         "{stopped:?}"
     );
     assert!(sending.watcher.stopped());
-    // One packet every 2 s, no more.
-    let sent = (0..1000).filter(|_| sending.watcher.admits()).count();
-    assert!(sent <= 1, "{sent}");
     // Back: it goes on.
-    let (_reporter, _tally) =
-        reporter::Reporter::start(Ipv4Addr::LOCALHOST, to, Vec::new(), 48_000).unwrap();
+    let _second = receiver();
     let back = sending
         .until(Duration::from_secs(10), reports)
         .expect("back");
     assert!(back < Duration::from_secs(5), "{back:?}");
+}
+
+/// Two receivers of one stream overlap, as when a program opens the new one
+/// before it closes the old: not a packet is missing.
+#[test]
+fn a_receiver_that_takes_over_before_the_first_closes_has_the_stream() {
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, two_ports());
+    let _media = UdpSocket::bind(to).unwrap();
+    let start = || reporter::Reporter::start(*to.ip(), to, vec![*to.ip()], 48_000).unwrap();
+    let first = start();
+    let mut sending = Sending::start(to, KeepAlive::Stop);
+    let reports = |s: KeepAliveStatus| s.state == KeepAliveState::Reporting;
+    sending
+        .until(Duration::from_secs(10), reports)
+        .expect("reports");
+    let _second = start();
+    let stopped = |s: KeepAliveStatus| s.state.is_stopped();
+    assert_eq!(sending.until(Duration::from_secs(2), stopped), None);
+    drop(first);
+    assert_eq!(sending.until(Duration::from_secs(12), stopped), None);
+    assert!(reports(sending.watcher.reader().status()));
+}
+
+/// Streams to one machine share what they learn of it, and forget it with
+/// the last of them.
+#[test]
+fn a_machine_is_known_to_all_its_streams_and_to_no_others() {
+    let (here, there) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+    let one = machine_at(here, there);
+    assert!(Arc::ptr_eq(&one, &machine_at(here, there)));
+    assert!(!Arc::ptr_eq(&one, &machine_at(there, here)));
+    drop(one);
+    machine_at(there, here);
+    let left = locked(&MACHINES);
+    assert!(!left
+        .iter()
+        .any(|(from, to, _)| (*from, *to) == (here, there)));
 }
 
 /// What a forger can write without seeing our reports changes nothing.

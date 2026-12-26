@@ -517,10 +517,11 @@ strict = "yes"
 evidence = [
   "test:one_that_was_heard_and_falls_silent_is_stopped_within_60_s",
   "test:one_never_heard_goes_on_with_a_warning_and_stops_under_strict",
-  "test:a_refused_port_stops_after_30_s_and_an_open_one_goes_on",
+  "test:a_refused_port_stops_after_30_s_and_stays_stopped",
+  "test:eight_streams_to_one_closed_machine_stay_stopped",
 ]
 departures = ["aes67.unicast-keepalive"]
-note = "A receiver that was heard. One never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux"
+note = "`anyway send`; a program that uses the library asks for it. A receiver that was heard. One never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux"
 
 [[section.statement]]
 id = "6.3-14"

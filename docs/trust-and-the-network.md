@@ -107,12 +107,24 @@ Linux and macOS only; on Windows it is off: a multicast leg is bound to
 a host on one network can feed what is counted as the other leg (a unicast
 leg is bound to its own address and is not open to this).
 
-The reports between the two ends of a unicast stream are not signed.
-Somebody who cannot read them can neither keep a stream going nor end it with
-forged ones, and gets no more traffic out of either end than one short report a
-second, to the address the stream goes to or comes from. Somebody who reads the traffic can do both. A forged
-"port unreachable" stops a stream only when its receiver sends no reports, and
-for as long as the forging goes on.
+A unicast stream that watches its receiver (`anyway send --dest`, see
+[COMMAND.md](COMMAND.md#is-the-receiver-still-there-unicast---dest)) goes by
+signs that nobody signs. What a stranger can do with it:
+
+- **Who cannot read the traffic** can write no report that counts, so can
+  neither hold a stream nor end it with reports. But he can end one whose receiver
+  sends no reports, with forged "port unreachable" from the receiver's
+  address: he has to go through the sender's ports, and it lasts as long as he
+  goes on. Packets forged to the receiver's port for reports (the stream's
+  plus one) can slow its first report down. A flood of some 100,000 packets a
+  second to that port, or to the sender's, can drown the reports; pings then
+  carry the stream, and where they do not pass it stops for some seconds.
+- **Who can read the traffic**, or answer ARP or pings in the receiver's place, can
+  do all of it: end a stream, or hold one that nobody receives.
+- **As a reflector** neither end is of use: the sender sends to the receiver's
+  address only. The receiver reports to the stream's source; when its
+  description names no source and nothing came yet, it answers whoever sends it
+  a report, a datagram no longer for each, one a second at most.
 
 What it does not stop: a forged Announce of a better master will be
 followed, and forged audio sent to a stream's address will be played. Do

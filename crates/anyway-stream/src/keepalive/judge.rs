@@ -1,86 +1,197 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! The rules of the keep-alive, with no I/O: what each sign says of the
-//! receiver, when a stream stops for want of one and when it goes on.
+//! The rules of the keep-alive, with no I/O. All of them:
+//!
+//! 1. **Signs.** An answered report says that a receiver is there. An
+//!    answered ping says that its machine is; so does the ARP table, for a
+//!    machine that never answered or refused anything else, and never for
+//!    strict. Each counts from when it was *asked for*, so a late or
+//!    repeated answer proves nothing new. A refusal says that the port was
+//!    closed then. That none comes says nothing: a machine sends about one
+//!    a second, for all its ports together, and one that is off sends none.
+//! 2. **A receiver ends, the stream need not.** After a goodbye (5 s), or
+//!    45 s without a report, that receiver is forgotten. The stream goes on
+//!    if the machine is there and the port was not refused just now: another
+//!    receiver may have it. It is then *on trial* for a minute: one
+//!    refusal ends it.
+//! 3. **Stops.** Refusals over 30 s that no report contradicts; one refusal
+//!    on trial; nobody has the address for 7 s, and nothing was answered
+//!    since; everything that was heard is silent for 45 s. Never heard:
+//!    strict only.
+//! 4. **Goes on** at a report asked for after the stop, at once. Else at a
+//!    look: 3.5 s of silent packets, 20 a second, none refused, and a ping
+//!    answered that was asked for at its end. A look begins only when a
+//!    sign is newer than the stop, the last refusal and the last look, and
+//!    a report sent after that sign had a second to be answered. Then on
+//!    trial, as in 2.
+//! 5. **Patience.** A look that is refused ends at once, and the next waits
+//!    longer (2 s, up to 10); after a trial that is refused, 8 s, doubled
+//!    each time up to 5 minutes. Streams of this process to one machine
+//!    look in turn, and hold their reports back meanwhile, so that the
+//!    refusals go to the one that looks.
+//! 6. **Not decided** is: go on, and say so, as long as the machine shows
+//!    any sign, or never did.
 
 use super::{KeepAlive, KeepAliveState, StopReason};
 
 const S: i64 = 1_000_000_000;
 
-/// A receiver that was heard and is not any more is taken to be gone after
-/// this. AES67-2023 6.3 says 60 s; the rest is left for the look that
-/// finds it. It holds seven answers, so that a line that loses three
-/// packets in ten does not end a stream.
-pub(super) const SILENCE_NS: i64 = 45 * S;
-/// Under strict, a receiver never heard is waited for this long.
-pub(super) const NEVER_HEARD_NS: i64 = 55 * S;
+/// Rule 2 and 3: silence. AES67-2023 6.3 gives 60 s; the rest is for what
+/// finds it. With 3 in 10 lost each way it is reached about once a day; the
+/// pings carry the stream then.
+const SILENCE_NS: i64 = 45 * S;
+/// Strict: a receiver never heard is waited for this long.
+const NEVER_HEARD_NS: i64 = 55 * S;
 /// Nothing heard for this long from the start: it is said.
-pub(super) const UNHEARD_NS: i64 = 15 * S;
-/// Its machine refuses the port for this long, no refusal further than
-/// [`REFUSAL_GAP_NS`] from the one before: nothing receives there.
-pub(super) const REFUSED_NS: i64 = 30 * S;
-const REFUSAL_GAP_NS: i64 = 10 * S;
-/// After a goodbye, a receiver started again has this long to report.
-pub(super) const GOODBYE_NS: i64 = 5 * S;
-/// Nobody on the own network has the address (ARP) for this long. Nothing
-/// reaches it meanwhile, so stopping costs a receiver nothing; and the
-/// system itself takes up to 53 s to notice.
-pub(super) const ABSENT_NS: i64 = 7 * S;
-/// While stopped, the receiver is looked for this often.
-pub(super) const LOOK_NS: i64 = 2 * S;
-/// A port that was refused and is not any more, three looks long, is open.
-pub(super) const OPEN_NS: i64 = 3 * LOOK_NS + S;
-/// A machine that is there while its receiver stays silent is given the
-/// stream again after this: a firewall may have come between.
-pub(super) const PRESENT_AGAIN_NS: i64 = 300 * S;
+const UNHEARD_NS: i64 = 15 * S;
+const REFUSED_NS: i64 = 30 * S;
+/// Two refusals no further apart belong to one closed port: eight streams
+/// to one machine get one every 8 s each, by chance.
+const REFUSAL_GAP_NS: i64 = 30 * S;
+/// A refusal this young says that the port is closed now.
+const JUST_REFUSED_NS: i64 = 5 * S / 2;
+const GOODBYE_NS: i64 = 5 * S;
+const ABSENT_NS: i64 = 7 * S;
+const TRIAL_NS: i64 = 60 * S;
+const LOOK_NS: i64 = 7 * S / 2;
+/// Packets that have to leave in a look: half of what is due.
+const LOOK_PACKETS: u32 = 35;
+/// While stopped, the receiver is asked this often, and the first look.
+pub(super) const ASK_NS: i64 = 2 * S;
+const LOOK_WAIT_MOST_NS: i64 = 10 * S;
+const TRIAL_WAIT_NS: i64 = 8 * S;
+const TRIAL_WAIT_MOST_NS: i64 = 300 * S;
 /// How old a sign that the machine is there may be to count as "now".
 const FRESH_NS: i64 = 12 * S;
+/// Between two looks at one machine.
+const REST_NS: i64 = S;
 
 /// The sender's own reports that an answer may name.
 const REPORTS_KEPT: usize = 16;
 
-/// What the keep-alive knows of one receiver. Every time is given from
-/// outside, in nanoseconds, and none may be before the last.
+/// What the streams of this process know together of one machine they send
+/// to from one interface.
+#[derive(Debug, Default)]
+pub(super) struct Machine {
+    /// When the newest ping it answered was sent.
+    pinged: Option<i64>,
+    /// Whether it ever refused a port: it can speak, then.
+    refused: bool,
+    /// The stream that looks, and since when; and when the last look ended.
+    look: Option<(u64, i64)>,
+    rested: Option<i64>,
+    /// The streams that want to look, and when each last did.
+    waiting: Vec<(u64, Option<i64>)>,
+}
+
+impl Machine {
+    pub(super) fn answered(&mut self, asked: i64) {
+        self.pinged = self.pinged.max(Some(asked));
+    }
+
+    /// Whether a stream looks now: nothing else is sent there that may be
+    /// refused. (One that broke off without a word does not count.)
+    pub(super) fn looked_at(&self, now: i64) -> bool {
+        self.look
+            .is_some_and(|(_, since)| now - since < 3 * LOOK_NS)
+    }
+
+    /// Whether the stream `id`, which last looked at `last`, may now: the
+    /// one that waited longest is first.
+    fn may_look(&mut self, id: u64, last: Option<i64>, now: i64) -> bool {
+        if !self.waiting.iter().any(|(other, _)| *other == id) {
+            self.waiting.push((id, last));
+        }
+        let first = self.waiting.iter().min_by_key(|(id, last)| (*last, *id));
+        let turn = first.is_some_and(|(first, _)| *first == id);
+        let rested = self.rested.is_none_or(|at| now - at >= REST_NS);
+        if self.looked_at(now) || !turn || !rested {
+            return false;
+        }
+        self.waiting.retain(|(other, _)| *other != id);
+        self.look = Some((id, now));
+        true
+    }
+
+    /// The stream `id` looks and waits no more.
+    pub(super) fn leave(&mut self, id: u64, now: i64) {
+        self.waiting.retain(|(other, _)| *other != id);
+        if self.look.is_some_and(|(looking, _)| looking == id) {
+            self.look = None;
+            self.rested = Some(now);
+        }
+    }
+}
+
+/// What the sending thread does with the packets due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sending {
+    All,
+    /// A silent one every 50 ms.
+    Look,
+    None,
+}
+
+/// What the keep-alive knows of one stream's receiver. Every time is given
+/// from outside, in nanoseconds of one clock, and none before the last.
 #[derive(Debug)]
 pub(super) struct Judge {
+    id: u64,
     policy: KeepAlive,
-    /// The reports sent, newest last: the middle of each one's NTP time,
-    /// and when it was sent.
+    /// The reports sent: the middle of each one's NTP time, and when.
     sent: [(u32, i64); REPORTS_KEPT],
     next_sent: usize,
     /// Sending since.
     since: i64,
-    /// When the newest report of ours that the receiver answered was sent,
-    /// and the newest ping its machine answered: it was alive after that.
-    /// The time of the question, never of the answer, so that an answer
-    /// caught and played again proves nothing new.
+    /// No silence is older: time in which this machine itself stood still
+    /// or had no network is not the receiver's silence.
+    floor: i64,
+    /// When the newest report of ours that a receiver answered was sent.
     reported: Option<i64>,
-    pinged: Option<i64>,
-    /// When its machine last answered ARP, by the system's own table.
+    /// When the ARP table last had the address, and since when not.
     present: Option<i64>,
     absent_since: Option<i64>,
-    /// The first and the last refusal of its port, in one run.
+    /// The first and the last refusal of the port, in one run.
     refused: Option<(i64, i64)>,
     goodbye: Option<i64>,
+    /// On trial since.
+    trial: Option<i64>,
+    trial_wait: i64,
     stopped: Option<(StopReason, i64)>,
+    /// The look under way: since when, and the packets sent before it.
+    look: Option<(i64, u32)>,
+    last_look: Option<i64>,
+    /// While stopped: since when a sign says that it may be worth a look.
+    hopeful: Option<i64>,
+    next_look: i64,
+    look_wait: i64,
     stops: u64,
 }
 
 impl Judge {
-    pub(super) fn new(policy: KeepAlive, now: i64) -> Judge {
+    /// `id` tells the streams of a process apart.
+    pub(super) fn new(id: u64, policy: KeepAlive, now: i64) -> Judge {
         Judge {
+            id,
             policy,
             sent: [(0, i64::MIN); REPORTS_KEPT],
             next_sent: 0,
             since: now,
+            floor: now,
             reported: None,
-            pinged: None,
             present: None,
             absent_since: None,
             refused: None,
             goodbye: None,
+            trial: None,
+            trial_wait: TRIAL_WAIT_NS,
             stopped: None,
+            look: None,
+            last_look: None,
+            hopeful: None,
+            next_look: now,
+            look_wait: ASK_NS,
             stops: 0,
         }
     }
@@ -92,9 +203,8 @@ impl Judge {
     }
 
     /// A report on the stream came, naming `last_sr`, with a goodbye or
-    /// not. Whether it proves anything: whoever wrote it saw a report of
-    /// ours. One that does not is not a sign, neither of life nor of the
-    /// end: anybody can write it.
+    /// not. Whether whoever wrote it saw a report of ours: one that did not
+    /// is no sign, neither of life nor of the end, as anybody can write it.
     pub(super) fn report(&mut self, last_sr: u32, goodbye: bool, now: i64) -> bool {
         let asked = self
             .sent
@@ -113,28 +223,24 @@ impl Judge {
             return true;
         }
         self.reported = self.reported.max(Some(asked));
-        // The program is there after all.
+        // The port was open after all.
         if self.refused.is_some_and(|(first, _)| asked > first) {
             self.refused = None;
         }
         true
     }
 
-    /// Its machine answered the ping sent at `asked`.
-    pub(super) fn answered(&mut self, asked: i64) {
-        self.pinged = self.pinged.max(Some(asked));
-    }
-
     /// Its machine said at `now` that nothing listens on the port.
-    pub(super) fn refused(&mut self, now: i64) {
+    pub(super) fn refused(&mut self, machine: &mut Machine, now: i64) {
+        machine.refused = true;
         self.refused = match self.refused {
             Some((first, last)) if now - last <= REFUSAL_GAP_NS => Some((first, now)),
             _ => Some((now, now)),
         };
     }
 
-    /// Whether anybody on the own network has the address, as the system
-    /// says at `now`; `None`: it does not say, or the address is elsewhere.
+    /// Whether anybody on the network the stream leaves by has the
+    /// address, as the system says at `now`; `None`: it does not say.
     pub(super) fn neighbour(&mut self, there: Option<bool>, now: i64) {
         match there {
             Some(true) => {
@@ -148,11 +254,17 @@ impl Judge {
         }
     }
 
+    /// This machine stood still, or had no network, until `now`.
+    pub(super) fn stood_still(&mut self, now: i64) {
+        self.floor = now;
+        self.absent_since = None;
+    }
+
     pub(super) fn stopped(&self) -> bool {
         self.stopped.is_some()
     }
 
-    /// Whether the receiver said goodbye, and may be started again.
+    /// Whether the receiver said goodbye, and another may come.
     pub(super) fn doubtful(&self) -> bool {
         self.goodbye.is_some()
     }
@@ -162,21 +274,72 @@ impl Judge {
     }
 
     /// The newest sign of life: a report or a ping answered.
-    pub(super) fn last_sign(&self) -> Option<i64> {
-        self.reported.max(self.pinged)
+    pub(super) fn last_sign(&self, machine: &Machine) -> Option<i64> {
+        self.reported.max(machine.pinged)
     }
 
     fn strict(&self) -> bool {
         self.policy == KeepAlive::Strict
     }
 
-    /// Why the stream is to stop at `now`, if it is.
-    fn end(&mut self, now: i64) -> Option<StopReason> {
+    /// Whether a sign asked for at `at` is `most` old or younger.
+    fn within(&self, at: Option<i64>, most: i64, now: i64) -> bool {
+        at.is_some_and(|at| now - at.max(self.floor) < most)
+    }
+
+    /// Whether the ARP table is a sign of this machine: it speaks in no
+    /// other way.
+    fn by_arp(&self, machine: &Machine) -> bool {
+        !self.strict() && machine.pinged.is_none() && !machine.refused
+    }
+
+    /// Whether the machine is there now, as far as anything shows (rule 6).
+    fn here(&self, machine: &Machine, now: i64) -> bool {
+        self.absent_since.is_none()
+            && (self.within(machine.pinged, FRESH_NS, now)
+                || !self.strict() && self.within(self.present, FRESH_NS, now))
+    }
+
+    fn just_refused(&self, now: i64) -> bool {
+        self.refused
+            .is_some_and(|(_, last)| now - last < JUST_REFUSED_NS)
+    }
+
+    /// Rule 2: the receiver is gone. Whether the stream goes on, on trial.
+    fn next_receiver(&mut self, machine: &Machine, now: i64) -> bool {
+        self.reported = None;
+        // A ping as old as the silence allowed will do: if nothing follows
+        // it, that ends the stream.
+        let there = self.here(machine, now)
+            || self.absent_since.is_none() && self.within(machine.pinged, SILENCE_NS, now);
+        let open = there && !self.just_refused(now);
+        if open {
+            self.trial = Some(now);
+        }
+        open
+    }
+
+    /// Rule 3: why the stream is to stop at `now`, if it is.
+    fn end(&mut self, machine: &Machine, now: i64) -> Option<StopReason> {
         if let Some(at) = self.goodbye {
-            if self.reported.is_some_and(|r| r > at) {
+            // One of the same moment too: it left after the goodbye came.
+            if self.reported.is_some_and(|r| r >= at) {
                 self.goodbye = None;
             } else if now - at >= GOODBYE_NS {
-                return Some(StopReason::Goodbye);
+                self.goodbye = None;
+                if !self.next_receiver(machine, now) {
+                    return Some(StopReason::Goodbye);
+                }
+            }
+        }
+        if let Some(at) = self.trial {
+            if self.reported.is_some_and(|r| r > at) || now - at >= TRIAL_NS {
+                self.trial = None;
+                self.trial_wait = TRIAL_WAIT_NS;
+            } else if self.refused.is_some_and(|(_, last)| last > at) {
+                self.next_look = now + self.trial_wait;
+                self.trial_wait = (2 * self.trial_wait).min(TRIAL_WAIT_MOST_NS);
+                return Some(StopReason::Refused);
             }
         }
         if let Some((first, last)) = self.refused {
@@ -184,106 +347,138 @@ impl Judge {
                 return Some(StopReason::Refused);
             }
         }
-        if self.absent_since.is_some_and(|at| now - at >= ABSENT_NS) {
-            return Some(StopReason::Absent);
-        }
-        match (self.reported, self.pinged) {
-            (Some(at), _) if now - at >= SILENCE_NS => Some(StopReason::Silent),
-            (None, Some(at)) if now - at >= SILENCE_NS => {
-                if self.strict() || !self.here(now) {
-                    return Some(StopReason::Silent);
-                }
-                // The machine is there and only its pings are gone: as
-                // one never heard.
-                self.pinged = None;
-                None
+        if let Some(at) = self.absent_since {
+            let heard = self.reported.max(machine.pinged).is_some_and(|s| s > at);
+            if now - at >= ABSENT_NS && !heard {
+                return Some(StopReason::Absent);
             }
-            (None, None) if self.strict() && now - self.since >= NEVER_HEARD_NS => {
-                Some(StopReason::NeverHeard)
+        }
+        if self.reported.is_some() && !self.within(self.reported, SILENCE_NS, now) {
+            let refused = self.just_refused(now);
+            if !self.next_receiver(machine, now) {
+                return Some(match refused {
+                    true => StopReason::Refused,
+                    false => StopReason::Silent,
+                });
             }
-            _ => None,
-        }
-    }
-
-    /// Whether its machine is known to be there now.
-    fn here(&self, now: i64) -> bool {
-        let fresh = |at: Option<i64>| at.is_some_and(|at| now - at <= FRESH_NS);
-        self.absent_since.is_none() && (fresh(self.present) || fresh(self.pinged))
-    }
-
-    /// Whether the stream stopped at `at` for `why` goes on at `now`; it
-    /// then waits for reports again only if `Some(true)`.
-    fn again(&self, why: StopReason, at: i64, now: i64) -> Option<bool> {
-        if self.reported.is_some_and(|r| r > at) {
-            return Some(true);
-        }
-        let pinged = self.pinged.is_some_and(|p| p > at);
-        let refused_since = self
-            .refused
-            .filter(|(_, last)| *last >= at || why == StopReason::Refused);
-        // It was refused while stopped, or stopped for that, and is not
-        // any more: something listens there now.
-        if let Some((_, last)) = refused_since {
-            let open = now - last >= OPEN_NS && self.absent_since.is_none();
-            let known = !self.strict() || self.pinged.is_some_and(|p| p > last);
-            return (open && known).then_some(false);
-        }
-        if self.reported.is_none() && matches!(why, StopReason::Refused | StopReason::Goodbye) {
-            return None;
         }
         if self.reported.is_none() {
-            let back =
-                pinged || !self.strict() && why == StopReason::Absent && self.present > Some(at);
-            return back.then_some(false);
+            let heard = machine.pinged.is_some();
+            let silent = !self.within(machine.pinged, SILENCE_NS, now);
+            if heard && silent && !self.here(machine, now) {
+                return Some(StopReason::Silent);
+            }
+            if !heard && self.strict() && !self.within(Some(self.since), NEVER_HEARD_NS, now) {
+                return Some(StopReason::NeverHeard);
+            }
         }
-        let kept_from = matches!(why, StopReason::Silent | StopReason::Absent)
-            && !self.strict()
-            && self.here(now)
-            && now - at >= PRESENT_AGAIN_NS;
-        kept_from.then_some(false)
+        None
     }
 
-    /// Judges by what is known at `now`: the state, and with it whether
-    /// the stream is sent.
-    pub(super) fn judge(&mut self, now: i64) -> KeepAliveState {
+    /// Whether the machine showed itself after `at`.
+    fn sign_since(&self, machine: &Machine, at: i64) -> bool {
+        machine.pinged > Some(at) || self.by_arp(machine) && self.present > Some(at)
+    }
+
+    fn go_on(&mut self, machine: &mut Machine, now: i64, trial: bool) {
+        machine.leave(self.id, now);
+        self.stopped = None;
+        self.look = None;
+        self.hopeful = None;
+        self.look_wait = ASK_NS;
+        self.since = now;
+        self.refused = None;
+        self.absent_since = None;
+        if trial {
+            self.reported = None;
+            self.trial = Some(now);
+        }
+    }
+
+    /// Rules 4 and 5: the stream has been stopped since `at`, and `packets`
+    /// of it left so far.
+    fn look(&mut self, machine: &mut Machine, at: i64, packets: u32, now: i64) {
+        if self.reported.is_some_and(|r| r > at) {
+            self.go_on(machine, now, false);
+            return;
+        }
+        let refused = self.refused.map_or(i64::MIN, |(_, last)| last);
+        let Some((since, before)) = self.look else {
+            // Newer than the last look, too: one that ended without a sign
+            // may have found the machine off.
+            let known = at.max(refused).max(self.last_look.unwrap_or(at));
+            let sign = self.sign_since(machine, known) && self.here(machine, now);
+            self.hopeful = sign.then(|| self.hopeful.unwrap_or(now));
+            // One that reports is found quicker than by a look.
+            let asked = self.hopeful.is_some_and(|hopeful| {
+                let since = |at: i64| at >= hopeful && now - at >= S;
+                self.sent
+                    .iter()
+                    .any(|(_, at)| *at != i64::MIN && since(*at))
+            });
+            if now >= self.next_look && asked && machine.may_look(self.id, self.last_look, now) {
+                self.look = Some((now, packets));
+                self.last_look = Some(now);
+            } else if !sign {
+                machine.leave(self.id, now);
+            }
+            return;
+        };
+        let done = now - since >= LOOK_NS
+            && packets.wrapping_sub(before) >= LOOK_PACKETS
+            && self.sign_since(machine, since + LOOK_NS - S / 2);
+        if refused > since || !done && now - since >= 2 * LOOK_NS {
+            machine.leave(self.id, now);
+            self.look = None;
+            self.next_look = now + self.look_wait;
+            self.look_wait = (2 * self.look_wait).min(LOOK_WAIT_MOST_NS);
+        } else if done {
+            self.go_on(machine, now, true);
+        }
+    }
+
+    /// Judges by what is known at `now`: the state, and what is sent.
+    /// `packets` of the stream left so far.
+    pub(super) fn judge(
+        &mut self,
+        machine: &mut Machine,
+        packets: u32,
+        now: i64,
+    ) -> (KeepAliveState, Sending) {
         if self.policy == KeepAlive::Watch {
-            self.goodbye = None;
-            return self.sending(now);
+            // Only whose signs count: nothing stops, nothing is on trial.
+            if self.goodbye.is_some_and(|at| now - at >= GOODBYE_NS) {
+                let ended = self.goodbye.take();
+                self.reported = self.reported.filter(|r| Some(*r) >= ended);
+            }
+            return (self.sending(machine, now), Sending::All);
         }
         match self.stopped {
             None => {
-                if let Some(why) = self.end(now) {
+                if let Some(why) = self.end(machine, now) {
                     self.stopped = Some((why, now));
                     self.stops += 1;
+                    self.trial = None;
+                    self.goodbye = None;
+                    self.hopeful = None;
+                    self.next_look = self.next_look.max(now + ASK_NS);
                 }
             }
-            Some((why, at)) => {
-                if let Some(reports) = self.again(why, at, now) {
-                    self.stopped = None;
-                    self.since = now;
-                    self.refused = None;
-                    self.absent_since = None;
-                    if !reports {
-                        self.reported = None;
-                        self.pinged = self.pinged.filter(|p| *p > at);
-                    }
-                }
-                self.goodbye = None;
-            }
+            Some((_, at)) => self.look(machine, at, packets, now),
         }
-        match self.stopped {
-            Some((why, _)) => KeepAliveState::Stopped(why),
-            None => self.sending(now),
+        match (self.stopped, self.look) {
+            (None, _) => (self.sending(machine, now), Sending::All),
+            (Some((why, _)), Some(_)) => (KeepAliveState::Stopped(why), Sending::Look),
+            (Some((why, _)), None) => (KeepAliveState::Stopped(why), Sending::None),
         }
     }
 
-    fn sending(&self, now: i64) -> KeepAliveState {
-        let fresh = |at: Option<i64>| at.is_some_and(|at| now - at < SILENCE_NS);
-        if fresh(self.reported) {
+    fn sending(&self, machine: &Machine, now: i64) -> KeepAliveState {
+        if self.within(self.reported, SILENCE_NS, now) {
             KeepAliveState::Reporting
-        } else if fresh(self.pinged) {
+        } else if self.within(machine.pinged, SILENCE_NS, now) {
             KeepAliveState::MachineOnly
-        } else if now - self.since < UNHEARD_NS {
+        } else if self.within(Some(self.since), UNHEARD_NS, now) {
             KeepAliveState::Listening
         } else {
             KeepAliveState::Unheard
@@ -292,388 +487,4 @@ impl Judge {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A receiver as the network shows it, second by second.
-    #[derive(Clone, Copy, Default)]
-    struct Shown {
-        reports: bool,
-        pings: bool,
-        refuses: bool,
-        there: Option<bool>,
-    }
-
-    const ANYWAY: Shown = Shown {
-        reports: true,
-        pings: true,
-        refuses: false,
-        there: Some(true),
-    };
-    /// Nothing comes back, and the address is behind a router.
-    const DARK: Shown = Shown {
-        reports: false,
-        pings: false,
-        refuses: false,
-        there: None,
-    };
-
-    struct Run {
-        judge: Judge,
-        now: i64,
-        state: KeepAliveState,
-        middle: u32,
-    }
-
-    impl Run {
-        fn new(policy: KeepAlive) -> Run {
-            Run {
-                judge: Judge::new(policy, 0),
-                now: 0,
-                state: KeepAliveState::Listening,
-                middle: 1,
-            }
-        }
-
-        /// One second in which the receiver is as `shown`.
-        fn second(&mut self, shown: Shown) {
-            self.now += S;
-            let every = if self.judge.stopped() { 2 } else { 5 };
-            if self.now / S % every == 0 {
-                self.middle += 1;
-                self.judge.report_sent(self.middle, self.now);
-                if shown.reports {
-                    assert!(self.judge.report(self.middle, false, self.now));
-                }
-                if shown.pings {
-                    self.judge.answered(self.now);
-                }
-                if shown.refuses {
-                    self.judge.refused(self.now);
-                }
-            }
-            self.judge.neighbour(shown.there, self.now);
-            self.state = self.judge.judge(self.now);
-        }
-
-        fn seconds(&mut self, n: i64, shown: Shown) -> KeepAliveState {
-            for _ in 0..n {
-                self.second(shown);
-            }
-            self.state
-        }
-
-        /// Seconds until it stops, at most `most`.
-        fn until_stopped(&mut self, most: i64, shown: Shown) -> Option<(i64, StopReason)> {
-            for n in 1..=most {
-                self.second(shown);
-                if let KeepAliveState::Stopped(why) = self.state {
-                    return Some((n, why));
-                }
-            }
-            None
-        }
-
-        fn until_sending(&mut self, most: i64, shown: Shown) -> Option<i64> {
-            (1..=most).find(|_| {
-                self.second(shown);
-                !self.judge.stopped()
-            })
-        }
-    }
-
-    const HOUR: i64 = 3600;
-
-    #[test]
-    fn a_receiver_that_reports_is_never_stopped() {
-        for policy in [KeepAlive::Stop, KeepAlive::Strict] {
-            let mut run = Run::new(policy);
-            for _ in 0..3 * HOUR {
-                run.second(ANYWAY);
-                assert!(!run.judge.stopped());
-            }
-            assert_eq!(run.state, KeepAliveState::Reporting);
-        }
-    }
-
-    #[test]
-    fn one_that_was_heard_and_falls_silent_is_stopped_within_60_s() {
-        for policy in [KeepAlive::Stop, KeepAlive::Strict] {
-            for (before, after) in [
-                (ANYWAY, DARK),
-                // The program is dead, its machine is not.
-                (
-                    ANYWAY,
-                    Shown {
-                        reports: false,
-                        ..ANYWAY
-                    },
-                ),
-                (
-                    Shown {
-                        reports: false,
-                        there: None,
-                        ..ANYWAY
-                    },
-                    DARK,
-                ),
-            ] {
-                let mut run = Run::new(policy);
-                run.seconds(100, before);
-                let (after_s, why) = run.until_stopped(60, after).expect("stopped");
-                assert!(after_s >= 40, "{after_s}");
-                assert_eq!(why, StopReason::Silent);
-                // And goes on by itself when it is back.
-                run.seconds(HOUR, DARK);
-                assert!(run.judge.stopped());
-                let back = run.until_sending(10, before).expect("back");
-                assert!(back <= 2, "{back}");
-            }
-        }
-    }
-
-    #[test]
-    fn one_never_heard_goes_on_with_a_warning_and_stops_under_strict() {
-        let mut run = Run::new(KeepAlive::Stop);
-        assert_eq!(run.seconds(14, DARK), KeepAliveState::Listening);
-        assert_eq!(run.seconds(1, DARK), KeepAliveState::Unheard);
-        assert_eq!(run.seconds(24 * HOUR, DARK), KeepAliveState::Unheard);
-        assert_eq!(run.judge.stops(), 0);
-
-        let mut run = Run::new(KeepAlive::Strict);
-        let (after, why) = run.until_stopped(60, DARK).expect("stopped");
-        assert_eq!((after, why), (55, StopReason::NeverHeard));
-        assert!(run.until_sending(2, ANYWAY).is_some());
-    }
-
-    /// Whatever shows it: resolving an address (ARP) is not hearing from
-    /// the receiver, for strict.
-    #[test]
-    fn a_machine_that_only_answers_arp_is_unheard() {
-        let there = Shown {
-            there: Some(true),
-            ..DARK
-        };
-        assert_eq!(
-            Run::new(KeepAlive::Stop).seconds(HOUR, there),
-            KeepAliveState::Unheard
-        );
-        assert_eq!(
-            Run::new(KeepAlive::Strict).seconds(HOUR, there),
-            KeepAliveState::Stopped(StopReason::NeverHeard)
-        );
-    }
-
-    #[test]
-    fn an_address_nobody_has_stops_and_comes_back() {
-        let nobody = Shown {
-            there: Some(false),
-            ..DARK
-        };
-        let mut run = Run::new(KeepAlive::Stop);
-        let (after, why) = run.until_stopped(20, nobody).unwrap();
-        assert_eq!((after, why), (8, StopReason::Absent));
-        run.seconds(HOUR, nobody);
-        assert!(run.judge.stopped());
-        // A receiver that answers nothing but ARP is right too.
-        let back = run.until_sending(
-            5,
-            Shown {
-                there: Some(true),
-                ..DARK
-            },
-        );
-        assert_eq!(back, Some(1));
-        assert_eq!(run.judge.stops(), 1);
-    }
-
-    #[test]
-    fn a_refused_port_stops_after_30_s_and_an_open_one_goes_on() {
-        let refused = Shown {
-            refuses: true,
-            reports: false,
-            ..ANYWAY
-        };
-        for policy in [KeepAlive::Stop, KeepAlive::Strict] {
-            let mut run = Run::new(policy);
-            let (after, why) = run.until_stopped(60, refused).unwrap();
-            assert_eq!((after, why), (35, StopReason::Refused));
-            run.seconds(HOUR, refused);
-            assert!(run.judge.stopped());
-            // Another maker's receiver starts there: only the refusals end.
-            let open = Shown {
-                refuses: false,
-                ..refused
-            };
-            let back = run.until_sending(20, open).expect("open");
-            assert!(back <= 9, "{back}");
-            assert_eq!(run.seconds(HOUR, open), KeepAliveState::MachineOnly);
-        }
-    }
-
-    #[test]
-    fn stray_refusals_and_refusals_beside_reports_stop_nothing() {
-        let mut run = Run::new(KeepAlive::Stop);
-        for n in 0..HOUR {
-            run.second(ANYWAY);
-            // Forged, all the time.
-            run.judge.refused(run.now);
-            assert!(!run.judge.stopped(), "{n}");
-        }
-        let mut run = Run::new(KeepAlive::Stop);
-        for n in 0..HOUR {
-            run.second(Shown {
-                reports: false,
-                ..ANYWAY
-            });
-            if n % 11 == 0 {
-                run.judge.refused(run.now);
-            }
-            assert!(!run.judge.stopped(), "{n}");
-        }
-    }
-
-    #[test]
-    fn a_goodbye_stops_soon_and_a_restart_does_not() {
-        let mut run = Run::new(KeepAlive::Stop);
-        run.seconds(100, ANYWAY);
-        assert!(run.judge.report(run.middle, true, run.now));
-        let gone = Shown {
-            reports: false,
-            ..ANYWAY
-        };
-        let (after, why) = run.until_stopped(10, gone).unwrap();
-        assert_eq!((after, why), (5, StopReason::Goodbye));
-        // It said so itself: no trial later, only its report.
-        run.seconds(HOUR, gone);
-        assert!(run.judge.stopped());
-        assert!(run.until_sending(2, ANYWAY).is_some());
-
-        // Started again at once: its new report names a newer one of ours.
-        run.seconds(100, ANYWAY);
-        assert!(run.judge.report(run.middle, true, run.now));
-        run.judge.report_sent(77, run.now + 1);
-        assert!(run.judge.report(77, false, run.now + 2));
-        assert_eq!(run.until_stopped(100, ANYWAY), None);
-    }
-
-    #[test]
-    fn a_report_that_names_no_report_of_ours_is_no_sign() {
-        let mut run = Run::new(KeepAlive::Stop);
-        run.seconds(20, ANYWAY);
-        for (last_sr, goodbye) in [(0, false), (0, true), (99_999, false), (99_999, true)] {
-            assert!(!run.judge.report(last_sr, goodbye, run.now));
-        }
-        // Nor does it hold a stream: silent from now on, forgeries or not.
-        let mut stopped = false;
-        for _ in 0..60 {
-            run.second(DARK);
-            run.judge.report(0, false, run.now);
-            run.judge.report(0xdead_beef, false, run.now);
-            stopped |= run.judge.stopped();
-        }
-        assert!(stopped);
-    }
-
-    /// Caught answers played again prove nothing past the question's time.
-    #[test]
-    fn answers_played_again_keep_nothing_alive() {
-        let mut run = Run::new(KeepAlive::Stop);
-        run.seconds(100, ANYWAY);
-        let (caught, pinged) = (run.middle, run.now);
-        let stopped = (0..60).any(|_| {
-            run.second(DARK);
-            run.judge.report(caught, false, run.now);
-            run.judge.answered(pinged);
-            run.judge.stopped()
-        });
-        assert!(stopped);
-        run.seconds(HOUR, DARK);
-        run.judge.report(caught, false, run.now);
-        run.judge.answered(pinged);
-        run.second(DARK);
-        assert!(run.judge.stopped());
-        // An old goodbye does not end a stream that is answered since.
-        let mut run = Run::new(KeepAlive::Stop);
-        run.seconds(100, ANYWAY);
-        let old = run.middle;
-        run.seconds(10, ANYWAY);
-        run.judge.report(old, true, run.now);
-        assert_eq!(run.until_stopped(HOUR, ANYWAY), None);
-    }
-
-    /// A firewall that comes later and drops every answer: while the
-    /// receiver's machine is known to be there, no stream is cut off for
-    /// good.
-    #[test]
-    fn a_firewall_that_comes_later_does_not_end_a_right_receiver_for_good() {
-        let walled = Shown {
-            there: Some(true),
-            ..DARK
-        };
-        // Only pings before: goes on without a gap.
-        let mut run = Run::new(KeepAlive::Stop);
-        run.seconds(
-            100,
-            Shown {
-                reports: false,
-                ..ANYWAY
-            },
-        );
-        assert_eq!(run.until_stopped(HOUR, walled), None);
-        assert_eq!(run.state, KeepAliveState::Unheard);
-        // Reports before: stopped, then given the stream again.
-        let mut run = Run::new(KeepAlive::Stop);
-        run.seconds(100, ANYWAY);
-        assert!(run.until_stopped(60, walled).is_some());
-        assert_eq!(run.until_sending(HOUR, walled), Some(300));
-        assert_eq!(run.until_stopped(HOUR, walled), None);
-        // Strict stops as the clause says, and waits for a sign.
-        let mut run = Run::new(KeepAlive::Strict);
-        run.seconds(100, ANYWAY);
-        assert!(run.until_stopped(60, walled).is_some());
-        assert_eq!(run.until_sending(HOUR, walled), None);
-    }
-
-    #[test]
-    fn watching_only_never_stops() {
-        let mut run = Run::new(KeepAlive::Watch);
-        run.seconds(100, ANYWAY);
-        run.judge.report(run.middle, true, run.now);
-        let refused = Shown {
-            refuses: true,
-            there: Some(false),
-            ..DARK
-        };
-        assert_eq!(run.seconds(HOUR, refused), KeepAliveState::Unheard);
-        assert_eq!(run.judge.stops(), 0);
-    }
-
-    /// Reports and pings that get lost, three in ten each way.
-    #[test]
-    fn a_lossy_line_does_not_stop_a_right_receiver() {
-        let mut seed = 5u64;
-        let mut lost = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (seed >> 33) % 10 < 3
-        };
-        let mut run = Run::new(KeepAlive::Stop);
-        // What the receiver heard last.
-        let mut heard = 0;
-        for n in 0..24 * HOUR {
-            run.second(Shown {
-                there: None,
-                ..DARK
-            });
-            if n % 4 == 0 {
-                if !lost() {
-                    heard = run.middle;
-                }
-                if !lost() {
-                    run.judge.report(heard, false, run.now);
-                }
-            }
-        }
-        assert_eq!(run.judge.stops(), 0);
-    }
-}
+mod tests;

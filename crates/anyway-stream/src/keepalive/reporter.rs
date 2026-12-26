@@ -5,12 +5,13 @@
 //! (RTCP, RFC 3550 section 6; AES67-2023 clause 6.3), so that a sender
 //! knows that its receiver is there.
 //!
-//! One report goes out every 5 s or so, whatever comes in; one more, at
-//! most once a second, answers the first report of a sender that is new or
-//! was silent, and is never longer than what it answers. All of them go to
-//! one address: the stream's source, or, before any packet of it came, a
-//! sender that reports. So no forged datagram makes this machine send more
-//! than one short one to anybody.
+//! One report goes out every 5 s or so, whatever comes in, to one address:
+//! the stream's source. One more, at most once a second, answers the first
+//! report of a sender that is new or was silent, and is never longer than
+//! what it answers. A sender that is known only by its report (no packet of
+//! the stream came, and its description names no source) is answered, a
+//! datagram for a datagram, and is sent nothing by itself: so a forged
+//! address gets no more from here than the forger spent.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
@@ -137,6 +138,10 @@ struct Peer {
     /// Its last report: the middle of its NTP time, and when it came.
     last_sr: u32,
     at: i64,
+    /// Whether the stream comes from its address, or is described to.
+    known: bool,
+    /// When a report of it last came to the port after the stream's.
+    on_next: Option<i64>,
 }
 
 /// Whom to report to, and when, with no I/O.
@@ -170,12 +175,14 @@ impl Reporting {
         }
     }
 
-    /// A datagram of `from` came: the answer to it, written into `out`,
-    /// if it gets one at once.
+    /// A datagram of `from` came, to the port after the stream's
+    /// (`on_next`) or to our own: the answer to it, written into `out`, if
+    /// it gets one at once.
     fn heard(
         &mut self,
         datagram: &[u8],
         from: SocketAddrV4,
+        on_next: bool,
         media: Option<Media>,
         now: i64,
         out: &mut [u8],
@@ -204,13 +211,20 @@ impl Reporting {
         let new = self
             .peer
             .is_none_or(|peer| peer.ssrc != report.from() || now - peer.at >= NEW_AGAIN_NS);
+        let known = self.allowed.contains(from.ip())
+            || media.is_some_and(|media| media.source == *from.ip());
         self.peer = Some(Peer {
             from,
             ssrc: report.from(),
             last_sr: info.middle(),
             at: now,
+            known,
+            on_next: on_next
+                .then_some(now)
+                .or(held.and_then(|peer| peer.on_next)),
         });
-        if !new {
+        // One known by its report only has no schedule: each is answered.
+        if !new && known {
             return None;
         }
         if self.last != i64::MIN && now - self.last < S {
@@ -227,6 +241,15 @@ impl Reporting {
         Some(length)
     }
 
+    /// Whether reports leave from the port after the stream's: where the
+    /// sender's come in, so that a firewall at its end takes ours for the
+    /// answers they are.
+    fn answers_from_next(&self, now: i64) -> bool {
+        self.peer
+            .and_then(|peer| peer.on_next)
+            .is_some_and(|at| now - at < HELD_NS)
+    }
+
     fn sent(&mut self, media: Option<Media>, now: i64) {
         self.last = now;
         self.next = now + report_interval_ns();
@@ -239,7 +262,7 @@ impl Reporting {
     /// source, on the port after the stream's.
     fn to(&self, media: Option<Media>, now: i64) -> Option<SocketAddrV4> {
         let recent = |at: i64| now - at < OVER_NS;
-        if let Some(peer) = self.peer.filter(|peer| recent(peer.at)) {
+        if let Some(peer) = self.peer.filter(|peer| peer.known && recent(peer.at)) {
             return Some(peer.from);
         }
         let media = media.filter(|media| recent(media.at))?;
@@ -357,7 +380,8 @@ impl Reporter {
                 }
                 let mut out = [0u8; MAX_BYTES];
                 let goodbye = reporting.goodbye(read(&shared), local_now_ns(), &mut out);
-                if let (Some((length, to)), Some(socket)) = (goodbye, &line.socket) {
+                let socket = line.leaves_by(&reporting, local_now_ns());
+                if let (Some((length, to)), Some(socket)) = (goodbye, socket) {
                     let _ = socket.send_to(&out[..length], to);
                 }
             })?;
@@ -375,17 +399,19 @@ impl Drop for Reporter {
     }
 }
 
-/// The reporter's socket.
+/// The reporter's two sockets.
 struct Line {
     interface: Ipv4Addr,
     to: SocketAddrV4,
-    socket: Option<UdpSocket>,
-    /// Another stream is sent to the port after this one's: that port is
-    /// its receiver's, and reports go out from a port of their own.
-    given_up: bool,
-    /// Bound to any address, as the stream's own was not this machine's
-    /// then: what goes out may come from another, which the sender does
-    /// not take. Looked at again now and then.
+    /// On the port after the stream's, where a sender's first reports come
+    /// in: had only while nobody else wants that port. Tried for again and
+    /// again: another receiver of the stream may have it until it closes.
+    next: Option<UdpSocket>,
+    /// On a port of its own. A report from there tells the sender where
+    /// else to send its own.
+    own: Option<UdpSocket>,
+    /// Bound to any address, as the stream's was not this machine's then:
+    /// what goes out may come from another, which the sender does not take.
     wild: bool,
     next_try: i64,
 }
@@ -395,96 +421,118 @@ impl Line {
         Line {
             interface,
             to,
-            socket: None,
-            given_up: false,
+            next: None,
+            own: None,
             wild: false,
             next_try: i64::MIN,
         }
     }
 
-    /// Opens the socket if it is not: on the port after the stream's, when
-    /// nobody has it, else on any.
+    fn bind(&self, address: Ipv4Addr, port: u16) -> std::io::Result<UdpSocket> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        net::ignore_port_unreachable(&socket);
+        // Without sharing: refused while anybody has the port.
+        socket.bind(&SockAddr::from(SocketAddrV4::new(address, port)))?;
+        socket.set_nonblocking(true)?;
+        let _ = socket.set_recv_buffer_size(QUEUE_BYTES);
+        let _ = socket.set_tos_v4(u32::from(net::DSCP_MEDIA) << 2);
+        let socket = UdpSocket::from(socket);
+        // From now on a receiver of a stream sent to this port may have it
+        // too; its packets then end this one (see `tick`).
+        super::signs::share_port(&socket);
+        if let Some(index) = net::interface_index(self.interface) {
+            let _ = net::hold_unicast_to_interface(&socket, index);
+        }
+        Ok(socket)
+    }
+
+    /// Opens what is not open, once a second at most.
     fn open(&mut self, now: i64) {
-        if self.socket.is_some() && !self.wild || now < self.next_try {
+        if now < self.next_try || self.next.is_some() && self.own.is_some() && !self.wild {
             return;
         }
         self.next_try = now + S;
+        // The stream's own address, so that what goes out comes from where
+        // the sender sends; any, while it is not this machine's.
         let own = *self.to.ip();
-        // The stream's own address, so that what goes out comes from
-        // where the sender sends; any, when it is not this machine's.
         let assigned = crate::link::address_assigned(own);
-        if self.socket.is_some() && !assigned {
-            return;
+        if self.wild && assigned {
+            (self.next, self.own) = (None, None);
         }
         self.wild = !assigned;
-        self.socket = None;
         let address = match assigned {
             true => own,
             false => Ipv4Addr::UNSPECIFIED,
         };
-        let open = |port: u16| -> std::io::Result<UdpSocket> {
-            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-            net::ignore_port_unreachable(&socket);
-            // Without sharing: refused while anybody has the port.
-            socket.bind(&SockAddr::from(SocketAddrV4::new(address, port)))?;
-            socket.set_nonblocking(true)?;
-            let _ = socket.set_recv_buffer_size(QUEUE_BYTES);
-            let _ = socket.set_tos_v4(u32::from(net::DSCP_MEDIA) << 2);
-            let socket = UdpSocket::from(socket);
-            // From now on a receiver of a stream sent to this port may
-            // have it too; its packets then end this one (see `tick`).
-            super::signs::share_port(&socket);
-            if let Some(index) = net::interface_index(self.interface) {
-                let _ = net::hold_unicast_to_interface(&socket, index);
-            }
-            Ok(socket)
-        };
-        let next = self.to.port().checked_add(1).filter(|_| !self.given_up);
-        self.socket = next
-            .and_then(|port| open(port).ok())
-            .or_else(|| open(0).ok());
+        if self.own.is_none() {
+            self.own = self.bind(address, 0).ok();
+        }
+        if self.next.is_none() {
+            self.next = self
+                .to
+                .port()
+                .checked_add(1)
+                .and_then(|port| self.bind(address, port).ok());
+        }
+    }
+
+    fn leaves_by(&self, reporting: &Reporting, now: i64) -> Option<&UdpSocket> {
+        let next = self
+            .next
+            .as_ref()
+            .filter(|_| reporting.answers_from_next(now));
+        next.or(self.own.as_ref())
     }
 
     fn tick(&mut self, reporting: &mut Reporting, media: Option<Media>, now: i64) {
         self.open(now);
-        let Some(socket) = &self.socket else {
-            return;
-        };
         let mut buffer = [0u8; 1500];
         let mut out = [0u8; MAX_BYTES];
-        let (mut gone, mut streams) = (false, 0);
-        for _ in 0..MOST_READ {
-            let (length, from) = match socket.recv_from(&mut buffer) {
-                Ok(read) => read,
-                Err(error) if net::is_datagram_error(&error) => continue,
-                Err(_) => break,
-            };
-            let SocketAddr::V4(from) = from else {
+        let (mut gone, mut wanted) = (false, false);
+        for (socket, on_next) in [(&self.next, true), (&self.own, false)] {
+            let Some(socket) = socket else {
                 continue;
             };
-            let datagram = &buffer[..length];
-            // RTP's payload types never read as RTCP's (RFC 5761 4).
-            let is_rtp =
-                length >= 12 && datagram[0] >> 6 == 2 && !(64..96).contains(&(datagram[1] & 0x7f));
-            streams += usize::from(is_rtp);
-            if let Some(length) = reporting.heard(datagram, from, media, now, &mut out) {
-                if let Err(error) = socket.send_to(&out[..length], from) {
-                    gone |= crate::link::is_gone(&error);
+            for _ in 0..MOST_READ {
+                let (length, from) = match socket.recv_from(&mut buffer) {
+                    Ok(read) => read,
+                    Err(error) if net::is_datagram_error(&error) => continue,
+                    Err(_) => break,
+                };
+                let SocketAddr::V4(from) = from else {
+                    continue;
+                };
+                let datagram = &buffer[..length];
+                // RTP's payload types never read as RTCP's (RFC 5761 4).
+                wanted |= on_next
+                    && length >= 12
+                    && datagram[0] >> 6 == 2
+                    && !(64..96).contains(&(datagram[1] & 0x7f));
+                let answer = reporting.heard(datagram, from, on_next, media, now, &mut out);
+                if let Some(length) = answer {
+                    if let Err(error) = socket.send_to(&out[..length], from) {
+                        gone |= crate::link::is_gone(&error);
+                    }
                 }
             }
         }
         if let Some((length, to)) = reporting.due(media, now, &mut out) {
-            if let Err(error) = socket.send_to(&out[..length], to) {
-                gone |= crate::link::is_gone(&error);
+            if let Some(socket) = self.leaves_by(reporting, now) {
+                if let Err(error) = socket.send_to(&out[..length], to) {
+                    gone |= crate::link::is_gone(&error);
+                }
             }
         }
-        // More than a stray datagram or two: a stream is sent here.
-        if streams > 2 {
-            self.given_up = true;
-            self.next_try = i64::MIN;
+        if wanted {
+            // A stream is sent there: its receiver has the port, now. If
+            // there is none, and somebody forged a packet, it is ours
+            // again a second later; until then reports come and go by our
+            // own.
+            self.next = None;
+            self.next_try = now + S;
         }
-        if gone || streams > 2 {
-            self.socket = None;
+        if gone {
+            (self.next, self.own) = (None, None);
         }
     }
 }
@@ -532,13 +580,15 @@ mod tests {
         let (mut r, mut out) = (reporting(), [0; MAX_BYTES]);
         let from = at(SENDER, 40_000);
         let asked = sr(7, 9);
-        let length = r.heard(&asked, from, None, S, &mut out).expect("answered");
+        let length = r
+            .heard(&asked, from, true, None, S, &mut out)
+            .expect("answered");
         assert!(length <= asked.len(), "{length} for {}", asked.len());
         let answer = Compound::read(&out[..length]).unwrap();
         assert_eq!(answer.about(7).unwrap().last_sr, 9);
         // The next one waits for the schedule, which follows it.
         assert_eq!(
-            r.heard(&sr(7, 10), from, media(7, 2 * S), 2 * S, &mut out),
+            r.heard(&sr(7, 10), from, true, media(7, 2 * S), 2 * S, &mut out),
             None
         );
         let (length, to) = (3..12)
@@ -566,7 +616,7 @@ mod tests {
         let from = at(SENDER, 40_000);
         let soon = now + S / 5;
         assert_eq!(
-            r.heard(&sr(7, 9), from, media(7, now), soon, &mut out),
+            r.heard(&sr(7, 9), from, true, media(7, now), soon, &mut out),
             None
         );
         let (_, to) = r
@@ -586,7 +636,7 @@ mod tests {
             let from = at(Ipv4Addr::from(0x0a00_0000 | n), 1000 + (n % 60_000) as u16);
             let datagram = sr(n, n);
             asked += datagram.len();
-            if let Some(length) = r.heard(&datagram, from, None, now, &mut out) {
+            if let Some(length) = r.heard(&datagram, from, true, None, now, &mut out) {
                 answered += length;
                 count += 1;
             }
@@ -604,20 +654,30 @@ mod tests {
     fn only_the_streams_own_sender_is_reported_to() {
         let (mut r, mut out) = (reporting(), [0; MAX_BYTES]);
         for (ssrc, from) in [(8, SENDER), (7, OTHER)] {
-            let answer = r.heard(&sr(ssrc, 1), at(from, 9), media(7, S), S, &mut out);
+            let answer = r.heard(&sr(ssrc, 1), at(from, 9), true, media(7, S), S, &mut out);
             assert_eq!((answer, r.peer), (None, None));
         }
         // A forged one from its address but another port does not push it
         // aside, and does not change what it reads in the reports.
         let real = at(SENDER, 40_000);
-        assert!(r.heard(&sr(7, 1), real, media(7, S), S, &mut out).is_some());
+        assert!(r
+            .heard(&sr(7, 1), real, true, media(7, S), S, &mut out)
+            .is_some());
         for s in 2..60 {
             if s % 5 == 0 {
-                r.heard(&sr(7, s as u32), real, media(7, s * S), s * S, &mut out);
+                r.heard(
+                    &sr(7, s as u32),
+                    real,
+                    true,
+                    media(7, s * S),
+                    s * S,
+                    &mut out,
+                );
             }
             r.heard(
                 &sr(7, 0xbad),
                 at(SENDER, 666),
+                true,
                 media(7, s * S),
                 s * S,
                 &mut out,
@@ -628,14 +688,14 @@ mod tests {
         // Its port moves (NAT): followed once the old one is silent.
         let moved = at(SENDER, 50_000);
         let found = (60..90).find(|s| {
-            r.heard(&sr(7, 5), moved, media(7, s * S), s * S, &mut out);
+            r.heard(&sr(7, 5), moved, true, media(7, s * S), s * S, &mut out);
             r.peer.unwrap().from == moved
         });
         assert_eq!(found, Some(70));
         // A sender started again, with another SSRC: followed at once.
         let again = at(SENDER, 51_000);
         assert!(r
-            .heard(&sr(9, 5), again, media(9, 95 * S), 95 * S, &mut out)
+            .heard(&sr(9, 5), again, true, media(9, 95 * S), 95 * S, &mut out)
             .is_some());
     }
 
@@ -643,9 +703,12 @@ mod tests {
     fn with_a_source_filter_nobody_else_is_answered() {
         let mut r = Reporting::new(vec![SENDER], 5004, 0);
         let mut out = [0; MAX_BYTES];
-        assert_eq!(r.heard(&sr(7, 1), at(OTHER, 9), None, S, &mut out), None);
+        assert_eq!(
+            r.heard(&sr(7, 1), at(OTHER, 9), true, None, S, &mut out),
+            None
+        );
         assert!(r
-            .heard(&sr(7, 1), at(SENDER, 9), None, S, &mut out)
+            .heard(&sr(7, 1), at(SENDER, 9), true, None, S, &mut out)
             .is_some());
     }
 
@@ -728,40 +791,85 @@ mod tests {
         assert_eq!((m.ssrc, m.expected, m.received), (8, 1, 1));
     }
 
-    /// The port after the stream's belongs to a stream that is sent there.
+    /// A sender known by its report only, as before the first packet of a
+    /// stream described without its source: a datagram for a datagram.
     #[test]
-    fn a_stream_sent_to_the_next_port_gets_it() {
+    fn a_sender_known_only_by_a_report_gets_one_answer_and_no_more() {
+        let (mut r, mut out) = (reporting(), [0; MAX_BYTES]);
+        let (from, asked) = (at(OTHER, 9), sr(7, 1));
+        assert!(r.heard(&asked, from, true, None, S, &mut out).is_some());
+        for s in 2..200 {
+            assert_eq!(r.due(None, s * S, &mut out), None);
+        }
+        assert_eq!(r.goodbye(None, 200 * S, &mut out), None);
+        // The real one repeats its question, and an answer may be lost.
+        assert!(r
+            .heard(&asked, from, true, None, 201 * S, &mut out)
+            .is_some());
+        assert!(r
+            .heard(&asked, from, true, None, 203 * S, &mut out)
+            .is_some());
+    }
+
+    fn port_of(socket: &Option<UdpSocket>) -> Option<u16> {
+        Some(socket.as_ref()?.local_addr().unwrap().port())
+    }
+
+    /// Two ports in a row, free.
+    fn two_ports() -> SocketAddrV4 {
         let here = Ipv4Addr::LOCALHOST;
-        // Two ports in a row, free.
-        let to = (0..50)
+        (0..50)
             .find_map(|_| {
                 let probe = UdpSocket::bind((here, 0)).ok()?;
                 let port = probe.local_addr().ok()?.port();
                 UdpSocket::bind((here, port.checked_add(1)?)).ok()?;
                 Some(SocketAddrV4::new(here, port))
             })
-            .expect("two free ports");
+            .expect("two free ports")
+    }
+
+    /// The port after the stream's belongs to a stream that is sent there,
+    /// and is ours again when that ends, or never was.
+    #[test]
+    fn a_stream_sent_to_the_next_port_gets_it() {
+        let (here, to) = (Ipv4Addr::LOCALHOST, two_ports());
         let next = SocketAddrV4::new(here, to.port() + 1);
         let mut line = Line::new(here, to);
         line.open(0);
-        let bound = |line: &Line| line.socket.as_ref().unwrap().local_addr().unwrap().port();
-        assert_eq!(bound(&line), next.port());
+        assert_eq!(port_of(&line.next), Some(next.port()));
         // Another program's receiver may still open it.
-        let _theirs = net::open_receiver(here, next.port(), here, true).expect("opened beside");
+        let theirs = net::open_receiver(here, next.port(), here, true).expect("opened beside");
         let sender = UdpSocket::bind((here, 0)).unwrap();
-        for n in 0..5 {
-            sender.send_to(&rtp(n, 0, 1), next).unwrap();
-        }
-        // On some systems theirs gets them at once.
+        sender.send_to(&rtp(1, 0, 1), next).unwrap();
+        // On some systems theirs gets it at once.
         let mut buffer = [0; 100];
-        let theirs_at_once = _theirs.recv(&mut buffer).is_ok();
-        line.tick(&mut reporting(), None, S);
-        if !theirs_at_once {
-            assert!(line.socket.is_none(), "let go");
+        let at_once = theirs.recv(&mut buffer).is_ok();
+        let (mut r, own) = (reporting(), port_of(&line.own));
+        line.tick(&mut r, None, S);
+        if !at_once {
+            assert!(line.next.is_none(), "let go");
             sender.send_to(&rtp(9, 0, 1), next).unwrap();
-            assert!(_theirs.recv(&mut buffer).is_ok(), "now it is theirs");
-            line.tick(&mut reporting(), None, 2 * S);
-            assert_ne!(bound(&line), next.port());
+            assert!(theirs.recv(&mut buffer).is_ok(), "now it is theirs");
+            line.tick(&mut r, None, 3 * S);
+            assert!(line.next.is_none(), "theirs as long as they want it");
         }
+        drop(theirs);
+        line.tick(&mut r, None, 5 * S);
+        assert_eq!(port_of(&line.next), Some(next.port()));
+        assert_eq!(port_of(&line.own), own);
+    }
+
+    /// Two receivers of one stream: the second has the port when the first
+    /// closes.
+    #[test]
+    fn the_second_of_two_receivers_gets_the_port_after_the_first() {
+        let (here, to) = (Ipv4Addr::LOCALHOST, two_ports());
+        let (mut one, mut two) = (Line::new(here, to), Line::new(here, to));
+        one.open(0);
+        two.open(0);
+        assert!(two.next.is_none() && two.own.is_some());
+        drop(one);
+        two.open(S);
+        assert_eq!(port_of(&two.next), Some(to.port() + 1));
     }
 }
