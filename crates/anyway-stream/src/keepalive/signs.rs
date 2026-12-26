@@ -25,6 +25,36 @@ const TOKEN: usize = 16;
 /// Pings that may still be answered.
 const PINGS_KEPT: usize = 8;
 
+/// What a system without an ARP table to read (macOS, Windows) tells of an
+/// address by the way: a ping to one that nobody has is refused.
+#[derive(Default)]
+struct Address {
+    there: Option<bool>,
+    /// Pings in a row that were not refused.
+    taken: u8,
+}
+
+/// So many in a row, 2 s apart: while a system still asks for an address, it
+/// takes pings to it as if somebody had it.
+const TAKEN: u8 = 4;
+
+impl Address {
+    /// A ping was `taken`, or refused as nobody has the address. One that
+    /// never was refused says nothing: it may be behind a router.
+    fn asked(&mut self, taken: bool) {
+        self.taken = if taken {
+            self.taken.saturating_add(1)
+        } else {
+            0
+        };
+        if !taken {
+            self.there = Some(false);
+        } else if self.there.is_some() && self.taken >= TAKEN {
+            self.there = Some(true);
+        }
+    }
+}
+
 /// Pings one address.
 pub(super) struct Ping {
     interface: Ipv4Addr,
@@ -34,8 +64,7 @@ pub(super) struct Ping {
     next: usize,
     /// Whether the system lets us.
     allowed: bool,
-    /// Whether the last send said that nobody has the address.
-    unresolved: bool,
+    address: Address,
     #[cfg(not(windows))]
     socket: Option<Socket>,
     /// Answers taken as the ping was sent: Windows waits for them there.
@@ -51,7 +80,7 @@ impl Ping {
             asked: [([0; TOKEN], i64::MIN); PINGS_KEPT],
             next: 0,
             allowed: true,
-            unresolved: false,
+            address: Address::default(),
             #[cfg(not(windows))]
             socket: None,
             #[cfg(windows)]
@@ -63,10 +92,10 @@ impl Ping {
         self.allowed
     }
 
-    /// Whether the system says, at the last ping, that nobody has the
-    /// address: known on macOS and Windows only.
-    pub(super) fn unresolved(&self) -> bool {
-        self.unresolved
+    /// Whether anybody has the address, as far as the pings sent tell:
+    /// known on macOS and Windows only.
+    pub(super) fn address(&self) -> Option<bool> {
+        self.address.there
     }
 
     /// The bytes of the next ping, kept as asked at `now`; none without
@@ -148,9 +177,11 @@ impl Ping {
         let done = self
             .open()
             .and_then(|socket| socket.send_to(&echo(&token, sequence), &SockAddr::from(to)));
-        self.unresolved = false;
         match done {
-            Ok(_) => self.allowed = true,
+            Ok(_) => {
+                self.allowed = true;
+                self.address.asked(true);
+            }
             Err(error) => {
                 self.allowed = !matches!(
                     error.kind(),
@@ -160,11 +191,14 @@ impl Ping {
                     Some(libc::EPROTONOSUPPORT | libc::EACCES | libc::EPERM)
                 );
                 // What macOS gives for an address ARP does not find.
-                self.unresolved = cfg!(any(target_os = "macos", target_os = "ios"))
+                if cfg!(any(target_os = "macos", target_os = "ios"))
                     && matches!(
                         error.raw_os_error(),
                         Some(libc::EHOSTDOWN | libc::EHOSTUNREACH)
-                    );
+                    )
+                {
+                    self.address.asked(false);
+                }
                 self.socket = None;
             }
         }
@@ -205,11 +239,10 @@ impl Ping {
         let Some(token) = self.token(now) else {
             return;
         };
-        self.unresolved = false;
-        match ping(self.interface, self.to, &token, 300) {
-            Outcome::Answered => self.answered = Some(now),
-            Outcome::Unresolved => self.unresolved = true,
-            Outcome::Nothing => {}
+        let outcome = ping(self.interface, self.to, &token, 300);
+        self.address.asked(!matches!(outcome, Outcome::Unresolved));
+        if matches!(outcome, Outcome::Answered) {
+            self.answered = Some(now);
         }
     }
 
@@ -326,8 +359,8 @@ impl Neighbours {
     }
 
     /// `Some(false)`: asked for and not found. `None`: not on the own
-    /// network, or not known. `unresolved`: a ping said that nobody has it.
-    pub(super) fn read(&self, unresolved: bool) -> Option<bool> {
+    /// network, or not known. `pinged`: what the pings tell of it.
+    pub(super) fn read(&self, pinged: Option<bool>) -> Option<bool> {
         #[cfg(target_os = "linux")]
         if let Ok(table) = std::fs::read_to_string("/proc/net/arp") {
             let device = crate::net::interfaces()
@@ -337,7 +370,7 @@ impl Neighbours {
             return in_table(&table, self.to, &device);
         }
         let _ = (self.interface, self.to);
-        unresolved.then_some(false)
+        pinged
     }
 }
 
@@ -507,6 +540,28 @@ mod tests {
             ping.token(n);
         }
         assert_eq!(ping.asked_at(&first), None);
+    }
+
+    #[test]
+    fn an_address_is_there_again_once_pings_to_it_are_taken_for_a_while() {
+        let mut address = Address::default();
+        for _ in 0..100 {
+            address.asked(true);
+        }
+        assert_eq!(address.there, None, "never refused: not known");
+        address.asked(false);
+        assert_eq!(address.there, Some(false));
+        for _ in 0..3 {
+            address.asked(true);
+            assert_eq!(address.there, Some(false), "still asked for");
+        }
+        address.asked(false);
+        for _ in 0..4 {
+            address.asked(true);
+        }
+        assert_eq!(address.there, Some(true));
+        address.asked(false);
+        assert_eq!(address.there, Some(false));
     }
 
     #[test]

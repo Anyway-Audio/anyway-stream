@@ -34,9 +34,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             let mut said = None;
             while let Some(reader) = session.keep_alive(0) {
                 session.send_next(&mut tone);
-                let state = reader.status().state;
-                if said.replace(state) != Some(state) {
-                    println!("{n}: {}", state.describe(to));
+                let status = reader.status();
+                if said.replace(status.state) != Some(status.state) {
+                    println!("{n}: {}", status.describe(to));
                 }
             }
         }));

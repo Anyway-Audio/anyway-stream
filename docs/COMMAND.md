@@ -424,7 +424,8 @@ wifi or unknown link.
 
 A stream sent to one device is no use when that device is gone, and it can
 flood the network. So `send` watches the receiver, as AES67-2023 clause 6.3
-asks, and stops the stream within 60 s when the receiver is gone. It asks for
+asks, and stops the stream within 60 s when it can tell that the receiver is
+gone (its machine is, or says that the port is closed). It asks for
 it every 2 s from then on (a report and a ping) and goes on by itself when it
 is heard. Each change is said in one line.
 
@@ -433,20 +434,28 @@ is heard. Each change is said in one line.
 | The receiver reports (`anyway receive`, or any receiver with RTCP) | Sends |
 | No reports, but its machine answers pings (most other makers' devices) | Sends |
 | The receiver says goodbye, or its reports end | Sends on if its machine is there and has not just refused the port: another receiver may have it. If the port is refused in the minute after, it stops |
-| Its machine says that nothing receives on the port | Stops after 30 s of it, unless reports come |
+| Its machine says that nothing receives on the port | Stops after 30 s of it, unless reports come. A machine says so about once a second for all its ports: with eight streams to it, the last may take some 75 s |
 | Nothing any more, neither reports nor pings | Stops 45 s after the last answer. On the own network (Linux) a machine that still answers ARP counts as there |
 | Nobody on the own network has the address (Linux) | Stops after 7 s of it: nothing arrives there anyway |
 | Nothing at all, from the start | **Sends on**, with the warning "Nothing heard from the receiver": a firewall looks the same as a missing device. With `--conformance aes67=strict` it stops after 55 s |
 
-**Going on.** A receiver that reports has the stream back in about 2 s. One that
-does not is found by its port: while its machine answers pings, `send` sends silent
-packets there for 3.5 s, and goes on if none is refused. That takes some 5 to 15 s,
-and more when many streams go to one machine, as they take turns. After a wrong guess
-it waits longer each time, up to 5 minutes.
+**What is never stopped.** A machine that is there but never says that a port
+is closed (many firewalls, Windows' among them) is sent to on and on after its receiver
+has ended, also with `--conformance aes67=strict`.
 
-**What stays stopped.** Behind a router, a receiver that shows no sign at all
-(a firewall that came later and drops everything, say) stays stopped until it
-is heard, though it may be there. `--keep-alive watch` sends all the same.
+**Going on.** A receiver that reports has the stream back in about 2 s. One that
+does not has it as soon as its machine answers, if only the machine was
+missing (a cable, a switch). If its port was refused, `send` looks whether it is open: silent
+packets for 3.5 s while its machine answers, and it goes on if none is
+refused. That takes some 5 to 15 s; many streams to one machine take turns, about
+5 s each. After a wrong guess it waits longer each time, up to a minute, and says
+"looks again in N s". (In a pair whose other path plays, the packets of a look
+carry the programme, as both paths have to be equal.)
+
+**What stays stopped** until it is heard, though it may be there: behind a router,
+a receiver whose machine answers no pings and that sends no reports, once its port
+was refused or a firewall drops everything. On macOS and Windows the same on the own network, after a
+refusal. `--keep-alive watch` sends all the same.
 
 Pings need no privilege. Where Linux forbids them (`net.ipv4.ping_group_range`),
 `send` says so. Tried on Linux only: on macOS and Windows the parts other than

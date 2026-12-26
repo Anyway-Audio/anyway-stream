@@ -388,16 +388,18 @@ def eight(lab, reports, how, apart=False):
         l.split() for l in lab.on(lab.b, "cat /proc/net/snmp").splitlines() if l.startswith("Icmp:")
     ]
     refusals = sent[head.index("OutDestUnreachs")]
-    # Stopped within 60 s; one that started on trial may be on for a second.
+    # The refusals fall to the streams by chance, one a second for all: the
+    # last of eight that go by them alone may take more than 60 s. One that
+    # started on trial may be on for a second.
     most = 200 if apart else 60
-    after = sum(rates[6:]) / len(rates[6:])
+    after = sum(rates[9:]) / len(rates[9:])
     assert after < most, f"{after:.0f} packets/s: {rates}"
     lab.receive(*more, sdp=names[3])
     since = time.monotonic()
     while lab.rate(1) < 800:
         assert time.monotonic() - since < 330, "the one opened again is not sent to"
     back = time.monotonic() - since
-    return f"{after:.0f} packets/s from 60 to 300 s ({rates}), {refusals} refusals; one opened again: back in {back:.0f} s"
+    return f"{after:.0f} packets/s from 90 to 300 s ({rates}), {refusals} refusals; one opened again: back in {back:.0f} s"
 
 
 def eight_closed(lab):
@@ -433,6 +435,114 @@ def closed_then_off(lab, ping=True):
     rates = lab.rates(240)
     assert max(rates) < 25, rates
     return f"closed: stopped after {after} s; then switched off: at most {max(rates)} packets/s"
+
+
+def closed_then_off_silent(lab):
+    """No pings on the own network: only ARP shows the machine, and is late to
+    forget it. One wrong trial, no more."""
+    lab.on(lab.b, "sysctl -qw net.ipv4.icmp_echo_ignore_all=1")
+    send, receive = lab.send(), lab.receive()
+    assert send.wait_for("reports", 10) is not None
+    time.sleep(8)
+    receive.end()
+    stopped(send, 15)
+    time.sleep(14)
+    sh(f"ip -n {lab.sw} link set pb down")
+    rates = lab.rates(300)
+    on = [n for n, rate in enumerate(rates) if rate > 25]
+    assert len(on) <= 7 and max(rates[12:]) < 25, rates
+    return f"sent to for {len(on) * 10} s at most, by mistake: {rates}"
+
+
+def late(lab, *more):
+    """A receiver without reports opens a minute after the send."""
+    send = lab.send(*more)
+    after = stopped(send, 60, "nothing receives on that port")
+    time.sleep(max(0, 60 - (time.monotonic() - send.began)))
+    lab.receive("--rtcp", "off")
+    back = send.wait_for(AGAIN, 120)
+    assert back is not None, "never sent again"
+    never(send, 90)
+    flows(lab)
+    return f"stopped after {after} s, back {back} s after the receiver opened"
+
+
+def noping_late(lab):
+    return late(lab)
+
+
+def noping_target(lab):
+    lab.on(lab.b, "sysctl -qw net.ipv4.icmp_echo_ignore_all=1")
+    return late(lab)
+
+
+def off_late(lab):
+    return late(lab, "--rtcp", "off")
+
+
+def off_restart(lab):
+    send = lab.send("--rtcp", "off")
+    receive = lab.receive("--rtcp", "off")
+    time.sleep(15)
+    receive.end(signal.SIGKILL)
+    time.sleep(40)
+    lab.receive("--rtcp", "off")
+    assert send.said(STOPPED), "not stopped"
+    back = send.wait_for(AGAIN, 60)
+    assert back is not None, "never sent again"
+    never(send, 90)
+    flows(lab)
+    return f"away for 40 s: back in {back} s"
+
+
+def off_cable(lab):
+    send = lab.send("--rtcp", "off")
+    lab.receive("--rtcp", "off")
+    time.sleep(15)
+    sh(f"ip -n {lab.sw} link set pb down")
+    after = stopped(send, 60)
+    time.sleep(20)
+    sh(f"ip -n {lab.sw} link set pb up")
+    back = send.wait_for(AGAIN, 60)
+    assert back is not None, "never sent again"
+    never(send, 90)
+    flows(lab)
+    return f"stopped after {after} s, back {back} s after the cable"
+
+
+def many(lab, count):
+    """All ports open all along; one cable fault stops them all."""
+    lab.programs.append(Program(
+        lab.a, os.path.join(os.path.dirname(ANYWAY), "examples", "unicast_sends"),
+        SENDER, lab.to, str(count), lab.dir,
+    ))
+    lab.programs.append(Program(
+        lab.b, sys.executable, "-c",
+        "import select, socket\nall = []\n"
+        f"for n in range({count}):\n"
+        "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setblocking(False)\n"
+        "    s.bind((chr(48) + '.0.0.0', 5004 + 2 * n)); all.append(s)\n"
+        "while True:\n"
+        "    for s in select.select(all, [], [])[0]: s.recv(2000)",
+    ))
+    time.sleep(20)
+    whole = lab.rate(5)
+    assert whole > 900 * count, f"{whole:.0f} packets/s"
+    sh(f"ip -n {lab.sw} link set pb down")
+    time.sleep(90)
+    assert lab.rate(5) < 25 + 2 * count, "not stopped"
+    sh(f"ip -n {lab.sw} link set pb up")
+    began = time.monotonic()
+    while lab.rate(1) < 900 * count:
+        assert time.monotonic() - began < 60, "not all are sent to again"
+    back = time.monotonic() - began
+    rates = lab.rates(60)
+    assert min(rates) > 900 * count, rates
+    return f"all {count} back within {back:.0f} s of the cable"
+
+
+def sixteen_cable(lab):
+    return many(lab, 16)
 
 
 def closed_then_off_routed(lab):
@@ -746,6 +856,8 @@ ALL = [
     eight_others_killed_apart, closed_then_off, closed_then_off_routed,
     closed_then_off_routed_no_ping, gone_routed, overlap, to_old, to_other, to_other_late,
     crash_to_old, port_beside, static_arp, forged_rtp, forged_rtp_always, reflected, frozen,
+    closed_then_off_silent, noping_late, noping_target, off_late, off_restart, off_cable,
+    sixteen_cable,
 ]
 
 
@@ -760,7 +872,7 @@ def main():
         try:
             lab = Lab(
                 f"k{n}",
-                ping=scenario is not no_ping,
+                ping=scenario not in (no_ping, noping_late),
                 routed="routed" in scenario.__name__,
             )
             print(f"ok    {scenario.__name__}: {scenario(lab)}", flush=True)

@@ -132,7 +132,7 @@ impl World {
             self.tokens -= 1.0;
             let pick = self.chance() as usize * 1009 % at_closed.len();
             if let Some(n) = at_closed.swap_remove(pick) {
-                streams[n].judge.refused(&mut machines[of(n)], now);
+                streams[n].judge.refused(now);
             }
         }
         for (n, s) in streams.iter_mut().enumerate() {
@@ -393,6 +393,65 @@ fn eight_streams_to_one_closed_machine_stay_stopped() {
     }
 }
 
+/// A receiver opened long after the send, on a machine that answers no ping
+/// but refuses a closed port: ARP shows it.
+#[test]
+fn one_that_answers_no_ping_is_found_when_it_opens_late() {
+    let mut run = Run::new(KeepAlive::Stop, Port::Closed);
+    run.world.pings = false;
+    assert!(run.until(true, 60).is_some());
+    run.seconds(HOUR);
+    run.ports(Port::Open);
+    let back = run.until(false, 30).expect("found");
+    assert!(back < 16.0, "{back}");
+    assert_eq!(run.until(true, HOUR), None);
+    // Another port of that machine refused once is no reason against it.
+    let mut run = Run::many(2, KeepAlive::Stop, Port::Open);
+    run.world.pings = false;
+    run.streams[1].port = Port::Closed;
+    run.seconds(100);
+    run.world.on = false;
+    assert!(run.until(true, 60).is_some());
+    run.seconds(100);
+    run.world.on = true;
+    assert!(run.until(false, 5).is_some());
+}
+
+/// One cable fault for sixteen receivers without reports: nobody refused
+/// anything, so all of them go on together when the machine answers.
+#[test]
+fn after_a_cable_fault_all_go_on_at_once() {
+    for (pings, near) in [(true, true), (true, false), (false, true)] {
+        let mut run = Run::many(16, KeepAlive::Stop, Port::Open);
+        (run.world.pings, run.world.near) = (pings, near);
+        run.seconds(30);
+        run.world.on = false;
+        run.seconds(90);
+        assert!(run.streams.iter().all(|s| s.state.is_stopped()));
+        run.world.on = true;
+        run.seconds(4);
+        let back = run.streams.iter().filter(|s| s.sending == Sending::All);
+        assert_eq!(back.count(), 16, "{pings} {near}");
+        assert_eq!(run.until(true, HOUR), None);
+    }
+}
+
+/// Restarted again and again: no wait is longer than a minute and a look.
+#[test]
+fn a_receiver_that_restarts_often_waits_a_minute_at_most() {
+    let mut run = Run::new(KeepAlive::Stop, Port::Open);
+    run.seconds(100);
+    let mut longest = 0.0f64;
+    for _ in 0..30 {
+        run.ports(Port::Closed);
+        run.seconds(1);
+        run.ports(Port::Open);
+        longest = longest.max(run.until(false, HOUR).expect("back"));
+        run.seconds(20);
+    }
+    assert!((30.0..75.0).contains(&longest), "{longest}");
+}
+
 /// Closed, and then its computer is shut down: the refusals end, and so
 /// does everything else.
 #[test]
@@ -407,8 +466,16 @@ fn a_machine_switched_off_after_a_goodbye_gets_nothing() {
             assert!((4.9..6.0).contains(&after), "{after}");
             run.seconds(14);
             run.world.on = false;
-            assert!(run.rate(HOUR) < 0.1, "{pings} {near}");
-            assert_eq!(run.streams[0].judge.stops(), 1);
+            let packets = run.rate(HOUR) * HOUR as f64;
+            if near && !pings && policy == KeepAlive::Stop {
+                // Only the ARP table shows this one, and that is late to
+                // forget it: one wrong trial, till it does.
+                assert!(packets < 50_000.0, "{packets}");
+                assert!(run.streams[0].judge.stops() <= 2);
+            } else {
+                assert!(packets < 360.0, "{pings} {near}: {packets}");
+                assert_eq!(run.streams[0].judge.stops(), 1);
+            }
         }
     }
 }
@@ -505,7 +572,7 @@ fn loss_and_forged_refusals_stop_no_receiver() {
     for _ in 0..10 * HOUR {
         run.step();
         let now = run.world.now;
-        run.streams[0].judge.refused(&mut run.machines[0], now);
+        run.streams[0].judge.refused(now);
         assert!(!run.state().is_stopped());
     }
 }

@@ -115,7 +115,8 @@ signs that nobody signs. What a stranger can do with it:
   neither hold a stream nor end it with reports. But he can end one whose receiver
   sends no reports, with forged "port unreachable" from the receiver's
   address: he has to go through the sender's ports, and it lasts as long as he
-  goes on. Packets forged to the receiver's port for reports (the stream's
+  goes on and up to a minute after. One who knows the port needs only a packet
+  or two a minute. Packets forged to the receiver's port for reports (the stream's
   plus one) can slow its first report down. A flood of some 100,000 packets a
   second to that port, or to the sender's, can drown the reports; pings then
   carry the stream, and where they do not pass it stops for some seconds.

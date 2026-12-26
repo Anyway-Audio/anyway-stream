@@ -82,9 +82,15 @@ impl Receivers {
         self.legs
             .iter()
             .filter_map(|(reader, status)| {
-                let words = match status.state {
-                    KeepAliveState::Unheard => "nothing heard from the receiver",
-                    KeepAliveState::Stopped(_) => "stopped, looking for the receiver",
+                let left = status.next_look_ns.map(|at| at - local_now_ns());
+                let words = match (status.state, left) {
+                    (KeepAliveState::Unheard, _) => "nothing heard from the receiver".to_string(),
+                    (KeepAliveState::Stopped(_), Some(left)) if left > 0 => {
+                        format!("stopped, looks again in {} s", left / 1_000_000_000 + 1)
+                    }
+                    (KeepAliveState::Stopped(_), _) => {
+                        "stopped, looking for the receiver".to_string()
+                    }
                     _ => return None,
                 };
                 Some(format!(" | {} {words}", reader.receiver()))
@@ -94,7 +100,7 @@ impl Receivers {
 }
 
 fn change(reader: &KeepAliveReader, was: KeepAliveState, now: KeepAliveStatus, at: i64) -> String {
-    let words = now.state.describe(reader.receiver());
+    let words = now.describe(reader.receiver());
     if !now.state.is_stopped() {
         return match was {
             KeepAliveState::Stopped(_) => format!("Sending again: {words}."),

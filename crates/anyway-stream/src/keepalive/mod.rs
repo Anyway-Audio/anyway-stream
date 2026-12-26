@@ -152,7 +152,8 @@ impl KeepAliveState {
         matches!(self, KeepAliveState::Stopped(_))
     }
 
-    /// The state in words, for a stream sent to `receiver`.
+    /// The state in words, for a stream sent to `receiver`. What a stopped
+    /// one waits for: [`KeepAliveStatus::describe`].
     pub fn describe(self, receiver: Ipv4Addr) -> String {
         match self {
             KeepAliveState::Listening => format!("listening for the receiver at {receiver}"),
@@ -180,7 +181,7 @@ impl KeepAliveState {
                         format!("nothing was ever heard from the receiver at {receiver}")
                     }
                 };
-                format!("stopped: {why}. Asking for it every 2 s; goes on when it is heard")
+                format!("stopped: {why}")
             }
         }
     }
@@ -200,9 +201,32 @@ pub struct KeepAliveStatus {
     /// (Linux: `net.ipv4.ping_group_range`), so that only a receiver that
     /// reports is ever heard.
     pub can_ping: bool,
+    /// While stopped: when the receiver's port is looked at next, by
+    /// [`net::local_now_ns`]'s clock, after the stream went on and the port
+    /// was refused again; `None` when there is no such wait.
+    pub next_look_ns: Option<i64>,
 }
 
-const STATUS_WORDS: usize = 3;
+impl KeepAliveStatus {
+    /// The state in words, for a stream sent to `receiver`; for a stopped
+    /// one, with what it waits for.
+    pub fn describe(&self, receiver: Ipv4Addr) -> String {
+        let words = self.state.describe(receiver);
+        if !self.state.is_stopped() {
+            return words;
+        }
+        let left = self.next_look_ns.map(|at| at - local_now_ns());
+        match left.filter(|left| *left > 0) {
+            Some(left) => {
+                let seconds = (left + 999_999_999) / 1_000_000_000;
+                format!("{words}. Looks again in {seconds} s")
+            }
+            None => format!("{words}. Asking for it every 2 s; goes on when it is heard"),
+        }
+    }
+}
+
+const STATUS_WORDS: usize = 4;
 const CANNOT_PING: u64 = 1 << 8;
 
 /// Reads one leg's [`KeepAliveStatus`] from any thread, without a lock.
@@ -219,12 +243,14 @@ impl KeepAliveReader {
 
     /// The status as last judged: five times a second.
     pub fn status(&self) -> KeepAliveStatus {
-        let [state, sign, stops] = self.shared.status.read();
+        let [state, sign, stops, look] = self.shared.status.read();
+        let time = |word: u64| Some(word as i64).filter(|ns| *ns != i64::MIN);
         KeepAliveStatus {
             state: KeepAliveState::from_word(state & 0xff),
-            last_sign_ns: Some(sign as i64).filter(|ns| *ns != i64::MIN),
+            last_sign_ns: time(sign),
             stops,
             can_ping: state & CANNOT_PING == 0,
+            next_look_ns: time(look),
         }
     }
 }
@@ -394,7 +420,7 @@ impl Watcher {
             sending: AtomicU8::new(0),
             from_port: AtomicU16::new(0),
             media: Snapshot::new([0; MEDIA_WORDS]),
-            status: Snapshot::new([0, i64::MIN as u64, 0]),
+            status: Snapshot::new([0, i64::MIN as u64, 0, i64::MIN as u64]),
         });
         let bell = Arc::new(Bell::default());
         let mut watch = Watch::new(shared.clone(), policy, reports, rate);
@@ -575,6 +601,7 @@ impl Watch {
             state.word() | cannot,
             sign.unwrap_or(i64::MIN) as u64,
             self.judge.stops(),
+            self.judge.waits_until(now).unwrap_or(i64::MIN) as u64,
         ]);
     }
 
@@ -591,12 +618,12 @@ impl Watch {
             let mut machine = locked(&self.machine);
             self.ping.read(|asked| machine.answered(asked));
             if refused {
-                self.judge.refused(&mut machine, now);
+                self.judge.refused(now);
             }
             machine.looked_at(now)
         };
         if slow {
-            let there = self.neighbours.read(self.ping.unresolved());
+            let there = self.neighbours.read(self.ping.address());
             self.judge.neighbour(there, now);
         }
         // After a goodbye, one a second: a receiver that is only started
@@ -673,6 +700,10 @@ impl Watch {
         let Some((ssrc, info)) = self.info(now) else {
             return;
         };
+        // With reports off, too: the judge gives a receiver that reports
+        // its time before it looks for another.
+        self.last_report = now;
+        self.judge.report_sent(info.middle(), now);
         let (to, port) = (*self.shared.to.ip(), self.shared.to.port());
         let mut out = [0u8; MAX_BYTES];
         let length = Outgoing::new(ssrc, &self.cname)
@@ -695,8 +726,6 @@ impl Watch {
             // Opened again for the next one: the address may be new.
             self.rtcp = None;
         }
-        self.last_report = now;
-        self.judge.report_sent(info.middle(), now);
     }
 
     fn read_reports(&mut self, now: i64) {

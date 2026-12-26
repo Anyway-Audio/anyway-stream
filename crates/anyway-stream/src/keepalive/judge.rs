@@ -5,11 +5,11 @@
 //!
 //! 1. **Signs.** An answered report says that a receiver is there. An
 //!    answered ping says that its machine is; so does the ARP table, for a
-//!    machine that never answered or refused anything else, and never for
-//!    strict. Each counts from when it was *asked for*, so a late or
-//!    repeated answer proves nothing new. A refusal says that the port was
-//!    closed then. That none comes says nothing: a machine sends about one
-//!    a second, for all its ports together, and one that is off sends none.
+//!    machine that never answered a ping, and never for strict. Each counts
+//!    from when it was *asked for*, so a late or repeated answer proves
+//!    nothing new. A refusal says that the port was closed then. That none
+//!    comes says nothing: a machine sends about one a second, for all its
+//!    ports together, and one that is off sends none.
 //! 2. **A receiver ends, the stream need not.** After a goodbye (5 s), or
 //!    45 s without a report, that receiver is forgotten. The stream goes on
 //!    if the machine is there and the port was not refused just now: another
@@ -19,19 +19,23 @@
 //!    on trial; nobody has the address for 7 s, and nothing was answered
 //!    since; everything that was heard is silent for 45 s. Never heard:
 //!    strict only.
-//! 4. **Goes on** at a report asked for after the stop, at once. Else at a
-//!    look: 3.5 s of silent packets, 20 a second, none refused, and a ping
-//!    answered that was asked for at its end. A look begins only when a
-//!    sign is newer than the stop, the last refusal and the last look, and
-//!    a report sent after that sign had a second to be answered. Then on
-//!    trial, as in 2.
+//! 4. **Goes on** at a report asked for after the stop, at once. At any sign
+//!    of the machine, if only the machine was missing and the port was not
+//!    refused: at once too, on trial, so that many streams come back
+//!    together after one fault. Else at a look: 3.5 s of silent packets, 20
+//!    a second, none refused, and a ping answered that was asked for at its
+//!    end. A look begins only when a sign is newer than the stop, the last
+//!    refusal and the last look, and a report had a second to be answered
+//!    since. Then on trial, as in 2.
 //! 5. **Patience.** A look that is refused ends at once, and the next waits
 //!    longer (2 s, up to 10); after a trial that is refused, 8 s, doubled
-//!    each time up to 5 minutes. Streams of this process to one machine
+//!    each time up to a minute. Streams of this process to one machine
 //!    look in turn, and hold their reports back meanwhile, so that the
 //!    refusals go to the one that looks.
 //! 6. **Not decided** is: go on, and say so, as long as the machine shows
-//!    any sign, or never did.
+//!    any sign, or never did. So a machine that never says that a port is
+//!    closed is sent to on and on; and one that only ARP shows is on trial
+//!    once more after it was switched off, until the table forgets it.
 
 use super::{KeepAlive, KeepAliveState, StopReason};
 
@@ -61,7 +65,7 @@ const LOOK_PACKETS: u32 = 35;
 pub(super) const ASK_NS: i64 = 2 * S;
 const LOOK_WAIT_MOST_NS: i64 = 10 * S;
 const TRIAL_WAIT_NS: i64 = 8 * S;
-const TRIAL_WAIT_MOST_NS: i64 = 300 * S;
+const TRIAL_WAIT_MOST_NS: i64 = 60 * S;
 /// How old a sign that the machine is there may be to count as "now".
 const FRESH_NS: i64 = 12 * S;
 /// Between two looks at one machine.
@@ -76,8 +80,6 @@ const REPORTS_KEPT: usize = 16;
 pub(super) struct Machine {
     /// When the newest ping it answered was sent.
     pinged: Option<i64>,
-    /// Whether it ever refused a port: it can speak, then.
-    refused: bool,
     /// The stream that looks, and since when; and when the last look ended.
     look: Option<(u64, i64)>,
     rested: Option<i64>,
@@ -158,6 +160,8 @@ pub(super) struct Judge {
     /// On trial since.
     trial: Option<i64>,
     trial_wait: i64,
+    /// After a trial that was refused: when the next look may begin.
+    waits_until: Option<i64>,
     stopped: Option<(StopReason, i64)>,
     /// The look under way: since when, and the packets sent before it.
     look: Option<(i64, u32)>,
@@ -186,6 +190,7 @@ impl Judge {
             goodbye: None,
             trial: None,
             trial_wait: TRIAL_WAIT_NS,
+            waits_until: None,
             stopped: None,
             look: None,
             last_look: None,
@@ -231,8 +236,7 @@ impl Judge {
     }
 
     /// Its machine said at `now` that nothing listens on the port.
-    pub(super) fn refused(&mut self, machine: &mut Machine, now: i64) {
-        machine.refused = true;
+    pub(super) fn refused(&mut self, now: i64) {
         self.refused = match self.refused {
             Some((first, last)) if now - last <= REFUSAL_GAP_NS => Some((first, now)),
             _ => Some((now, now)),
@@ -264,6 +268,17 @@ impl Judge {
         self.stopped.is_some()
     }
 
+    /// While stopped after a wrong trial: when the port is looked at next.
+    pub(super) fn waits_until(&self, now: i64) -> Option<i64> {
+        self.waits_until.filter(|at| self.stopped() && *at > now)
+    }
+
+    /// Reports that left, up to those kept.
+    #[cfg(test)]
+    pub(super) fn reports_sent(&self) -> usize {
+        self.sent.iter().filter(|(_, at)| *at != i64::MIN).count()
+    }
+
     /// Whether the receiver said goodbye, and another may come.
     pub(super) fn doubtful(&self) -> bool {
         self.goodbye.is_some()
@@ -287,10 +302,10 @@ impl Judge {
         at.is_some_and(|at| now - at.max(self.floor) < most)
     }
 
-    /// Whether the ARP table is a sign of this machine: it speaks in no
-    /// other way.
+    /// Whether the ARP table is a sign of this machine: it answers no pings,
+    /// or this one may not ping.
     fn by_arp(&self, machine: &Machine) -> bool {
-        !self.strict() && machine.pinged.is_none() && !machine.refused
+        !self.strict() && machine.pinged.is_none()
     }
 
     /// Whether the machine is there now, as far as anything shows (rule 6).
@@ -338,6 +353,7 @@ impl Judge {
                 self.trial_wait = TRIAL_WAIT_NS;
             } else if self.refused.is_some_and(|(_, last)| last > at) {
                 self.next_look = now + self.trial_wait;
+                self.waits_until = Some(self.next_look);
                 self.trial_wait = (2 * self.trial_wait).min(TRIAL_WAIT_MOST_NS);
                 return Some(StopReason::Refused);
             }
@@ -386,6 +402,7 @@ impl Judge {
         self.look = None;
         self.hopeful = None;
         self.look_wait = ASK_NS;
+        self.waits_until = None;
         self.since = now;
         self.refused = None;
         self.absent_since = None;
@@ -395,11 +412,23 @@ impl Judge {
         }
     }
 
-    /// Rules 4 and 5: the stream has been stopped since `at`, and `packets`
-    /// of it left so far.
-    fn look(&mut self, machine: &mut Machine, at: i64, packets: u32, now: i64) {
+    /// Rules 4 and 5: the stream has been stopped for `why` since `at`, and
+    /// `packets` of it left so far.
+    fn look(
+        &mut self,
+        machine: &mut Machine,
+        (why, at): (StopReason, i64),
+        packets: u32,
+        now: i64,
+    ) {
         if self.reported.is_some_and(|r| r > at) {
             self.go_on(machine, now, false);
+            return;
+        }
+        let missing = matches!(why, StopReason::Absent | StopReason::Silent);
+        let unrefused = self.refused.is_none_or(|(_, last)| last < at - TRIAL_NS);
+        if missing && unrefused && self.sign_since(machine, at) && self.here(machine, now) {
+            self.go_on(machine, now, true);
             return;
         }
         let refused = self.refused.map_or(i64::MIN, |(_, last)| last);
@@ -464,7 +493,7 @@ impl Judge {
                     self.next_look = self.next_look.max(now + ASK_NS);
                 }
             }
-            Some((_, at)) => self.look(machine, at, packets, now),
+            Some(stopped) => self.look(machine, stopped, packets, now),
         }
         match (self.stopped, self.look) {
             (None, _) => (self.sending(machine, now), Sending::All),

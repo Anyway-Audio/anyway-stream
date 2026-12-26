@@ -278,3 +278,39 @@ fn a_receiver_whose_port_changes_is_heard_from_every_port() {
     }
     assert!(signs.is_sorted_by(|a, b| a < b), "{signs:?}");
 }
+
+#[test]
+fn a_stopped_stream_says_what_it_waits_for() {
+    let mut status = KeepAliveStatus {
+        state: KeepAliveState::Stopped(StopReason::Refused),
+        last_sign_ns: None,
+        stops: 1,
+        can_ping: true,
+        next_look_ns: None,
+    };
+    let to = Ipv4Addr::new(192, 0, 2, 9);
+    let waits = "goes on when it is heard";
+    assert!(status.describe(to).ends_with(waits));
+    status.next_look_ns = Some(local_now_ns() + 31_500_000_000);
+    let words = status.describe(to);
+    assert!(words.ends_with("Looks again in 32 s"), "{words}");
+    status.next_look_ns = Some(local_now_ns() - 1);
+    assert!(status.describe(to).ends_with(waits));
+    status.state = KeepAliveState::Reporting;
+    assert_eq!(status.describe(to), status.state.describe(to));
+}
+
+/// With no reports to send, a stream that is stopped looks all the same: a
+/// look waits for a report that had its time, sent or not.
+#[test]
+fn without_reports_a_look_is_not_held_back() {
+    let here = Ipv4Addr::LOCALHOST;
+    let to = SocketAddrV4::new(here, two_ports());
+    let watcher = Watcher::start(here, to, KeepAlive::Stop, false, 48_000, 1_000_000).unwrap();
+    let now = local_now_ns();
+    watcher.shared.media.write([7, now as u64, 1, 100]);
+    let mut watch = Watch::new(watcher.shared.clone(), KeepAlive::Stop, false, 48_000);
+    watch.report(now);
+    assert!(watch.rtcp.is_none(), "none is sent");
+    assert_eq!(watch.judge.reports_sent(), 1);
+}

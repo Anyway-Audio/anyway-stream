@@ -16,8 +16,9 @@ under them and stay as written.
 ### Added: a unicast send stops when its receiver is gone (AES67-2023 6.3)
 
 - **Changed** `anyway send --dest <unicast address>`: it watches the receiver,
-  stops within 60 s when it is gone, asks for it every 2 s, and goes on by
-  itself when it is heard. Before, it sent for ever. A receiver never heard is still sent
+  stops within 60 s when it can tell that it is gone, asks for it every 2 s,
+  and goes on by itself when it is heard. A machine that is there but never says
+  that a port is closed (many firewalls) is sent to on and on. Before, it sent for ever. A receiver never heard is still sent
   to, now with a warning; `--conformance aes67=strict` gives it up.
   `--keep-alive watch` never stops, `--keep-alive off` is as before.
 - **Added** RTCP reports on unicast streams, both ways, about every 5 s, on the

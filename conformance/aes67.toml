@@ -513,7 +513,7 @@ id = "6.3-13"
 level = "should"
 feature = "A unicast sender stops within 60 s of its receiver going"
 answer = "partial"
-strict = "yes"
+strict = "partial"
 evidence = [
   "test:one_that_was_heard_and_falls_silent_is_stopped_within_60_s",
   "test:one_never_heard_goes_on_with_a_warning_and_stops_under_strict",
@@ -521,7 +521,7 @@ evidence = [
   "test:eight_streams_to_one_closed_machine_stay_stopped",
 ]
 departures = ["aes67.unicast-keepalive"]
-note = "`anyway send`; a program that uses the library asks for it. A receiver that was heard. One never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux"
+note = "`anyway send`; a program that uses the library asks for it. A receiver whose machine is gone, or says that the port is closed. A machine that is there but never says so (many firewalls) is sent to on and on, also under strict. Eight streams to one machine without reports share its refusals, and the last may take some 75 s. A receiver never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux"
 
 [[section.statement]]
 id = "6.3-14"
