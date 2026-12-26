@@ -845,6 +845,9 @@ pub enum ReceiveEvent {
         leg: usize,
         /// The address.
         address: Ipv4Addr,
+        /// More than one address sends there. At most four are told apart, so
+        /// the right device may be none of those named to the program.
+        several: bool,
     },
     /// Copies on leg `leg` carried other bytes than the copy played under
     /// the same SSRC, sequence number and timestamp (`copies` of them so
@@ -1192,7 +1195,19 @@ impl fmt::Display for ReceiveEvent {
                 "The other sender on path {}, {address}, is no longer heard as one.",
                 leg_name(*leg)
             ),
-            ReceiveEvent::OnlyStrangers { leg, address } => write!(
+            ReceiveEvent::OnlyStrangers {
+                leg,
+                address,
+                several: true,
+            } => write!(
+                f,
+                "warning: the stream is silent. Several devices send on path {}, {address} the \
+                 most: none of their addresses is named for this stream, and none is played. If \
+                 the right device is among them, pick the stream again while no other device \
+                 sends there.",
+                leg_name(*leg)
+            ),
+            ReceiveEvent::OnlyStrangers { leg, address, .. } => write!(
                 f,
                 "warning: the stream is silent. What comes on path {} is from another address, \
                  {address}, that is not named for this stream: it is not played. If that is the \

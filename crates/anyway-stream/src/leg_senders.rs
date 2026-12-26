@@ -29,7 +29,9 @@
 //! that was heard first gives way then.
 //!
 //! A name is the last one given for its leg. One that stands on another leg
-//! stands: to correct a wrong name, every leg it was given for is named.
+//! stands: to correct a wrong name, every leg it was given for is named. An
+//! address whose last name is taken back is forgotten, unless it is the one
+//! played: that goes on until the one now named brings the stream.
 //!
 //! Limits: senders behind one gateway or address translator have one address,
 //! and are judged as if there were none. A sender that changes its address and
@@ -53,7 +55,8 @@ use crate::merge::{Merger, Offer, MAX_LEGS};
 /// of a stranger before it is said (a stray is not).
 const LEARN_AFTER: u32 = 50;
 /// The packets a named address needs to win may take this many packet times,
-/// or [`SILENT_AFTER_NS`] if longer: single strays do not add up.
+/// or [`SILENT_AFTER_NS`] if longer: single strays do not add up. So long too,
+/// once it has won, the merger may take to follow it.
 const WIN_WITHIN: i64 = 150;
 /// The least time a named address must bring another stream to win.
 const WIN_AFTER_NS: i64 = 50_000_000;
@@ -62,6 +65,9 @@ const GONE_AFTER_NS: i64 = 10_000_000_000;
 /// And one is said once it has stood for this long: a device whose address
 /// changes is one for 50 ms.
 const STANDS_AFTER_NS: i64 = 200_000_000;
+/// A second stranger that sent so many packets in the last one or two seconds is
+/// one of several, and not a stray.
+const SEVERAL: u32 = 10;
 /// Strangers remembered on a leg.
 const STRANGERS: usize = 4;
 /// The stream not played for this long is silent.
@@ -126,8 +132,8 @@ struct Leg {
     filtered: bool,
     program: Option<Ipv4Addr>,
     learned: Option<Ipv4Addr>,
-    /// When an own address last brought the stream here.
-    own_ns: Option<i64>,
+    /// The own address that last brought the stream here, and when.
+    own: Option<(Ipv4Addr, i64)>,
     learning: Option<Run>,
     /// A better named address that brings another stream.
     winning: Option<Run>,
@@ -176,13 +182,36 @@ impl LegSenders {
     /// no longer the one it named there before. Unless the one played is still
     /// named on another leg, `from` can win over it.
     pub fn name(&mut self, leg: usize, from: Ipv4Addr) {
-        if self.legs[leg].program.replace(from) == Some(from) {
+        let before = self.legs[leg].program.replace(from);
+        if before == Some(from) {
             return;
+        }
+        if let Some(before) = before {
+            self.taken_back(before);
         }
         let learned = |named| self.legs.iter().any(|l| l.learned == Some(named));
         let mut named = self.legs.iter().filter_map(|l| l.program);
         if !named.any(|named| named != from && learned(named)) {
             self.settled = self.settled.min(Rank::Described);
+        }
+    }
+
+    /// The program no longer names `before` on some leg. Named nowhere else,
+    /// and not the one that brings the stream, it is not known for having
+    /// brought it once: it would play again as soon as the one named pauses.
+    fn taken_back(&mut self, before: Ipv4Addr) {
+        let lately = |at: i64| {
+            self.played_ns
+                .is_some_and(|played| played.saturating_sub(at) <= STANDS_AFTER_NS)
+        };
+        let plays = |l: &Leg| l.own.is_some_and(|(from, at)| from == before && lately(at));
+        let named = self.legs.iter().any(|l| l.program == Some(before));
+        if named || self.legs.iter().any(plays) {
+            return;
+        }
+        for l in &mut self.legs {
+            l.learned.take_if(|learned| *learned == before);
+            l.learning.take_if(|run| run.from == before);
         }
     }
 
@@ -270,8 +299,9 @@ impl LegSenders {
         from: Ipv4Addr,
         now_ns: i64,
     ) -> bool {
+        let within = SILENT_AFTER_NS.max(WIN_WITHIN * merger.packet_ns());
         self.won_ns
-            .take_if(|at| now_ns.saturating_sub(*at) > SILENT_AFTER_NS);
+            .take_if(|at| now_ns.saturating_sub(*at) > within);
         let own = self.own(leg, from);
         let rank = self.rank(leg, from);
         // Nothing opened the stream yet, or the usual case.
@@ -285,10 +315,14 @@ impl LegSenders {
         };
         if rank > self.settled {
             if carries_on {
-                self.legs[leg].winning = None;
+                // With all others silent the merger followed it before it had
+                // won: it has now, and nobody else stays known.
+                let run = self.legs[leg].winning.take();
+                if run.is_some_and(|run| run.from == from && run.packets >= LEARN_AFTER) {
+                    self.wins(leg, from, rank, now_ns);
+                }
                 return true;
             }
-            let within = SILENT_AFTER_NS.max(WIN_WITHIN * merger.packet_ns());
             let winning = &mut self.legs[leg].winning;
             winning.take_if(|run| now_ns.saturating_sub(run.since_ns) > within);
             let run = Run::more(winning, from, now_ns);
@@ -298,7 +332,7 @@ impl LegSenders {
             return own;
         }
         let near = merger.silent_ns();
-        let brought = self.legs[leg].own_ns;
+        let brought = self.legs[leg].own.map(|own| own.1);
         let carries_on = carries_on && self.won_ns.is_none();
         if carries_on && brought.is_none_or(|at| now_ns.saturating_sub(at) > near) {
             return true;
@@ -312,7 +346,7 @@ impl LegSenders {
     /// it stops before it is played: they carry the stream on then).
     fn wins(&mut self, leg: usize, from: Ipv4Addr, rank: Rank, now_ns: i64) {
         for l in &mut self.legs {
-            (l.learned, l.learning, l.winning, l.own_ns) = (None, None, None, None);
+            (l.learned, l.learning, l.winning, l.own) = (None, None, None, None);
         }
         self.legs[leg].learned = Some(from);
         self.settled = rank;
@@ -324,7 +358,7 @@ impl LegSenders {
     fn brought(&mut self, leg: usize, from: Ipv4Addr, alike: bool, now_ns: i64) {
         let own = self.settled != Rank::Unknown && self.own(leg, from);
         if own {
-            self.legs[leg].own_ns = Some(now_ns);
+            self.legs[leg].own = Some((from, now_ns));
             self.won_ns = None;
         }
         if self.legs[leg].learned == Some(from) && self.settled >= self.rank(leg, from) {
@@ -339,7 +373,7 @@ impl LegSenders {
             let rank = self.rank(leg, from).max(Rank::Learned);
             self.legs[leg].learned = Some(from);
             self.legs[leg].learning = None;
-            self.legs[leg].own_ns = Some(now_ns);
+            self.legs[leg].own = Some((from, now_ns));
             self.settled = self.settled.max(rank);
         }
     }
@@ -424,10 +458,15 @@ impl LegSenders {
                 self.silence_said = true;
                 let busiest = self.legs[leg].strangers.iter().flatten();
                 let busiest = busiest.filter(|s| lately(s.last_ns));
+                let several = busiest.clone().filter(|s| s.recent >= SEVERAL).count() > 1;
                 let address = busiest
                     .max_by_key(|s| s.recent)
                     .map_or(last, |stranger| stranger.from);
-                say(ReceiveEvent::OnlyStrangers { leg, address });
+                say(ReceiveEvent::OnlyStrangers {
+                    leg,
+                    address,
+                    several,
+                });
             }
         }
     }
@@ -450,6 +489,8 @@ mod tests {
     type Brings = Option<(Ipv4Addr, u32, i64)>;
 
     struct Pair {
+        /// Of a packet.
+        frames: i64,
         merger: Merger,
         senders: LegSenders,
         said: Vec<(i64, ReceiveEvent)>,
@@ -457,7 +498,7 @@ mod tests {
         heard: Vec<Vec<Ipv4Addr>>,
     }
 
-    fn merger() -> Merger {
+    fn merger(frames: i64) -> Merger {
         Merger::new(MergeConfig {
             legs: 2,
             class: ReceiverClass::A,
@@ -466,17 +507,17 @@ mod tests {
             payload_type: 97,
             encoding: Encoding::L24,
             channels: 1,
-            packet_frames: 48,
+            packet_frames: frames as u32,
             ring_frames: 32_768,
             on_disagreement: Disagreement::FirstWins,
         })
     }
 
-    fn packet(ssrc: u32, place: i64) -> Vec<u8> {
+    fn packet(frames: i64, ssrc: u32, place: i64) -> Vec<u8> {
         let mut out = Vec::new();
         Packetizer::new(97, Encoding::L24, 1, ssrc, place as u16).packet(
-            (place * 48) as u32,
-            &[0.25; 48],
+            (place * frames) as u32,
+            &vec![0.25; frames as usize],
             &mut out,
         );
         out
@@ -484,22 +525,29 @@ mod tests {
 
     impl Pair {
         fn new(origin: Ipv4Addr) -> Pair {
+            Pair::of(48, origin)
+        }
+
+        fn of(frames: i64, origin: Ipv4Addr) -> Pair {
             Pair {
-                merger: merger(),
+                frames,
+                merger: merger(frames),
                 senders: LegSenders::new(origin, []),
                 said: Vec::new(),
                 heard: Vec::new(),
             }
         }
 
-        /// From `from` to `to` ms.
+        /// From packet `from` to `to`: for 48 frames, ms.
         fn run(&mut self, from: i64, to: i64, brings: impl Fn(i64) -> [Vec<Brings>; 2]) {
-            for ms in from..to {
+            for n in from..to {
+                let now = n * self.frames * MS / 48;
+                let ms = now / MS;
                 self.heard.resize((ms / 100) as usize + 1, Vec::new());
-                for (leg, packets) in brings(ms).into_iter().enumerate() {
+                for (leg, packets) in brings(n).into_iter().enumerate() {
                     for (source, ssrc, place) in packets.into_iter().flatten() {
-                        let at = ms * MS + leg as i64;
-                        let packet = packet(ssrc, place);
+                        let at = now + leg as i64;
+                        let packet = packet(self.frames, ssrc, place);
                         let (senders, merger) = (&mut self.senders, &mut self.merger);
                         let offer = senders.offer(merger, leg, &packet, Some(source), at);
                         let heard = &mut self.heard[(ms / 100) as usize];
@@ -509,9 +557,8 @@ mod tests {
                     }
                 }
                 let said = &mut self.said;
-                self.senders.look(&mut self.merger, ms * MS + 5, |event| {
-                    said.push((ms, event))
-                });
+                self.senders
+                    .look(&mut self.merger, now + 5, |event| said.push((ms, event)));
             }
         }
 
@@ -609,7 +656,7 @@ mod tests {
                 seed ^= seed << 17;
                 (seed % below) as i64
             };
-            let (mut alone, mut behind) = (merger(), merger());
+            let (mut alone, mut behind) = (merger(48), merger(48));
             let mut senders = LegSenders::new(NOBODY, []);
             let mut each = [(7u32, 0i64, true); 3];
             let mut kinds = [0u32; 2];
@@ -623,7 +670,7 @@ mod tests {
                     }
                     let (ssrc, base, there) = *one;
                     if there && random(50) > 0 {
-                        let (packet, at) = (packet(ssrc, ms + base), ms * MS + n as i64);
+                        let (packet, at) = (packet(48, ssrc, ms + base), ms * MS + n as i64);
                         let offer = alone.offer(n % 2, &packet, at);
                         let same = senders.offer(&mut behind, n % 2, &packet, source, at);
                         assert_eq!(offer, same, "{ms}");
@@ -707,7 +754,11 @@ mod tests {
             pair.said.last(),
             Some((
                 2_990..3_020,
-                ReceiveEvent::OnlyStrangers { leg: 1, address: B }
+                ReceiveEvent::OnlyStrangers {
+                    leg: 1,
+                    address: B,
+                    several: false
+                }
             ))
         ));
         pair.senders.name(1, B);
@@ -939,5 +990,202 @@ mod tests {
             address: OTHER,
         };
         assert_eq!(said, [(1, &refused), (39, &gone), (50, &refused)]);
+    }
+
+    /// With nothing else coming, the named address is followed before it has won. Who was played
+    /// before it is a stranger then, on every path, and stays one when it is back.
+    #[test]
+    fn who_was_played_before_a_named_one_does_not_come_back() {
+        let (one, two, both) = (&[0][..], &[1][..], &[0, 1][..]);
+        for frames in [6, 48, 192] {
+            let packets = |ms: i64| ms * 48 / frames;
+            for (before, after) in [
+                (both, one),
+                (both, two),
+                (both, both),
+                (one, two),
+                (two, two),
+            ] {
+                for named in [true, false] {
+                    let mut pair = Pair::of(frames, if named { NOBODY } else { A });
+                    let [stops, back, end] = [500, 1_000, 3_000].map(packets);
+                    let brings = |n: i64| {
+                        let mut legs = [vec![], vec![]];
+                        for &leg in after {
+                            legs[leg].push((n >= stops).then_some((A, 9, n + 9_000)));
+                        }
+                        for &leg in before {
+                            legs[leg].push((n < stops || n >= back).then_some((OTHER, 8, n)));
+                        }
+                        legs
+                    };
+                    pair.run(0, stops, brings);
+                    if named {
+                        (0..2).for_each(|leg| pair.senders.name(leg, A));
+                    }
+                    pair.run(stops, end, brings);
+                    assert!(
+                        pair.only(10..30, &[A]) && pair.sounds(10..30),
+                        "{frames} frames, {before:?} then {after:?}, named {named}: {:?}",
+                        pair.heard
+                    );
+                }
+            }
+        }
+    }
+
+    /// Of long packets the merger needs longer than a second to follow the one that won.
+    #[test]
+    fn a_named_one_with_long_packets_wins_for_good() {
+        for (frames, lost) in [(960, 0), (960, 3), (960, 5), (1_920, 0), (1_920, 3)] {
+            let mut pair = Pair::of(frames, A);
+            let packets = |ms: i64| ms * 48 / frames;
+            let from = packets(1_000).max(60);
+            pair.run(0, packets(20_000), |n| {
+                let first = n >= from && n * 7 % 10 >= lost;
+                [
+                    vec![first.then_some((A, 7, n))],
+                    vec![Some((OTHER, 9, n + 5_000))],
+                ]
+            });
+            assert!(
+                pair.only(120..200, &[A]) && pair.sounds(120..200),
+                "{frames} frames, {lost} of 10 lost: {:?}",
+                pair.heard
+            );
+        }
+    }
+
+    /// Named for one path and played there; then the other's name is given for both. The first is
+    /// not let in again when the other pauses, but plays on until then if it is the one played.
+    #[test]
+    fn a_name_taken_back_is_forgotten() {
+        let brings = |ms: i64| {
+            let first = ms < 1_000 || ms >= 3_000;
+            let second = (1_000..4_000).contains(&ms) || ms >= 6_000;
+            [
+                vec![first.then_some((OTHER, 8, ms))],
+                vec![second.then_some((A, 9, ms + 9_000))],
+            ]
+        };
+        let mut pair = Pair::new(NOBODY);
+        pair.senders.name(0, OTHER);
+        pair.senders.name(1, A);
+        pair.run(0, 2_000, brings);
+        assert!(pair.only(0..10, &[OTHER]) && pair.sounds(0..10));
+        pair.senders.name(0, A);
+        pair.run(2_000, 9_000, brings);
+        assert!(pair.only(11..90, &[A]), "{:?}", pair.heard);
+        assert!(pair.sounds(11..40) && pair.silent(41..60) && pair.sounds(61..90));
+        // The one played is named no more, and the one named is yet to come.
+        let mut pair = Pair::new(NOBODY);
+        (0..2).for_each(|leg| pair.senders.name(leg, OTHER));
+        let brings = |ms: i64| {
+            let ssrc = if ms < 2_000 { 8 } else { 18 };
+            let there = !(1_950..2_000).contains(&ms);
+            [
+                vec![there.then_some((OTHER, ssrc, ms))],
+                vec![(ms >= 4_000).then_some((A, 9, ms + 9_000))],
+            ]
+        };
+        pair.run(0, 1_000, brings);
+        (0..2).for_each(|leg| pair.senders.name(leg, A));
+        pair.run(1_000, 6_000, brings);
+        assert!(pair.only(0..40, &[OTHER]) && pair.sounds(0..40));
+        assert!(pair.only(42..60, &[A]) && pair.sounds(42..60));
+    }
+
+    /// Four devices, on one path or both, that come and go, restart and are named at random; at the
+    /// end one is named for both paths and sends on. Whether it alone is played then.
+    fn the_one_named_last_plays(seed: u64) -> bool {
+        const NAMED: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 12);
+        let mut random = seed;
+        let mut below = |n: u64| {
+            random = random.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (random ^ (random >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        };
+        let mut pair = Pair::new([NOBODY, A, OTHER][below(3) as usize]);
+        let who = [A, B, OTHER, NAMED];
+        let mut there = [true, false, false, false];
+        let mut ssrc = [7u32, 8, 9, 10];
+        let mut place = [0i64, 3_000, 9_000, 20_000];
+        let on = [0; 4].map(|_| 1 + below(3));
+        let end = (12_000 + below(4_000)) as i64;
+        for ms in 0..end + 5_000 {
+            if ms < end && below(700) == 0 {
+                let i = below(4) as usize;
+                there[i] = !there[i];
+                if there[i] && below(2) == 0 {
+                    ssrc[i] += 100;
+                    place[i] += 1_000 * (1 + below(20)) as i64;
+                }
+            }
+            if ms < end && below(2_000) == 0 {
+                let leg = below(2) as usize;
+                pair.senders.name(leg, who[below(4) as usize]);
+            }
+            if ms == end {
+                there[3] = true;
+                let first = below(2) as usize;
+                pair.senders.name(first, NAMED);
+                pair.senders.name(1 - first, NAMED);
+            }
+            pair.run(ms, ms + 1, |ms| {
+                [0, 1].map(|leg| {
+                    (0..4)
+                        .filter(|&i| there[i] && on[i] >> leg & 1 == 1)
+                        .map(|i| Some((who[i], ssrc[i], ms + place[i])))
+                        .collect()
+                })
+            });
+        }
+        let after = (end as usize + 1_100) / 100 + 1..(end as usize + 5_000) / 100;
+        pair.only(after.clone(), &[NAMED]) && pair.sounds(after)
+    }
+
+    /// The first three ended with an address that had been named before.
+    #[test]
+    fn whatever_was_before_the_one_named_last_plays() {
+        for seed in [458, 656, 1_009, 0, 1, 2] {
+            assert!(the_one_named_last_plays(seed), "{seed}");
+        }
+    }
+
+    /// Long: `cargo test --release -p anyway-stream --lib -- --ignored in_3_000_random_histories`
+    #[test]
+    #[ignore]
+    fn in_3_000_random_histories_the_one_named_last_plays() {
+        let not: Vec<u64> = (0..3_000)
+            .filter(|&seed| !the_one_named_last_plays(seed))
+            .collect();
+        assert_eq!(not, []);
+    }
+
+    /// With more of them than are remembered the right device may not be among those shown: the
+    /// event says that several send.
+    #[test]
+    fn several_strangers_are_said_to_be_several() {
+        for others in 0..7u8 {
+            let mut pair = Pair::new(A);
+            pair.run(0, 8_000, |ms| {
+                let mut path = vec![(ms < 2_000).then_some((A, 7, ms))];
+                for n in 0..others {
+                    let from = Ipv4Addr::new(192, 0, 2, 100 + n);
+                    path.push(Some((from, 20 + u32::from(n), ms + 999 * i64::from(n))));
+                }
+                // A stray now and then does not make one device several.
+                path.push((ms % 400 == 50).then_some((NOBODY, 5, ms)));
+                path.push((ms >= 2_500).then_some((B, 8, ms + 777)));
+                [path.clone(), path]
+            });
+            let said = pair.said.iter().filter_map(|(at, event)| match event {
+                ReceiveEvent::OnlyStrangers { several, .. } => Some((at / 100, *several)),
+                _ => None,
+            });
+            let said: Vec<_> = said.collect();
+            assert_eq!(said, [(29, others > 0)], "{others}");
+        }
     }
 }

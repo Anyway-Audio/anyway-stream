@@ -1283,6 +1283,7 @@ fn a_stranger_on_the_second_path_is_played_only_when_named() {
         let only = ReceiveEvent::OnlyStrangers {
             leg: 1,
             address: LO2,
+            several: false,
         };
         assert_eq!((count(refused), count(only)), (1, 1), "{events:?}");
         let [a, b] = [0, 1].map(|leg| pair.session.leg_senders(leg).unwrap());
@@ -2042,4 +2043,199 @@ fn legs_that_do_not_agree_or_cannot_be_told_apart_are_refused() {
     ] {
         refused(&legs, ReceiverClass::A, "0.0.0.0");
     }
+}
+
+/// Sends for `ms`, each ms what `what` gives of it: the path, from which of
+/// `from`, the SSRC and the packet's number; and calls `each` after it.
+fn send_each_ms(
+    to: [SocketAddrV4; 2],
+    from: &[Ipv4Addr],
+    ms: u32,
+    what: impl Fn(u32) -> Vec<(usize, usize, u32, u32)>,
+    mut each: impl FnMut(u32),
+) {
+    let sockets: Vec<_> = from
+        .iter()
+        .map(|from| net::open_sender(*from, 0, 0).unwrap())
+        .collect();
+    let start = Instant::now();
+    for tick in 0..ms {
+        let due = start + Duration::from_millis(tick as u64);
+        while Instant::now() < due {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        late_by(due.elapsed());
+        for (path, from, ssrc, number) in what(tick) {
+            let mut packet = Vec::new();
+            Packetizer::new(PT, Encoding::L24, CHANNELS, ssrc, number as u16).packet(
+                number.wrapping_mul(FRAMES),
+                &samples(number),
+                &mut packet,
+            );
+            let _ = sockets[from].send_to(&packet, to[path]);
+        }
+        each(tick);
+    }
+}
+
+/// The device gets another address and says so: its description, read again,
+/// has other source filters, for both paths at once or one after the other. It
+/// is played from there, also restarted on the second path alone, and nobody
+/// is called a stranger; another device that sends to both groups is not heard.
+#[test]
+fn a_filter_read_again_lets_the_device_in_from_its_new_address() {
+    judged(|| {
+        const LO3: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
+        if !can_run(true) {
+            return;
+        }
+        for (n, second) in [(71, 3_500), (73, 6_500)] {
+            let groups = [group(n), group(n + 1)];
+            let id = 73_000 + n as u64;
+            let text = |version: u32, sources: [Ipv4Addr; 2]| {
+                let mut text = format!(
+                    "v=0\r\no=- {id} {version} IN IP4 {LO}\r\ns=Again\r\nt=0 0\r\n\
+                     a=group:DUP A B\r\n"
+                );
+                for ((group, source), mid) in groups.iter().zip(sources).zip(["A", "B"]) {
+                    text += &format!(
+                        "m=audio {PORT} RTP/AVP 97\r\nc=IN IP4 {group}/0\r\n\
+                         a=source-filter: incl IN IP4 {group} {source}\r\n\
+                         a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\na=mediaclk:sender\r\n\
+                         a=ts-refclk:local\r\na=mid:{mid}\r\n"
+                    );
+                }
+                text
+            };
+            let sdp = Sdp::parse(&text(1, [LO, LO])).unwrap();
+            let dup = sdp.duplicates().remove(0).expect("a DUP group");
+            let legs: Vec<Leg> = dup
+                .streams()
+                .iter()
+                .map(|stream| Leg::from_sdp(LO, &sdp, stream))
+                .collect();
+            let session = ReceiveSession::start_redundant(
+                &legs,
+                ReceiveClock::Ptp(None),
+                ReceiveOptions::default(),
+                RedundancyOptions::new(ReceiverClass::A),
+                StreamDescription::of(&legs[0].stream)
+                    .media_clock(MediaClockKind::Sender)
+                    .read_again_from(DescriptionSource::Sap {
+                        origin: IpAddr::V4(LO),
+                        session_id: id,
+                    }),
+            )
+            .unwrap();
+            let announcer = net::open_sender(LO, 0, 0).unwrap();
+            // At 4, 9 and 14 s.
+            let mut played = Vec::new();
+            send_each_ms(
+                groups.map(|group| SocketAddrV4::new(group, PORT)),
+                &[LO, LO2, LO3],
+                14_000,
+                |ms| {
+                    let (ssrc, number) = match ms {
+                        0..3_000 => (7, ms),
+                        3_000..11_000 => (8, ms + 777),
+                        _ => (10, ms + 30_000),
+                    };
+                    let mut packets = vec![(0, 1, 9, ms + 5_000), (1, 1, 9, ms + 5_000)];
+                    for (path, back) in [(0, 3_500), (1, second)] {
+                        let cut = path == 0 && ms >= 9_000;
+                        if ms < 3_000 {
+                            packets.push((path, 0, ssrc, number));
+                        } else if ms >= back && !cut {
+                            packets.push((path, 2, ssrc, number));
+                        }
+                    }
+                    packets
+                },
+                |ms| {
+                    if ms >= 3_200 && ms % 100 == 0 {
+                        let (version, other) = match ms >= second - 300 {
+                            true => (3, LO3),
+                            false => (2, LO),
+                        };
+                        let text = text(version, [LO3, other]);
+                        let message = sap::write(false, version as u16, LO, &text);
+                        let _ = announcer.send_to(&message, (sap::MULTICAST, sap::PORT));
+                    }
+                    if ms == 8_000 {
+                        assert!([0, 1].iter().all(|&leg| !session.follow_sender(leg, LO2)));
+                    }
+                    if [3_999, 8_999, 13_999].contains(&ms) {
+                        played.push(session.counts().packets);
+                    }
+                },
+            );
+            // Not more missing than a restart takes, or a busy machine.
+            assert!(played[1] - played[0] > 4_800, "{second}: {played:?}");
+            assert!(played[2] - played[1] > 4_700, "{second}: {played:?}");
+            for leg in [0, 1] {
+                assert_eq!(session.leg_counts(leg).unwrap().strangers, 0);
+                assert_eq!(session.leg_senders(leg).unwrap().playing, Some(LO3));
+            }
+        }
+    });
+}
+
+/// Loss on both paths, each cut for two seconds and back, and the sender
+/// restarted on the path that is left: as before addresses were looked at,
+/// from one address or two, the paths 4 and 9 ms apart.
+#[test]
+fn a_pair_with_losses_and_cuts_has_no_strangers() {
+    judged(|| {
+        if !can_run(true) {
+            return;
+        }
+        for (n, apart, second) in [(75, 4, LO), (77, 9, LO), (79, 4, LO2), (81, 9, LO2)] {
+            let legs = [n, n + 1].map(|n| Leg::new(LO, &stream("cuts", group(n))));
+            let Some(mut pair) = Pair::start(legs, [LO, second]) else {
+                return;
+            };
+            let sent = |path: u32, ms: u32| {
+                let cut = match path {
+                    0 => (2_000..4_000).contains(&ms) || ms >= 8_000,
+                    _ => (5_000..7_000).contains(&ms),
+                };
+                let lost = ms % 50 == 7 + 20 * path || ms % 97 == 31 + path;
+                (!cut && !lost).then_some(if ms < 9_000 {
+                    (7, ms)
+                } else {
+                    (8, ms + 40_000)
+                })
+            };
+            let (end, to) = (11_000, [pair.sends[0].1, pair.sends[1].1]);
+            send_each_ms(
+                to,
+                &[LO, second],
+                end + apart,
+                |ms| {
+                    let first = Some(ms).filter(|ms| *ms < end).and_then(|ms| sent(0, ms));
+                    let later = ms.checked_sub(apart).and_then(|ms| sent(1, ms));
+                    let first = first.map(|(ssrc, number)| (0, 0, ssrc, number));
+                    let later = later.map(|(ssrc, number)| (1, 1, ssrc, number));
+                    first.into_iter().chain(later).collect()
+                },
+                |_| {},
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            let due = (0..end).filter(|&ms| sent(0, ms).or(sent(1, ms)).is_some());
+            let (due, counts) = (due.count() as u64, pair.session.counts());
+            // The restart takes 50 packets of a path to follow, and as many of the receiver.
+            assert!(counts.packets + 130 > due, "{due}: {counts:?}");
+            assert_eq!(counts.ssrc_changes, 1);
+            let strangers = pair.legs().map(|leg| leg.strangers);
+            assert_eq!(strangers, [0, 0]);
+            let events = pair.take_events();
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    ReceiveEvent::StrangerRefused { .. } | ReceiveEvent::OnlyStrangers { .. }
+                )),
+                "{events:?}"
+            );
+        }
+    });
 }

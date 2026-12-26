@@ -81,6 +81,8 @@ under them and stay as written.
   origin, the program), can restart it. Another sender's packets are not played, however long the silence.
 - The true sender plays at once when it is back, also under a new SSRC. When a stranger was heard first, it
   gives way as soon as the origin's address brings the stream.
+- An address named with `follow_sender()` (or the origin) stays the one played: the device before it is a
+  stranger from then on, also on the other path and after a pause; so is one whose name was taken back.
 - **Changed:** some pairs that played by themselves are silent now, and it is said: a device back with another
   address and another SSRC (or its numbers from the start again), a spare with an address of its own, and, once
   the first path is gone, two cards with another SSRC on each path, a second card not heard before, or a restart
@@ -91,7 +93,7 @@ under them and stay as written.
   So are senders behind one gateway, which have one address.
 - **Added** (`anyway-stream`) `ReceiveSession::leg_senders()` with `LegSender` and `RefusedSender`,
   `ReceiveSession::follow_sender()` to name an address, `LegCounts::strangers`, `LegDisagreement::Sender`, and the events `StrangerRefused`, `StrangerGone` and
-  `OnlyStrangers`.
+  `OnlyStrangers`, which also says whether several devices send there.
 
 ### Fixed: one sender could keep every new device off the list (SAP)
 

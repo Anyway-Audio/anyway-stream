@@ -3329,7 +3329,9 @@ impl ReceiveSession {
     /// stranger's. Nobody else is let in by it, and it may be named before it
     /// is heard. One address for a leg: the last one named. One named for another
     /// leg stands: to correct a wrong name, name the right address for every
-    /// leg.
+    /// leg. An address no longer named for any leg is a stranger's from then on,
+    /// unless it is the one played: it plays until the one now named brings the
+    /// stream.
     ///
     /// False, and nothing changed, on one leg, for a leg the session does not
     /// have, and for a leg that takes packets from a list of sources only
