@@ -12,7 +12,7 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-anyway-stream = { path = "../anyway-stream", version = "=0.1.0-beta.14" }
+anyway-stream = { path = "../anyway-stream", version = "=0.1.0-beta.15" }
 cpal = "0.18.2"
 
 # What cpal does not say: which devices a combined output is made of. The

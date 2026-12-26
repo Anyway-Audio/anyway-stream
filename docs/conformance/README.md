@@ -4,7 +4,7 @@
 
 # Anyway Stream: standards
 
-Self-assessed, for 0.1.0-beta.14. A standard without a statement has not been gone through row by row: nothing is claimed for it, and a short list of departures there is not a sign that it is met.
+Self-assessed, for 0.1.0-beta.15. A standard without a statement has not been gone through row by row: nothing is claimed for it, and a short list of departures there is not a sign that it is met.
 
 | Standard | As delivered | Under strict | Statement |
 |---|---|---|---|
