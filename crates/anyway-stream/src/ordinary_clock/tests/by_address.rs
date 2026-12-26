@@ -12,6 +12,8 @@ use anyway_stream_proto::ptp::signaling::{self, Tlv};
 use super::*;
 use crate::ptp_unicast::{Service, UnicastState, UnicastTable};
 
+mod ways;
+
 const S: i64 = 1_000_000_000;
 const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
 const FIRST: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
@@ -39,6 +41,13 @@ struct Server {
     contracts: [Option<(i64, i64, i64)>; 3],
     sequence: u16,
     path_ns: i64,
+    /// The way back, where it is another.
+    back_ns: Option<i64>,
+    /// Its clock against the simulated one: a rate, and what is added.
+    drift: f64,
+    offset_ns: i64,
+    /// Services it refuses.
+    refuse: Vec<u8>,
     /// Requests heard: when, for what, for whom.
     requests: Vec<(i64, u8, PortIdentity)>,
     cancels: Vec<(i64, u8)>,
@@ -61,6 +70,10 @@ impl Server {
             contracts: [None; 3],
             sequence: 0,
             path_ns: 300_000,
+            back_ns: None,
+            drift: 0.0,
+            offset_ns: 0,
+            refuse: Vec::new(),
             requests: Vec::new(),
             cancels: Vec::new(),
             delay_reqs: Vec::new(),
@@ -82,7 +95,7 @@ impl Server {
     }
 
     fn time(&self, now: i64) -> i64 {
-        self.epoch_s * S + now
+        self.epoch_s * S + now + self.offset_ns + (now as f64 * self.drift) as i64
     }
 
     fn announce(&self) -> Message {
@@ -139,7 +152,7 @@ impl Server {
                     }
                     let n = SERVICES.iter().position(|&s| s == message_type).unwrap();
                     let log = self.log[n].unwrap_or(log_interval);
-                    let duration_s = if self.leads {
+                    let duration_s = if self.leads && !self.refuse.contains(&message_type) {
                         duration_s.min(self.most_s)
                     } else {
                         0
@@ -320,7 +333,7 @@ impl Routed {
                     }
                     None => {}
                     Some(n) if self.servers[n].running => {
-                        let path = self.servers[n].path_ns;
+                        let path = self.servers[n].back_ns.unwrap_or(self.servers[n].path_ns);
                         for reply in self.servers[n].hear(&bytes, at) {
                             let from = self.masked.filter(|_| n == 0).unwrap_or(self.servers[n].at);
                             self.carry(at + path, None, from, reply);
@@ -333,7 +346,7 @@ impl Routed {
                 if !self.servers[n].running {
                     continue;
                 }
-                let path = self.servers[n].path_ns;
+                let path = self.servers[n].back_ns.unwrap_or(self.servers[n].path_ns);
                 for bytes in self.servers[n].poll(self.now) {
                     let from = self.masked.filter(|_| n == 0).unwrap_or(self.servers[n].at);
                     self.carry(self.now + path, None, from, bytes);
