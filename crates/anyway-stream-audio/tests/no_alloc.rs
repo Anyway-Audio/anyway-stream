@@ -20,7 +20,9 @@ use anyway_stream::output_guard::{GuardCounters, OutputLimit};
 use anyway_stream::playout::LinkOffset;
 use anyway_stream::ring::ring;
 use anyway_stream::stream_clock::SharedStreamClock;
-use anyway_stream_audio::{feed_state, FeedConfig, FeedId, FeedSet, Mixer, MixerCommand};
+use anyway_stream_audio::{
+    feed_state, FeedConfig, FeedId, FeedSet, FeedStart, Mixer, MixerCommand,
+};
 
 thread_local! {
     /// Whether this thread is being counted, and its own counts of
@@ -264,6 +266,68 @@ fn following_a_retime_allocates_nothing() {
     assert_eq!(made, (0, 0), "coming down allocated or freed memory");
     let (now, _) = stats.offset().unwrap();
     assert!((raised - now - 1.0).abs() < 0.1, "{raised} ms, then {now}");
+}
+
+/// Feeds that begin at once on a card the mixer knows, of a stream received
+/// already, one that is taken back, and a card that changes and is learned
+/// again: none of it asks for memory.
+#[test]
+fn a_feed_that_begins_at_once_allocates_nothing() {
+    const PTP: i64 = 1_797_000_000_000_000_000;
+    let clock = Arc::new(SharedStreamClock::new());
+    clock.publish(Some(ClockModel::fixed(0, PTP)));
+    let media = MediaClock {
+        sample_rate: 48_000,
+        offset: 0,
+    };
+    let (mut writer, reader) = ring(1, 480_000);
+    writer.put(media.timestamp(media.frame(PTP)), &[0.5; 480_000]);
+    let (commands, command_rx) = sync_channel(64);
+    let (retired_tx, _retired) = sync_channel(64);
+    let mut mixer = Mixer::new(1, 48_000, command_rx, retired_tx);
+    let mut stats = Vec::new();
+    for id in 0..20 {
+        let offset = LinkOffset::automatic(48_000, 480);
+        let config = FeedConfig::new(
+            reader.clone(),
+            clock.clone(),
+            media,
+            offset,
+            1,
+            vec![Some(0)],
+        );
+        let state = feed_state(config, 48_000, 1).unwrap();
+        stats.push(state.stats());
+        commands
+            .try_send(MixerCommand::Add(FeedId(id), state))
+            .unwrap();
+    }
+    // Taken in first by a card nobody has heard yet, and then once it is known.
+    let mut data = vec![0.0f32; 480];
+    let made = counted(|| {
+        for block in 0..100i64 {
+            let ahead = if block < 60 { 5_000_000 } else { 30_000_000 };
+            mixer.render(&mut data, 5_000_000 + block * 10_000_000, ahead);
+        }
+    });
+    assert_eq!(made, (0, 0), "learning the card allocated or freed memory");
+    assert!(stats.iter().all(|s| s.start() == FeedStart::Began));
+    for id in 0..20 {
+        commands.try_send(MixerCommand::Remove(FeedId(id))).unwrap();
+    }
+    let offset = LinkOffset::automatic(48_000, 480);
+    let config = FeedConfig::new(reader, clock, media, offset, 1, vec![Some(0)]);
+    let state = feed_state(config, 48_000, 1).unwrap();
+    let late = state.stats();
+    commands
+        .try_send(MixerCommand::Add(FeedId(20), state))
+        .unwrap();
+    commands
+        .try_send(MixerCommand::RemoveUnheard(FeedId(99)))
+        .unwrap();
+    let made = counted(|| mixer.render(&mut data, 1_005_000_000, 30_000_000));
+    assert_eq!(made, (0, 0), "a feed that began at once allocated or freed");
+    assert_eq!(late.start(), FeedStart::Began, "in its first block");
 }
 
 /// A stream at 48 kHz played on a card at 44.1 kHz (the resampler's path)
