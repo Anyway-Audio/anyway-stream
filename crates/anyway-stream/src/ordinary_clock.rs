@@ -37,6 +37,7 @@ use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOU
 use crate::peer_delay::PeerDelay;
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
 use crate::phc_tools::nmea::day_may_leap;
+use crate::ptp_unicast::{self, Asker, Destination, UnicastAddress, UnicastStatus, UnicastTable};
 
 /// The AES67 media profile's default announce interval, 2 s: AES67-2023
 /// A.2.2 gives a default portDS.logAnnounceInterval of 1. A real master may
@@ -1315,6 +1316,14 @@ pub struct ClockConfig {
     /// [`Election::ANYWAY`] by default, [`Election::STANDARD`] for the
     /// IEEE 1588-2019 state decision as written (`--conformance strict`).
     pub election: Election,
+    /// The clocks to follow by address ([`crate::ptp_unicast`]). With any,
+    /// this clock only follows, whatever
+    /// [`ClockConfig::master_capable`] says, hears only them, and sends to
+    /// no group. Empty, the default: the PTP groups, as ever.
+    pub unicast_masters: UnicastTable,
+    /// For how many seconds it asks them for messages at a time, held to
+    /// [`ptp_unicast::DURATION_RANGE_S`].
+    pub unicast_duration_s: u32,
 }
 
 /// This program's departures from the election IEEE 1588-2019 gives
@@ -1656,6 +1665,8 @@ impl ClockConfig {
             log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
+            unicast_masters: UnicastTable::default(),
+            unicast_duration_s: ptp_unicast::DEFAULT_DURATION_S,
             utc_offset: UTC_OFFSET_S,
             renew_identity: false,
         }
@@ -1687,6 +1698,8 @@ impl ClockConfig {
             log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
+            unicast_masters: UnicastTable::default(),
+            unicast_duration_s: ptp_unicast::DEFAULT_DURATION_S,
             utc_offset: UTC_OFFSET_S,
             renew_identity: false,
         }
@@ -1715,6 +1728,8 @@ impl ClockConfig {
             log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
+            unicast_masters: UnicastTable::default(),
+            unicast_duration_s: ptp_unicast::DEFAULT_DURATION_S,
             utc_offset: UTC_OFFSET_S,
             renew_identity: false,
         }
@@ -1904,6 +1919,9 @@ pub struct Transmit {
     pub report: Option<Sent>,
     /// Which group it goes to, when it goes to a group.
     pub group: Group,
+    /// The one address it goes to instead, from a clock that follows or
+    /// serves by address ([`crate::ptp_unicast`]); `None` from every other.
+    pub to: Option<Destination>,
 }
 
 /// How long a lesser clock's Announce is still reported in
@@ -2194,6 +2212,8 @@ pub struct OrdinaryClock {
     /// ([`OrdinaryClock::set_port_addresses`]), for CLOCK_DESCRIPTION.
     port_addresses: (Option<Ipv4Addr>, Option<[u8; 6]>),
     follower: Follower,
+    /// Set when it follows by address: whom it asks for what.
+    unicast: Option<Box<Asker>>,
     /// The peer delay mechanism: measures the link on a P2P port, and
     /// answers the peer; counts what it ignores on an E2E port.
     peer_delay: PeerDelay,
@@ -2385,7 +2405,15 @@ impl OrdinaryClock {
     /// clock.
     pub fn new(config: ClockConfig, own_time: ClockModel) -> Self {
         let config = ClockConfig {
-            master_capable: config.master_capable && !config.profile.follow_only(),
+            master_capable: config.master_capable
+                && !config.profile.follow_only()
+                && config.unicast_masters.is_empty(),
+            // Of a clock by address, no peer is known.
+            delay_mechanism: if config.unicast_masters.is_empty() {
+                config.delay_mechanism
+            } else {
+                Some(DelayMechanism::E2E)
+            },
             ..config
         };
         let mechanism = config.delay_mechanism();
@@ -2399,9 +2427,30 @@ impl OrdinaryClock {
         follower.set_own_interval(
             (!config.election.stated_interval).then(|| config.log_announce_interval()),
         );
+        let unicast = (!config.unicast_masters.is_empty()).then(|| {
+            follower.set_delay_contract(None);
+            Box::new(Asker::new(
+                &config.unicast_masters,
+                config.identity,
+                config.domain,
+                config.profile,
+                config.receipt_timeout_override(),
+                [
+                    config.log_announce_interval(),
+                    config.log_sync_interval(),
+                    config.log_min_delay_req_interval(),
+                ],
+                config.unicast_duration_s.clamp(
+                    *ptp_unicast::DURATION_RANGE_S.start(),
+                    *ptp_unicast::DURATION_RANGE_S.end(),
+                ),
+                mix(config.sequence_seed ^ u64::from_be_bytes(config.identity.clock.0)),
+            ))
+        });
         OrdinaryClock {
             config,
             follower,
+            unicast,
             peer_delay: PeerDelay::new(
                 mechanism,
                 config.log_min_pdelay_req_interval(),
@@ -2749,6 +2798,15 @@ impl OrdinaryClock {
         if from.is_multicast() || from.is_broadcast() {
             return false;
         }
+        // Following by address, its sockets reach beyond the link: only a
+        // clock of the table or a neighbour is answered.
+        if self
+            .unicast
+            .as_ref()
+            .is_some_and(|unicast| !unicast.may_answer(from))
+        {
+            return false;
+        }
         let loopback_port = self.port_addresses.0.is_some_and(|a| a.is_loopback());
         loopback_port || !(from.is_unspecified() || from.is_loopback())
     }
@@ -2762,6 +2820,11 @@ impl OrdinaryClock {
             return Vec::new();
         }
         let source = self.message_source;
+        if self.unicast.is_some() && source.is_none() {
+            self.management.counts.received += 1;
+            self.management.counts.ignored += 1;
+            return Vec::new();
+        }
         // From UDP port 0 an answer cannot be sent back (IEEE 1588-2008
         // D.2, 2019 C.2: it goes to the request's source port): ignored,
         // and no rate is taken for it.
@@ -2784,6 +2847,7 @@ impl OrdinaryClock {
                 bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                 report: None,
                 group: Group::Primary,
+                to: None,
             })
             .into_iter()
             .collect()
@@ -2960,12 +3024,28 @@ impl OrdinaryClock {
     /// Feeds one message from either port, with its arrival time. Returns
     /// anything to send in reply.
     pub fn handle_message(&mut self, buf: &[u8], rx_local_ns: i64) -> Vec<Transmit> {
-        let Ok((header, message)) = ptp::parse(buf) else {
+        let Ok((mut header, message)) = ptp::parse(buf) else {
             return Vec::new();
         };
         if header.domain != self.config.domain || crate::follower::not_for_us(buf, &header) {
             return Vec::new();
         }
+        let granted;
+        let buf = if self.unicast.is_some() && header.message_type != ptp::MANAGEMENT {
+            match self.heard_by_address(buf, &header, rx_local_ns) {
+                Ok(bytes) => {
+                    granted = bytes;
+                    header.log_interval = granted[33] as i8;
+                    &granted[..]
+                }
+                Err(replies) => {
+                    self.update_role(rx_local_ns);
+                    return replies;
+                }
+            }
+        } else {
+            buf
+        };
         if let (true, Message::Announce(_)) =
             (header.source.clock == self.config.identity.clock, &message)
         {
@@ -3103,6 +3183,7 @@ impl OrdinaryClock {
                         bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                         report: Some(Sent::PdelayResp(sequence)),
                         group: Group::PeerDelay,
+                        to: None,
                     });
                 }
             }
@@ -3149,6 +3230,7 @@ impl OrdinaryClock {
                         bytes,
                         report: None,
                         group: Group::Primary,
+                        to: None,
                     });
                 }
             }
@@ -3156,6 +3238,135 @@ impl OrdinaryClock {
         }
         self.update_role(rx_local_ns);
         out
+    }
+
+    /// A message to a clock that follows by address: with the interval its
+    /// sender granted, when it is one to hear (IEEE 1588-2019 Table 42: a
+    /// unicast message states none); otherwise what it is answered with.
+    fn heard_by_address(
+        &mut self,
+        buf: &[u8],
+        header: &Header,
+        now_ns: i64,
+    ) -> Result<Vec<u8>, Vec<Transmit>> {
+        let from = self.message_source.map(std::net::IpAddr::V4);
+        let Some(unicast) = self.unicast.as_mut() else {
+            return Err(Vec::new());
+        };
+        if let Ok(message) = ptp::signaling::parse(buf) {
+            let answer = unicast.signaling(&message, from, now_ns);
+            if let Some(port) = answer.withdrew {
+                self.follower.leave_for_another(port, now_ns);
+            }
+            return Err(answer
+                .reply
+                .map(|(to, bytes)| self.to_address(to, Port::General, bytes))
+                .into_iter()
+                .collect());
+        }
+        match unicast.hear(header, from, now_ns) {
+            Some(log) => {
+                let mut bytes = buf.to_vec();
+                bytes[33] = log as u8;
+                Ok(bytes)
+            }
+            None => Err(Vec::new()),
+        }
+    }
+
+    /// A message to one address, with this clock's minorVersionPTP and the
+    /// unicast flag (IEEE 1588-2019 13.3.2.8).
+    fn to_address(&self, to: UnicastAddress, port: Port, bytes: Vec<u8>) -> Transmit {
+        let mut bytes = with_minor_version(bytes, self.config.ptp_minor_version);
+        bytes[6] |= (ptp::FLAG_UNICAST >> 8) as u8;
+        Transmit {
+            port,
+            bytes,
+            report: None,
+            group: Group::Primary,
+            to: Some(Destination::given(to)),
+        }
+    }
+
+    /// What the follower is doing, for the requester.
+    fn followed(&self) -> ptp_unicast::Followed {
+        let status = self.follower.status();
+        ptp_unicast::Followed {
+            master: status.master,
+            waiting: self.follower.candidate_port(),
+            has_delay: status.path_delay_ns.is_some(),
+            delay_resps_refused: self.follower.delay_resps_refused(),
+        }
+    }
+
+    /// As [`OrdinaryClock::poll`] for a clock that follows by address:
+    /// what it asks its clocks for, and its Delay_Reqs, which go only to a
+    /// clock that granted to answer them.
+    fn poll_by_address(&mut self, now_ns: i64) -> Vec<Transmit> {
+        let mut out = Vec::new();
+        let master = self.follower.status().master;
+        if let (Some(unicast), Some(master)) = (self.unicast.as_mut(), master) {
+            self.follower
+                .set_delay_contract(unicast.delay_req_log(master, now_ns));
+            if let Some(last) = unicast.delay_sequence(master, self.follower.delay_sequence()) {
+                self.follower.set_delay_sequence(last);
+            }
+        }
+        let request = self.follower.poll_delay_req(now_ns);
+        // The poll may have left that master for another, which has granted
+        // nothing yet: then this request goes nowhere.
+        let kept = master.filter(|_| self.follower.status().master == master);
+        if let (Some(unicast), Some((bytes, sequence)), Some(master)) =
+            (self.unicast.as_mut(), request, kept)
+        {
+            if let Some(to) = unicast.delay_req_goes(master) {
+                out.push(Transmit {
+                    report: Some(Sent::DelayReq(sequence)),
+                    ..self.to_address(to, Port::Event, bytes)
+                });
+            }
+        }
+        let followed = self.followed();
+        let due = self
+            .unicast
+            .as_mut()
+            .map(|unicast| unicast.poll(now_ns, followed));
+        for (to, bytes) in due.into_iter().flatten() {
+            out.push(self.to_address(to, Port::General, bytes));
+        }
+        out
+    }
+
+    /// The state of each clock address, for a clock that follows by
+    /// address; `None` for every other.
+    pub fn unicast_status(&self, now_ns: i64) -> Option<UnicastStatus> {
+        let unicast = self.unicast.as_ref()?;
+        Some(unicast.status(now_ns, self.followed()))
+    }
+
+    /// Gives back what other clocks granted: the messages to send before
+    /// this clock goes away. Nothing is waited for.
+    pub fn leave(&mut self) -> Vec<Transmit> {
+        let last = self.unicast.as_mut().map(|unicast| unicast.leave());
+        last.into_iter()
+            .flatten()
+            .map(|(to, bytes)| self.to_address(to, Port::General, bytes))
+            .collect()
+    }
+
+    /// The subnets of the interface's addresses (address, netmask), whose
+    /// machines may be answered by a clock that follows by address.
+    pub(crate) fn set_subnets(&mut self, subnets: Vec<(Ipv4Addr, Ipv4Addr)>) {
+        if let Some(unicast) = self.unicast.as_mut() {
+            unicast.set_subnets(subnets);
+        }
+    }
+
+    /// The interface has another address: grants were made to the old one.
+    pub(crate) fn address_changed(&mut self, now_ns: i64) {
+        if let Some(unicast) = self.unicast.as_mut() {
+            unicast.start_again(now_ns);
+        }
     }
 
     /// An Announce from another port naming this clock as grandmaster: a
@@ -3652,6 +3863,10 @@ impl OrdinaryClock {
     pub fn resumed(&mut self, now_ns: i64, slept_ns: i64) {
         self.follower.resumed(now_ns);
         self.peer_delay.resumed();
+        // The local clock stood still, and grants ran out meanwhile.
+        if let Some(unicast) = self.unicast.as_mut() {
+            unicast.start_again(now_ns);
+        }
         self.own_time = moved_on(self.own_time, slept_ns);
         self.followed_time = self.followed_time.map(|time| moved_on(time, slept_ns));
         self.slew = None;
@@ -4035,6 +4250,9 @@ impl OrdinaryClock {
             own,
             self.follower.delay_req_due_ns(),
             self.peer_delay.request_due_ns(),
+            self.unicast
+                .as_ref()
+                .and_then(|unicast| unicast.next_due_ns()),
         ]
         .into_iter()
         .flatten()
@@ -4043,6 +4261,12 @@ impl OrdinaryClock {
 
     /// Returns what is due to be sent. Call every few milliseconds.
     pub fn poll(&mut self, now_ns: i64) -> Vec<Transmit> {
+        if self.unicast.is_some() {
+            let out = self.poll_by_address(now_ns);
+            self.note_followed(now_ns);
+            self.update_role(now_ns);
+            return out;
+        }
         let mut out = Vec::new();
         // Also notices a master that has gone quiet.
         if let Some((bytes, sequence)) = self.follower.poll_delay_req(now_ns) {
@@ -4051,6 +4275,7 @@ impl OrdinaryClock {
                 bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                 report: Some(Sent::DelayReq(sequence)),
                 group: Group::Primary,
+                to: None,
             });
         }
         // Independent of the port's state (11.4.1).
@@ -4060,6 +4285,7 @@ impl OrdinaryClock {
                 bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                 report: Some(Sent::PdelayReq(sequence)),
                 group: Group::PeerDelay,
+                to: None,
             });
         }
         // An answer is used once its window is over, here.
@@ -4092,6 +4318,7 @@ impl OrdinaryClock {
                     bytes,
                     report: None,
                     group: Group::Primary,
+                    to: None,
                 });
             }
         }
@@ -4108,6 +4335,7 @@ impl OrdinaryClock {
                     bytes,
                     report: Some(Sent::Sync(self.sync_sequence)),
                     group: Group::Primary,
+                    to: None,
                 });
             }
         }
@@ -4175,6 +4403,7 @@ impl OrdinaryClock {
                     bytes: with_minor_version(bytes, self.config.ptp_minor_version),
                     report: None,
                     group: Group::PeerDelay,
+                    to: None,
                 })
                 .into_iter()
                 .collect(),
@@ -4193,6 +4422,7 @@ impl OrdinaryClock {
                         bytes,
                         report: None,
                         group: Group::Primary,
+                        to: None,
                     })
                     .into_iter()
                     .collect()
@@ -4310,6 +4540,7 @@ impl OrdinaryClock {
 
 #[cfg(test)]
 mod tests {
+    mod by_address;
     mod multicast_unchanged;
     mod standards;
 

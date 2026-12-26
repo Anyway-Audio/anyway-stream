@@ -1317,6 +1317,22 @@ impl Gaps {
     }
 }
 
+/// The Announce receipt time-out of a clock stating `log`, before the
+/// random part and with no gaps measured ([`Gaps::timeout_ns`]).
+pub(crate) fn receipt_timeout_ns(profile: PtpProfile, receipt: Option<u8>, log: i8) -> i64 {
+    Gaps::default().timeout_ns(profile, receipt, log)
+}
+
+/// How long Syncs stating `log` may stay away before they are overdue, as
+/// [`SyncWatch::timeout_ns`] has it with no gaps measured.
+pub(crate) fn sync_timeout_ns(log: i8) -> i64 {
+    SyncWatch {
+        stated_log: Some(log),
+        ..SyncWatch::new(0)
+    }
+    .timeout_ns()
+}
+
 /// How long a clock that could serve waits, after the last Announce of a
 /// better clock, when fewer than [`GAPS_TO_TRUST`] gaps between that
 /// clock's Announces are known (or longer, if a follower would hold that
@@ -1818,6 +1834,8 @@ pub struct Follower {
     own_interval: Option<i8>,
     /// See [`Follower::set_early_delay_req`].
     early_delay_req: bool,
+    /// `None` by multicast; else see [`Follower::set_delay_contract`].
+    delay_contract: Option<Option<i8>>,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -2005,6 +2023,7 @@ impl Follower {
             keeps_records: true,
             own_interval: None,
             early_delay_req: true,
+            delay_contract: None,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -3357,6 +3376,13 @@ impl Follower {
         if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
             return None;
         }
+        // Followed by address, a master is asked only while it has granted
+        // answers, and at the interval it granted.
+        let granted_ns = match self.delay_contract {
+            None => None,
+            Some(None) => return None,
+            Some(Some(log)) => Some(delay_req_interval_ns(log)),
+        };
         // Only one request is tracked: a short draw waits for the last
         // one's answer, up to [`DELAY_RESP_PATIENCE_NS`]; then it goes at once.
         if self
@@ -3367,7 +3393,11 @@ impl Follower {
         }
         // No path delay held yet: ask again within 1 s if this one's
         // response is lost.
-        let wait_ns = if self.delay_ns.is_none() && self.early_delay_req {
+        let wait_ns = if let Some(granted_ns) = granted_ns {
+            // Within 30 % of the interval granted, and that on average
+            // (IEEE 1588-2019 16.1.1): 0.8 to 1.2 of it.
+            granted_ns * 4 / 5 + self.draw_delay_req_wait(granted_ns / 5)
+        } else if self.delay_ns.is_none() && self.early_delay_req {
             self.delay_interval_ns.min(DELAY_REQ_START_NS)
         } else {
             // Spread at random, with the interval as the mean (IEEE
@@ -3394,8 +3424,40 @@ impl Follower {
     pub(crate) fn delay_req_due_ns(&self) -> Option<i64> {
         (self.master.is_some()
             && self.mechanism == crate::peer_delay::DelayMechanism::E2E
+            && self.delay_contract != Some(None)
             && self.fit.is_some())
         .then_some(self.next_delay_req_ns)
+    }
+
+    /// For a clock that follows by address ([`crate::ptp_unicast`]):
+    /// whether the master followed has granted answers to Delay_Reqs, and
+    /// at which interval (log seconds). None is sent without.
+    pub(crate) fn set_delay_contract(&mut self, granted: Option<i8>) {
+        self.delay_contract = Some(granted);
+    }
+
+    /// The sequenceId of the last Delay_Req made, and going on from
+    /// another (7.3.7: one pool an address).
+    pub(crate) fn delay_sequence(&self) -> u16 {
+        self.delay_sequence
+    }
+
+    pub(crate) fn set_delay_sequence(&mut self, last: u16) {
+        self.delay_sequence = last;
+    }
+
+    /// Stops following `port`, which withdrew its time, if another
+    /// qualified master is there to follow at once; otherwise it is kept
+    /// until its receipt time-out, as one that went quiet.
+    pub(crate) fn leave_for_another(&mut self, port: PortIdentity, now_ns: i64) {
+        self.foreign.retain(|f| f.port != port);
+        if self.candidate_port() == Some(port) {
+            self.candidate = None;
+        }
+        let followed = self.master.as_ref().is_some_and(|m| m.port == port);
+        if followed && (self.candidate.is_some() || self.best_foreign(now_ns).is_some()) {
+            self.leave_master(now_ns);
+        }
     }
 
     /// The wait to the next Delay_Req: uniform from 0 to twice `interval_ns`,

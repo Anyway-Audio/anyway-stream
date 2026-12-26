@@ -78,6 +78,7 @@ pub mod phc_tools;
 pub mod playout;
 mod ptp_management;
 pub mod ptp_service;
+pub mod ptp_unicast;
 pub mod ravenna;
 pub mod realtime;
 pub mod receive_session;

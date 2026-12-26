@@ -4169,6 +4169,7 @@ mod tests {
                 bytes,
                 report: Some(report),
                 group: Group::Primary,
+                to: None,
             };
             sockets.send(clock, vec![transmit], None);
             let s = service.departure_stamps();

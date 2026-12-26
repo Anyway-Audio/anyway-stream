@@ -67,6 +67,7 @@ impl Segment {
             let mut next = Vec::new();
             for transmit in pending {
                 self.sent += 1;
+                assert_eq!(transmit.to, None, "to the groups only");
                 self.hash.number(now);
                 self.hash.bytes(&[
                     from as u8,
