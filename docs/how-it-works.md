@@ -922,12 +922,12 @@ it was over 1 ms off for 0.6 % of the time, and 3.6 ms at worst; at one Sync a
 second for 9 %, and 9 ms at worst. Of a change in one direction alone half
 stays in the time for good: nothing in PTP shows that.
 
-A busy line holds up one direction for a while and is free again. Up to some
-3 s, at 8 Syncs a second, that moves the time by over 1 ms hardly ever: 5 s in 12 hours with a
-hold-up every half minute, 1.5 ms at worst. The lock may go for about a second
-when the Syncs are late by more than it allows. Held up for longer, 3 to 12 s, the
-time was up to 0.7 ms off where this machine's Delay_Reqs wait, and up to 3 ms
-where the clock's Syncs do.
+A busy line holds up one direction for a while and is free again. Up to three
+seconds, at 8 Syncs a second, that moves the time by over 1 ms hardly ever: 5 s
+in 12 hours with a hold-up every half minute, 1.5 ms at worst. The lock may go
+for about a second when the Syncs are late by more than it allows. Held up for
+longer, 3 to 12 s, the time was up to 0.7 ms off where this machine's
+Delay_Reqs wait, and up to 3 ms where the clock's Syncs do.
 
 The other end is `--ptp-unicast-serve`: while this machine's clock leads, it
 gives its time to those that ask. Its multicast goes on as it was, for the

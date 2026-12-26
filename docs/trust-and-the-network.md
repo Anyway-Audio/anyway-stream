@@ -50,10 +50,12 @@ What Anyway Stream bounds:
     link.
   - *From beyond the link, in a neighbour's name,* without seeing the answer:
     ten Announces for a message, however often; to a machine that is being
-    served, up to 60. At most 16 machines are on their first grant at a time,
-    but somebody who forges 16 names again and again keeps nobody out: a machine
-    that asks this clock by its name, as each does with its second message,
-    takes the place of one that never did.
+    served, up to 60. At most 16 neighbours are on their first grant at a time,
+    so 16 such names, asked for again every 10 s, take every place for new
+    ones. A machine that asks this clock by its name takes the place of one that
+    never did: a new Anyway does so with its second message and gets in, but
+    linuxptp's `ptp4l` (4.4) does not until it has been granted something, and is
+    refused meanwhile. Those that are served, and those listed, lose nothing.
   - *In the name of an address you listed,* where the network lets forged
     sources through: one message brings it up to 300 s of messages, some
     375 kB, or 720 kB at the fastest rate, across the routers. And eight a

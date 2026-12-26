@@ -28,8 +28,9 @@
 //! the most that is granted. For one message it is 10 s. At
 //! most 16 first grants stand at a time. One that names this clock takes the
 //! place of one that never did, so 16 names forged from beyond the link, again
-//! and again, keep nobody out. By asking again by name, a forger on the link can
-//! hold every place but those kept for the listed, [`MAX_CLIENTS`] in all,
+//! and again, keep out only a new neighbour that does not name it until it is
+//! granted something, as `ptp4l` 4.4. By asking again by name, a forger on the
+//! link can hold every place but those kept for the listed, [`MAX_CLIENTS`] in all,
 //! and new neighbours are refused meanwhile. All of it stays on the link.
 //!
 //! An address that is listed is taken at its word: 300 s at once, by name or
