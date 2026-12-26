@@ -26,7 +26,9 @@
 //! So, for two messages of 102 octets in a neighbour's name, that neighbour
 //! gets up to 70 s of messages: some 88 kB at 8 Syncs a second, 168 kB at 16,
 //! the most that is granted. For one message it is 10 s. At
-//! most 16 first grants stand at a time; by asking again, such a forger can
+//! most 16 first grants stand at a time. One that names this clock takes the
+//! place of one that never did, so 16 names forged from beyond the link, again
+//! and again, keep nobody out. By asking again by name, a forger on the link can
 //! hold every place but those kept for the listed, [`MAX_CLIENTS`] in all,
 //! and new neighbours are refused meanwhile. All of it stays on the link.
 //!
@@ -195,6 +197,8 @@ struct Client {
     heard_ns: i64,
     /// It asked again: more than one request came from it.
     proven: bool,
+    /// It asked this clock by its name.
+    named: bool,
     /// Cancels of a withdrawn service still to send, and when.
     cancels: [(u8, i64); 3],
     /// Last sequenceIds of each type to it (7.3.7).
@@ -507,19 +511,17 @@ impl Grantor {
             self.counts.refused_not_offered += 1;
             return 0;
         };
-        let same = |c: &Client| c.to.ip() == to.ip() && c.identity == identity;
-        let known = self.clients.iter().find(|c| same(c));
-        let new = !listed && known.is_none_or(|c| c.is_new() || !c.granted(now_ns));
-        if new && !named && service != Service::Announce {
+        if !listed && !named && service != Service::Announce {
             self.counts.refused_unnamed += 1;
             return 0;
         }
-        let Some(n) = self.place((to, listed, identity), now_ns) else {
+        let Some(n) = self.place((to, listed, identity), named, now_ns) else {
             self.counts.refused_full += 1;
             return 0;
         };
         let client = &mut self.clients[n];
         client.heard_ns = now_ns;
+        client.named |= named;
         // Not by a request that does not name this clock: who forges it from
         // beyond the link does not know the name, however often it asks.
         client.proven |= named && now_ns.saturating_sub(client.since_ns) >= PROVEN_NS;
@@ -549,8 +551,31 @@ impl Grantor {
         ((until_ns - now_ns) / S) as u32
     }
 
-    /// The client's place, made if there is room for it.
+    /// The client's place, made if there is room for it. A neighbour that names
+    /// this clock takes the place of one that never did, if need be.
     fn place(
+        &mut self,
+        who: (Destination, bool, PortIdentity),
+        named: bool,
+        now_ns: i64,
+    ) -> Option<usize> {
+        let place = self.free_place(who, now_ns);
+        if place.is_some() || !named {
+            return place;
+        }
+        let ip = who.0.ip();
+        let full_here = self.clients.iter().filter(|c| c.to.ip() == ip).count() >= PER_ADDRESS;
+        // The one that had the longest to name it.
+        let blind = |(_, c): &(usize, &Client)| {
+            !c.listed && !c.named && c.granted(now_ns) && (!full_here || c.to.ip() == ip)
+        };
+        let clients = self.clients.iter().enumerate().filter(blind);
+        let (n, _) = clients.min_by_key(|(_, c)| c.since_ns)?;
+        self.clients.remove(n);
+        self.free_place(who, now_ns)
+    }
+
+    fn free_place(
         &mut self,
         (to, listed, identity): (Destination, bool, PortIdentity),
         now_ns: i64,
@@ -561,6 +586,7 @@ impl Grantor {
                 // Back after its grants ran out: as new.
                 self.clients[n].since_ns = now_ns;
                 self.clients[n].proven = false;
+                self.clients[n].named = false;
                 if !listed && self.new_clients(now_ns) >= MAX_NEW {
                     return None;
                 }
@@ -610,6 +636,7 @@ impl Grantor {
             since_ns: now_ns,
             heard_ns: now_ns,
             proven: false,
+            named: false,
             cancels: [(0, 0); 3],
             announce_sequence: random as u16,
             sync_sequence: (random >> 16) as u16,
