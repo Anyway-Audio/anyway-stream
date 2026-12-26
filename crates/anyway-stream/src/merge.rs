@@ -22,6 +22,10 @@
 //! * a packet that would move the stream elsewhere, or jump it further
 //!   ahead than the ring, is held back ([`Offer::HeldBack`]) while another
 //!   leg delivers the stream (G4 below);
+//! * a packet of a leg that brings the stream in another format than
+//!   described (see `frame_guard`) is held back while another leg brings one
+//!   of the same SSRC as described (another SSRC may be a stranger): the receiver would play silence for it. With no such
+//!   leg it goes on, for the receiver to say so;
 //! * what the receiver could not use anyway (not RTP, another payload
 //!   type, not whole frames) goes on untouched ([`Offer::Pass`]), for the
 //!   receiver to count as it does today.
@@ -241,6 +245,12 @@ pub(crate) const FOLLOW_AFTER: u32 = 50;
 /// stage 4).
 pub(crate) const FOLLOW_FLOOR_NS: i64 = 50_000_000;
 
+/// Packets of a leg found to be in another format that still go on although
+/// another leg brings the stream as described: the receiver takes three
+/// that follow each other to find it too, and one or two before may be held
+/// for their timestamps.
+const WRONG_HANDED_ON: u8 = 4;
+
 /// A leg held back for this long with nothing agreeing in between is
 /// taken to disagree with the stream (see [`LegState::Disagrees`]).
 pub(crate) const DISAGREE_AFTER_NS: i64 = 1_000_000_000;
@@ -420,6 +430,9 @@ pub struct LegCounts {
     /// Held back for jumping further ahead than the ring of where the
     /// stream is due while another leg delivers the stream.
     pub jumps_held: u64,
+    /// Held back for another format than described (other channels or
+    /// sample size), while another leg brings the stream as described.
+    pub format_differs: u64,
     /// Copies whose bytes (header extension, payload or its length)
     /// differ from another leg's copy under the same SSRC, sequence and
     /// timestamp.
@@ -456,7 +469,7 @@ pub struct LegCounts {
 }
 
 /// Words in a [`LegCounts`] as published.
-pub(crate) const LEG_COUNT_WORDS: usize = 26;
+pub(crate) const LEG_COUNT_WORDS: usize = 27;
 
 impl LegCounts {
     pub(crate) fn words(&self) -> [u64; LEG_COUNT_WORDS] {
@@ -487,6 +500,7 @@ impl LegCounts {
             self.silent,
             self.away,
             self.foreign,
+            self.format_differs,
         ]
     }
 
@@ -518,6 +532,7 @@ impl LegCounts {
             silent: w[23],
             away: w[24],
             foreign: w[25],
+            format_differs: w[26],
         }
     }
 }
@@ -576,6 +591,9 @@ pub enum LegDisagreement {
     /// Its packets jump further ahead of the stream than the receiver's
     /// ring.
     Jump,
+    /// Its packets are in another format than described (other channels or
+    /// sample size), and another leg's are as described.
+    Format,
 }
 
 impl std::fmt::Display for LegDisagreement {
@@ -584,6 +602,7 @@ impl std::fmt::Display for LegDisagreement {
             LegDisagreement::Ssrc => "another SSRC",
             LegDisagreement::Timestamps => "timestamps or sequence numbers on another base",
             LegDisagreement::Jump => "packets further ahead",
+            LegDisagreement::Format => "another sample format",
         })
     }
 }
@@ -872,6 +891,7 @@ enum Hold {
     Ssrc,
     Timestamp,
     Jump,
+    Format,
 }
 
 #[derive(Clone)]
@@ -880,6 +900,10 @@ struct Leg {
     /// Whether its packets are in the format described, and the SSRC they
     /// were judged under.
     guard: (u32, FrameGuard),
+    /// Packets in a row since they were found not to be.
+    wrong_run: u8,
+    /// When it last brought one that is, by the packet before it.
+    fits_at: Option<i64>,
     counts: LegCounts,
     /// Last packet taken, at all.
     heard: Option<i64>,
@@ -919,6 +943,8 @@ impl Leg {
         Leg {
             track: Track::new(None),
             guard: (0, FrameGuard::default()),
+            wrong_run: 0,
+            fits_at: None,
             counts: LegCounts::default(),
             heard: None,
             last_arrival: None,
@@ -1272,6 +1298,20 @@ impl Merger {
         let own = self.legs[leg].track.relate(h);
         self.heard(leg, h, now);
         self.legs[leg].held_mark = None;
+        if self.legs[leg].guard.1.is_right() {
+            self.legs[leg].fits_at = Some(now);
+        }
+        let l = &mut self.legs[leg];
+        l.wrong_run = match l.guard.1.is_wrong() {
+            true => l.wrong_run.saturating_add(1),
+            false => 0,
+        };
+        // The first few still go on: the receiver finds it by them, and
+        // silences those before.
+        if l.wrong_run > WRONG_HANDED_ON && self.in_another_format(leg, now) {
+            self.legs[leg].end_run();
+            return self.hold(leg, now, Hold::Format);
+        }
 
         let slot = h.sequence as usize & (self.table.len() - 1);
         let held = self.table[slot].holds(h);
@@ -1593,6 +1633,22 @@ impl Merger {
             })
     }
 
+    /// Whether leg `leg` brings another format than described, and another
+    /// leg, within the down time, the one described under the same SSRC, as
+    /// the two paths of a pair do. Under another one it may be a stranger,
+    /// which nothing else tells from a pair's right path: the wrong path does
+    /// not give way to it, and the receiver is silent.
+    fn in_another_format(&self, leg: usize, now: i64) -> bool {
+        self.legs[leg].guard.1.is_wrong()
+            && self.legs.iter().enumerate().any(|(other, l)| {
+                other != leg
+                    && l.guard.0 == self.legs[leg].guard.0
+                    && l.guard.1.is_right()
+                    && l.fits_at
+                        .is_some_and(|at| now.saturating_sub(at) <= self.down_ns)
+            })
+    }
+
     /// Why `h`, of another stream, is held back.
     fn elsewhere(&self, h: Head) -> Hold {
         match self.merged.newest {
@@ -1726,6 +1782,7 @@ impl Merger {
             Hold::Ssrc => l.counts.ssrc_differs += 1,
             Hold::Timestamp => l.counts.timestamp_differs += 1,
             Hold::Jump => l.counts.jumps_held += 1,
+            Hold::Format => l.counts.format_differs += 1,
         }
         let since = *l.differs_since.get_or_insert(now);
         if !l.told && now.saturating_sub(since) >= DISAGREE_AFTER_NS {
@@ -5524,6 +5581,151 @@ mod books {
         }
         assert!(first >= 195, "{first} of 200 handed on");
         assert!(m.counts().restarts <= 3, "{:?}", m.counts());
+    }
+
+    /// A path that brings the stream in another format than described, `ahead` of the
+    /// right one (or behind it), from the start or from packet 300 on: what is played is the
+    /// right one's, and the other is said to disagree.
+    #[test]
+    fn a_path_in_another_format_gives_way_to_the_right_one() {
+        use crate::receiver::{Receiver, ReceiverConfig};
+        let wrong = |i: i64| {
+            let mut out = Vec::new();
+            Packetizer::new(97, Encoding::L16, 1, 7, i as u16).packet(
+                (i * 48) as u32,
+                &[0.25; 48],
+                &mut out,
+            );
+            out
+        };
+        for (wrong_leg, ahead, from) in [
+            (0, 1, 0),
+            (0, 9, 0),
+            (1, 1, 0),
+            (0, -3, 0),
+            (1, -1, 0),
+            (0, 1, 300),
+            (1, -1, 300),
+        ] {
+            let what = format!("leg {wrong_leg}, {ahead} packets ahead, from {from}");
+            let mut m = Merger::new(config(2, 48));
+            let mut r = Receiver::new(ReceiverConfig::new(97, Encoding::L24, 1, 48_000, RING));
+            for i in 0..2_500i64 {
+                let at = i * MS;
+                let first = i + ahead;
+                if first >= 0 {
+                    let p = if first >= from {
+                        wrong(first)
+                    } else {
+                        packet(first)
+                    };
+                    if m.offer(wrong_leg, &p, at) == Offer::First {
+                        r.push(&p, at, None).unwrap();
+                    }
+                }
+                let p = packet(i);
+                if m.offer(1 - wrong_leg, &p, at + 1) == Offer::First {
+                    r.push(&p, at + 1, None).unwrap();
+                }
+            }
+            let mut out = vec![0.0; 48 * 500];
+            r.reader().read(48 * 1_900, &mut out);
+            let heard = out.iter().filter(|x| **x > 0.24).count();
+            assert_eq!(heard, 48 * 500, "{what}: {:?}", r.counts());
+            let now = 2_500 * MS;
+            assert_eq!(m.leg_state(wrong_leg, now), LegState::Disagrees, "{what}");
+            assert_eq!(m.leg_state(1 - wrong_leg, now), LegState::Active, "{what}");
+            assert!(r.counts().misframed < 60, "{what}: {:?}", r.counts());
+        }
+    }
+
+    /// A stranger on the other path, as described, is never heard for the true sender's being
+    /// in another format, from the start or for a while; the true one is, as soon as its format
+    /// is right. The same rule leaves a pair silent whose right path has another SSRC.
+    #[test]
+    fn a_path_in_another_format_does_not_give_way_to_a_stranger() {
+        use crate::receiver::{Receiver, ReceiverConfig};
+        let made = |encoding, ssrc, n: i64, level: f32| {
+            let mut out = Vec::new();
+            Packetizer::new(97, encoding, 1, ssrc, n as u16).packet(
+                (n * 48) as u32,
+                &[level; 48],
+                &mut out,
+            );
+            out
+        };
+        for true_leg in [0, 1] {
+            for (from, first) in [(1_000, 0), (0, 5), (1_000, 1_500)] {
+                let what = format!("true leg {true_leg}, wrong from {from}, stranger from {first}");
+                let mut m = Merger::new(config(2, 48));
+                let mut r = Receiver::new(ReceiverConfig::new(97, Encoding::L24, 1, 48_000, RING));
+                let mut heard = vec![0.0; 48];
+                for i in 0..4_000i64 {
+                    let encoding = match (from..3_000).contains(&i) {
+                        true => Encoding::L16,
+                        false => Encoding::L24,
+                    };
+                    let right = made(encoding, 7, i, 0.25);
+                    let other = (i >= first).then(|| made(Encoding::L24, 9, i, 0.5));
+                    for (leg, p) in [(true_leg, Some(right)), (1 - true_leg, other)] {
+                        let at = i * MS + leg as i64;
+                        if let Some(p) = p.filter(|p| m.offer(leg, p, at) == Offer::First) {
+                            r.push(&p, at, None).unwrap();
+                        }
+                    }
+                    if i >= 10 {
+                        r.reader().read((i - 6) as u32 * 48, &mut heard);
+                        assert!(heard.iter().all(|x| *x < 0.4), "{what}: at {i} ms");
+                    }
+                }
+                assert!(heard.iter().all(|x| *x > 0.2), "{what}: the true one again");
+                let state = m.leg_state(1 - true_leg, 4_000 * MS);
+                assert_eq!(state, LegState::Disagrees, "{what}");
+            }
+        }
+    }
+
+    /// The sender changes its format, and the paths bring that some packets apart: the
+    /// packets let through before it is found are silenced, but for one or two.
+    #[test]
+    fn a_change_of_format_leaves_little_noise_whatever_the_paths_are_apart() {
+        use crate::receiver::{Receiver, ReceiverConfig};
+        for apart in 0..12i64 {
+            for from in [2, 100] {
+                let mut m = Merger::new(config(2, 48));
+                let mut r = Receiver::new(ReceiverConfig::new(97, Encoding::L24, 1, 48_000, RING));
+                for i in 0..600i64 {
+                    for (leg, n) in [(0, i), (1, i - apart)] {
+                        if n < 0 {
+                            continue;
+                        }
+                        let mut p = Vec::new();
+                        let encoding = if n < from {
+                            Encoding::L24
+                        } else {
+                            Encoding::L16
+                        };
+                        Packetizer::new(97, encoding, 1, 7, n as u16).packet(
+                            (n * 48) as u32,
+                            &[0.25; 48],
+                            &mut p,
+                        );
+                        let at = i * MS + leg as i64;
+                        if m.offer(leg, &p, at) == Offer::First {
+                            r.push(&p, at, None).unwrap();
+                        }
+                    }
+                }
+                let mut out = vec![0.0; 48 * 400];
+                r.reader().read(48 * from as u32, &mut out);
+                let noise = out.iter().filter(|x| **x != 0.0).count();
+                // Those whose step to the next was lost on the way: no more than without
+                // holding a path back (which is what these figures are).
+                let most = if (1..=2).contains(&apart) { 128 } else { 32 };
+                assert!(noise <= most, "{apart} apart, from {from}: {noise}");
+                assert!(r.counts().misframed > 400, "{:?}", r.counts());
+            }
+        }
     }
 
     /// The stream was found to be in another format; a new one comes, under

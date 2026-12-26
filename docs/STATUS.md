@@ -930,11 +930,12 @@ research behind the route is not in the repository.
   vectors per message sent or answered (about 10 a second); nothing on an
   audio thread changed.
 - PTP serving, two processes on one machine: `send` and `receive` both
-  bind the PTP ports with SO_REUSEPORT, so a Delay_Req sent by unicast to
-  this machine (a hybrid follower) reaches one of the two sockets by hash,
-  perhaps the process that is not serving, which ignores it; that
-  follower then gets no Delay_Resp for it. Multicast requests reach both.
-  Known; no fix planned yet (a single PTP service per host would).
+  bind the PTP ports, sharing them by SO_REUSEADDR (on Linux; not
+  SO_REUSEPORT: see the CHANGELOG). A Delay_Req sent by unicast to this
+  machine (a hybrid follower) goes to the one opened last, perhaps the
+  process that is not serving, which ignores it; that follower then gets
+  no Delay_Resp for it. Multicast requests reach both. Known; no fix
+  planned yet (a single PTP service per host would).
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
   which now takes evidence (see the behaviour change in the CHANGELOG's long form). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
