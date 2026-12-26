@@ -1749,12 +1749,19 @@ fn configure_sockets(
 /// computer that asks from another interface's address (measured on Linux
 /// 7.2). What the event socket sends goes to a group only, by that
 /// interface as it is.
-fn hold_while(wanted: bool, event: &UdpSocket, interface: Ipv4Addr) {
+///
+/// Whether it is as wanted now: false where the interface was not found (to
+/// be tried again), so that the caller does not take it for held.
+fn hold_while(wanted: bool, event: &UdpSocket, interface: Ipv4Addr) -> bool {
     let event = SockRef::from(event);
     if !wanted {
         net::let_go_of_interface(&event);
+        true
     } else if let Some(index) = crate::link::interface_index(interface, None) {
         net::hold_to_interface(&event, index);
+        true
+    } else {
+        false
     }
 }
 
@@ -2166,6 +2173,9 @@ impl PtpService {
                 .map_err(|error| port_error(error, port))
         };
         let event = open(network.event_port)?;
+        // Listed as one of ours at once, before anything else is set up: a
+        // service that looks meanwhile does not take it for a stranger's.
+        let neighbour = Neighbour::of(&event);
         let general = open(network.general_port)?;
         // A P2P port hears its peer on the peer delay group too (IEEE
         // 1588-2008 Annex D, Table D.2), on both ports: Pdelay_Req and
@@ -2228,7 +2238,7 @@ impl PtpService {
         // For CLOCK_DESCRIPTION (management): the port's addresses.
         ordinary.set_port_addresses(interface, net::hardware_address(interface));
         let mut shared = Shared::new_on(ordinary, config.domain, monitor);
-        shared.neighbour = Neighbour::of(&event);
+        shared.neighbour = neighbour;
         if hardware.is_none() {
             shared.departures.ask(&event);
         }
@@ -2394,8 +2404,9 @@ impl PtpService {
                             clock.with(|clock| (clock.next_due_ns(), clock.serves()));
                         let alone = clock.another.load(Ordering::Relaxed) == 1;
                         if present && !reset_due && held != (serves && alone) {
-                            held = !held;
-                            hold_while(held, &sockets.event, interface);
+                            if hold_while(!held, &sockets.event, interface) {
+                                held = !held;
+                            }
                         }
                         std::thread::sleep(until_next_pass(due, local_now_ns()));
                     }
@@ -2905,15 +2916,21 @@ fn spawn_receiver(
             let mut buf = [0u8; 1500];
             let mut link_backs = clock.link_backs.load(Ordering::Relaxed);
             let mut look_ns = i64::MIN;
+            let mut looks = ptp_neighbour::TwoLooks::default();
             while !stop.load(Ordering::Relaxed) {
                 // By this thread, which nothing waits for: general messages
                 // are not timed.
                 if port == Port::General && local_now_ns() >= look_ns {
                     look_ns = local_now_ns().saturating_add(ptp_neighbour::LOOK_NS);
-                    if let Some(another) = clock.neighbour.as_ref().and_then(Neighbour::another) {
-                        clock
-                            .another
-                            .store(1 + u8::from(another), Ordering::Relaxed);
+                    match clock.neighbour.as_ref().and_then(Neighbour::another) {
+                        Some(another) => {
+                            if let Some(believed) = looks.believe(another) {
+                                clock
+                                    .another
+                                    .store(1 + u8::from(believed), Ordering::Relaxed);
+                            }
+                        }
+                        None => looks.unread(),
                     }
                 }
                 // After a sleep, what was queued before it is old: Syncs
@@ -3029,6 +3046,18 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held is said only where the interface was found: a service that did
+    /// not find it tries again, and does not take itself for held.
+    #[test]
+    fn hold_while_says_whether_the_interface_was_found() {
+        let event = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        // Documentation address: on no interface of this computer.
+        assert!(!hold_while(true, &event, Ipv4Addr::new(192, 0, 2, 77)));
+        // Letting go needs no interface.
+        assert!(hold_while(false, &event, Ipv4Addr::new(192, 0, 2, 77)));
+        assert!(hold_while(false, &event, Ipv4Addr::LOCALHOST));
+    }
 
     #[test]
     fn the_sending_thread_sleeps_until_what_is_due_but_not_long() {

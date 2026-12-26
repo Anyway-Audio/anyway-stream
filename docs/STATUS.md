@@ -942,7 +942,9 @@ research behind the route is not in the repository.
     clock serves, nor while another program has UDP port 319 too, on
     whatever interface (`/proc/net/udp`, looked at every 5 s, does not say
     which). Where that cannot be read (a container without `/proc`), it is
-    never held.
+    never held. "No other program" is believed only after two looks in a
+    row (on crowded sockets a look missed one in 5 of 400). With 20,000 UDP
+    sockets on the computer a look costs about a quarter of a second.
   - Of two sockets bound to one interface, the one bound last gets them.
     So a ptp4l started while ours is held gets them at once.
   - Known: two programs of ours that serve in two networks take each other

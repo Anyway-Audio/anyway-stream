@@ -25,6 +25,29 @@ fn ours() -> MutexGuard<'static, Vec<u64>> {
 /// How often a service looks: 5 s. It listens for longer before it serves.
 pub(crate) const LOOK_NS: i64 = 5_000_000_000;
 
+/// What a service believes of the looks it takes. Another program is
+/// believed at once; none only after two looks in a row that found none: on
+/// a computer with crowded sockets the list read may miss a socket (5 of 400
+/// looks did).
+#[derive(Debug, Default)]
+pub(crate) struct TwoLooks {
+    alone_before: bool,
+}
+
+impl TwoLooks {
+    /// What one look says, `another` or not: `Some(answer)` when that is to
+    /// be believed now, `None` when it waits for the next look.
+    pub(crate) fn believe(&mut self, another: bool) -> Option<bool> {
+        let before = std::mem::replace(&mut self.alone_before, !another);
+        (another || before).then_some(another)
+    }
+
+    /// A look that could not be read: the run of looks starts again.
+    pub(crate) fn unread(&mut self) {
+        self.alone_before = false;
+    }
+}
+
 /// A service's event socket among the computer's: in the list while this
 /// lives.
 #[derive(Debug)]
@@ -126,6 +149,22 @@ mod tests {
         assert_eq!(own.another(), Some(true));
         drop(second);
         assert_eq!(own.another(), Some(false));
+    }
+
+    #[test]
+    fn none_is_believed_only_after_two_looks_in_a_row() {
+        let mut looks = TwoLooks::default();
+        // One look that missed a socket: not believed.
+        assert_eq!(looks.believe(false), None);
+        assert_eq!(looks.believe(true), Some(true));
+        // After another is seen, two looks again.
+        assert_eq!(looks.believe(false), None);
+        assert_eq!(looks.believe(false), Some(false));
+        assert_eq!(looks.believe(false), Some(false));
+        // A look that could not be read breaks the run.
+        looks.unread();
+        assert_eq!(looks.believe(false), None);
+        assert_eq!(looks.believe(false), Some(false));
     }
 
     #[test]
