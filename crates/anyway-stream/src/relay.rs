@@ -217,7 +217,9 @@ impl Tap {
             self.last = now;
         }
         self.since.get_or_insert(frame);
-        if std::mem::take(&mut self.runs) {
+        // Looked at again here: a send whose clock is held asks for nothing,
+        // and may first come by a day after the tap was set.
+        if std::mem::take(&mut self.runs) && self.taken_at.elapsed() < 2 * RUNS_WITHIN {
             self.head_moved = Some(frame);
         }
         let head = self.ring.head();
@@ -1326,6 +1328,57 @@ mod tests {
         fill(&mut relay, 48_096, 1);
         source.arrives(48_096);
         assert_eq!(fill(&mut relay, 48_144, 1)[7], sample(48_103, 0));
+    }
+
+    /// A send whose clock is held asks for nothing: a tap set while its source ran, and first read a
+    /// day later, when the ring's audio has the right timestamps again, is silent.
+    #[test]
+    fn a_tap_first_read_a_day_after_it_was_set_is_silent() {
+        let mut source = Source::new(1, 77);
+        for frame in (0..48_000).step_by(PACKET) {
+            source.arrives(frame);
+        }
+        let tap = source.tap(0);
+        source.arrives(48_000);
+        let (mut relay, control) = relay(1, 384).unwrap();
+        control.set(vec![Some(tap)]).unwrap();
+        {
+            let mut exchange = control.shared.exchange.lock().unwrap();
+            let tap = exchange.next.as_mut().unwrap()[0].as_mut().unwrap();
+            assert!(tap.runs);
+            tap.taken_at -= 2 * RUNS_WITHIN;
+        }
+        let round: i64 = 1 << 32;
+        for frame in (round + 40_000..round + 60_000).step_by(PACKET) {
+            assert_eq!(fill(&mut relay, frame, 1), [0.0; PACKET], "at {frame}");
+        }
+        assert_eq!(control.counts()[0].audio, 0);
+    }
+
+    /// The same channel set again, with a tap taken before its source stopped, does not make that
+    /// source one that runs: it was found stopped, and nothing new has come.
+    #[test]
+    fn a_stopped_source_set_again_is_still_stopped() {
+        let mut source = Source::new(1, 77);
+        let (mut relay, control) = relay(1, 384).unwrap();
+        control.set(vec![Some(source.tap(0))]).unwrap();
+        for frame in (0..48_000).step_by(PACKET) {
+            source.arrives(frame);
+            fill(&mut relay, frame + 48, 1);
+        }
+        let again = source.tap(0);
+        source.arrives(48_000);
+        for frame in (48_048..60_000).step_by(PACKET) {
+            fill(&mut relay, frame, 1);
+        }
+        let before = control.counts()[0];
+        control.set(vec![Some(again)]).unwrap();
+        for frame in (60_000..61_920).step_by(PACKET) {
+            assert_eq!(fill(&mut relay, frame, 1), [0.0; PACKET], "at {frame}");
+        }
+        let after = control.counts()[0];
+        assert_eq!(after.late, before.late, "stopped, not late");
+        assert_eq!(after.not_held, before.not_held + 1_920);
     }
 
     /// A change between two sources that run, both at one level, is not heard: the new tap was taken
