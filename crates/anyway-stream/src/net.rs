@@ -1878,6 +1878,24 @@ pub(crate) fn open_unicast_receiver_at(address: Ipv4Addr, port: u16) -> io::Resu
     Ok(socket.into())
 }
 
+/// A PTP socket bound to `address`, one of this machine's, to send from it
+/// and receive what is sent to it alone. With `alone`, it shares the port
+/// with nobody: an error of kind `AddrInUse` when a program holds it, and
+/// the same error for a program that wants it later.
+pub(crate) fn open_ptp_at(address: Ipv4Addr, port: u16, alone: bool) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    ignore_port_unreachable(&socket);
+    if !alone {
+        socket.set_reuse_address(true)?;
+        #[cfg(unix)]
+        socket.set_reuse_port(true)?;
+    }
+    socket.bind(&SockAddr::from(SocketAddrV4::new(address, port)))?;
+    let _ = socket.set_recv_buffer_size(1 << 20);
+    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+    Ok(socket.into())
+}
+
 /// Joins `group` on `interface`. With `sources`, for those sources only
 /// (`IP_ADD_SOURCE_MEMBERSHIP`: IGMPv3 include mode, so the network can
 /// deliver by source and the system drops other sources' packets before

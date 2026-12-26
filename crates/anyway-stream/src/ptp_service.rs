@@ -127,12 +127,17 @@ use crate::ordinary_clock::{
     Timed, Transmit,
 };
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
+use crate::ptp_unicast::{UnicastConfig, UnicastStatus};
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
 use crate::timestamping::departures::{Departure, Departures};
 use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
 pub use crate::timestamping::DepartureStamps;
 pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
+
+mod by_address;
+
+use by_address::ByAddress;
 
 /// How often the sending thread looks for work at least: time-outs, a new
 /// role, a sleep, the interface. What it sends on time it wakes for
@@ -400,6 +405,14 @@ pub struct PtpConfig {
     /// ([`Election::ANYWAY`] by default; [`Election::STANDARD`] under
     /// `--conformance strict`). See [`ClockConfig::election`].
     pub election: Election,
+    /// Follow clocks by address, on networks that pass no multicast
+    /// ([`crate::ptp_unicast`]). Off by default. With addresses given, the
+    /// service neither joins nor sends to the PTP groups; it needs the two
+    /// PTP ports to itself on this machine, and refuses to start when
+    /// another program holds one; [`PtpConfig::on_link_only`] says nothing
+    /// (only those addresses are heard); and the network card's stamps are
+    /// not used.
+    pub unicast: UnicastConfig,
 }
 
 impl PtpConfig {
@@ -424,6 +437,7 @@ impl PtpConfig {
             priority2: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
+            unicast: UnicastConfig::default(),
         }
     }
 
@@ -569,6 +583,8 @@ impl Plan {
             log_min_pdelay_req_interval: config.log_min_pdelay_req_interval,
             intervals: config.intervals,
             election: config.election,
+            unicast_masters: config.unicast.masters,
+            unicast_duration_s: config.unicast.duration_s,
             utc_offset: tai.seconds,
             // A new identity after a clash only for one this program made.
             renew_identity: config.identity.is_none(),
@@ -1285,6 +1301,8 @@ pub struct PtpService {
     on_link_warning: Option<String>,
     /// See [`PtpService::advertised`].
     advertised: Option<Advertised>,
+    /// The sockets of a clock that follows by address.
+    by_address: Option<Arc<ByAddress>>,
 }
 
 /// How a clock describes itself to the best master clock algorithm when it
@@ -1956,6 +1974,73 @@ impl Sockets {
     }
 }
 
+/// What the host knows of UTC, read again now and then for a clock that
+/// gives the host's time.
+struct HostTime {
+    checked: i64,
+    utc: net::HostUtc,
+}
+
+impl HostTime {
+    fn new() -> Self {
+        HostTime {
+            checked: local_now_ns(),
+            utc: net::HostUtc::default(),
+        }
+    }
+
+    fn check(&mut self, clock: &Shared) {
+        if local_now_ns().saturating_sub(self.checked) < SYNC_RECHECK_NS {
+            return;
+        }
+        self.checked = local_now_ns();
+        let synchronised = net::system_clock_synchronised();
+        let utc = self.utc.read();
+        clock.with(|clock| {
+            clock.set_known_leap(utc.leap, local_now_ns());
+            clock.set_known_utc_offset(utc.offset);
+            clock.set_utc_offset_valid(synchronised && utc.offset.is_some())
+        });
+    }
+}
+
+/// Where a receiving thread's replies go, and its next socket.
+enum Outgoing {
+    /// The sockets on the PTP groups.
+    Groups(Arc<Sockets>),
+    /// Those bound to the interface's address.
+    Address(Arc<ByAddress>),
+}
+
+impl Outgoing {
+    fn send(&self, clock: &Shared, transmits: Vec<Transmit>, reply_to: Option<SocketAddrV4>) {
+        match self {
+            Outgoing::Groups(sockets) => sockets.send(clock, transmits, reply_to),
+            Outgoing::Address(sockets) => sockets.send(clock, transmits, reply_to),
+        }
+    }
+
+    fn network(&self) -> Network {
+        match self {
+            Outgoing::Groups(sockets) => sockets.network,
+            Outgoing::Address(sockets) => sockets.network(),
+        }
+    }
+
+    /// Which group (0 the primary, 1 the peer delay one) a message was sent
+    /// to.
+    fn group(&self, addressing: net::Addressing) -> Option<usize> {
+        let network = self.network();
+        match (self, addressing.destination) {
+            (Outgoing::Address(_), _) => None,
+            (_, Some(to)) if to == network.group => Some(0),
+            (_, Some(to)) if to == network.pdelay_group => Some(1),
+            (_, Some(_)) => None,
+            (_, None) => Some(0),
+        }
+    }
+}
+
 /// Says which PTP port could not be opened and, when the system refused it,
 /// why and what to do. PTP's ports are fixed by the standard and are below
 /// 1024, which Linux keeps for root unless the program is given leave.
@@ -2086,7 +2171,9 @@ impl PtpService {
         link: LinkKind,
         monitor: &'static SleepMonitor,
     ) -> io::Result<Self> {
-        if let Some(why) = profile_refusal(&config) {
+        if let Some(why) =
+            profile_refusal(&config).or_else(|| by_address::refusal(&config, interface))
+        {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
         let (identity, stands_in, claim) = identity_for(
@@ -2115,6 +2202,9 @@ impl PtpService {
         network: Network,
         monitor: &'static SleepMonitor,
     ) -> io::Result<Self> {
+        if !plan.clock.unicast_masters.is_empty() {
+            return by_address::launch_follower(interface, plan, network, monitor);
+        }
         let open = |port| {
             net::open_receiver(network.group, port, interface, false)
                 .map_err(|error| port_error(error, port))
@@ -2212,7 +2302,7 @@ impl PtpService {
             event,
             arrivals.clone(),
             &clock,
-            &sockets,
+            Outgoing::Groups(sockets.clone()),
             &stop,
         )?;
         spawn_receiver(
@@ -2221,7 +2311,7 @@ impl PtpService {
             general,
             arrivals,
             &clock,
-            &sockets,
+            Outgoing::Groups(sockets.clone()),
             &stop,
         )?;
         let away = Arc::new(AtomicBool::new(false));
@@ -2259,8 +2349,7 @@ impl PtpService {
                     // it works. Away until then.
                     let mut reset_due = false;
                     let mut retry = Retry::new();
-                    let mut sync_checked = local_now_ns();
-                    let mut host_utc = net::HostUtc::default();
+                    let mut host_time = tracks_system_sync.then(HostTime::new);
                     let mut card_read = local_now_ns();
                     while !stop.load(Ordering::Relaxed) {
                         // The card's clock read eight times a second, so
@@ -2271,17 +2360,8 @@ impl PtpService {
                                 hardware.refresh(card_read);
                             }
                         }
-                        if tracks_system_sync
-                            && local_now_ns().saturating_sub(sync_checked) >= SYNC_RECHECK_NS
-                        {
-                            sync_checked = local_now_ns();
-                            let synchronised = net::system_clock_synchronised();
-                            let utc = host_utc.read();
-                            clock.with(|clock| {
-                                clock.set_known_leap(utc.leap, local_now_ns());
-                                clock.set_known_utc_offset(utc.offset);
-                                clock.set_utc_offset_valid(synchronised && utc.offset.is_some())
-                            });
+                        if let Some(host_time) = &mut host_time {
+                            host_time.check(&clock);
                         }
                         let (due, own) = clock
                             .with(|clock| (clock.poll(local_now_ns()), clock.identity().clock));
@@ -2350,7 +2430,22 @@ impl PtpService {
             marking_lost,
             on_link_warning,
             advertised: Advertised::of(&config),
+            by_address: None,
         })
+    }
+
+    /// What each clock address given ([`PtpConfig::unicast`]) is doing;
+    /// `None` when none was given.
+    pub fn unicast_status(&self) -> Option<UnicastStatus> {
+        recover(&self.clock.clock).unicast_status(local_now_ns())
+    }
+
+    /// Messages that had no address to go to, and so were not sent, of a
+    /// clock that follows by address: none is ever sent to a group. 0, or
+    /// there is a fault in this library.
+    #[doc(hidden)]
+    pub fn unaddressed_for_test(&self) -> u64 {
+        self.by_address.as_ref().map_or(0, |own| own.unaddressed())
     }
 
     /// Whether the interface it runs on is away now (its address no longer
@@ -2806,6 +2901,7 @@ impl PtpService {
             marking_lost: Arc::default(),
             on_link_warning: None,
             advertised: None,
+            by_address: None,
         }
     }
 }
@@ -2813,19 +2909,24 @@ impl PtpService {
 impl Drop for PtpService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // What other clocks granted is given back; no answer is waited for.
+        if let Some(sockets) = &self.by_address {
+            let last = self.clock.with(|clock| clock.leave());
+            sockets.send(&self.clock, last, None);
+        }
     }
 }
 
 fn spawn_receiver(
     name: &str,
     port: Port,
-    socket: UdpSocket,
+    mut socket: UdpSocket,
     mut arrivals: Arrivals,
     clock: &Arc<Shared>,
-    sockets: &Arc<Sockets>,
+    sockets: Outgoing,
     stop: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let (clock, sockets, stop) = (clock.clone(), sockets.clone(), stop.clone());
+    let (clock, stop) = (clock.clone(), stop.clone());
     std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
@@ -2833,7 +2934,16 @@ fn spawn_receiver(
             crate::realtime::promote_current_thread(125_000_000, 100_000);
             let mut buf = [0u8; 1500];
             let mut link_backs = clock.link_backs.load(Ordering::Relaxed);
+            let mut opened = 0;
             while !stop.load(Ordering::Relaxed) {
+                // Bound to an address the interface has no more, a socket is
+                // replaced by one at its new address.
+                if let Outgoing::Address(sockets) = &sockets {
+                    if let Some((next, address)) = sockets.replaced(port, &mut opened) {
+                        socket = next;
+                        arrivals = Arrivals::on(address, false);
+                    }
+                }
                 // After a sleep, what was queued before it is old: Syncs
                 // and Delay_Resps that would feed the new fit.
                 clock.drain_if_asked(port, &socket);
@@ -2871,12 +2981,7 @@ fn spawn_receiver(
                             clock.unchecked.fetch_add(1, Ordering::Relaxed);
                         }
                         let message = &buf[..received.length];
-                        let group = match addressing.destination {
-                            Some(to) if to == sockets.network.group => Some(0),
-                            Some(to) if to == sockets.network.pdelay_group => Some(1),
-                            Some(_) => None,
-                            None => Some(0),
-                        };
+                        let group = sockets.group(addressing);
                         if let Some(group) = group.filter(|_| !clock.is_own(message)) {
                             clock.group_heard[group].store(local_now_ns(), Ordering::Relaxed);
                         }
@@ -2917,7 +3022,7 @@ fn spawn_receiver(
                                 sockets.send(
                                     &clock,
                                     replies,
-                                    reply_to(message, addressing, sockets.network.general_port),
+                                    reply_to(message, addressing, sockets.network().general_port),
                                 )
                             }
                             None => {
@@ -3343,6 +3448,7 @@ mod tests {
             marking_lost: Arc::default(),
             on_link_warning: None,
             advertised: None,
+            by_address: None,
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -4116,6 +4222,7 @@ mod tests {
             marking_lost: Arc::default(),
             on_link_warning: None,
             advertised: None,
+            by_address: None,
         }
     }
 
