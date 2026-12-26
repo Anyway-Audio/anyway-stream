@@ -929,13 +929,36 @@ research behind the route is not in the repository.
   hook for interface changes). The service's threads allocate a few small
   vectors per message sent or answered (about 10 a second); nothing on an
   audio thread changed.
-- PTP serving, two processes on one machine: `send` and `receive` both
-  bind the PTP ports, sharing them by SO_REUSEADDR (on Linux; not
-  SO_REUSEPORT: see the CHANGELOG). A Delay_Req sent by unicast to this
-  machine (a hybrid follower) goes to the one opened last, perhaps the
-  process that is not serving, which ignores it; that follower then gets
-  no Delay_Resp for it. Multicast requests reach both. Known; no fix
-  planned yet (a single PTP service per host would).
+- PTP serving, two services on one machine (`send` and `receive`, say, or
+  one of ours and ptp4l): they share the PTP ports (`SO_REUSEADDR` on
+  Linux). Multicast reaches both. A Delay_Req sent by unicast to this
+  machine (a hybrid follower) reaches one only, by these rules on Linux
+  (measured on 7.2 with ptp4l, 2026-12-26):
+  - While a service of ours serves, its event socket is held to its
+    interface (`SO_BINDTOIFINDEX`, from Linux 5.7, or with `CAP_NET_RAW`).
+    So of two that serve on two interfaces each gets its own, and one that
+    serves gets them before one of ours that does not.
+  - It is not held while it only follows, or is quiet because a better
+    clock serves, nor while another program has UDP port 319 too, on
+    whatever interface (`/proc/net/udp`, looked at every 5 s, does not say
+    which). Where that cannot be read (a container without `/proc`), it is
+    never held.
+  - Of two sockets bound to one interface, the one bound last gets them.
+    So a ptp4l started while ours is held gets them at once.
+  - Known: two programs of ours that serve in two networks take each other
+    for strangers: the one started last gets what is asked of either, as
+    before. One program with a clock in each network does not have this.
+  - Known: of two services of one program that serve on one interface, in
+    two domains, one gets all that is asked of either.
+  - Known: a ptp4l on the same interface gets them also when it only
+    follows and ours serves; a service of ours started after a server that
+    is bound to no interface takes them from it; a management request sent
+    by unicast (port 320) goes to the service started last. A single PTP
+    service per host has none of this.
+  - Known: ours does not hear a ptp4l on the same computer (ptp4l does not
+    let its own computer hear its multicast), so both may serve in one
+    domain. `ClockStatus::another_program` and `anyway ptp` say that there
+    is one. Let only one of them serve.
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
   which now takes evidence (see the behaviour change in the CHANGELOG's long form). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
