@@ -929,12 +929,17 @@ research behind the route is not in the repository.
   hook for interface changes). The service's threads allocate a few small
   vectors per message sent or answered (about 10 a second); nothing on an
   audio thread changed.
-- PTP serving, two processes on one machine: `send` and `receive` both
-  bind the PTP ports with SO_REUSEPORT, so a Delay_Req sent by unicast to
-  this machine (a hybrid follower) reaches one of the two sockets by hash,
-  perhaps the process that is not serving, which ignores it; that
-  follower then gets no Delay_Resp for it. Multicast requests reach both.
-  Known; no fix planned yet (a single PTP service per host would).
+- PTP serving, two services on one machine (`send` and `receive`, say):
+  both share the PTP ports (`SO_REUSEADDR` on Linux). Multicast reaches
+  both. A Delay_Req sent by unicast to this machine (a hybrid follower)
+  reaches one only. On two interfaces, that is the service on the interface
+  it came in on: the event socket is held to it (`SO_BINDTOIFINDEX`, from
+  Linux 5.7, or with `CAP_NET_RAW`; measured on 5.15, 6.12 and 7.2,
+  2026-12-26). On one
+  interface it is the service started last, perhaps the one that is not
+  serving, which ignores it; that follower then gets no Delay_Resp. A
+  management request sent by unicast (port 320) goes to the service started
+  last in either case. Known; a single PTP service per host has neither.
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
   which now takes evidence (see the behaviour change in the CHANGELOG's long form). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are

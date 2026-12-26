@@ -1842,7 +1842,8 @@ pub fn open_receiver_from(
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     ignore_port_unreachable(&socket);
     socket.set_reuse_address(true)?;
-    // Not for a group on Linux. There (measured on 7.2), a multicast packet
+    // Not for a group on Linux. There (from 6.9, read in its source;
+    // measured on 6.12 and 7.2, not so on 5.15 and 6.6), a multicast packet
     // that one socket alone is to have goes to any one of the sockets of
     // the same user, address and port that have SO_REUSEPORT, by a hash of
     // its addresses, whatever they joined: of two sockets on one group in
@@ -1877,6 +1878,14 @@ pub fn open_receiver_from(
         #[cfg(unix)]
         Err(error) if linux_group && error.kind() == io::ErrorKind::AddrInUse => {
             socket.set_reuse_port(true)?;
+            // Then the system would hand it that program's packets of
+            // another network, by the hash above, unless this one is held
+            // to an interface when it is bound and that program's is not.
+            // Refused that (before Linux 5.7, without CAP_NET_RAW), it is
+            // shared as it is: those kernels have no such hash.
+            if let Some(index) = crate::link::interface_index(interface, None) {
+                hold_to_interface(&socket, index);
+            }
             socket.bind(&bind_to)?;
         }
         bound => bound?,
@@ -2547,8 +2556,157 @@ pub(crate) fn set_multicast_all(socket: &Socket, on: bool) -> bool {
     }
 }
 
+/// Holds `socket` to the interface with the system's index `index`: it is
+/// given only what comes in there (what this computer sends to that
+/// interface's own address too), before any socket held to none, and what
+/// it sends leaves there, whatever the routing table says. Linux
+/// (`SO_BINDTOIFINDEX`); elsewhere nothing. Returns whether it is held.
+///
+/// From Linux 5.7 this needs no rights on a socket held to none, and
+/// before that `CAP_NET_RAW`; refused, the socket is left as it was, held
+/// to none. An index is not used again: when the interface is made anew,
+/// or its address moves to another, the socket hears nothing until it is
+/// held to the new one ([`Membership::poll`](crate::link::Membership::poll)
+/// does that). Holding it to another takes `CAP_NET_RAW` still, so it is
+/// let go first ([`let_go_of_interface`]).
+pub(crate) fn hold_to_interface(socket: &Socket, index: u32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        match held_to_interface(socket) {
+            Some(held) if held == index => return true,
+            Some(_) => let_go_of_interface(socket),
+            None => {}
+        }
+        let value = index as libc::c_int;
+        // SAFETY: sets one integer option on a socket this process owns.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTOIFINDEX,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        result == 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (socket, index);
+        false
+    }
+}
+
+/// The index of the interface `socket` is held to
+/// ([`hold_to_interface`]), if it is.
+pub(crate) fn held_to_interface(socket: &Socket) -> Option<u32> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+        // SAFETY: a live socket, and `value` and `length` are the int and
+        // its size the option reads into.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTOIFINDEX,
+                &mut value as *mut _ as *mut libc::c_void,
+                &mut length,
+            )
+        };
+        (result == 0 && value != 0).then_some(value as u32)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = socket;
+        None
+    }
+}
+
+/// Lets go of the interface `socket` is held to, if it is to one. Its
+/// address, port and groups stay. Not for a connected socket.
+///
+/// The option itself takes `CAP_NET_RAW` for this. Dissolving a UDP
+/// socket's association (`connect` to `AF_UNSPEC`, connect(2)) does it with
+/// no rights: read in the sources of Linux 4.19 to 6.18
+/// (`__udp_disconnect`), measured on 7.2. It would take away a port that
+/// the system chose, so that one is bound again.
+pub(crate) fn let_go_of_interface(socket: &Socket) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        if held_to_interface(socket).is_none() {
+            return;
+        }
+        let bound_to = socket.local_addr();
+        // SAFETY: an all-zero sockaddr is valid, and its family is
+        // AF_UNSPEC (0); the length is its size.
+        unsafe {
+            let nowhere: libc::sockaddr = std::mem::zeroed();
+            libc::connect(
+                socket.as_raw_fd(),
+                &nowhere,
+                std::mem::size_of_val(&nowhere) as libc::socklen_t,
+            );
+        }
+        let port = |address: &SockAddr| address.as_socket().map(|a| a.port());
+        if let (Ok(before), Ok(now)) = (bound_to, socket.local_addr()) {
+            if port(&before) != port(&now) {
+                let _ = socket.bind(&before);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = socket;
+}
+
+/// Which of `holders`, the indexes of the interfaces that hold `address`,
+/// the system takes when it is given the address alone, to join a group or
+/// to send one: on Linux the one that got it last. Asked by joining the
+/// group every interface is in always (224.0.0.1, which is never reported)
+/// on a socket of its own. Elsewhere, or if that fails, the first.
+pub(crate) fn interface_taken(address: Ipv4Addr, holders: &[u32]) -> Option<u32> {
+    if cfg!(any(target_os = "linux", target_os = "android")) && holders.len() > 1 {
+        let everyone = Ipv4Addr::new(224, 0, 0, 1);
+        if let Ok(probe) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+            if probe.join_multicast_v4(&everyone, &address).is_ok() {
+                let left = |&index: &u32| {
+                    let on = socket2::InterfaceIndexOrAddress::Index(index);
+                    probe.leave_multicast_v4_n(&everyone, &on).is_ok()
+                };
+                if let Some(taken) = holders.iter().copied().find(|index| left(index)) {
+                    return Some(taken);
+                }
+            }
+        }
+    }
+    holders.first().copied()
+}
+
+/// Whether `socket` has joined `group`, for any source or for some, on the
+/// interface with the system's index `index`. True where that cannot be
+/// told (only Linux is asked).
+pub(crate) fn joined_on(socket: &Socket, group: &Ipv4Addr, index: u32) -> bool {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return true;
+    }
+    let on = socket2::InterfaceIndexOrAddress::Index(index);
+    match socket.join_multicast_v4_n(group, &on) {
+        Ok(()) => {
+            let _ = socket.leave_multicast_v4_n(group, &on);
+            false
+        }
+        // "Address in use": joined there already.
+        Err(_) => true,
+    }
+}
+
 /// The system's index of the interface holding `address`, and that
 /// address's netmask, when the system lists them.
+#[allow(dead_code)] // Work under way asks it; until then only a test does.
 pub(crate) fn interface_index_and_netmask(address: Ipv4Addr) -> Option<(u32, Ipv4Addr)> {
     if_addrs::get_if_addrs()
         .ok()?
@@ -4836,6 +4994,58 @@ mod tests {
             recv_addressed(&first, &mut buf).is_err(),
             "heard another group's"
         );
+    }
+
+    /// Held to an interface and let go of it with no rights, a socket keeps
+    /// its port, also one the system chose, and its group.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_socket_is_held_to_an_interface_and_let_go_of_it() {
+        let group = Ipv4Addr::new(239, 255, 83, 224);
+        let index = interface_index(Ipv4Addr::LOCALHOST).expect("loopback");
+        for bind_group in [false, true] {
+            let socket = open_receiver(group, 0, Ipv4Addr::LOCALHOST, bind_group).unwrap();
+            let bound_to = socket.local_addr().unwrap();
+            let sender = loopback_sender(Ipv4Addr::LOCALHOST).expect("a loopback sender");
+            let hears = || {
+                let to = (group, bound_to.port());
+                sender.send_to(b"here", to).unwrap();
+                recv_addressed(&socket, &mut [0; 16]).is_ok()
+            };
+            let options = socket2::SockRef::from(&socket);
+            assert_eq!(held_to_interface(&options), None);
+            if !hold_to_interface(&options, index) {
+                eprintln!("not allowed here (before Linux 5.7): skipped");
+                return;
+            }
+            assert_eq!(held_to_interface(&options), Some(index));
+            assert!(hears(), "held");
+            // To another: an index no interface has.
+            assert!(hold_to_interface(&options, 1 << 30));
+            assert!(!hears(), "held to another interface");
+            let_go_of_interface(&options);
+            assert_eq!(held_to_interface(&options), None);
+            assert_eq!(socket.local_addr().unwrap(), bound_to);
+            assert!(hears(), "let go");
+        }
+    }
+
+    /// Of one holder of an address nothing is asked; a socket says where it
+    /// joined.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_interface_a_group_was_joined_on_is_told() {
+        let lo = Ipv4Addr::LOCALHOST;
+        let index = interface_index(lo).expect("loopback");
+        assert_eq!(interface_taken(lo, &[]), None);
+        assert_eq!(interface_taken(lo, &[4_000]), Some(4_000));
+        assert_eq!(interface_taken(lo, &[4_000, index]), Some(index));
+        let group = Ipv4Addr::new(239, 255, 83, 225);
+        let socket: Socket = open_receiver(group, 0, lo, true).unwrap().into();
+        assert!(joined_on(&socket, &group, index));
+        socket.leave_multicast_v4(&group, &lo).unwrap();
+        assert!(!joined_on(&socket, &group, index));
+        assert!(!joined_on(&socket, &group, index), "not left joined");
     }
 
     /// A group's port held by a program that shares it by SO_REUSEPORT
