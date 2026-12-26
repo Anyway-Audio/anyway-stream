@@ -870,6 +870,85 @@ fn each_clock_answers_who_asks_it_by_unicast() {
     assert_eq!((alone, both), ((10, 10), [10, 10]));
 }
 
+/// The event socket of another program's PTP server on `interface`, bound
+/// to it as ptp4l's is.
+fn another_server(interface: &str) -> UdpSocket {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket.bind_device(Some(interface.as_bytes())).unwrap();
+    let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 319);
+    socket.bind(&any.into()).unwrap();
+    let wait = Some(Duration::from_millis(100));
+    socket.set_read_timeout(wait).unwrap();
+    socket.into()
+}
+
+/// What followers ask by unicast goes to who serves: a service of ours that
+/// only follows, though started last, leaves it to another program's server
+/// on its interface, and so does one that serves beside it (it may not hear
+/// the other). With that server gone it answers, before a service of ours in
+/// the other network, and time after time as a better clock comes and goes.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn a_clock_that_does_not_serve_leaves_what_is_asked_to_the_one_beside_it() {
+    let Some(n) = networks() else { return };
+    let other = another_server(&n.interface_a);
+    // Answered by ours, and given to the other (which hears our Syncs too).
+    let others = || {
+        while other.recv(&mut [0; 200]).is_ok() {}
+        let asked = answers(Some(n.a), SECOND_IN_A, HERE_A);
+        let (mut buf, mut heard) = ([0; 200], 0);
+        while other.recv(&mut buf).is_ok() {
+            heard += u32::from(buf[0] & 0x0f == 1);
+        }
+        (asked, heard)
+    };
+    let follows = PtpService::start_with(HERE_A, PtpConfig::follow(110)).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let beside_a_follower = others();
+    println!("measured: ours follows: (answered, given to the other) {beside_a_follower:?}");
+    drop(follows);
+
+    let ours = serving(HERE_A);
+    // Longer than it waits before it looks again.
+    std::thread::sleep(Duration::from_secs(11));
+    let beside_a_server = others();
+    println!("measured: ours serves too: {beside_a_server:?}");
+    drop(other);
+    std::thread::sleep(Duration::from_secs(11));
+
+    let last = PtpService::start_with(HERE_B, PtpConfig::follow(110)).unwrap();
+    let ask = || answers(Some(n.a), SECOND_IN_A, HERE_A);
+    let until = |serves: bool| {
+        let until = Instant::now() + Duration::from_secs(80);
+        while ours.status().serving() != serves {
+            assert!(Instant::now() < until, "waited for serving {serves}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let mut told = vec![ask()];
+    for _ in 0..2 {
+        let better = inside(n.a, || {
+            let mut options = PtpOptions::follow(110);
+            options.grandmaster = true;
+            options.priority1 = 90;
+            PtpService::start(SENDER_A, options).unwrap()
+        });
+        until(false);
+        // Heard for some Announces, it is not waited for as long.
+        std::thread::sleep(Duration::from_secs(6));
+        told.push(ask());
+        drop(better);
+        until(true);
+        told.push(ask());
+    }
+    println!("measured: serves, is quiet, serves again: {told:?} of 10 answered");
+    drop(last);
+    assert_eq!((beside_a_follower, beside_a_server), ((0, 10), (0, 10)));
+    assert_eq!(told, [10, 0, 10, 0, 10]);
+}
+
 /// PTP event messages heard in the first network from now on.
 fn events_heard(n: &Networks, seconds: u64) -> usize {
     let ear = inside(n.a, || {
