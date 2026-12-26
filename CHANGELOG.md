@@ -13,6 +13,33 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: a stream switched to sounds at once, and what plays goes on until it is there
+
+- **Changed** (`anyway-stream-audio`): a feed added to an output that has run for 200 ms no longer listens to
+  the sound card for 200 ms first. The mixer remembers what the card asked for in the last 200 ms, and the feed
+  starts from it, at the delay it had before. It also counts what was received before it was added. On a
+  simulated card, a stream received already sounds in the next block (190 to 200 ms before), and a new one
+  timed by PTP once its delay's worth has come: 10 ms and the card's delay. A new one timed by its own packets
+  is still listened to for 200 ms, because its clock is new too.
+- The feed listens as before when the card has just been opened, and for what is missing of 200 ms after an
+  underrun, a sleep, another buffer size, or a delay that moved by more than 5 ms.
+- **Changed:** a feed takes an output that another is heard on only when its own audio is there, however long
+  that takes. Before, 200 ms after it was added it took the output, silent or not: a stream that had stopped,
+  or was in a gap, cut off what played. A stream that loses packets all the time still takes it after 200 ms,
+  and never in a hole. Alone on its output a feed begins after 200 ms as before.
+- What is counted begins at the stream's last restart and at the channel's own first audio. A new feed plays
+  nothing of a sender while another sends in its place, nor of what was sent before a pause.
+- **Fixed** a sender that pauses for a second or more and goes on with the next timestamp: a feed that played it
+  repeated some 60 ms of what it sent before the pause.
+- **Fixed** a feed removed in the block in which another takes its output: it faded twice, and the sound dipped
+  by 2.5 dB for some milliseconds.
+- **`LinkOffset::SETTLES_MS` no longer says how long a feed is silent.** A program that took a feed younger than
+  that for unheard has to ask instead: **Added** `PlayerStats::start()` (`FeedStart`: waiting, began, never),
+  `Output::remove_unheard()` and `MixerCommand::RemoveUnheard`, which take a feed back only if nothing of it
+  has been heard. Began is said when the change is over: from then on the old feed and its channels can go.
+- **Added** (`anyway-stream`) `LinkOffset::card_was()`, `RingReader::stream_from()`, `RingReader::held_from()`,
+  `ClockSource::began_ns()`, `StreamClock::began_ns()` and `SharedStreamClock::publish_from()`.
+
 ## Anyway Stream 0.1.0-beta.15 (2026-12-25)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
@@ -35,25 +62,6 @@ a held place. Known limits are given in each entry, as the branches say them.
 - **Changed** how one stream changes over to another on an output, and how a stream starts and stops (`anyway-stream-audio`, every take, no setting): a smooth 5 ms crossfade (a raised cosine) in place of a straight 10 ms. Between two tones, what the change adds above 5 kHz is 106 dB below full scale at worst, where it was 85 (measured in the mixer, no sound card). The two gains add up to 1, as before: the same programme on both is heard unchanged, unrelated sounds dip by 3 dB for a moment.
 - **Fixed** a change within the fade of the one before it (`anyway-stream-audio`): the sound swelled for some milliseconds. Now each change goes on from what is heard.
 - **Fixed** a feed removed while its stream was held, its interface away or the machine just back from sleep (`anyway-stream-audio`, a feed with an anchor): it kept one of the mixer's 64 places until its stream sounded again, or for good. It is let go at once now; one that is heard still fades out first.
-
-### Changed: a stream switched to sounds at once
-
-- **Changed** (`anyway-stream-audio`): a feed added to an output that has run for 200 ms no longer listens to
-  the sound card for 200 ms first. The mixer remembers what the card asked for in the last 200 ms, and the feed
-  starts from it, at the delay it had before. It also counts what was received before it was added. On a
-  simulated card, a stream received already sounds in the next block (190 to 200 ms before), and a new one
-  timed by PTP once its delay's worth has come: 10 ms and the card's delay. A new one timed by its own packets
-  is still listened to for 200 ms, because its clock is new too.
-- The feed listens as before when the card has just been opened, and for what is missing of 200 ms after an
-  underrun, a sleep, another buffer size, or a delay that moved by more than 5 ms.
-- What is counted begins at the stream's last restart and at the channel's own first audio, and only if the
-  buffer holds all the first block needs: nothing of an older stream or another channel is heard.
-- **`LinkOffset::SETTLES_MS` no longer says how long a feed is silent.** A program that took a feed younger than
-  that for unheard has to ask instead: **Added** `PlayerStats::start()` (`FeedStart`: waiting, began, never),
-  `Output::remove_unheard()` and `MixerCommand::RemoveUnheard`, which take a feed back only if nothing of it
-  has been heard.
-- **Added** (`anyway-stream`) `LinkOffset::card_was()`, `RingReader::stream_from()` and
-  `RingReader::held_from()`.
 
 ### Fixed: a double click in a send when the sound card's thread was held off
 

@@ -59,6 +59,9 @@ struct M {
     /// Once removed: frames of fade out left.
     down: Option<usize>,
     was_audible: bool,
+    /// Outputs whose change to a later feed is its fade there: one that began
+    /// in the very block in which this one, in full, was removed.
+    given: Vec<bool>,
 }
 
 /// The model: heard(output, t) = sum over feeds of audio * own fade * product
@@ -97,6 +100,23 @@ impl Model {
             if starts.contains(&f.id) {
                 assert!(f.start.is_none());
                 f.start = Some(self.at);
+            }
+        }
+        for j in 0..self.feeds.len() {
+            if !starts.contains(&self.feeds[j].id) || self.feeds[j].down.is_some() {
+                continue;
+            }
+            for o in 0..outputs {
+                let later = &self.feeds[j + 1..];
+                let taken = later
+                    .iter()
+                    .any(|f| f.map[o].is_some() && f.start.is_some_and(|s| s < self.at));
+                if self.feeds[j].map[o].is_none() || taken {
+                    continue;
+                }
+                for f in &mut self.feeds[..j] {
+                    f.given[o] |= f.down == Some(self.n);
+                }
             }
         }
         let mut out = vec![0.0; frames * outputs];
@@ -138,7 +158,9 @@ impl Model {
                 if let Some((samples, channels)) = audio.get(&f.id) {
                     for t in 0..frames {
                         let s = f64::from(samples[t * channels + usize::from(c)]);
-                        out[t * outputs + o] += s * own[i][t] * left[t];
+                        let given = f.given[o] && own[i][t] > 0.0;
+                        let own = if given { 1.0 } else { own[i][t] };
+                        out[t * outputs + o] += s * own * left[t];
                     }
                 }
                 for (t, l) in left.iter_mut().enumerate() {
@@ -253,6 +275,7 @@ fn mix_against_the_model() {
                             up: 0,
                             down: None,
                             was_audible: false,
+                            given: vec![false; outputs],
                         });
                         id += 1;
                     }
@@ -464,6 +487,7 @@ fn render_against_the_model() {
                         up: 0,
                         down: None,
                         was_audible: false,
+                        given: vec![false; outputs],
                     });
                     id += 1;
                 }

@@ -226,12 +226,15 @@ impl Display for ResyncDetail {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FeedStart {
-    /// Nothing of it has been heard, and the feeds before it still have their
-    /// outputs. It may begin in any block, also before this is acted on.
+    /// It is not there yet: the feeds before it are still heard on its
+    /// outputs, and must stay with their channels. It may begin in any block,
+    /// also before this is acted on, or be in the middle of its fade.
     #[default]
     Waiting,
-    /// It has begun, and takes its outputs from the feeds before it. This
-    /// stays so once it is gone.
+    /// It has taken its outputs over: its fade in (5 ms) is done, and nothing
+    /// of the feeds before it is heard there any more. They and the channels
+    /// they read can go now, in the same moment. This stays so once the feed
+    /// is gone.
     Began,
     /// It was let go (or refused) without having begun: the feeds before it
     /// kept their outputs.
@@ -289,6 +292,11 @@ impl PlayerStats {
     /// block, one that is new once its delay's worth has come. So don't take
     /// a young feed for a silent one: to take back a feed nobody has heard,
     /// use [`Output::remove_unheard`].
+    ///
+    /// Nor is there a longest: while another feed is heard on one of its
+    /// outputs, a feed waits until its stream is there, and a stream that has
+    /// stopped never takes over. Alone on its outputs it begins after 200 ms,
+    /// silent or not.
     pub fn start(&self) -> FeedStart {
         match self.start.load(Ordering::Acquire) {
             0 => FeedStart::Waiting,
@@ -1151,9 +1159,11 @@ impl Output {
 
     /// Takes a feed back if nothing of it has been heard yet; one that has
     /// begun to sound plays on, as if this had not been called. Which it was,
-    /// its [`PlayerStats::start`] says a block or so later:
-    /// [`FeedStart::Never`] or [`FeedStart::Began`]. False if it was not
-    /// asked, the output being too busy or the feed gone or removed.
+    /// its [`PlayerStats::start`] says later, once the output has played its
+    /// next block or, if it was just fading in, 5 ms and a block:
+    /// [`FeedStart::Never`] or [`FeedStart::Began`]. Until it does, keep the
+    /// feeds before it, and the channels of both. False if it was not asked,
+    /// the output being too busy (try again) or the feed gone or removed.
     pub fn remove_unheard(&mut self, id: FeedId) -> bool {
         self.control.remove_unheard(id)
     }

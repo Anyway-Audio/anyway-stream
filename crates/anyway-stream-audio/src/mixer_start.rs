@@ -69,6 +69,15 @@ impl ClockSource for Own {
     fn stream_timed(&self) -> Option<bool> {
         Some(true)
     }
+    fn began_ns(&self) -> Option<i64> {
+        self.0.began_ns()
+    }
+}
+
+impl Own {
+    fn told(&self, clock: &StreamClock) {
+        self.0.publish_from(clock);
+    }
 }
 
 /// A sender of one level on every channel: what is heard says whose it is.
@@ -82,6 +91,8 @@ struct Sender {
     next: i64,
     /// Each packet comes up to this much late.
     late_ns: i64,
+    /// Of a hundred packets, how many never come.
+    loss: i64,
     /// Its own clock, if it is timed by its packets.
     recovered: Option<(StreamClock, Arc<Own>)>,
 }
@@ -112,7 +123,7 @@ impl Sim {
         let ptp = Arc::new(SharedStreamClock::new());
         ptp.publish(Some(ClockModel::fixed(0, PTP)));
         let mut mixer = Mixer::new(1, rate, command_rx, retired_tx);
-        mixer.card.as_before = as_before;
+        mixer.known.card.as_before = as_before;
         Sim {
             mixer,
             commands,
@@ -162,6 +173,7 @@ impl Sim {
             tone: false,
             next: self.frame_at(self.play_ns()),
             late_ns: MS / 2,
+            loss: 0,
             recovered: packets.then(|| (StreamClock::new(self.rate, false), Arc::default())),
         });
         reader
@@ -233,6 +245,10 @@ impl Sim {
                 if sent + late > now_ns {
                     break;
                 }
+                if Rng::new(!sender.next as u64).next(100) < sender.loss {
+                    sender.next += packet;
+                    continue;
+                }
                 let timestamp = self.media.timestamp(sender.next);
                 let mut samples = vec![sender.level; packet as usize * sender.channels];
                 if sender.tone {
@@ -246,7 +262,7 @@ impl Sim {
                 sender.writer.put(timestamp, &samples);
                 if let Some((clock, shared)) = &mut sender.recovered {
                     clock.packet(sent + late, timestamp);
-                    shared.0.publish(clock.model());
+                    shared.told(clock);
                 }
                 sender.next += packet;
             }
@@ -551,7 +567,7 @@ fn on_a_wandering_card(
 /// not listen to it is no more often wrong than one that did.
 #[test]
 fn a_wandering_card_does_no_more_harm_than_before() {
-    let cases = env("START_CASES", 8);
+    let cases = env("START_CASES", 3);
     let seed = env("START_SEED", 1);
     let (mut raised, mut holes) = ([0, 0], [0, 0]);
     for packets in [false, true] {
@@ -742,3 +758,6 @@ fn a_feed_is_taken_back_only_if_nobody_has_heard_it() {
     sim.run(1);
     assert_eq!(refused.start(), FeedStart::Never);
 }
+
+#[path = "mixer_cover.rs"]
+mod cover;

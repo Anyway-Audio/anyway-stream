@@ -29,9 +29,9 @@
 //!   for a feed that listens.
 //!
 //! A stream timed by its own packets that began less than 200 ms ago, or
-//! again after a silence, is not
-//! told either: its clock still moves to the earliest of them, which the wait
-//! has always kept from being heard. See `FeedState::play`.
+//! again after a silence, is not told either: its clock still moves to the
+//! earliest of them, which the wait has always kept from being heard. The clock
+//! says when it began.
 //!
 //! A step of PTP's time is not among them: what a card asks for is counted on
 //! the local clock.
