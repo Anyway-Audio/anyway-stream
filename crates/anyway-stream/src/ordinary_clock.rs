@@ -10100,7 +10100,7 @@ mod tests {
             let worlds = std::env::var("ANYWAY_STREAM_ELECTION_WORLDS")
                 .map_or(30u64, |n| n.parse().expect("a number"));
             let mut followed_a_forgery = 0;
-            for world in 0..worlds {
+            for world in crate::seeds::seeds(0, worlds) {
                 let mut state = 0x5eed_0000 + world;
                 let mut draw = move |below: u64| {
                     state = mix(state.wrapping_add(0x9e37_79b9_7f4a_7c15));
