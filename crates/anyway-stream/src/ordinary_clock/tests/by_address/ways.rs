@@ -563,6 +563,87 @@ fn delay_reqs_held_up_alone_move_no_time() {
     }
 }
 
+/// A busy line towards this side holds the Syncs up for a second, and nothing
+/// else. That makes the way of an exchange look longer, not shorter, and the
+/// time stays, however few the Syncs are. Before: up to 0.96 ms off at 8 a
+/// second, 2.0 ms at one a second, or no time for some seconds.
+#[test]
+fn syncs_held_up_for_a_second_move_no_time() {
+    for log in [0, -1, -3, -4] {
+        for held_us in [600, 1_900, 4_000] {
+            let mut all = Seen::default();
+            for moment in 0..8u64 {
+                let mut net = one();
+                net.seed = (moment + 5).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                net.servers[0].log[Service::Sync as usize] = Some(log);
+                net.servers[0].path_ns = 3_000 * US;
+                net.servers[0].drift = 20e-6;
+                net.wander_ns = 20_000;
+                net.run(60.0 + moment as f64 * 0.137);
+                net.servers[0].back_ns = Some((3_000 + held_us) * US);
+                let held = net.see(1.2);
+                net.servers[0].back_ns = None;
+                let after = net.see(28.0);
+                all.without_s += held.without_s + after.without_s;
+                all.worst_ns = all.worst_ns.max(held.worst_ns).max(after.worst_ns);
+            }
+            println!("Sync 2^{log} s, held up by {held_us} us: {all:?}");
+            assert!(all.worst_ns < 300_000, "2^{log} s, {held_us} us: {all:?}");
+            assert_eq!(all.without_s, 0.0, "2^{log} s, {held_us} us");
+        }
+    }
+}
+
+/// A clock that answers a Delay_Req only every 16 s, and an oscillator that
+/// warms and cools: what an exchange of minutes ago says is not stretched to
+/// now. Before: 137 of 3600 s without a time at one Sync a second.
+#[test]
+fn seldom_answers_cost_no_lock() {
+    for log in [0, -3] {
+        let mut net = one();
+        net.servers[0].log[Service::Sync as usize] = Some(log);
+        net.servers[0].log[Service::DelayResp as usize] = Some(4);
+        net.wander_ns = 1_000_000;
+        net.run(120.0);
+        let mut all = Seen::default();
+        let mut moved = 0.0;
+        for step in 0..36_000 {
+            // 10 ppm one way, then the other, every 120 s.
+            moved += if step / 1_200 % 2 == 0 {
+                1_000.0
+            } else {
+                -1_000.0
+            };
+            net.servers[0].offset_ns = moved as i64;
+            let seen = net.see(0.1);
+            all.without_s += seen.without_s;
+            all.wrong_s += seen.wrong_s;
+            all.worst_ns = all.worst_ns.max(seen.worst_ns);
+        }
+        println!("Sync 2^{log} s, an answer every 16 s: {all:?}");
+        assert_eq!((all.without_s, all.wrong_s), (0.0, 0.0), "2^{log} s");
+    }
+}
+
+/// At rest the time does not depend on how far the two oscillators are apart.
+/// Before: 49 us off (rms) at 100 ppm and one Sync a second, 15 us at 8.
+#[test]
+fn at_rest_the_drift_is_not_in_the_time() {
+    for log in [0, -3] {
+        for ppm in [-100, -20, 0, 20, 100] {
+            let mut net = one();
+            net.servers[0].log[Service::Sync as usize] = Some(log);
+            net.servers[0].drift = f64::from(ppm) * 1e-6;
+            net.wander_ns = 5_000;
+            net.run(60.0);
+            let seen = net.see(120.0);
+            println!("Sync 2^{log} s, {ppm} ppm apart: {seen:?}");
+            assert_eq!(seen.without_s, 0.0);
+            assert!(seen.worst_ns < 12_000, "2^{log} s, {ppm} ppm: {seen:?}");
+        }
+    }
+}
+
 /// Before: locked at once and 5.9 ms off, or 9.4, for up to 1.5 s.
 #[test]
 fn a_way_that_was_too_long_and_is_short_again_starts_in_doubt() {

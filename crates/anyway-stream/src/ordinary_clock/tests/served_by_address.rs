@@ -909,6 +909,65 @@ fn asking_again_without_the_name_brings_announces_only() {
     }
 }
 
+/// Nor does the name of a machine that is served help: what does not name
+/// this clock brings no Sync and prolongs none. Before: 120 kB a message.
+#[test]
+fn a_blind_request_in_a_served_machines_name_prolongs_no_syncs() {
+    let mut net = leading(&[], vec![]);
+    for _ in 0..2 {
+        net.ask(&request(identity(9), &FAST), near(77));
+        net.run(4.0);
+    }
+    net.run(26.0);
+    let before = net.sent_to(near(77));
+    let blind = unnamed(request(identity(9), &FAST));
+    for _ in 0..10 {
+        assert_eq!(granted(&net.ask(&blind, near(77)))[1..], [0, 0]);
+        net.run(50.0);
+    }
+    let out = net.sent_to(near(77)) - before;
+    println!("10 blind messages in a served machine's name: {out} octets");
+    // Half a minute of what was granted by name, and Announces.
+    assert!(out < 100_000, "{out}");
+}
+
+/// Forged from beyond the link, again and again, in more names than there are
+/// first grants: a machine that names this clock takes the place of one that
+/// never did. Before: a new neighbour was without a time for as long as it
+/// went on.
+#[test]
+fn blind_requests_in_many_names_keep_no_neighbour_out() {
+    for names in [16u8, 17, 40] {
+        let mut net = leading(
+            &[],
+            vec![
+                (near(200), client(200, &[SERVER]), 0),
+                (near(201), client(201, &[SERVER]), 0),
+            ],
+        );
+        net.nodes[1].up = false;
+        net.run(60.0);
+        assert!(net.locked_to(2, 0));
+        let mut without = 0;
+        for second in 0..100 {
+            if second == 10 {
+                net.nodes[1].up = true;
+            }
+            if second % 5 == 0 {
+                for last in 10..10 + names {
+                    net.ask(&unnamed(request(identity(last), &ALL)), near(last));
+                }
+            }
+            net.run(1.0);
+            assert!(net.serving().new_clients <= MAX_NEW);
+            assert!(net.locked_to(2, 0), "the one served before");
+            without += i32::from(second >= 10 && !net.locked_to(1, 0));
+        }
+        println!("{names} blind names: a new neighbour is {without} s without a time");
+        assert!(without < 20, "{names} names: {without} s");
+    }
+}
+
 /// Somebody on the link who asks again and again in many names: every place
 /// not kept for a listed one is held, no more goes out than is stated, who
 /// was served keeps its time, and a listed one finds its place.
