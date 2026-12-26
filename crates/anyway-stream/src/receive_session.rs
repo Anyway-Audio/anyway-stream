@@ -21,7 +21,7 @@ use crate::clock::{ClockModel, ClockSource, MediaClock};
 use crate::leg_senders::LegSenders;
 use crate::leg_times::LegTimes;
 use crate::leg_watch::LegWatch;
-use crate::link::{LinkChange, Membership};
+use crate::link::{Holders, LinkChange, Membership};
 use crate::media_clock::MediaClockKind;
 use crate::merge::{Disagreement, MergeConfig, Merger, Offer, LEG_COUNT_WORDS, MAX_LEGS};
 pub use crate::merge::{LegCounts, LegCountsReader, LegState, ReceiverClass};
@@ -35,6 +35,8 @@ use crate::ring::{ChannelSet, RingChannels, RingReader, Snapshot};
 use crate::sleep;
 use crate::stream_clock::{Heard, SharedStreamClock, StreamClock};
 use crate::sync_watch::{PtpState, SyncWatch, NOISY_LOCK_NS};
+pub use crate::transit_seen::TransitSeen;
+use crate::transit_seen::{Seen, SeenReader};
 
 /// What a link offset leaves for the audio's trip across the network, on
 /// top of whatever the sound card itself needs.
@@ -474,14 +476,36 @@ pub struct ReceiveTarget {
     pub interface: Ipv4Addr,
     /// The stream.
     pub stream: StreamInfo,
+    /// See [`ReceiveTarget::by_its_interface_only`].
+    held: bool,
 }
 
 impl ReceiveTarget {
+    /// The stream is taken only as it comes in on its interface, in a
+    /// computer that has another in another network: also one sent to the
+    /// interface's own address, which a device in the other network can
+    /// send to through that one's interface. Such a packet is left out and
+    /// counted in [`ReceiveSession::foreign_packets`]. (A multicast stream is
+    /// always taken so: see [`net::open_receiver`].) What this computer sends
+    /// itself is taken.
+    ///
+    /// Where several interfaces hold the address, it is taken by any of them.
+    ///
+    /// Starting is refused with no interface named (0.0.0.0) and for a
+    /// unicast stream not sent to the interface's address (both
+    /// InvalidInput), and where the system does not say on which
+    /// interface a packet came in (Unsupported: Windows for now).
+    pub fn by_its_interface_only(mut self) -> ReceiveTarget {
+        self.held = true;
+        self
+    }
+
     /// `stream`, received on `interface`.
     pub fn one(interface: Ipv4Addr, stream: &StreamInfo) -> ReceiveTarget {
         ReceiveTarget {
             interface,
             stream: stream.clone(),
+            held: false,
         }
     }
 }
@@ -763,6 +787,9 @@ struct LegPlan {
     destination: Ipv4Addr,
     port: u16,
     check: SourceCheck,
+    /// Taken only as it comes in on the interface
+    /// ([`ReceiveTarget::by_its_interface_only`]).
+    held: bool,
     /// One leg of two or more (see [`LegPlan::of_redundant`]).
     redundant: Option<RedundantLeg>,
 }
@@ -784,6 +811,7 @@ impl LegPlan {
             destination: stream.destination,
             port: stream.port,
             check,
+            held: false,
             redundant: None,
         }
     }
@@ -1064,6 +1092,9 @@ struct LegSocket {
     /// says where each was sent: a leg of two or more, whose socket could
     /// otherwise be handed another leg's packets.
     sent_to: Option<Ipv4Addr>,
+    /// The interfaces packets are taken from, when the leg is held to those
+    /// that hold its address (unicast only).
+    held: Option<Holders>,
     /// Whether the group is joined for those sources.
     ssm: bool,
     /// When the interface went away, while it is away.
@@ -1095,6 +1126,19 @@ impl LegSocket {
         let SourceCheck { allowed, join: ssm } = leg.check.clone();
         let joined_for: &[Ipv4Addr] = if ssm { &allowed } else { &[] };
         let own = match &leg.redundant {
+            None if leg.held => {
+                if leg.destination != leg.interface {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "the stream is sent to {}, not to the address of the interface it \
+                             is to come in on ({})",
+                            leg.destination, leg.interface
+                        ),
+                    ));
+                }
+                Some(net::open_unicast_receiver_at(leg.destination, leg.port)?)
+            }
             Some(tell) if !leg.destination.is_multicast() => {
                 match net::open_unicast_receiver_at(leg.destination, leg.port) {
                     Ok(socket) => Some(socket),
@@ -1139,6 +1183,16 @@ impl LegSocket {
             && (leg.destination.is_multicast() || bound_to_own)
             && net::enable_destination_address(&socket))
         .then_some(leg.destination);
+        let held = match leg.held {
+            true if !net::enable_destination_address(&socket) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this system does not say on which interface a packet came in",
+                ))
+            }
+            true => Some(Holders::of(leg.interface)),
+            false => None,
+        };
         let mut membership = if ssm {
             Membership::joined_from(leg.destination, leg.interface, &allowed, &how)
         } else {
@@ -1152,6 +1206,7 @@ impl LegSocket {
                 membership,
                 allowed,
                 sent_to,
+                held,
                 ssm,
                 away_since: None,
                 failing: false,
@@ -1165,12 +1220,17 @@ impl LegSocket {
     /// [`ReceiveSession::start_from`]).
     ///
     /// On a leg of two or more, also a packet said to be sent to another
-    /// address than the leg's (see [`LegSocket::open`]).
-    fn foreign(&self, addressing: &net::Addressing) -> bool {
+    /// address than the leg's (see [`LegSocket::open`]), and on one held to
+    /// its interface, one that came in on another. Read at `now_ns`.
+    fn foreign(&mut self, addressing: &net::Addressing, now_ns: i64) -> bool {
         let elsewhere = self
             .sent_to
             .is_some_and(|own| addressing.destination.is_some_and(|to| to != own));
         elsewhere
+            || self
+                .held
+                .as_mut()
+                .is_some_and(|held| !held.take(addressing.interface, now_ns))
             || !self.allowed.is_empty()
                 && addressing
                     .source
@@ -1559,6 +1619,8 @@ pub struct ReceiveSession {
     read_behind_frames: u32,
     reader: RingReader,
     channels: RingChannels,
+    /// See [`ReceiveSession::transit_seen`].
+    transit_seen: SeenReader,
     receiver: Arc<Mutex<Receiver>>,
     counts: CountsReader,
     /// AM824 streams only: the AES3 signals' state.
@@ -1750,7 +1812,11 @@ impl ReceiveSession {
         options: ReceiveOptions,
         description: StreamDescription,
     ) -> io::Result<ReceiveSession> {
-        let ReceiveTarget { interface, stream } = target;
+        let ReceiveTarget {
+            interface,
+            stream,
+            held,
+        } = target;
         let stream = &stream;
         let StreamDescription {
             source,
@@ -1769,7 +1835,17 @@ impl ReceiveSession {
             join: !sources.is_empty(),
             allowed: sources,
         };
-        let legs = [LegPlan::of(interface, stream, check)];
+        if held && interface.is_unspecified() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a stream is to be taken only as it comes in on its interface, but none is \
+                 named: 0.0.0.0 stands for any",
+            ));
+        }
+        let legs = [LegPlan {
+            held: held && !stream.destination.is_multicast(),
+            ..LegPlan::of(interface, stream, check)
+        }];
         Self::start_on(&legs, stream, clock, options, &media_clock, source, None)
     }
 
@@ -2279,6 +2355,7 @@ impl ReceiveSession {
             .into();
         let last_packet = Arc::new(AtomicI64::new(NO_PACKET));
         let foreign = Arc::new(AtomicU64::new(0));
+        let (seen, transit_seen) = Seen::new();
         let realtime = Arc::new(AtomicU32::new(REALTIME_UNKNOWN));
         // A stream timed by PTP watches the record of sleeps its clock
         // reads: after one, its playout holds until it has been checked
@@ -2408,6 +2485,7 @@ impl ReceiveSession {
             // Whether the sender's clock is this network's PTP time, while
             // the stream is timed by PTP (see `sync_watch`).
             let mut sync = SyncWatch::new();
+            let mut seen = seen;
             let sync_failures = sync_failures.clone();
             let sync_ppm = sync_ppm.clone();
             let return_asked = return_asked.clone();
@@ -2650,6 +2728,9 @@ impl ReceiveSession {
                                     }
                                 }
                             }
+                            if let Some(held) = &mut leg.held {
+                                held.poll(now);
+                            }
                             leg.note_join(&failures[n]);
                         }
                         if let Some(merging) = &mut merging {
@@ -2743,7 +2824,7 @@ impl ReceiveSession {
                         let read_from = read_from.unwrap_or(0);
                         let (received, addressing) = match result {
                             // Left out for its source (see `start_from`).
-                            Ok((_, addressing)) if legs[read_from].foreign(&addressing) => {
+                            Ok((_, addressing)) if legs[read_from].foreign(&addressing, now) => {
                                 foreign.fetch_add(1, Ordering::Relaxed);
                                 if let Some(merging) = &mut merging {
                                     merging.foreign[read_from] += 1;
@@ -2865,6 +2946,12 @@ impl ReceiveSession {
                             {
                                 sync.reset();
                             }
+                            // The second told is of one sender at one offset.
+                            // Not begun anew by a hold: a sender too far off
+                            // to be played is to be told of all the same.
+                            if !restarted.is_empty() || offset_changed || arrival_timed {
+                                seen.reset();
+                            }
                             for kind in restarted {
                                 actions.extend(reanchoring.restarted(arrival, kind, &mut noticed));
                             }
@@ -2923,6 +3010,7 @@ impl ReceiveSession {
                                     let transit = model.map(|model| {
                                         transit_ns(&media, model.ptp_ns(arrival), timestamp)
                                     });
+                                    seen.note(arrival, transit);
                                     let found = ptp_state
                                         .and_then(|state| sync.packet(arrival, transit, state));
                                     if let Some(ppm) = found {
@@ -2976,6 +3064,7 @@ impl ReceiveSession {
             read_behind_frames,
             reader,
             channels,
+            transit_seen,
             receiver,
             counts,
             status: am824_status,
@@ -3219,6 +3308,18 @@ impl ReceiveSession {
     /// described again, say) has a reader of its own.
     pub fn status_reader(&self) -> Option<StatusReader> {
         self.status.clone()
+    }
+
+    /// How long the packets of the last whole second were under way by PTP
+    /// (see [`TransitSeen`]): whether the sender is on this clock, whatever
+    /// its description says of it. `None` until a second has passed with the
+    /// clock locked, and for a stream timed from its packets, which says
+    /// nothing of the clock. Any number may ask; nobody takes it from
+    /// another.
+    pub fn transit_seen(&self) -> Option<TransitSeen> {
+        self.transit_seen
+            .read()
+            .filter(|_| matches!(self.timing_now(), Timing::Ptp))
     }
 
     /// The earliest and latest packets since last asked, in frames.
@@ -4210,6 +4311,26 @@ pub(crate) mod tests {
         assert!(spare.settled());
     }
 
+    /// With no interface named there is none to hold a stream to: refused,
+    /// a group as well as an address.
+    #[test]
+    fn a_stream_is_not_held_to_no_interface_in_particular() {
+        for to in [Ipv4Addr::new(239, 255, 83, 90), Ipv4Addr::LOCALHOST] {
+            let mut stream = wide_stream(2);
+            stream.destination = to;
+            let refused = ReceiveSession::start_with(
+                ReceiveTarget::one(Ipv4Addr::UNSPECIFIED, &stream).by_its_interface_only(),
+                ReceiveClock::Ptp(None),
+                ReceiveOptions::default(),
+                StreamDescription::of(&stream),
+            )
+            .err()
+            .expect("refused");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+            assert!(refused.to_string().contains("0.0.0.0"), "{refused}");
+        }
+    }
+
     /// Legs are read in turn, and a leg resting after a failed read is
     /// not waited on while the others are read.
     #[test]
@@ -4224,6 +4345,7 @@ pub(crate) mod tests {
                 socket,
                 allowed: Vec::new(),
                 sent_to: None,
+                held: None,
                 ssm: false,
                 away_since: None,
                 failing: false,

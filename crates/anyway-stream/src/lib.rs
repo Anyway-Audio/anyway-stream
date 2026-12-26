@@ -74,10 +74,12 @@ mod merge;
 pub mod net;
 pub mod ordinary_clock;
 pub mod output_guard;
+pub mod passed_on;
 pub mod peer_delay;
 pub mod phc_tools;
 pub mod playout;
 mod ptp_management;
+mod ptp_neighbour;
 pub mod ptp_service;
 pub mod ravenna;
 pub mod realtime;
@@ -98,6 +100,7 @@ mod srtp;
 pub mod stream_clock;
 pub mod sync_watch;
 pub mod timestamping;
+mod transit_seen;
 #[cfg(windows)]
 mod windows;
 
