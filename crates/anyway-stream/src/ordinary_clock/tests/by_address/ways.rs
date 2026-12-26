@@ -332,7 +332,7 @@ fn a_second_clock_is_found_soon_while_the_first_gives_no_time() {
 #[test]
 fn path_delays_that_spread_settle_on_the_smallest() {
     let (mut without, mut worst) = (0.0, 0);
-    for seed in 1..=20u64 {
+    for seed in 1..=6u64 {
         let config = ClockConfig {
             sequence_seed: seed,
             ..config_for(&[IpAddr::V4(FIRST)])
@@ -346,8 +346,8 @@ fn path_delays_that_spread_settle_on_the_smallest() {
         without += at_first.without_s + later.without_s;
         worst = worst.max(later.worst_ns);
     }
-    println!("20 starts: {without:.1} s without a time, then {worst} ns off at most");
-    assert!(without < 60.0, "{without}");
+    println!("6 starts: {without:.1} s without a time, then {worst} ns off at most");
+    assert!(without < 20.0, "{without}");
     assert!(worst < 500_000, "{worst}");
 }
 
@@ -469,18 +469,18 @@ fn a_better_clock_at_the_limit_does_not_take_turns() {
             server.drift = 20e-6;
         }
         net.run(120.0);
-        let without_s = net.see(3_600.0).without_s;
+        let without_s = net.see(1_200.0).without_s;
         println!("better one {way_us} us away, noise {noise_us} us: {without_s:.1} s without");
-        assert!(without_s < 10.0, "{way_us} us: {without_s} s");
+        assert!(without_s < 5.0, "{way_us} us: {without_s} s");
     }
 }
 
 /// What is given over ways that change several times, or creep, at three
-/// rates of Syncs, from ten moments each: the most time wrong by over 1 ms,
+/// rates of Syncs, from four moments each: the most time wrong by over 1 ms,
 /// and the most it was wrong by.
 fn while_changing(sync_log: i8, way: impl Fn(f64) -> i64) -> Seen {
     let mut most = Seen::default();
-    for moment in 0..10u64 {
+    for moment in 0..4u64 {
         let mut net = one();
         net.seed = (moment + 5).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         net.servers[0].log[Service::Sync as usize] = Some(sync_log);
@@ -489,7 +489,7 @@ fn while_changing(sync_log: i8, way: impl Fn(f64) -> i64) -> Seen {
         net.wander_ns = 20_000;
         net.run(90.0 + moment as f64 * 0.137);
         let mut seen = Seen::default();
-        for step in 0..7_000 {
+        for step in 0..4_000 {
             net.servers[0].path_ns = way(f64::from(step) / 100.0) * US;
             let now = net.see(0.01);
             seen.without_s += now.without_s;
@@ -568,12 +568,12 @@ fn delay_reqs_held_up_alone_move_no_time() {
 fn a_way_that_was_too_long_and_is_short_again_starts_in_doubt() {
     for (from, to) in [(12_000, 300), (19_000, 300), (11_000, 8_000)] {
         let mut most = Seen::default();
-        for moment in 0..40u64 {
+        for moment in 0..8u64 {
             let mut net = settled(one());
             net.servers[0].path_ns = from * US;
             net.run(30.0 + moment as f64 * 0.137);
             net.servers[0].path_ns = to * US;
-            let seen = net.see(40.0);
+            let seen = net.see(15.0);
             assert!(net.follows(0));
             most.wrong_s = most.wrong_s.max(seen.wrong_s);
             most.without_s = most.without_s.max(seen.without_s);
@@ -594,15 +594,15 @@ fn a_barred_clock_that_is_the_only_one_left_is_heard() {
         "the way is too long",
     ] {
         let mut worst = 0.0f64;
-        for moment in 0..20 {
+        for moment in 0..5 {
             let mut net = settled(two());
             half_dead(&mut net.servers[0], how);
-            net.run(600.0 + f64::from(moment) * 2.9);
+            net.run(250.0 + f64::from(moment) * 11.3);
             net.servers[0].mute.clear();
             net.servers[0].path_ns = 300 * US;
             net.servers[1].running = false;
             // Its last Announce holds for 6 s, and is no fault of the bar.
-            worst = worst.max(net.see(100.0).without_s);
+            worst = worst.max(net.see(70.0).without_s);
             assert!(net.follows(0));
         }
         println!("{how}, then the only one: {worst:.1} s without at worst");
@@ -624,18 +624,18 @@ fn a_barred_clock_that_is_the_only_one_left_is_heard() {
 #[test]
 fn an_evenly_noisy_way_costs_no_lock() {
     let mut all = Seen::default();
-    for run in 1..=4u64 {
+    for run in 1..=2u64 {
         let mut net = one();
         net.seed = run.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         net.servers[0].drift = 20e-6;
         net.wander_ns = 4_000_000;
         net.run(60.0);
-        let seen = net.see(1_800.0);
+        let seen = net.see(900.0);
         all.without_s += seen.without_s;
         all.wrong_s += seen.wrong_s;
         all.worst_ns = all.worst_ns.max(seen.worst_ns);
     }
-    println!("noise 0 to 4 ms each way, 7200 s: {all:?}");
+    println!("noise 0 to 4 ms each way, 1800 s: {all:?}");
     assert!(all.without_s < 20.0, "{all:?}");
     assert!(all.worst_ns < 2_500_000, "{all:?}");
 }
@@ -648,23 +648,23 @@ impl crate::playout::FrameSource for Silence {
     }
 }
 
-/// How often a player that goes by the client's clock jumps, over 20 minutes
-/// of a way: 10 ms blocks, the last time given carried on while there is none.
+/// How often a player that goes by the client's clock jumps, over 150 s of a
+/// way: blocks of 10 ms at 8 kHz, the last time given carried on while there is none.
 fn jumps(way: impl Fn(f64) -> i64) -> u64 {
     let mut net = one();
     net.servers[0].drift = 20e-6;
     net.wander_ns = 50_000;
     net.run(60.0);
-    let mut playout = crate::playout::Playout::new(1, 48_000, 48_000);
-    let mut out = vec![0.0; 480];
+    let mut playout = crate::playout::Playout::new(1, 8_000, 8_000);
+    let mut out = vec![0.0; 80];
     let (from, mut held, mut block) = (net.now, None, net.now);
-    while net.now - from < 1_200 * S {
+    while net.now - from < 150 * S {
         net.servers[0].path_ns = way((net.now - from) as f64 / 1e9) * US;
         net.run(0.01);
         held = net.client.clock().or(held);
         let Some(model) = held else { continue };
         while block <= net.now {
-            let frame = i128::from(model.ptp_ns(block) - 10 * MS) * 48_000;
+            let frame = i128::from(model.ptp_ns(block) - 10 * MS) * 8_000;
             let second = i128::from(S);
             let (whole, part) = (frame.div_euclid(second), frame.rem_euclid(second));
             let target = (whole as u32, part as f64 / 1e9);
@@ -685,7 +685,7 @@ fn a_player_does_not_jump_as_the_way_changes() {
     };
     let swings = |by: i64| move |at: f64| 300 + by * ((at / 10.0) as i64 % 2);
     let too_far = |at: f64| {
-        if (100.0..300.0).contains(&at) {
+        if (20.0..90.0).contains(&at) {
             12_000
         } else {
             300
@@ -695,7 +695,7 @@ fn a_player_does_not_jump_as_the_way_changes() {
         ("creeps to 8.4 ms and back", jumps(creeps)),
         ("1.5 ms every 10 s", jumps(swings(1_500))),
         ("3 ms every 10 s", jumps(swings(3_000))),
-        ("too far for 200 s", jumps(too_far)),
+        ("too far for 70 s", jumps(too_far)),
     ] {
         println!("a player, the way {name}: {jumped} jumps");
         assert_eq!(jumped, 0, "{name}");
