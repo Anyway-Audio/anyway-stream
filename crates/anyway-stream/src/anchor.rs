@@ -835,8 +835,11 @@ pub enum ReceiveEvent {
     },
     /// The stream has been silent for a second, and all that comes is from an
     /// address that is not known to be its sender's (`address`, on leg
-    /// `leg`): not played. It may be a stranger, or the right device, back
-    /// with another address. Said once in a silence.
+    /// `leg`, sends most there; others may send too): not played. It may be a
+    /// stranger, or the right device, back with another address, or another path's
+    /// SSRC. Said once in a silence. Starting the session again is no sure
+    /// cure: it plays whoever is heard first, unless the description's origin or
+    /// a source filter names who it is.
     OnlyStrangers {
         /// The leg, from 0.
         leg: usize,
@@ -1191,9 +1194,9 @@ impl fmt::Display for ReceiveEvent {
             ),
             ReceiveEvent::OnlyStrangers { leg, address } => write!(
                 f,
-                "warning: the stream is silent. Path {} brings audio from {address}, an address \
-                 that is not named for this stream: it is not played. If that is the right \
-                 device, pick the stream again.",
+                "warning: the stream is silent. What comes on path {} is from another address, \
+                 {address}, that is not named for this stream: it is not played. If that is the \
+                 right device, pick the stream again while no other device sends there.",
                 leg_name(*leg)
             ),
             ReceiveEvent::LegPayloadDiffers { leg, copies } => write!(

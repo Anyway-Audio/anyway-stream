@@ -922,8 +922,8 @@ struct Legs {
     /// The address asked for by [`ReceiveSession::follow_sender`] for each
     /// leg, with [`ASKED`]; 0: none.
     follow: Box<[AtomicU64]>,
-    /// The legs that take packets from a list of sources only.
-    filtered: Box<[bool]>,
+    /// Whether each leg takes packets from a list of sources only, now.
+    filtered: Box<[AtomicBool]>,
 }
 
 /// Words in a [`LegSender`] as published: whether an address is played and
@@ -940,7 +940,8 @@ pub struct LegSender {
     /// The address the stream comes from on this leg; `None` until it has
     /// brought it for 50 packets.
     pub playing: Option<Ipv4Addr>,
-    /// Another sender there, not played.
+    /// Another sender there, not played: the one that sends most, if there are
+    /// several.
     pub refused: Option<RefusedSender>,
 }
 
@@ -1209,9 +1210,8 @@ struct Merging {
     merger: Merger,
     watch: LegWatch,
     shared: Arc<Legs>,
-    /// Whose packets each leg brings, and which strangers were said.
+    /// Whose packets each leg brings.
     whose: LegSenders,
-    strangers_said: [Option<Ipv4Addr>; MAX_LEGS],
     /// Each leg's packets left out for their source.
     foreign: [u64; MAX_LEGS],
     /// Where each leg's copies of the stream come from, as the anchor is
@@ -1401,7 +1401,7 @@ impl Merging {
                 self.whose.name(leg, Ipv4Addr::from_bits(address));
             }
         }
-        self.whose.look(now_ns, &mut self.strangers_said, |event| {
+        self.whose.look(&mut self.merger, now_ns, |event| {
             recover(events).push(event)
         });
         for (leg, state) in self.shared.states.iter().enumerate() {
@@ -2244,7 +2244,10 @@ impl ReceiveSession {
                     .map(|_| Snapshot::new([0; LEG_SENDER_WORDS]))
                     .collect(),
                 follow: (0..MAX_LEGS).map(|_| AtomicU64::new(0)).collect(),
-                filtered: legs.iter().map(|l| !l.check.allowed.is_empty()).collect(),
+                filtered: legs
+                    .iter()
+                    .map(|l| AtomicBool::new(!l.check.allowed.is_empty()))
+                    .collect(),
             })
         });
         // Audio is read without this lock, and the counts can be; it
@@ -2368,7 +2371,6 @@ impl ReceiveSession {
                 playing_ssrc: None,
                 shared: shared_legs.clone().expect("made with the merger"),
                 whose: LegSenders::new(origin, filtered.iter().copied()),
-                strangers_said: [None; MAX_LEGS],
                 foreign: [0; MAX_LEGS],
                 senders: [None; MAX_LEGS],
                 next: 0,
@@ -2600,6 +2602,8 @@ impl ReceiveSession {
                                         merging.merger.note_rejoined(n);
                                         let filtered = !leg.allowed.is_empty();
                                         merging.whose.sources_followed(n, filtered);
+                                        merging.shared.filtered[n]
+                                            .store(filtered, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -3316,7 +3320,9 @@ impl ReceiveSession {
     /// restart of the stream; and if it brings another stream than the one
     /// played for 50 packets, it is played instead, and the one before is a
     /// stranger's. Nobody else is let in by it, and it may be named before it
-    /// is heard. One address for a leg: the last one named.
+    /// is heard. One address for a leg: the last one named. One named for another
+    /// leg stands: to correct a wrong name, name the right address for every
+    /// leg.
     ///
     /// False, and nothing changed, on one leg, for a leg the session does not
     /// have, and for a leg that takes packets from a list of sources only
@@ -3325,7 +3331,7 @@ impl ReceiveSession {
         let Some(legs) = &self.legs else {
             return false;
         };
-        if leg >= legs.states.len() || legs.filtered[leg] {
+        if leg >= legs.states.len() || legs.filtered[leg].load(Ordering::Relaxed) {
             return false;
         }
         let asked = ASKED | u64::from(address.to_bits());
@@ -4016,10 +4022,9 @@ pub(crate) mod tests {
                     .map(|_| Snapshot::new([0; LEG_SENDER_WORDS]))
                     .collect(),
                 follow: (0..MAX_LEGS).map(|_| AtomicU64::new(0)).collect(),
-                filtered: [false; MAX_LEGS].into(),
+                filtered: (0..MAX_LEGS).map(|_| AtomicBool::new(false)).collect(),
             }),
             whose: LegSenders::new(Ipv4Addr::UNSPECIFIED, []),
-            strangers_said: [None; MAX_LEGS],
             foreign: [0; MAX_LEGS],
             senders: [None; MAX_LEGS],
             next: 0,
@@ -4245,10 +4250,9 @@ pub(crate) mod tests {
                     .map(|_| Snapshot::new([0; LEG_SENDER_WORDS]))
                     .collect(),
                 follow: (0..MAX_LEGS).map(|_| AtomicU64::new(0)).collect(),
-                filtered: [false; MAX_LEGS].into(),
+                filtered: (0..MAX_LEGS).map(|_| AtomicBool::new(false)).collect(),
             }),
             whose: LegSenders::new(Ipv4Addr::UNSPECIFIED, []),
-            strangers_said: [None; MAX_LEGS],
             foreign: [0; MAX_LEGS],
             senders: [None; MAX_LEGS],
             next: 0,

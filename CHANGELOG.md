@@ -47,11 +47,16 @@ under them and stay as written.
   origin, the program), can restart it. Another sender's packets are not played, however long the silence.
 - The true sender plays at once when it is back, also under a new SSRC. When a stranger was heard first, it
   gives way as soon as the origin's address brings the stream.
-- **Changed:** a device that comes back on a pair with another address *and* another SSRC, or a spare with an
-  address of its own, is no longer taken by itself: the session is silent and says to pick the stream again.
-  Single paths are as before. So are senders behind one gateway, which have one address.
+- **Changed:** some pairs that played by themselves are silent now, and it is said: a device back with another
+  address and another SSRC (or its numbers from the start again), a spare with an address of its own, and, once
+  the first path is gone, two cards with another SSRC on each path, a second card not heard before, or a restart
+  behind a relay that changes the bytes. And a step back: a stranger heard first, with nobody named, plays until
+  it stops, where the true pair took over before.
+- What helps is a source filter or an origin that sends, or `follow_sender()` for every path. Picking the
+  stream again plays whoever is heard first, so only while no other sender is there. Single paths are as before.
+  So are senders behind one gateway, which have one address.
 - **Added** (`anyway-stream`) `ReceiveSession::leg_senders()` with `LegSender` and `RefusedSender`,
-  `ReceiveSession::follow_sender()` to name an address, and the events `StrangerRefused`, `StrangerGone` and
+  `ReceiveSession::follow_sender()` to name an address, `LegCounts::strangers`, `LegDisagreement::Sender`, and the events `StrangerRefused`, `StrangerGone` and
   `OnlyStrangers`.
 
 ### Fixed: one sender could keep every new device off the list (SAP)

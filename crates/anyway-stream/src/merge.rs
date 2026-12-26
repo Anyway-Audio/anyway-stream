@@ -369,7 +369,8 @@ pub enum LegState {
     Active,
     /// Heard once, but not within the leg-silent time.
     Silent,
-    /// Held back for a second for another stream, or the merge stopped
+    /// Held back for a second for another stream, another sender's only
+    /// ([`crate::anchor::ReceiveEvent::StrangerRefused`]), or the merge stopped
     /// for copies that disagreed in their bytes.
     Disagrees,
 }
@@ -466,10 +467,14 @@ pub struct LegCounts {
     /// Packets left out before the merger for their source address (the
     /// leg's source filter), not counted above.
     pub foreign: u64,
+    /// Packets refused before the merger as another sender's, by the address
+    /// they come from ([`crate::anchor::ReceiveEvent::StrangerRefused`]), not
+    /// counted above.
+    pub strangers: u64,
 }
 
 /// Words in a [`LegCounts`] as published.
-pub(crate) const LEG_COUNT_WORDS: usize = 27;
+pub(crate) const LEG_COUNT_WORDS: usize = 28;
 
 impl LegCounts {
     pub(crate) fn words(&self) -> [u64; LEG_COUNT_WORDS] {
@@ -501,6 +506,7 @@ impl LegCounts {
             self.away,
             self.foreign,
             self.format_differs,
+            self.strangers,
         ]
     }
 
@@ -533,6 +539,7 @@ impl LegCounts {
             away: w[24],
             foreign: w[25],
             format_differs: w[26],
+            strangers: w[27],
         }
     }
 }
@@ -594,6 +601,9 @@ pub enum LegDisagreement {
     /// Its packets are in another format than described (other channels or
     /// sample size), and another leg's are as described.
     Format,
+    /// They come from an address that is not the stream's: see
+    /// [`crate::anchor::ReceiveEvent::StrangerRefused`].
+    Sender,
 }
 
 impl std::fmt::Display for LegDisagreement {
@@ -603,6 +613,7 @@ impl std::fmt::Display for LegDisagreement {
             LegDisagreement::Timestamps => "timestamps or sequence numbers on another base",
             LegDisagreement::Jump => "packets further ahead",
             LegDisagreement::Format => "another sample format",
+            LegDisagreement::Sender => "another sender",
         })
     }
 }
@@ -905,6 +916,9 @@ struct Leg {
     /// When it last brought one that is, by the packet before it.
     fits_at: Option<i64>,
     counts: LegCounts,
+    /// When a stranger that stands on it ([`Merger::note_stranger`]) was last
+    /// heard.
+    stranger: Option<i64>,
     /// Last packet taken, at all.
     heard: Option<i64>,
     last_arrival: Option<(i64, u32)>,
@@ -946,6 +960,7 @@ impl Leg {
             wrong_run: 0,
             fits_at: None,
             counts: LegCounts::default(),
+            stranger: None,
             heard: None,
             last_arrival: None,
             delivered: None,
@@ -1190,9 +1205,30 @@ impl Merger {
         l.brought = None;
     }
 
-    /// When leg `leg` was last heard, by the caller's clock.
+    /// When leg `leg` was last heard, by the caller's clock: the stream, or a
+    /// stranger that stands there.
     pub(crate) fn last_heard(&self, leg: usize) -> Option<i64> {
-        self.legs[leg].heard
+        self.legs[leg].heard.max(self.legs[leg].stranger)
+    }
+
+    /// Whether a stranger, whose packets are not offered, stands on leg
+    /// `leg`: when it was last heard.
+    pub(crate) fn note_stranger(&mut self, leg: usize, heard_ns: Option<i64>) {
+        self.legs[leg].stranger = heard_ns;
+    }
+
+    /// A packet on leg `leg` was not offered, as a stranger's.
+    pub(crate) fn count_stranger(&mut self, leg: usize) {
+        self.legs[leg].counts.strangers += 1;
+    }
+
+    pub(crate) fn legs(&self) -> usize {
+        self.legs.len()
+    }
+
+    /// The time of a packet, as described.
+    pub(crate) fn packet_ns(&self) -> i64 {
+        i64::from(self.config.packet_frames) * 1_000_000_000 / i64::from(self.config.sample_rate)
     }
 
     /// Leg `leg`'s [`LegCounts::payload_differs`].
@@ -1274,6 +1310,10 @@ impl Merger {
     /// How leg `leg` is doing at local time `now_ns`.
     pub(crate) fn leg_state(&self, leg: usize, now_ns: i64) -> LegState {
         let l = &self.legs[leg];
+        let brings = |at| now_ns.saturating_sub(at) <= self.silent_ns;
+        if l.stranger.is_some() && !l.heard.is_some_and(brings) {
+            return LegState::Disagrees;
+        }
         match l.heard {
             None => LegState::Absent,
             Some(at) if now_ns.saturating_sub(at) > self.silent_ns => LegState::Silent,

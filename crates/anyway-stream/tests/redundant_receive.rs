@@ -50,7 +50,7 @@ use anyway_stream::proto::rtp::RtpHeader;
 use anyway_stream::proto::sap;
 use anyway_stream::proto::sdp::{RefClock, Sdp, StreamInfo};
 use anyway_stream::receive_session::{
-    Leg, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiverClass, RedundancyOptions,
+    Leg, LegState, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiverClass, RedundancyOptions,
     StreamDescription,
 };
 use anyway_stream::redescribe::DescriptionSource;
@@ -1288,6 +1288,8 @@ fn a_stranger_on_the_second_path_is_played_only_when_named() {
         let [a, b] = [0, 1].map(|leg| pair.session.leg_senders(leg).unwrap());
         assert_eq!((a.playing, a.refused), (Some(LO), None));
         assert_eq!(b.playing, None);
+        assert_eq!(pair.session.leg_state(1), Some(LegState::Disagrees));
+        assert!(pair.session.leg_counts(1).unwrap().strangers > 3_800);
         assert_eq!(
             b.refused.map(|r| (r.address, r.ssrc)),
             Some((LO2, SSRC + 1))
