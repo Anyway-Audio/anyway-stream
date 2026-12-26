@@ -3888,46 +3888,49 @@ pub(crate) mod tests {
             (96_000, Encoding::L24, 96),
             (96_000, Encoding::F32, 12),
         ] {
-            // 100 ms at least: a busy computer takes a while to open both.
+            // 100 ms before the wrap at least: a busy computer takes a while
+            // to open both, and one busier still has another try, from
+            // further before it.
             let lead = (rate as usize / 10 / frames as usize).max(60);
-            let start = before_the_wrap(rate, frames, lead as _);
-            let now = local_now_ns();
-            // The other computer's clock reads 40 us on, and drifts.
-            let models = [
-                ClockModel::fixed(now, start),
-                ClockModel {
-                    local_ref: now,
-                    ptp_ref: start + 40_000,
-                    drift: 30e-6,
-                },
-            ];
-            let mut sessions = [(Ipv4Addr::LOCALHOST, 0), (other, 1)].map(|(from, n)| {
-                let mut config = SendConfig::new(format!("computer {n}"), 2);
-                config.destination = Some(group);
-                config.sample_rate = rate;
-                config.encoding = encoding;
-                config.frames_per_packet = frames as u32;
-                config.numbered = Some(LINE);
-                SendSession::open(from, config, None, models[n]).unwrap()
+            let compared = [lead, 5 * lead, 20 * lead].into_iter().any(|lead| {
+                let start = before_the_wrap(rate, frames, lead as _);
+                let now = local_now_ns();
+                // The other computer's clock reads 40 us on, and drifts.
+                let models = [
+                    ClockModel::fixed(now, start),
+                    ClockModel {
+                        local_ref: now,
+                        ptp_ref: start + 40_000,
+                        drift: 30e-6,
+                    },
+                ];
+                let mut sessions = [(Ipv4Addr::LOCALHOST, 0), (other, 1)].map(|(from, n)| {
+                    let mut config = SendConfig::new(format!("computer {n}"), 2);
+                    config.destination = Some(group);
+                    config.sample_rate = rate;
+                    config.encoding = encoding;
+                    config.frames_per_packet = frames as u32;
+                    config.numbered = Some(LINE);
+                    SendSession::open(from, config, None, models[n]).unwrap()
+                });
+                let mut made: [HashMap<i64, Vec<u8>>; 2] = Default::default();
+                for _ in 0..lead + 140 {
+                    for (session, made) in sessions.iter_mut().zip(&mut made) {
+                        let frame = next_numbered(session, &mut placed(2));
+                        made.insert(frame, session.packet.clone());
+                    }
+                }
+                let [first, second] = &made;
+                for (frame, packet) in first {
+                    if let Some(same) = second.get(frame) {
+                        assert_eq!(packet, same, "frame {frame} at {rate}, {encoding:?}");
+                    }
+                }
+                let both = first.keys().filter(|f| second.contains_key(f));
+                let turns: std::collections::HashSet<i64> = both.clone().map(|f| f >> 32).collect();
+                turns.len() == 2 && both.count() > 100
             });
-            let mut made: [HashMap<i64, Vec<u8>>; 2] = Default::default();
-            for _ in 0..lead + 140 {
-                for (session, made) in sessions.iter_mut().zip(&mut made) {
-                    let frame = next_numbered(session, &mut placed(2));
-                    made.insert(frame, session.packet.clone());
-                }
-            }
-            let [first, second] = &made;
-            let both = first.keys().filter(|f| second.contains_key(f));
-            let turn = |frame: i64| frame >> 32;
-            let turns: std::collections::HashSet<i64> = both.clone().map(|f| turn(*f)).collect();
-            assert_eq!(turns.len(), 2, "both sides of the wrap, at {rate}");
-            assert!(both.clone().count() > 100, "{}", both.count());
-            for (frame, packet) in first {
-                if let Some(same) = second.get(frame) {
-                    assert_eq!(packet, same, "frame {frame} at {rate}, {encoding:?}");
-                }
-            }
+            assert!(compared, "100 packets of both, about the wrap, at {rate}");
         }
     }
 

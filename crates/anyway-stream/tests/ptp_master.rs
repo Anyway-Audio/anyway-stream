@@ -60,6 +60,25 @@ fn enabled() -> bool {
 }
 
 /// The interface and network the tests run on, with ports from `base`.
+/// Refuses ports that another test of this run has: the tests run side by
+/// side, on one group and with the same two identities, so two on the same
+/// ports follow each other's clocks.
+fn own_base(base: u16) {
+    static TAKEN: Mutex<Vec<(u16, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+    let own = std::thread::current().id();
+    let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let other = taken
+        .iter()
+        .find(|(at, thread)| at.abs_diff(base) < 2 && *thread != own)
+        .copied();
+    if other.is_none() {
+        taken.push((base, own));
+    }
+    // Not under the lock, which the other tests need.
+    drop(taken);
+    assert!(other.is_none(), "ports from {base}: another test has them");
+}
+
 fn setup(base: u16) -> (Ipv4Addr, TestNetwork) {
     let interface: Ipv4Addr = env_alias::var("ANYWAY_STREAM_PTP_TEST_INTERFACE")
         .map(|text| {
@@ -73,6 +92,7 @@ fn setup(base: u16) -> (Ipv4Addr, TestNetwork) {
         "refusing to serve PTP on {interface}, which is not loopback; \
          set ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK=1 to allow it"
     );
+    own_base(base);
     let ptp_ports = env_alias::var("ANYWAY_STREAM_PTP_TEST_PTP_PORTS").is_ok_and(|v| v == "1");
     let (group, event_port, general_port) = if ptp_ports {
         (Ipv4Addr::new(224, 0, 1, 129), 319, 320)
@@ -1648,7 +1668,7 @@ fn a_live_sender_says_traceable_time_no_more_once_its_grandmaster_is_gone() {
     if !enabled() {
         return;
     }
-    let base = 42080;
+    let base = 42150;
     let server = Server::spawn_traceable(SERVER, base, 90, 127, 90);
     server.wait_serving(15);
     let mut config = PtpConfig::follow(PtpProfile::St2059_2.default_domain());
@@ -1658,7 +1678,12 @@ fn a_live_sender_says_traceable_time_no_more_once_its_grandmaster_is_gone() {
     let model = follower.clock().expect("locked");
 
     let mut send = SendConfig::new("holdover test", 2);
-    send.destination = Some(Ipv4Addr::new(239, 69, 232, 3));
+    let group = Ipv4Addr::new(239, 69, 232, 3);
+    send.destination = Some(group);
+    // Somewhere for the packets to go: on Windows a send on loopback to a
+    // group no socket of the machine has joined fails, and is not counted.
+    let _member =
+        anyway_stream::net::open_receiver(group, send.port, Ipv4Addr::LOCALHOST, true).unwrap();
     send.domain = 127;
     let mut session =
         SendSession::open(Ipv4Addr::LOCALHOST, send, Some(follower.clone()), model).unwrap();
@@ -1672,23 +1697,37 @@ fn a_live_sender_says_traceable_time_no_more_once_its_grandmaster_is_gone() {
             .unwrap();
     heard.set_nonblocking(true).unwrap();
     let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
-    let mut send_until = |session: &mut SendSession, done: &dyn Fn(&SendSession) -> bool| {
-        let until = local_now_ns() + 20 * SECOND;
-        let mut changed = 0;
-        while local_now_ns() < until && !done(session) {
-            changed += session.send_next(&mut tone).grandmaster_changed as u32;
-        }
-        assert!(done(session), "not within 20 s:\n{}", session.description());
-        changed
-    };
-    send_until(&mut session, &|s| s.description().contains(traceable));
+    let mut send_until =
+        |session: &mut SendSession, what: &str, done: &dyn Fn(&SendSession) -> bool| {
+            let began = local_now_ns();
+            let until = began + 20 * SECOND;
+            let mut changed = 0;
+            while local_now_ns() < until && !done(session) {
+                changed += session.send_next(&mut tone).grandmaster_changed as u32;
+            }
+            assert!(
+                done(session),
+                "not {what} within 20 s; {} packets sent; {:?}\n{}",
+                session.sent(),
+                follower.status(),
+                session.description()
+            );
+            println!(
+                "measured: {what} after {:.2} s",
+                (local_now_ns() - began) as f64 / 1e9
+            );
+            changed
+        };
+    send_until(&mut session, "traceable", &|s| {
+        s.description().contains(traceable)
+    });
     let version = session.stream().session_version;
 
     drop(server);
     let gone = |_: &SendSession| follower.status().grandmaster().is_none();
-    send_until(&mut session, &gone);
+    send_until(&mut session, "without a grandmaster", &gone);
     let sent = session.sent();
-    let changed = send_until(&mut session, &|s| s.sent() >= sent + 500);
+    let changed = send_until(&mut session, "500 packets on", &|s| s.sent() >= sent + 500);
     let description = session.description().to_string();
     assert!(!description.contains(traceable), "{description}");
     assert!(description.contains(&named), "{description}");

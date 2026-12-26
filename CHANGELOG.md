@@ -13,46 +13,45 @@ under them and stay as written.
 
 ## Unreleased
 
-- **Fixed** the licence notices of the prebuilt programs (`scripts/third-party-notices.py`): a crate's licence files are read from below its top folder too (a vendored part under its own licence was missing), each text once; the Rust standard library is named, and, for a musl target (no release builds one yet), musl libc with its licence text.
-- **Changed** how one stream changes over to another on an output, and how a stream starts and stops (`anyway-stream-audio`, every take, no setting): a smooth 5 ms crossfade (a raised cosine) in place of a straight 10 ms. Between two tones, what the change adds above 5 kHz is 106 dB below full scale at worst, where it was 85 (measured in the mixer, no sound card). The two gains add up to 1, as before: the same programme on both is heard unchanged, unrelated sounds dip by 3 dB for a moment.
-- **Fixed** a change within the fade of the one before it (`anyway-stream-audio`): the sound swelled for some milliseconds. Now each change goes on from what is heard.
-- **Fixed** a feed removed while its stream was held, its interface away or the machine just back from sleep (`anyway-stream-audio`, a feed with an anchor): it kept one of the mixer's 64 places until its stream sounded again, or for good. It is let go at once now; one that is heard still fades out first.
-
 ### Changed: the thread that takes a sound input's audio is real-time (Linux)
 
 - It had ordinary priority, so a busy computer could hold it off: late stamps, and audio lost once the
-  card's buffer ran over. Now it asks for real-time priority itself, once, about three seconds after the
-  input is opened. Where the system refuses, everything is as before.
+  card's buffer ran over. Now it asks for real-time priority itself, some three seconds after the input is
+  opened, below the threads that send, play and keep the clock. Where the system refuses, and on a computer
+  with one processor, everything is as before.
 - Only a thread that is seen to wait for its device is promoted. One that goes round without waiting
-  (ALSA's `null` device) would keep a processor for itself: it never is, and a promoted one that begins
-  to is put back within a tenth of a second or so, for good.
+  (ALSA's `null` device) would keep a processor for itself: it never is, and a promoted one that begins to
+  is put back within a second, for good, also when the device gives neither audio nor an error. After three
+  errors in a row it is put back too, and tried again after ten quiet seconds.
 - **Added** (`anyway-stream-audio`) `Input::priority()` and `Recorder::priority()` with `InputPriority`;
-  (`anyway-stream`) `realtime::current_thread_use()` with `ThreadUse`, and
-  `realtime::demote_current_thread()`.
+  (`anyway-stream`) `realtime::current_thread_use()` with `ThreadUse`,
+  `realtime::promote_current_thread_below()` and `realtime::demote_current_thread()`.
 - Not yet tried with a real sound card.
 
 ### Fixed: a redundant pair, one path of which comes in another format
 
 - A path in another sample format than described (other channels, or 16 bits for 24) is not played while
-  the other path brings the stream as described. Before, the pair was silent when the wrong path's packets
-  came first, and the wrong path showed as active when they came second.
+  the other path brings the same stream (the same SSRC, as a true pair has) as described. Before, the pair
+  was silent when the wrong path's packets came first, and the wrong path showed as active when they came
+  second.
 - Such a path is said to disagree after a second, and does not count as protection.
-- With no path as described, the stream is silent and counted in `misframed`, as before.
+- With no such path, the stream is silent and counted in `misframed`, as before: a right path under another
+  SSRC is not taken, as nothing tells it from another sender.
 - **Added** (`anyway-stream`) `LegCounts::format_differs` and `LegDisagreement::Format`.
 
 ### Fixed: one sender could keep every new device off the list (SAP)
 
 - The list has 1,024 places (4 MiB), and they went to the first who came: one host with that many
-  announcements kept every new device out. Now the sender with the most gives way to one with less, by
-  number and by bytes; no sender's only session does.
-- `Directory::expire()` also returns the sessions that gave way, and `dropped()` counts them.
-- Not solved: a host that forges a thousand sender addresses, with one session each.
+  announcements kept every new device out. Now there is a quarter more for senders with few sessions, while
+  another has many. Nothing that is listed gives way.
+- One sender takes at most half of what is left of that quarter, so it takes about ten addresses to fill it.
 
-### Fixed: two sends of one program could get the same multicast group
+### Added: two sends of one program to the same multicast group are said
 
 - The default group is 16 bits of a hash of the sender's address and the stream's name, so two streams get
-  the same one now and then (of 64 streams, in 3 of 100 programs). The one opened second now gets another,
-  the same each run if they are opened in the same order. A group that is asked for is used as it is.
+  the same one now and then (of 64 streams, in 3 of 100 programs). When another stream of the program is
+  sent from the same address to the same group and port, `SendSession::warnings()` names it, for a person to
+  give one of them another group. No address changes by itself.
 - Not looked at: the streams of other programs and devices. Anyway's receivers take only the packets of the
   sender that the stream's description names.
 
@@ -60,7 +59,37 @@ under them and stay as written.
 
 - What they say as they start waited for a paused terminal, or a pipe that nobody reads, before anything was
   sent or received. It is written by a thread of its own now, like what they say later, and the errors of a
-  sound input too. So are the first lines of the other commands.
+  sound input too. So are the first lines of the other commands. Not what the system's sound library writes
+  there by itself (ALSA, when an input cannot be opened).
+
+### Fixed: a double click in a send at each hold-up of the same length
+
+- Blocks of a sound input held off alike, two or three in a row by the same time, passed for a loss each time
+  and made a double click. After one that was taken back, that input waits for the fourth block. So it comes
+  once as a rule; on a busy computer now and then a few times.
+
+## Anyway Stream 0.1.0-beta.15 (2026-12-25)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.15. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1, and is built and tested with 0.1.0-beta.15. Nothing breaks (checked with `cargo semver-checks` against 0.1.0-beta.14: no break
+found). Four entries change what a user hears or sees: the crossfade
+between streams, how a send follows a card that lost audio, `anyway
+receive NAME`, and the new list of sound outputs ("Changed" and "Added",
+below). Update from 0.1.0-beta.14 as it is.
+
+What is in it, what a user hears first: a cleaner change from one stream to
+another on an output, no double click in a send when the sound card's thread
+was held off, a stream on two paths that keeps its pitch when a path is lost
+or comes back, and cable-out and sleep cases that no longer leave silence or
+a held place. Known limits are given in each entry, as the branches say them.
+
+- **Fixed** the licence notices of the prebuilt programs (`scripts/third-party-notices.py`): a crate's licence files are read from below its top folder too (a vendored part under its own licence was missing), each text once; the Rust standard library is named, and, for a musl target (no release builds one yet), musl libc with its licence text.
+- **Changed** how one stream changes over to another on an output, and how a stream starts and stops (`anyway-stream-audio`, every take, no setting): a smooth 5 ms crossfade (a raised cosine) in place of a straight 10 ms. Between two tones, what the change adds above 5 kHz is 106 dB below full scale at worst, where it was 85 (measured in the mixer, no sound card). The two gains add up to 1, as before: the same programme on both is heard unchanged, unrelated sounds dip by 3 dB for a moment.
+- **Fixed** a change within the fade of the one before it (`anyway-stream-audio`): the sound swelled for some milliseconds. Now each change goes on from what is heard.
+- **Fixed** a feed removed while its stream was held, its interface away or the machine just back from sleep (`anyway-stream-audio`, a feed with an anchor): it kept one of the mixer's 64 places until its stream sounded again, or for good. It is let go at once now; one that is heard still fades out first.
 
 ### Fixed: a double click in a send when the sound card's thread was held off
 
@@ -73,8 +102,6 @@ under them and stay as written.
   instead of 8 with blocks of 10 ms, and 36 instead of 18 with blocks of 20 ms; on a computer that was busy
   just before, 32 and 72. A loss of 8 ms or less is followed at the fourth block and 30 ms after it at the
   soonest: silent only with long blocks (5 ms lost, blocks of 20 ms: 4 ms instead of 1).
-- Blocks held off alike, two or three in a row by the same time, can still pass for a loss and make a double
-  click: once, as an input where that was taken back waits for the fourth block from then on.
 - A card that gives too much, or a clock set back, is followed 30 ms after it with punctual stamps, and
   under load at the first punctual stamp from 250 ms on.
 - **Added** (`anyway-stream`) `CaptureReader::stamp_counts()`: how many late stamps were not believed

@@ -2541,7 +2541,7 @@ mod tests {
         let sessions = Name::new("_ravenna_session._sub._rtsp._tcp.example.com");
         let parent = Name::new("_rtsp._tcp.example.com");
         let mut worst = (0, 0);
-        for seed in 1..=16u64 {
+        for seed in crate::seeds::seeds(1, 16) {
             let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut below = |n: u64| {
                 x ^= x << 13;

@@ -460,7 +460,7 @@ mod tests {
     fn a_right_stream_is_never_silenced() {
         let rounds: u64 = std::env::var("FRAME_GUARD_ROUNDS").map_or(400, |n| n.parse().unwrap());
         let (mut stored, mut jumps) = (0u64, 0);
-        for seed in 1..=rounds {
+        for seed in crate::seeds::seeds(1, rounds) {
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let format = Format::any(&mut rng);
             let sent = right_stream(&mut rng, 400);
