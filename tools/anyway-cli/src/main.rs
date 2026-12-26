@@ -23,6 +23,7 @@ mod phc;
 mod ptp_query;
 mod ptp_sys;
 mod rate_match;
+mod receiver_watch;
 mod redundant;
 mod strangers;
 mod wav;
@@ -139,6 +140,9 @@ static FRAGMENTS: AtomicBool = AtomicBool::new(true);
 fn fragments() -> bool {
     FRAGMENTS.load(Ordering::Relaxed)
 }
+/// Whether `send` and `receive` send RTCP reports on a unicast stream, set
+/// from `--rtcp` once.
+static RTCP: AtomicBool = AtomicBool::new(true);
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -552,6 +556,11 @@ enum Command {
         /// to its full scale
         #[arg(long)]
         card_headroom: bool,
+        /// Tell the sender of a unicast stream every 5 s or so that it is
+        /// received (RTCP receiver reports), so that it stops when this
+        /// ends. off: tell it nothing
+        #[arg(long, value_enum, default_value_t = OnOff::On)]
+        rtcp: OnOff,
         /// With --card: what the card does when PipeWire's graph runs at
         /// another rate. keep (the default): PipeWire converts. match: the
         /// card is made with node.force-rate at the stream's rate when nothing else
@@ -724,6 +733,17 @@ enum Command {
         /// as SMPTE ST 2110-10 clause 8.2 requires
         #[arg(long)]
         name_grandmaster: bool,
+        /// With a unicast --dest: what is done when its receiver is gone
+        /// (AES67-2023 clause 6.3). One never heard is sent to all the
+        /// same, with a warning, unless --conformance is strict
+        #[arg(long, value_enum, value_name = "WHAT", default_value_t)]
+        keep_alive: receiver_watch::KeepAliveArg,
+        /// With a unicast --dest: send RTCP reports to the port after
+        /// --port every 5 s or so, which a receiver of Anyway Stream
+        /// answers. off: for a receiver that uses that port for another
+        /// stream
+        #[arg(long, value_enum, default_value_t = OnOff::On)]
+        rtcp: OnOff,
         /// Serve the stream's description (SDP) on this machine's
         /// --interface address, at /sdp/SESSION-ID.sdp and
         /// /by-name/NAME, over HTTP (GET) and RTSP (DESCRIBE) alike,
@@ -891,10 +911,12 @@ fn conformance_flags(cli: &Cli) -> conformance::Flags {
         Command::Send {
             free_run,
             name_grandmaster,
+            keep_alive,
             ..
         } => {
             flags.no_ptp = *free_run;
             flags.name_grandmaster = *name_grandmaster;
+            flags.never_stops = *keep_alive != receiver_watch::KeepAliveArg::Stop;
         }
         Command::Ptp {
             query: Some(PtpCommand::Sys(args)),
@@ -1054,6 +1076,7 @@ fn run(mut cli: Cli) -> Result<()> {
     SYNC_FALLBACK.store(!choice.sync_failure_report, Ordering::Relaxed);
     LATE_BURST.store(choice.late_burst, Ordering::Relaxed);
     FRAGMENTS.store(choice.fragments, Ordering::Relaxed);
+    receiver_watch::set_unheard_goes_on(choice.unheard_goes_on);
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -1266,6 +1289,7 @@ fn run(mut cli: Cli) -> Result<()> {
             secondary_interface,
             primary_only,
             redundancy_class,
+            rtcp,
         } => {
             headroom_has_a_card(card_headroom, play || device.is_some() || card.is_some())?;
             let output = match (play, device) {
@@ -1281,6 +1305,7 @@ fn run(mut cli: Cli) -> Result<()> {
                     return Err("name a stream, or give --rtsp <url> or --sdp <file>".into())
                 }
             };
+            RTCP.store(rtcp == OnOff::On, Ordering::Relaxed);
             receive(
                 interface,
                 options,
@@ -1337,8 +1362,12 @@ fn run(mut cli: Cli) -> Result<()> {
             serve_sdp,
             sdp_port,
             sdp_allow,
+            keep_alive,
+            rtcp,
         } => {
+            RTCP.store(rtcp == OnOff::On, Ordering::Relaxed);
             let describing = Describing {
+                keep_alive,
                 channel_order,
                 timestamp_mode,
                 name_grandmaster,
@@ -3086,6 +3115,7 @@ fn receive(
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
     let receive_options = {
         let mut options = ReceiveOptions::default();
+        options.no_reports = !RTCP.load(Ordering::Relaxed);
         options.stream_clock = stream_clock;
         options.hold_delay = hold_delay;
         options.read_behind_frames = link_offset_ms.map(ms_to_frames);
@@ -4558,6 +4588,8 @@ fn legs_of(session: &SendSession) -> Vec<(u64, u64, bool)> {
 /// parameters asked for, and whether the grandmaster is always named.
 #[derive(Debug, Clone, Default)]
 struct Describing {
+    /// `--keep-alive`: what is done when a unicast receiver is gone.
+    keep_alive: receiver_watch::KeepAliveArg,
     channel_order: Option<ChannelOrder>,
     timestamp_mode: bool,
     name_grandmaster: bool,
@@ -4870,6 +4902,8 @@ fn send(
     config.name_grandmaster = describing.name_grandmaster;
     config.late_burst = late_burst();
     config.fragments = fragments();
+    config.keep_alive = receiver_watch::policy(describing.keep_alive);
+    config.reports = RTCP.load(Ordering::Relaxed);
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
@@ -4900,6 +4934,7 @@ fn send(
         None => None,
     };
     let two_legs = session.leg_count() > 1;
+    let mut receivers = receiver_watch::Receivers::of(&session);
 
     let mut feeding = match source {
         Source::Tone {
@@ -5065,6 +5100,7 @@ fn send(
         let now = local_now_ns();
         if now >= next_report {
             next_report = lines::next_due(next_report, now);
+            receivers.changes(|line| lines.say(line));
             if let Some(ptp) = &ptp {
                 if let Some(line) = jitter_hint.status(&ptp.status(), ptp.link()) {
                     lines.say(line);
@@ -5149,7 +5185,7 @@ fn send(
                 )
             };
             let line = format!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}{}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
@@ -5159,7 +5195,8 @@ fn send(
                 away_status(away),
                 failed_status(failed),
                 legs_status(&legs_of(&session)),
-                float_status(session.non_finite(), session.subnormal())
+                float_status(session.non_finite(), session.subnormal()),
+                receivers.line()
             );
             lines.status(line, status_to_stderr);
             worst_late = 0;
@@ -7483,6 +7520,7 @@ mod tests {
                 panic!("not send");
             };
             Describing {
+                keep_alive: receiver_watch::KeepAliveArg::Stop,
                 channel_order,
                 timestamp_mode,
                 name_grandmaster,

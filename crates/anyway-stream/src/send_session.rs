@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use crate::am824::ChannelStatus;
 use crate::clock::{ClockModel, MediaClock};
+use crate::keepalive::{KeepAlive, KeepAliveReader, Watcher};
 use crate::net::{self, local_now_ns};
 use crate::proto::fmtp::FormatParameters;
 use crate::proto::pcm::Encoding;
@@ -529,6 +530,16 @@ pub struct SendConfig {
     /// as long as the step was (`docs/how-it-works.md`). Free-running, the packets are numbered from
     /// the model given.
     pub numbered: Option<u32>,
+    /// What is done about a unicast receiver that is gone (AES67-2023
+    /// clause 6.3), each leg's for itself; nothing for a multicast stream.
+    /// [`KeepAlive::Stop`] unless changed: see [`crate::keepalive`].
+    pub keep_alive: KeepAlive,
+    /// Whether RTCP sender reports go to a unicast receiver, on the port
+    /// after the stream's, about every 5 s. `true` unless changed. Without
+    /// them a receiver's reports prove nothing, and only pings and a refused
+    /// port tell of it. For a receiver that uses that port for something
+    /// else.
+    pub reports: bool,
 }
 
 /// The second leg of a stream sent twice, as SMPTE ST 2022-7 (clause 6)
@@ -599,6 +610,8 @@ impl SendConfig {
             late_burst: true,
             fragments: true,
             numbered: None,
+            keep_alive: KeepAlive::default(),
+            reports: true,
         }
     }
 }
@@ -963,6 +976,9 @@ pub struct Sent {
     /// The packet was not sent because its source said so
     /// ([`PacketSource::left_out`]).
     pub left_out: bool,
+    /// The packet was not sent because the receiver is gone, on every leg
+    /// ([`SendSession::keep_alive`]): not a failure.
+    pub stopped: bool,
 }
 
 /// A writer into a buffer of fixed size: it fails, and writes none of what
@@ -1632,6 +1648,10 @@ struct LegOut {
     /// Sends still to drop silently for a test, as a network that loses
     /// them (see [`SendSession::drop_next_packets_on_leg_for_tests`]).
     drop_sends_for_test: u32,
+    /// Watches the receiver of a unicast leg, and the packets not sent
+    /// while it is gone.
+    watch: Option<Watcher>,
+    stopped_packets: u64,
 }
 
 /// What became of one packet on one leg.
@@ -1676,6 +1696,8 @@ impl LegOut {
             fail_sends_for_test: 0,
             fail_error_for_test: NETWORK_DOWN,
             drop_sends_for_test: 0,
+            watch: None,
+            stopped_packets: 0,
         };
         Ok((leg, warning, held))
     }
@@ -1807,6 +1829,9 @@ impl LegOut {
                 // The old ones are closed here.
                 self.sap_socket = sap_socket;
                 self.socket = socket;
+                if let Some(watch) = &self.watch {
+                    watch.sends_from(&self.socket);
+                }
                 self.reopen_error = None;
                 self.sockets_generation = crate::link::away_generation();
             }
@@ -2017,7 +2042,9 @@ impl SendSession {
     /// and follow the domain the stream asks for (see [check_clock]).
     /// Without one it free-runs on the model given.
     ///
-    /// Opening starts no thread; it reads the service's grandmaster once
+    /// Opening a multicast stream starts no thread; a unicast one starts
+    /// one for each leg, which watches its receiver ([`crate::keepalive`])
+    /// and ends with the session. It reads the service's grandmaster once
     /// (see [SendSession::send_next] for how it follows it after).
     pub fn open(
         interface: Ipv4Addr,
@@ -2168,6 +2195,22 @@ impl SendSession {
             legs_out.push(second);
             if !to.is_multicast() {
                 warnings.extend(same_route_warning(destination, to));
+            }
+        }
+        if !announce && config.keep_alive != KeepAlive::Off {
+            for leg in &mut legs_out {
+                let packet_ns = i64::from(config.frames_per_packet) * 1_000_000_000
+                    / i64::from(config.sample_rate);
+                let watch = Watcher::start(
+                    leg.interface,
+                    leg.to,
+                    config.keep_alive,
+                    config.reports,
+                    config.sample_rate,
+                    packet_ns,
+                )?;
+                watch.sends_from(&leg.socket);
+                leg.watch = Some(watch);
             }
         }
         let seed = local_now_ns() as u64 ^ stream.session_version;
@@ -2353,6 +2396,26 @@ impl SendSession {
     /// second.
     pub fn leg_count(&self) -> usize {
         self.legs.len()
+    }
+
+    /// What is known of the receiver of leg `leg` (0, or 1 for a second
+    /// leg), to be read from any thread; `None` for a multicast leg, for
+    /// [`KeepAlive::Off`], and for no such leg.
+    pub fn keep_alive(&self, leg: usize) -> Option<KeepAliveReader> {
+        Some(self.legs.get(leg)?.watch.as_ref()?.reader())
+    }
+
+    /// Packets not sent on leg `leg` because its receiver was gone.
+    pub fn leg_stopped_packets(&self, leg: usize) -> u64 {
+        self.legs.get(leg).map_or(0, |leg| leg.stopped_packets)
+    }
+
+    /// Whether the receiver of every leg is gone, so that nothing is sent
+    /// but what looks for it. A few atomic loads.
+    pub fn stopped(&self) -> bool {
+        self.legs
+            .iter()
+            .all(|leg| leg.watch.as_ref().is_some_and(Watcher::stopped))
     }
 
     /// Packets sent on leg `leg` (0 for a leg that is not there).
@@ -2816,6 +2879,7 @@ impl SendSession {
             grandmaster_changed: false,
             failed: false,
             left_out: false,
+            stopped: false,
         };
         // The status before the time: a time read after a status is from
         // that pass or a later one.
@@ -2890,6 +2954,11 @@ impl SendSession {
             }
         };
         let left_out = fits && source.left_out();
+        if self.stopped() {
+            // What goes out now only looks for the receiver, one packet
+            // every 2 s: silence, not a click of the programme.
+            self.samples.fill(0.0);
+        }
         if self.numbered {
             // By the packet's place, not the time its audio is stamped with;
             // whole, as `next_packet` cuts at multiples. Truncation is the
@@ -2926,7 +2995,10 @@ impl SendSession {
             return resynced;
         }
         // Left out: built, so that its number is spent, and not sent.
-        let failed = !left_out && !self.send_on_every_leg();
+        let (tried, left) = match left_out {
+            true => (true, true),
+            false => self.send_on_every_leg(),
+        };
         self.left_out += u64::from(left_out);
         // Once a packet time, after the packet is sent: no allocation, lock
         // or wait.
@@ -2985,8 +3057,9 @@ impl SendSession {
             late_ns,
             resynced: false,
             grandmaster_changed,
-            failed,
+            failed: tried && !left,
             left_out,
+            stopped: !tried,
         }
     }
 
@@ -3061,19 +3134,25 @@ impl SendSession {
     /// Only then is each leg's outcome counted and its away and reopen
     /// states run, so that one leg's failure, and the opening of its
     /// sockets again, never comes before the other leg's send. Whether it
-    /// left on at least one leg. No allocation.
-    fn send_on_every_leg(&mut self) -> bool {
+    /// was to be sent on any leg (none: every receiver is gone), and whether
+    /// it left on at least one. No allocation.
+    fn send_on_every_leg(&mut self) -> (bool, bool) {
         let dropped = self.dropped_for_tests();
         let fail_first = !dropped && self.failed_for_tests();
         let stale = self.stale_for_test;
         let mut results: [Option<io::Result<usize>>; MAX_LEGS] = [None, None];
         for (n, (leg, result)) in self.legs.iter_mut().zip(&mut results).enumerate() {
+            if leg.watch.as_mut().is_some_and(|watch| !watch.admits()) {
+                leg.stopped_packets += 1;
+                continue;
+            }
             *result = Some(if dropped {
                 Ok(0)
             } else {
                 leg.send(&self.packet, fail_first && n == 0, stale)
             });
         }
+        let tried = results.iter().any(Option::is_some);
         let now = local_now_ns();
         let mut reopening = Reopening {
             ttl: self.ttl,
@@ -3086,6 +3165,9 @@ impl SendSession {
                 if let Outcome::Sent { back: was_away } = leg.settle(result, now, &mut reopening) {
                     left = true;
                     back |= was_away;
+                    if let Some(watch) = &mut leg.watch {
+                        watch.sent(&self.packet, now);
+                    }
                 }
             }
         }
@@ -3094,7 +3176,7 @@ impl SendSession {
             (self.next_sap, self.announcements) = (0, 0);
         }
         self.sent += u64::from(left);
-        left
+        (tried, left)
     }
 
     /// Publishes the counts for [`SendCountsReader`]s.

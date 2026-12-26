@@ -107,6 +107,13 @@ Linux and macOS only; on Windows it is off: a multicast leg is bound to
 a host on one network can feed what is counted as the other leg (a unicast
 leg is bound to its own address and is not open to this).
 
+The reports between the two ends of a unicast stream are not signed.
+Somebody who cannot read them can neither keep a stream going nor end it with
+forged ones, and gets no more traffic out of either end than one short report a
+second, to the address the stream goes to or comes from. Somebody who reads the traffic can do both. A forged
+"port unreachable" stops a stream only when its receiver sends no reports, and
+for as long as the forging goes on.
+
 What it does not stop: a forged Announce of a better master will be
 followed, and forged audio sent to a stream's address will be played. Do
 not run it on an untrusted or public network. The readers, the limits and

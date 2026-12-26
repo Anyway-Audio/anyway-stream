@@ -336,15 +336,17 @@ note = "Not built"
 id = "6.2-9"
 level = "should"
 feature = "A sender's RTCP is marked as its stream"
-answer = "n/a"
-note = "No RTCP"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/keepalive/mod.rs"]
+note = "On unicast streams, the only ones it is sent on"
 
 [[section.statement]]
 id = "6.2-10"
 level = "should"
 feature = "A receiver's RTCP is marked as a stream"
-answer = "n/a"
-note = "No RTCP"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/keepalive/reporter.rs"]
+note = "On unicast streams, the only ones it is sent on"
 
 [[section.statement]]
 id = "6.2-11"
@@ -399,15 +401,17 @@ evidence = [
 id = "6.3-4a"
 level = "shall"
 feature = "RTCP on port 5005"
-answer = "n/a"
-note = "No RTCP"
+answer = "yes"
+evidence = ["test:the_two_ends_find_each_other_and_a_goodbye_ends_it"]
+note = "The port after the stream's. On unicast streams only"
 
 [[section.statement]]
 id = "6.3-4b"
 level = "should"
 feature = "RTCP on port 5005 unless another is set"
-answer = "n/a"
-note = "No RTCP"
+answer = "yes"
+evidence = ["test:a_sender_without_reports_is_told_on_the_next_port_until_it_is_gone"]
+note = "The port after the stream's, so 5005 for 5004. A receiver that finds it taken reports from another"
 
 [[section.statement]]
 id = "6.3-5a"
@@ -487,28 +491,42 @@ note = "None is ever added"
 id = "6.3-11"
 level = "should"
 feature = "RTCP from senders and receivers"
-answer = "no"
+answer = "partial"
+evidence = [
+  "test:the_two_ends_find_each_other_and_a_goodbye_ends_it",
+  "test:the_figures_are_rfc_3550s_across_the_wrap",
+]
 departures = ["aes67.rtcp"]
+note = "On unicast streams; none on multicast ones"
 
 [[section.statement]]
 id = "6.3-12"
 level = "should"
 feature = "RTCP's share of the bandwidth"
-answer = "no"
+answer = "partial"
+evidence = ["test:reports_leave_as_far_apart_as_rfc_3550_has_it"]
 departures = ["aes67.rtcp"]
+note = "On unicast streams: about 5 s between reports, by chance from 2 to 6; every 2 s while a sender looks for a receiver that is gone"
 
 [[section.statement]]
 id = "6.3-13"
 level = "should"
 feature = "A unicast sender stops within 60 s of its receiver going"
-answer = "no"
+answer = "partial"
+strict = "yes"
+evidence = [
+  "test:one_that_was_heard_and_falls_silent_is_stopped_within_60_s",
+  "test:one_never_heard_goes_on_with_a_warning_and_stops_under_strict",
+  "test:a_refused_port_stops_after_30_s_and_an_open_one_goes_on",
+]
 departures = ["aes67.unicast-keepalive"]
+note = "A receiver that was heard. One never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux"
 
 [[section.statement]]
 id = "6.3-14"
 level = "information"
 feature = "How a receiver without RTCP is watched"
-value = "it is not"
+value = "ICMP echo every 5 s; \"port unreachable\" from its machine; on Linux the system's ARP table too. Tried on Linux only"
 
 [[section]]
 clause = "G.3.5"

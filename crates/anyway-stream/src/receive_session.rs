@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -18,6 +18,7 @@ use crate::anchor::{
     Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, Retime, SourceKind,
 };
 use crate::clock::{ClockModel, ClockSource, MediaClock};
+use crate::keepalive::reporter::{Reporter, Tally};
 use crate::leg_times::LegTimes;
 use crate::leg_watch::LegWatch;
 use crate::link::{LinkChange, Membership};
@@ -506,6 +507,13 @@ pub struct ReceiveOptions {
     /// these only, and the others read as silence. See
     /// [`ReceiveSession::use_channels`].
     pub used: ChannelSet,
+    /// Send the sender of a unicast stream no RTCP reports. By default a
+    /// short one goes to it about every 5 s, so that it knows its receiver
+    /// is there (AES67-2023 clause 6.3; see [`crate::keepalive`]): from the
+    /// port after the stream's, to where the sender's own reports come
+    /// from, or to the port after the stream's at its address. A multicast
+    /// stream's sender is never sent any.
+    pub no_reports: bool,
 }
 
 /// What a session does on a synchronisation failure
@@ -1126,6 +1134,14 @@ const LOOK_EVERY_NS: i64 = 5_000_000;
 /// A transit beyond this many seconds is the stream being re-anchored,
 /// not a transit: as the receiver's own range leaves it out.
 const MAX_TRANSIT_S: i64 = 10;
+
+/// Notes a packet of the stream for the reports to its sender, if there
+/// are any.
+fn note(tally: &mut Option<Tally>, packet: &[u8], addressing: &net::Addressing, arrival: i64) {
+    if let (Some(tally), Some(source)) = (tally, addressing.source) {
+        tally.packet(packet, *source.ip(), arrival);
+    }
+}
 
 /// The receiving thread's own state for a stream on two or more legs.
 struct Merging {
@@ -2166,6 +2182,22 @@ impl ReceiveSession {
             warnings.push(Mutex::new(said));
         }
         let source_warnings: Arc<[Mutex<Option<String>>]> = warnings.into();
+        // Each unicast leg's reports to its sender. They end, with a
+        // goodbye, with the receiving thread, however it ends. A stream
+        // is received without them if their thread cannot be started.
+        let mut reporters = Vec::with_capacity(legs.len());
+        let mut tallies = Vec::with_capacity(legs.len());
+        for leg in legs {
+            let started = (!options.no_reports && !leg.destination.is_multicast())
+                .then(|| {
+                    let to = SocketAddrV4::new(leg.destination, leg.port);
+                    Reporter::start(leg.interface, to, leg.check.allowed.clone(), rate).ok()
+                })
+                .flatten();
+            let (reporter, tally) = started.unzip();
+            reporters.push(reporter);
+            tallies.push(tally);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let failures: Arc<[Mutex<Option<String>>]> = (0..legs.len())
             .map(|_| Mutex::new(None))
@@ -2309,6 +2341,8 @@ impl ReceiveSession {
                     // However the thread ends (a panic included), its
                     // AES3 state is no longer written.
                     let _retire_on_exit = retire_on_exit;
+                    let _reporters = reporters;
+                    let mut tallies = tallies;
                     // Woken promptly, so a packet is in the ring well
                     // before the sound card needs it.
                     let promoted = crate::realtime::promote_current_thread(1_000_000, 100_000);
@@ -2708,6 +2742,12 @@ impl ReceiveSession {
                             );
                             if !matches!(offer, Offer::First | Offer::Pass) {
                                 if matches!(offer, Offer::Copy) {
+                                    note(
+                                        &mut tallies[read_from],
+                                        &buf[..length],
+                                        &addressing,
+                                        arrival,
+                                    );
                                     merging.heard(
                                         read_from,
                                         &buf[..length],
@@ -2729,6 +2769,12 @@ impl ReceiveSession {
                         };
                         if matches!(taken, Ok(Some(_))) {
                             last_packet.store(arrival, Ordering::Relaxed);
+                            note(
+                                &mut tallies[read_from],
+                                &buf[..length],
+                                &addressing,
+                                arrival,
+                            );
                         }
                         // For the stream's own clock: a step in the
                         // arrivals is the path's while the headers run on.

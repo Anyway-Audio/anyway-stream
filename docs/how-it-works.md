@@ -290,6 +290,16 @@ machine: the port is bound for sharing, as for multicast, and the system
 would share a unicast stream's packets between two such receivers rather
 than copy them. Untried with a device.
 
+A unicast sender watches its receiver and stops when it is gone (AES67-2023
+clause 6.3; `crates/anyway-stream/src/keepalive`). The two ends exchange RTCP
+reports. The sender's report carries its time, and the receiver's answer names
+that time, so an answer proves that the receiver was alive after the question,
+and nobody who has not seen the question can write it. An old answer played
+again proves nothing new. All of it runs on a thread beside the one that sends;
+"port unreachable" is read on a second socket on the same port, because on the
+sending socket the error would take the place of a packet. The rules are in
+[COMMAND.md](COMMAND.md#is-the-receiver-still-there-unicast---dest).
+
 ## The grandmaster's identity, and timestamps
 
 `--grandmaster` serves at `--priority1` (default 250, a computer's; 248 or

@@ -97,8 +97,9 @@ note = "One SSRC a stream, and 32 streams made at once share no group. But the g
 id = "6.2-d"
 level = "may"
 feature = "RTCP"
-answer = "no"
-note = "Not built (`aes67.rtcp` in [aes67.md](aes67.md))"
+answer = "yes"
+evidence = ["test:the_two_ends_find_each_other_and_a_goodbye_ends_it"]
+note = "On unicast streams only (`aes67.rtcp` in [aes67.md](aes67.md))"
 
 [[section.statement]]
 id = "6.2-e"

@@ -13,6 +13,25 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: a unicast send stops when its receiver is gone (AES67-2023 6.3)
+
+- **Changed** `anyway send --dest <unicast address>`: it watches the receiver,
+  stops within 60 s when it is gone, looks for it every 2 s, and goes on by
+  itself when it is back. Before, it sent for ever. A receiver never heard is still sent
+  to, now with a warning; `--conformance aes67=strict` gives it up.
+  `--keep-alive watch` never stops, `--keep-alive off` is as before.
+- **Added** RTCP reports on unicast streams, both ways, about every 5 s, on the
+  port after the stream's (`--rtcp off` on `send` and `receive`). None on
+  multicast streams. A receiver's firewall has to let that port in; without it
+  the sender goes by pings and refused ports.
+- **Added** (`anyway-stream`) the module `keepalive`; `SendConfig::keep_alive`
+  and `reports`; `SendSession::keep_alive`, `stopped` and
+  `leg_stopped_packets`; `Sent::stopped`; `ReceiveOptions::no_reports`. A
+  unicast `SendSession` now has a thread of its own for each leg. For a host
+  that ends its unicast sends by a rule of its own: `KeepAlive::Watch`.
+- Tried on Linux, between Anyway Stream programs. On macOS and Windows, pings
+  and refused ports are built and not tried.
+
 ## Anyway Stream 0.1.0-beta.15 (2026-12-25)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

@@ -9,10 +9,10 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 ## The claim
 
 - **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 23 in force below, and 4 open requirements.
-- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 9 in force below, and 2 open requirements.
+- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below, and 2 open requirements.
 - **Not claimed:** the media profile of Annex A. Statement 4.1-1 is not answered yes.
-- **Answers, as delivered:** 163 in all: 19 No, 2 Not verified, 4 Partial, 95 Yes, 10 information only, 33 n/a.
-- **Evidence, as delivered:** 58 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
+- **Answers, as delivered:** 163 in all: 16 No, 2 Not verified, 7 Partial, 99 Yes, 10 information only, 29 n/a.
+- **Evidence, as delivered:** 60 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
 - **Checked for:** 0.1.0-beta.15
 - **PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.
 - **Covers:** `anyway send`, `anyway receive` and `anyway ptp`, and the library `anyway-stream` under them. `anyway card`, the virtual sound card, takes no other profile than the default one.
@@ -32,8 +32,8 @@ On as delivered.
 | `aes67.announce-timeout` | AES67-2023 A.2.2 (shall) | announceReceiptTimeout 4, with a 6 s floor | announceReceiptTimeout 3 | No false loss on lossy links | --conformance (with aes67.priority1 and aes67.announce-interval) | off |
 | `aes67.sync-fallback` | AES67-2023 4.0 (shall) | falls back to stream timing after 15 s without a lock | time from PTP | Keeps playing | --sync-failure | off |
 | `aes67.domain-mismatch` | AES67-2023 8.2 (row 8.2-4) (should) | a receiver joins the stream's PTP domain | does not connect | Works with no set-up | none | stays |
-| `aes67.rtcp` | AES67-2023 6.3 (row 6.3-11/12) (should) | no RTCP | RTCP per RFC 3550 clause 6 | Not built | none | stays |
-| `aes67.unicast-keepalive` | AES67-2023 6.3 (row 6.3-13) (should) | a unicast send goes on to a receiver that has gone | stops within 60 s | Not built | none | stays |
+| `aes67.rtcp` | AES67-2023 6.3 (row 6.3-11/12) (should) | RTCP on unicast streams only, none on multicast ones | RTCP per RFC 3550 clause 6 on every stream | On multicast every receiver would report to the whole group; a device that runs many streams pays for it, and nothing here needs it | none | stays |
+| `aes67.unicast-keepalive` | AES67-2023 6.3 (row 6.3-13) (should) | a unicast send whose receiver never gave a sign of life goes on, with a standing warning (one that was heard and falls silent is stopped) | stops within 60 s | A firewall that drops every answer looks the same as a device that is not there, and a right receiver must not go silent | --conformance | off |
 | `aes67.late-burst` | AES67-2023 7.5 (row 7.5-5) (shall); ST 2110-31:2022 5.6 (shall) | a sender woken late sends every packet that is due, up to 100 ms late | a packet later than 17 packet times, or 17 ms if less, is skipped | A receiver whose buffer is deep enough loses nothing; a skip is a gap for every one | --conformance | off |
 
 ### Departures from the standards it builds on
@@ -164,8 +164,8 @@ The form has no statement for:
 | 6.2-6 | If they cannot, only the defaults are used | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | As 6.2-4 |
 | 6.2-7 | One marking for several classes can be set | may | n/a | n/a |  | No marking can be set |
 | 6.2-8 | Further classes can be set | may | No | No |  | Not built |
-| 6.2-9 | A sender's RTCP is marked as its stream | should | n/a | n/a |  | No RTCP |
-| 6.2-10 | A receiver's RTCP is marked as a stream | should | n/a | n/a |  | No RTCP |
+| 6.2-9 | A sender's RTCP is marked as its stream | should | Yes | Yes | code `crates/anyway-stream/src/keepalive/mod.rs`; **no test shows it** | On unicast streams, the only ones it is sent on |
+| 6.2-10 | A receiver's RTCP is marked as a stream | should | Yes | Yes | code `crates/anyway-stream/src/keepalive/reporter.rs`; **no test shows it** | On unicast streams, the only ones it is sent on |
 | 6.2-11 | A receiver does not depend on the marking it sees | shall | Yes | Yes | code `crates/anyway-stream/src/receiver.rs`; **no test shows it** | Nothing reads the marking of a packet that arrives |
 
 ### G.3.4.3 Transport layer
@@ -176,8 +176,8 @@ The form has no statement for:
 | 6.3-2 | The audio and video profile of RFC 3551, as this standard changes it | shall | Yes | Yes | test `payload_types_follow_the_encoding_unless_given`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 6.3-3a | Port 5004 works | shall | Yes | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
 | 6.3-3b | Port 5004 unless another is set | should | Yes | Yes | test `a_config_starts_from_what_existing_callers_got`; hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
-| 6.3-4a | RTCP on port 5005 | shall | n/a | n/a |  | No RTCP |
-| 6.3-4b | RTCP on port 5005 unless another is set | should | n/a | n/a |  | No RTCP |
+| 6.3-4a | RTCP on port 5005 | shall | Yes | Yes | test `the_two_ends_find_each_other_and_a_goodbye_ends_it` | The port after the stream's. On unicast streams only |
+| 6.3-4b | RTCP on port 5005 unless another is set | should | Yes | Yes | test `a_sender_without_reports_is_told_on_the_next_port_until_it_is_gone` | The port after the stream's, so 5005 for 5004. A receiver that finds it taken reports from another |
 | 6.3-5a | A sender uses any port from 1024 to 65535 | may | Yes | Yes | test `streams_anywhere_in_239_slash_8_are_sent_and_received_exact` | **both ranges**. `send --port`. The tests use a few ports in the range; the code has no limit inside it |
 | 6.3-5b | A receiver takes those ports | should | Yes | Yes | test `a_unicast_stream_from_a_description_file_is_received_exactly` | **both ranges**. The port the description names |
 | 6.3-6 | RTP over UDP | shall | Yes | Yes | hardware: a Dante AVIO, 48 kHz, L24, 1 ms, 2 channels (`docs/hardware-results.md#tried-against-hardware`) |  |
@@ -187,10 +187,10 @@ The form has no statement for:
 | 6.3-9 | A sender adds no header extension | should | Yes | Yes | test `packets_carry_the_audio_and_count_up` |  |
 | 6.3-10 | A receiver copes with CSRCs and extensions | shall | Yes | Yes | test `skips_csrc_extension_and_padding` (Anyway Base, `anyway-stream-proto`) | A unit test; no device that sends them has been tried |
 | 6.3-10a | Added header material comes off the 1,440 bytes | shall | n/a | n/a |  | None is ever added |
-| 6.3-11 | RTCP from senders and receivers | should | No | No |  | `aes67.rtcp` |
-| 6.3-12 | RTCP's share of the bandwidth | should | No | No |  | `aes67.rtcp` |
-| 6.3-13 | A unicast sender stops within 60 s of its receiver going | should | No | No |  | `aes67.unicast-keepalive` |
-| 6.3-14 | How a receiver without RTCP is watched | information | - | - |  | **it is not** |
+| 6.3-11 | RTCP from senders and receivers | should | Partial | Partial | test `the_two_ends_find_each_other_and_a_goodbye_ends_it`; test `the_figures_are_rfc_3550s_across_the_wrap` | `aes67.rtcp`. On unicast streams; none on multicast ones |
+| 6.3-12 | RTCP's share of the bandwidth | should | Partial | Partial | test `reports_leave_as_far_apart_as_rfc_3550_has_it` | `aes67.rtcp`. On unicast streams: about 5 s between reports, by chance from 2 to 6; every 2 s while a sender looks for a receiver that is gone |
+| 6.3-13 | A unicast sender stops within 60 s of its receiver going | should | Partial | Yes | test `one_that_was_heard_and_falls_silent_is_stopped_within_60_s`; test `one_never_heard_goes_on_with_a_warning_and_stops_under_strict`; test `a_refused_port_stops_after_30_s_and_an_open_one_goes_on` | `aes67.unicast-keepalive`. A receiver that was heard. One never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux |
+| 6.3-14 | How a receiver without RTCP is watched | information | - | - |  | **ICMP echo every 5 s; "port unreachable" from its machine; on Linux the system's ARP table too. Tried on Linux only** |
 
 ### G.3.5 Encoding and streaming
 

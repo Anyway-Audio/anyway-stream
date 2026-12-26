@@ -10,5 +10,6 @@ pub(crate) mod clock;
 pub(crate) mod link;
 pub(crate) mod machine;
 pub(crate) mod mmcss;
+pub(crate) mod ping;
 pub(crate) mod socket;
 pub(crate) mod timer;

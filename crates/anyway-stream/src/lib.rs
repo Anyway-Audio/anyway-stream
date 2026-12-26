@@ -63,6 +63,7 @@ mod identity_claim;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod judged;
+pub mod keepalive;
 mod leg_times;
 mod leg_watch;
 pub mod levels;

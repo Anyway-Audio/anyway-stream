@@ -298,6 +298,7 @@ If nothing is heard:
        sudo firewall-cmd --add-port=319-320/udp     # PTP
        sudo firewall-cmd --add-port=9875/udp        # SAP
        sudo firewall-cmd --add-port=5004/udp        # the audio
+       sudo firewall-cmd --add-port=5005/udp        # RTCP, for unicast streams only
        sudo firewall-cmd --add-port=5353/udp        # multicast DNS (RAVENNA browsing)
        sudo firewall-cmd --add-protocol=igmp        # or a stream stops after about a minute
 
