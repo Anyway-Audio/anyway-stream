@@ -23,11 +23,12 @@
 //! A device can change later, so a promoted thread is watched on:
 //!
 //! * every [`CHECK_NS`], from its callback: twice running without a wait, or with over half the
-//!   time used, and it gets its ordinary priority back for good;
-//! * at the third error in a row with no audio between them, as cpal goes round without waiting
-//!   then. A card that only had a bad moment does that too, so after [`WATCHES_AGAIN`] good
-//!   looks it is promoted again;
-//! * every [`DOG_NS`], from a thread of ordinary priority ([`Watchdog`]): twice running over half
+//!   time used, and it gets its ordinary priority back;
+//! * so it does at the third error in a row with no audio between them, as cpal goes round
+//!   without waiting then. A device that only had a bad moment, and works off what was held up,
+//!   does both too, so after [`WATCHES_AGAIN`] good looks it is promoted again, which one that
+//!   goes round never has;
+//! * every [`DOG_NS`], from a thread above it ([`Watchdog`]): twice running over half
 //!   the time used and no callback, and it is put back for good. So is found a device whose
 //!   `poll` says ready, for ever, with neither audio nor an error.
 //!
@@ -141,14 +142,21 @@ impl Shared {
     fn error_on(&self, thread: &impl Thread) {
         let errors = self.0.errors.load(Ordering::Relaxed).saturating_add(1);
         self.0.errors.store(errors, Ordering::Relaxed);
-        if errors >= ERRORS && self.put_back(InputPriority::Watching) {
+        if errors >= ERRORS {
+            self.watch_again(thread);
+        }
+    }
+
+    /// Puts it back to be promoted after [`WATCHES_AGAIN`] good looks.
+    fn watch_again(&self, thread: &impl Thread) {
+        if self.put_back(InputPriority::Watching) {
             thread.demote();
             self.0.again.store(true, Ordering::Relaxed);
         }
     }
 }
 
-/// Watches over an input's thread from one of ordinary priority, for as long as this lives. Let
+/// Watches over an input's thread from one above it, for as long as this lives. Let
 /// go after the input's stream.
 #[derive(Default)]
 pub(crate) struct Watchdog(Option<(Arc<AtomicBool>, JoinHandle<()>)>);
@@ -190,13 +198,16 @@ fn watch_over(_: &Shared) -> std::io::Result<Watchdog> {
 
 #[cfg(target_os = "linux")]
 fn watch_over(shared: &Shared) -> std::io::Result<Watchdog> {
-    use anyway_stream::realtime::{demote_thread, thread_cpu_ns};
+    use anyway_stream::realtime::{demote_thread, promote_current_thread, thread_cpu_ns};
     let stop = Arc::new(AtomicBool::new(false));
     let (shared, stopped) = (shared.clone(), stop.clone());
     let state = shared.0.clone();
     let thread = std::thread::Builder::new()
         .name("input-watch".into())
         .spawn(move || {
+            // Above the input's own priority, or two inputs that go round keep it from looking.
+            // Refused where theirs is.
+            promote_current_thread(10_000_000, 100_000);
             let mut looks = Looks::default();
             while !stopped.load(Ordering::Acquire) {
                 match shared.get() {
@@ -357,7 +368,7 @@ impl Watch {
             let spins = !waited || cpu_ns > passed_ns / 2;
             self.running = if spins { self.running + 1 } else { 0 };
             if self.running >= 2 {
-                self.never(thread);
+                self.shared.watch_again(thread);
             }
             return;
         }
@@ -512,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn a_real_time_thread_that_begins_to_spin_is_put_back_soon_and_for_good() {
+    fn a_real_time_thread_that_begins_to_spin_is_put_back_soon() {
         let mut card = Run::new(Fake::default());
         card.run(4_000, 10 * MS, 20_000, 1);
         assert_eq!(card.asked(), (1, 0));
@@ -520,9 +531,13 @@ mod tests {
         card.run(40, 10 * MS, 20_000, 0);
         card.run(100, 10 * MS, 20_000, 1);
         assert_eq!(card.asked(), (1, 0));
-        assert_eq!(card.run(100, MS, MS, 0), InputPriority::NeverWaits);
-        card.run(60_000, 10 * MS, 20_000, 1);
+        assert_eq!(card.run(100, MS, MS, 0), InputPriority::Watching);
+        assert_eq!(card.run(60_000, MS, MS, 0), InputPriority::Watching);
         assert_eq!(card.asked(), (1, 1));
+        // It only had a lump to work off: ten good seconds.
+        assert_eq!(card.run(9_900, 10 * MS, 20_000, 1), InputPriority::Watching);
+        assert_eq!(card.run(700, 10 * MS, 20_000, 1), InputPriority::RealTime);
+        assert_eq!(card.asked(), (2, 1));
     }
 
     /// Three errors with no audio between them, as after a bad moment: put back, and promoted again
