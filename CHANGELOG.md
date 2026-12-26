@@ -94,6 +94,28 @@ under them and stay as written.
   SSRC is not taken, as nothing tells it from another sender.
 - **Added** (`anyway-stream`) `LegCounts::format_differs` and `LegDisagreement::Format`.
 
+### Fixed: a stranger on a path of a redundant pair was let in by a silence
+
+- When another sender used the address of a pair's second path, or of both, a short silence of the true
+  sender let it in, and it stayed after the true one was back (beta.14 and 15 too). A pair now goes by the
+  address the packets come from: only one that has brought the stream, or that is named for it (source filter,
+  origin, the program), can restart it. Another sender's packets are not played, however long the silence.
+- The true sender plays at once when it is back, also under a new SSRC. When a stranger was heard first, it
+  gives way as soon as the origin's address brings the stream.
+- An address named with `follow_sender()` (or the origin) stays the one played: the device before it is a
+  stranger from then on, also on the other path and after a pause; so is one whose name was taken back.
+- **Changed:** some pairs that played by themselves are silent now, and it is said: a device back with another
+  address and another SSRC (or its numbers from the start again), a spare with an address of its own, and, once
+  the first path is gone, two cards with another SSRC on each path, a second card not heard before, or a restart
+  behind a relay that changes the bytes. And a step back: a stranger heard first, with nobody named, plays until
+  it stops, where the true pair took over before.
+- What helps is a source filter or an origin that sends, or `follow_sender()` for every path. Picking the
+  stream again plays whoever is heard first, so only while no other sender is there. Single paths are as before.
+  So are senders behind one gateway, which have one address.
+- **Added** (`anyway-stream`) `ReceiveSession::leg_senders()` with `LegSender` and `RefusedSender`,
+  `ReceiveSession::follow_sender()` to name an address, `LegCounts::strangers`, `LegDisagreement::Sender`, and the events `StrangerRefused`, `StrangerGone` and
+  `OnlyStrangers`, which also says whether several devices send there.
+
 ### Fixed: one sender could keep every new device off the list (SAP)
 
 - The list has 1,024 places (4 MiB), and they went to the first who came: one host with that many
@@ -129,11 +151,23 @@ under them and stay as written.
   and made a double click. After one that was taken back, that input waits for the fourth block. So it comes
   once as a rule; on a busy computer now and then a few times.
 
-### Fixed: a computer in two networks, and sockets of one user that share a port (Linux)
+### Added: what passes sound from one network to the other
+
+- **Added** (`anyway-stream`) what a computer in two networks needs to pass sound from one to the other; nothing in the `anyway` command uses it yet, and nothing changes for a stream that does not ask for it:
+  - `ReceiveTarget::by_its_interface_only()`: a stream sent to this computer's own address is taken only as it comes in on that interface, not through the other network's; by any interface that holds the address, and refused with no interface named (0.0.0.0). Linux and macOS (tried on Linux); refused on Windows for now.
+  - `SendConfig::passed_on` and the module `passed_on`: a mark in a stream's description, `a=anyway-passed-on:NETWORK`, that says which network it was passed on from, and `is_passed_on()` to leave such a stream out, so that none goes round for ever. Without it descriptions are byte for byte what they were.
+  - `ReceiveSession::transit_seen()`: how long the packets of the last second were under way by our clock. A sender on another clock is told by it, also one whose description says only that its time is traceable.
+
+### Fixed: a computer in two networks, interfaces that change, and sockets of one user that share a port (Linux)
 
 - **Fixed** a computer in two networks (two cards, or two VLANs) that could play, or list, a device of the wrong one (`anyway-stream`, `anyway`): when both networks use the same multicast group, and another stream, session or program on the computer listened to that group in the other network, a receive was given that network's packets too. It played them unless the stream's description names its sender, and then too if the wrong device has the same address in its network. A stream on two paths with a group for each could take a wrong device's packets in the same way, and streams announced over SAP in one network were listed in both. Now each hears only the interface it was started on. Seen and mended in network namespaces with two cards, two VLANs and two bridges. Linux only: Windows keeps the networks apart by itself (seen on one real Windows 11 machine with two network ports, with packets it sent itself), and macOS too (read in its source, not tried). With interface 0.0.0.0, every network is heard as before.
-- **Fixed** on Linux, sockets of one program, or of two run by the same user, that listen to one group and port, and of which only one is to have a packet: the system could hand it to another of them, which dropped it (`SO_REUSEPORT`; Linux 6.9 and later, read in its source; measured on 7.2). Of two streams on one group told apart by their senders, one stayed silent in 4 starts of 8. Two PTP services on two interfaces of one computer have the same cause to go deaf (not tried). A group's sockets share the port by `SO_REUSEADDR` now. **What is left:** another program of the same user that holds the port by `SO_REUSEPORT` alone: the fault can remain with it, and one started after ours cannot share the port (its bind is refused).
+- **Fixed** on Linux, sockets of one program, or of two run by the same user, that listen to one group and port, and of which only one is to have a packet: the system could hand it to another of them, which dropped it (`SO_REUSEPORT`; Linux 6.9 and later, read in its source; measured on 6.12 and 7.2, and not so on 5.15 and 6.6). Of two streams on one group told apart by their senders, one stayed silent in 4 starts of 8. Two PTP services on two interfaces of one computer went deaf by the same cause (12 of 16 clocks started). A group's sockets share the port by `SO_REUSEADDR` now. Another program of the same user that shares the port by `SO_REUSEPORT` alone can still be there first, and is kept apart too; it can no longer start while one of ours listens to that group and port.
 - **Fixed** a receive that fell silent for good when its interface's address moved to another interface within a second (a card put in a bridge, an adapter plugged in again quickly): it joins its group there within about a second.
+- **Fixed** on Linux, a receive that fell silent for good when two interfaces held its address at the start and the one the system had joined its group on went away: it goes on by the other within about a second (`anyway-stream`).
+- **Fixed** a PTP clock that served nobody any more, though its status said that it serves, when its interface was made again within a second (an adapter plugged in again) or its address moved to another interface. It serves again within about a second, and counts it in `interface_resets()`.
+- **Fixed** on Linux, of two PTP services of one program that serve in two networks, only the one started last got what followers ask by unicast ("hybrid" followers), so those of the other had no answer. Each now gets its own network's while it serves, from Linux 5.7 (before that only with the right `CAP_NET_RAW`). One that only follows, or is quiet because a better clock serves, or runs beside another program with a PTP service (ptp4l, or a second one of ours), leaves them as before. A PTP event message sent by unicast that comes in by another interface is no longer counted in `off_link_discarded` while the service serves: the system does not give it to the service any more. That no other program has port 319 is believed only after two looks in a row (a look of the system's list can miss a socket when sockets are crowded).
+- **Added** `ClockStatus::another_program`: another PTP program (ptp4l, say, or a second one of ours) runs on this computer. `anyway ptp` says when one comes and when it goes: let only one of them serve, as they may not hear each other. Linux only.
+- **Added** `Membership::moves()` (`anyway-stream`): how often the interface that holds the address was found to be another one, for a program that has more set up for it than the group.
 
 ## Anyway Stream 0.1.0-beta.15 (2026-12-25)
 

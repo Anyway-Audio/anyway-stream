@@ -207,6 +207,14 @@ cannot tell which is the master's, and the time given can be pulled by
 the other (`docs/robustness.md`). Find the second sender (a capture of
 port 319 shows the Syncs of one clock identity from two addresses).
 
+**"another PTP program, or another Anyway, runs on this computer".**
+Another program (ptp4l, a vendor's service, a second `anyway`) has UDP
+port 319 as well (`sudo ss -ulnp sport = :319` names it). Two that only
+follow do no harm. But they may not hear each other, so two that may
+serve can both give the time in one domain, and followers that ask by
+unicast reach one of them only: let only one serve. Linux only; looked
+for every 5 s.
+
 **PTP counts.** `anyway ptp` prints a line beginning `counted:` when
 any of these counts changes: Syncs dropped beyond 512 measurements and
 512 exact copies a second (`syncs_refused`), exact copies of a Sync
@@ -220,7 +228,10 @@ the lock (`path_delay_changes`: a path delay that wanders, as on some
 Wi-Fi), Delay_Reqs unanswered while serving (`delay_reqs_refused`), and
 times the master was contested. A climbing
 count of dropped Syncs or off-link messages with a master behaving
-normally means another host is sending PTP into the domain. If a master
+normally means another host is sending PTP into the domain. On Linux an
+event message sent by unicast that came in on another interface is not
+in `off_link_discarded` while this clock serves: the system keeps it
+away. If a master
 you expect is not heard with `--ptp-on-link-only`, it is on another
 subnet: leave the flag off.
 
