@@ -14,7 +14,6 @@ use anyway_card_layout::{
     unwrap_name, valid_channels, AccessName, MAX_CHANNELS, MIN_CHANNELS, NONCE_BYTES,
 };
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The card's device UID.
 // Kept from before the rename, on purpose: Core Audio, DAWs and aggregate
@@ -320,7 +319,8 @@ pub(crate) fn access_name() -> Result<AccessName, AccessError> {
 /// that request's own nonce, checking it is a well-formed name before
 /// anything is opened. An answer that does not unpad was meant for another
 /// request: asked again, up to [`NONCE_TRIES`] in all, then
-/// `AnswerNotForUs` (said once on stderr, so a Core Audio cache shows).
+/// `AnswerNotForUs`, which its caller words (`AttachError`'s text says what
+/// it was; nothing is printed here).
 /// An empty answer or 'nope' is a refusal; 'who?' (no such property) is an
 /// older plug-in, whose highest layout `old_layout` reads.
 fn access_with(
@@ -352,25 +352,7 @@ fn access_with(
         };
         return Err(failed);
     }
-    tell_not_for_us();
     Err(AccessError::AnswerNotForUs)
-}
-
-/// Whether Core Audio's answers meant for other requests were already
-/// reported in this process.
-static TOLD_NOT_FOR_US: AtomicBool = AtomicBool::new(false);
-
-/// Says once per process that Core Audio answered with values meant for
-/// other requests; true the first time.
-fn tell_not_for_us() -> bool {
-    let first = !TOLD_NOT_FOR_US.swap(true, Ordering::Relaxed);
-    if first {
-        eprintln!(
-            "anyway-card: Core Audio answered {NONCE_TRIES} requests for the card's memory with \
-             values meant for other requests (a Core Audio caching problem); nothing was opened."
-        );
-    }
-    first
 }
 
 // ---- Core Audio and Core Foundation, as few calls as the job needs ---------
@@ -767,9 +749,6 @@ mod tests {
             let distinct: std::collections::HashSet<_> = seen.iter().collect();
             assert_eq!(distinct.len(), seen.len());
         }
-        // Said once in this process, not at every failure.
-        assert!(TOLD_NOT_FOR_US.load(Ordering::Relaxed));
-        assert!(!tell_not_for_us());
     }
 
     #[test]
