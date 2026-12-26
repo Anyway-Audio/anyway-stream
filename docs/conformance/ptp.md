@@ -10,8 +10,8 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 
 - **As delivered:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 13 in force below, and 22 open requirements, and no list here of all the standard asks.
 - **Under `--conformance ptp=strict`:** Anyway Stream implements IEEE 1588-2019 (with a-2023, b-2022, c-2024, d-2023, e-2024), with these departures: the 4 in force below, and 13 open requirements, and no list here of all the standard asks.
-- **Answers, as delivered:** 95 in all: 7 No, 1 Not verified, 15 Partial, 70 Yes, 2 information only.
-- **Evidence, as delivered:** 96 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 2; over 8 would leave them open.
+- **Answers, as delivered:** 100 in all: 8 No, 1 Not verified, 16 Partial, 73 Yes, 2 information only.
+- **Evidence, as delivered:** 100 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 2; over 8 would leave them open.
 - **Checked for:** 0.1.0-beta.15
 - **Covers:** the PTP clock of `anyway ptp`, `anyway receive` and `anyway send`, and the library under them. It follows, and it serves on a wired link when it is the best clock.
 - **Leaves out:** `anyway ptp sys`, the programs for a card's clock (`anyway phc`), and `anyway card`, which takes no profile but the delivered one.
@@ -58,8 +58,8 @@ Off as delivered: each departs only when its switch is used.
 
 ## Open requirements
 
-- Requirements that bind as delivered and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.8-a (partial), 9.4-c (partial), 9.4-d (partial), 8.2.5.2-a (no), 8.1.4.4-a (no), 9.2.5-a (partial), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.5.3-a (no), 9.3.2.3-b (partial), 9.3.2.4-a (no), 9.3.3-a (partial), 9.5.1-a (partial), 9.5.9-b (partial), 9.5.11-a (partial), I.3.3-a (no), I.3.4-a (not verified), 16.1.1-d (no).
-- Requirements that bind under strict and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.8-a (partial), 9.4-c (partial), 9.4-d (partial), 8.2.5.2-a (no), 8.1.4.4-a (no), 9.2.5-a (partial), 9.5.1-a (partial), 9.5.9-b (partial), I.3.4-a (not verified), 16.1.1-d (no).
+- Requirements that bind as delivered and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.8-a (partial), 9.4-c (partial), 9.4-d (partial), 8.2.5.2-a (no), 8.1.4.4-a (no), 9.2.5-a (partial), 9.2.6.12-a (partial), 9.2.6.12-b (partial), 9.3.2.3-a (no), 9.5.3-a (no), 9.3.2.3-b (partial), 9.3.2.4-a (no), 9.3.3-a (partial), 9.5.1-a (partial), 9.5.9-b (partial), 9.5.11-a (partial), I.3.3-a (no), I.3.4-a (not verified), 16.1.1-d (partial).
+- Requirements that bind under strict and are not answered yes on evidence: 7.5.2-a (partial), 7.5.2-b (partial), 7.3.4-a (partial), 7.6.2.8-a (partial), 9.4-c (partial), 9.4-d (partial), 8.2.5.2-a (no), 8.1.4.4-a (no), 9.2.5-a (partial), 9.5.1-a (partial), 9.5.9-b (partial), I.3.4-a (not verified), 16.1.1-d (partial).
 
 ## Identification
 
@@ -221,7 +221,7 @@ Answered for `--ptp-profile 1588-e2e` (I.3) and `1588-p2p` (I.4). Without that f
 | I.3.4-a | A grandmaster within 0.01 % (also I.4.4) | shall | Not verified | Not verified |  | No machine's free-running frequency has been measured |
 | I.3.4-b | A follower can follow any clock that is within 0.01 % (also I.4.4) | shall | Yes | Yes | test `a_follower_follows_a_master_100_ppm_off` | In simulation, within 2 µs |
 
-### 16.1, 17.4 Following by address (option, off unless addresses are given)
+### 16.1, 17.4 Following and serving by address (option, off unless asked for)
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
@@ -230,12 +230,17 @@ Answered for `--ptp-profile 1588-e2e` (I.3) and `1588-p2p` (I.4). Without that f
 | 16.1.1-a | Messages are asked for by TLV, for a time, and asked for again before it is over | shall | Yes | Yes | test `a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over` | 300 s at a time (A.9.4.2), again at half of it. Tried against linuxptp 4.4 between two subnets (`scripts/unicast-ptp-lab.sh`), not against a grandmaster of another make |
 | 16.1.1-b | A grantor's cancel is acknowledged, and what it withdrew is no longer used | shall | Yes | Yes | test `a_clock_that_withdraws_its_time_is_left_for_another`; test `a_cancel_that_cancels_nothing_changes_nothing` |  |
 | 16.1.1-c | Delay_Reqs go by unicast, only under a grant, and 90 % of them within 30 % of its interval | shall | Yes | Yes | test `delay_reqs_go_only_under_a_grant_and_at_its_interval` |  |
-| 16.1.1-d | A request is answered with a grant or a refusal | shall | No | No |  | A clock that follows by address answers no request |
-| 16.1.3-a | A cancel is repeated until it is acknowledged | shall | Yes | Yes | test `leaving_gives_everything_back_once` | **3 times at most, 1 s apart; on leaving, once** |
+| 16.1.1-d | A request is answered with a grant or a refusal | shall | Partial | Partial | test `a_clock_beyond_the_router_follows_when_it_is_listed`; test `what_is_not_offered_is_refused_and_cancels_are_acknowledged`; test `what_one_forged_request_makes_the_clock_send` | **with `--ptp-unicast-serve`: for a machine on the own subnet, and one listed with `--ptp-unicast-client`**. One from elsewhere, or beyond 4 a second from an address, gets no answer: PTP proves no address, and an answer could go to somebody who never asked. A clock that follows by address answers no request. Tried with linuxptp 4.4 asking (`scripts/unicast-ptp-lab.sh`) |
+| 16.1.1-e | Announce and Sync go at the interval granted, 90 % within 30 % of it, for as long as granted | shall | Yes | Yes | test `each_client_has_its_own_messages_at_the_interval_granted`; test `a_neighbour_is_served_without_being_listed_and_nothing_leaves_the_link` |  |
+| 16.1.1-f | Delay_Reqs are answered at the rate granted | shall | Yes | Yes | test `a_clients_delay_reqs_are_answered_at_the_rate_granted` |  |
+| 16.1.1-g | A port that does not lead grants | may | No | No |  | It refuses: it has no time of its own to give. The one that asked asks again |
+| 16.1.1-h | A withdrawn service goes on until the withdrawal is acknowledged | should | No | No | test `a_withdrawal_is_sent_three_times_at_most_and_no_more_time_with_it` | It stops at once: a clock that no longer leads does not send time it does not stand behind |
+| 16.1.3-b | A renewal is at least as generous as what is left | should | Yes | Yes | test `a_neighbour_is_served_without_being_listed_and_nothing_leaves_the_link` | **300 s at most at a time; 10 s at first for a machine that is not listed** |
+| 16.1.3-a | A cancel is repeated until it is acknowledged | shall | Yes | Yes | test `leaving_gives_everything_back_once`; test `a_withdrawal_is_sent_three_times_at_most_and_no_more_time_with_it` | **3 times at most, 1 s apart; on leaving, once** |
 
 ### Outside What this clock is not
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
 | 10-a | Boundary and transparent clocks | information | - | - |  | **neither: one port, an ordinary clock** |
-| 16-a | Options of clauses 16 and 17 | information | - | - |  | **unicast negotiation (16.1) and discovery (17.4), off unless clock addresses are given; and 17.8, which strict turns off (I.3.3-a). No path trace, security TLV or enhanced accuracy** |
+| 16-a | Options of clauses 16 and 17 | information | - | - |  | **unicast negotiation (16.1) and discovery (17.4), off unless asked for by flag; and 17.8, which strict turns off (I.3.3-a). No path trace, security TLV or enhanced accuracy** |

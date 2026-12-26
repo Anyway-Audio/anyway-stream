@@ -1500,9 +1500,12 @@ note = "For a network that passes no multicast"
 id = "A.2.3-2"
 level = "may"
 feature = "Unicast negotiation (16.1)"
-answer = "partial"
-evidence = ["test:a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over"]
-note = "As a TimeReceiver's: it asks, and grants nothing. Tried against linuxptp 4.4"
+answer = "yes"
+evidence = [
+  "test:a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over",
+  "test:a_clock_beyond_the_router_follows_when_it_is_listed",
+]
+note = "Both ways, tried against linuxptp 4.4. A machine that is not listed is served on the own subnet only"
 
 [[section.statement]]
 id = "A.2.3-3"
@@ -1513,7 +1516,7 @@ evidence = [
   "test:a_clock_on_the_groups_sends_and_decides_as_before",
   "code:crates/anyway-stream/src/ptp_unicast.rs",
 ]
-note = "Without an address given, nothing changes on the wire"
+note = "Without `--ptp-unicast-master` or `--ptp-unicast-serve` nothing changes on the wire"
 
 [[section.statement]]
 id = "A.2.3-4"

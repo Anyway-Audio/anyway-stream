@@ -948,7 +948,7 @@ note = "In simulation, within 2 µs"
 
 [[section]]
 clause = "16.1, 17.4"
-title = "Following by address (option, off unless addresses are given)"
+title = "Following and serving by address (option, off unless asked for)"
 
 [[section.statement]]
 id = "16.1.2-a"
@@ -1001,8 +1001,54 @@ evidence = ["test:delay_reqs_go_only_under_a_grant_and_at_its_interval"]
 id = "16.1.1-d"
 level = "shall"
 feature = "A request is answered with a grant or a refusal"
+answer = "partial"
+value = "with `--ptp-unicast-serve`: for a machine on the own subnet, and one listed with `--ptp-unicast-client`"
+evidence = [
+  "test:a_clock_beyond_the_router_follows_when_it_is_listed",
+  "test:what_is_not_offered_is_refused_and_cancels_are_acknowledged",
+  "test:what_one_forged_request_makes_the_clock_send",
+]
+note = "One from elsewhere, or beyond 4 a second from an address, gets no answer: PTP proves no address, and an answer could go to somebody who never asked. A clock that follows by address answers no request. Tried with linuxptp 4.4 asking (`scripts/unicast-ptp-lab.sh`)"
+
+[[section.statement]]
+id = "16.1.1-e"
+level = "shall"
+feature = "Announce and Sync go at the interval granted, 90 % within 30 % of it, for as long as granted"
+answer = "yes"
+evidence = [
+  "test:each_client_has_its_own_messages_at_the_interval_granted",
+  "test:a_neighbour_is_served_without_being_listed_and_nothing_leaves_the_link",
+]
+
+[[section.statement]]
+id = "16.1.1-f"
+level = "shall"
+feature = "Delay_Reqs are answered at the rate granted"
+answer = "yes"
+evidence = ["test:a_clients_delay_reqs_are_answered_at_the_rate_granted"]
+
+[[section.statement]]
+id = "16.1.1-g"
+level = "may"
+feature = "A port that does not lead grants"
 answer = "no"
-note = "A clock that follows by address answers no request"
+note = "It refuses: it has no time of its own to give. The one that asked asks again"
+
+[[section.statement]]
+id = "16.1.1-h"
+level = "should"
+feature = "A withdrawn service goes on until the withdrawal is acknowledged"
+answer = "no"
+evidence = ["test:a_withdrawal_is_sent_three_times_at_most_and_no_more_time_with_it"]
+note = "It stops at once: a clock that no longer leads does not send time it does not stand behind"
+
+[[section.statement]]
+id = "16.1.3-b"
+level = "should"
+feature = "A renewal is at least as generous as what is left"
+answer = "yes"
+value = "300 s at most at a time; 10 s at first for a machine that is not listed"
+evidence = ["test:a_neighbour_is_served_without_being_listed_and_nothing_leaves_the_link"]
 
 [[section.statement]]
 id = "16.1.3-a"
@@ -1010,7 +1056,10 @@ level = "shall"
 feature = "A cancel is repeated until it is acknowledged"
 answer = "yes"
 value = "3 times at most, 1 s apart; on leaving, once"
-evidence = ["test:leaving_gives_everything_back_once"]
+evidence = [
+  "test:leaving_gives_everything_back_once",
+  "test:a_withdrawal_is_sent_three_times_at_most_and_no_more_time_with_it",
+]
 
 [[section]]
 clause = "Outside"
@@ -1026,4 +1075,4 @@ value = "neither: one port, an ordinary clock"
 id = "16-a"
 level = "information"
 feature = "Options of clauses 16 and 17"
-value = "unicast negotiation (16.1) and discovery (17.4), off unless clock addresses are given; and 17.8, which strict turns off (I.3.3-a). No path trace, security TLV or enhanced accuracy"
+value = "unicast negotiation (16.1) and discovery (17.4), off unless asked for by flag; and 17.8, which strict turns off (I.3.3-a). No path trace, security TLV or enhanced accuracy"

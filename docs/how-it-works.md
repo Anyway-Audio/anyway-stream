@@ -846,7 +846,8 @@ and another takes over when it goes.
   devices, and neither hears nor sends PTP multicast. Devices that took
   their time from it need another clock. It needs UDP ports 319 and 320 to
   itself, and does not start beside another Anyway program or ptp4l.
-- **Which clocks can be asked.** One that serves by address: linuxptp's
+- **Which clocks can be asked.** One that serves by address: another Anyway
+  machine with `--ptp-unicast-serve` (below), linuxptp's
   `ptp4l` with `unicast_listen 1` (tried, version 4.4), or a grandmaster
   whose papers name unicast PTPv2 with negotiation (none tried).
 - **What the network must pass.** UDP 319 and 320, both ways, between the
@@ -861,6 +862,27 @@ and another takes over when it goes.
   makes them unheard; `anyway ptp` names the address they come from.
 - **When a clock goes silent.** It is asked again at once, then after 1, 2, 4,
   8 and every 16 s; every 4 s while there is no other clock.
+
+The other end is `--ptp-unicast-serve`: while this machine's clock leads, it
+gives its time to those that ask. Its multicast goes on as it was, for the
+devices on its own subnet.
+
+- **Who is served.** Any machine on its own subnet. Beyond it only those listed
+  with `--ptp-unicast-client ADDR`; others get no answer. PTP has no proof
+  of address: somebody who forges another machine's address in a request
+  makes the clock send to that machine. So nothing goes beyond the link but to
+  an address you listed. A neighbour that is not listed gets 10 s at first,
+  and Syncs only when it asks this clock by its name, which it learns from the
+  first answer.
+- **How many.** 64 machines, with a place kept for each listed one; 2 at one
+  address. A machine that is served is not put out for another.
+- **What it sends each.** About 1.3 kB a second at the usual rates (8 Syncs
+  and an Announce a second), and an answer a second.
+- **When the clock does not lead.** It refuses, and withdraws what it gave
+  when it stops leading. A follower given both addresses goes to the other.
+- **Software timestamps** for these machines, also where the network card
+  stamps the multicast messages; and for the Delay_Reqs that hybrid
+  followers send to this machine's address.
 
 ### PTP management
 

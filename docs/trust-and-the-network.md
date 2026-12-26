@@ -38,6 +38,12 @@ What Anyway Stream bounds:
   PTP is unauthenticated: a host on the network that sends Syncs under
   the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
+- A clock that serves by address (`--ptp-unicast-serve`, off by default)
+  sends beyond its own link only to addresses you listed. On the link,
+  somebody can forge a neighbour's address and have the clock send to it:
+  at most 16 such machines at a time, for 10 s each, and nothing leaves the
+  link. Somebody beyond the link, who doesn't see the answer, can have it send
+  ten Announces to a neighbour for one request.
 - A clock that may serve takes the role from the master it follows,
   when that master announces worse, only at its second worse Announce in
   a row: one stray or forged worse Announce changes nothing (SMPTE ER 1009

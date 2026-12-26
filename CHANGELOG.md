@@ -24,8 +24,13 @@ changes on the wire. Needs `anyway-stream-proto`'s `ptp::signaling`.
   1588-2019 16.1, 17.4) and the best is followed. The machine then gives no
   time to others, and says so as it starts. `anyway ptp` says of each address
   what it does. IPv4 only.
-- In the library `PtpConfig::unicast` and `PtpService::unicast_status()`; new
-  module `ptp_unicast`; `Transmit::to`; `timestamping::Refusal::ByAddress`.
+- The same commands take `--ptp-unicast-serve`: while this machine's clock
+  leads, it gives its time to machines on its own subnet that ask by address,
+  and to those listed with `--ptp-unicast-client ADDR` beyond it. Multicast
+  goes on beside it, message for message as before.
+- In the library `PtpConfig::unicast`, `PtpService::unicast_status()` and
+  `unicast_serving()`; new module `ptp_unicast`; `Transmit::to`;
+  `Sent::UnicastSync`; `timestamping::Refusal::ByAddress`.
 - `anyway ptp --measure` has `minus_system_tai_ns`: the time given less the
   system's own.
 - Tried between two subnets against linuxptp 4.4 (`scripts/unicast-ptp-lab.sh`),
