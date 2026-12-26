@@ -42,13 +42,54 @@ pub fn let_finish(thread: JoinHandle<()>) {
     }
 }
 
+/// What the command says on standard error while no [`Lines`] are at hand:
+/// as it starts, and from threads that keep no time.
+static SAID: Mutex<Option<Output>> = Mutex::new(None);
+
+fn said() -> MutexGuard<'static, Option<Output>> {
+    SAID.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Says a line on standard error without waiting for it to be taken. See
+/// [`say!`]. (With no thread to be had for it, it is written here.)
+pub fn say_line(line: String) {
+    let mut said = said();
+    if said.is_none() {
+        *said = Output::start("stderr", io::stderr()).ok();
+    }
+    match said.as_mut() {
+        Some(output) => {
+            output.push(line, false);
+            output.hand_over();
+        }
+        None => {
+            let _ = writeln!(io::stderr(), "{line}");
+        }
+    }
+}
+
+/// `eprintln!`, but for one thing: it does not wait for a terminal that is
+/// paused or a pipe that nobody reads. The program's end waits for what was
+/// said ([`finish_said`]).
+macro_rules! say {
+    ($($text:tt)*) => { $crate::lines::say_line(format!($($text)*)) };
+}
+pub(crate) use say;
+
+/// Waits until what was said is written, for [`FINISH`] at most: before the
+/// program ends.
+pub fn finish_said() {
+    let output = said().take();
+    if let Some(mut output) = output {
+        output.finish(Instant::now() + FINISH);
+    }
+}
+
 /// Says a program's last words on standard error, waiting for them as
 /// [`let_finish`] does.
 pub fn last_words(line: String) {
-    if let Ok(mut output) = Output::start("stderr", io::stderr()) {
-        output.push(line, false);
-        output.finish(Instant::now() + FINISH);
-    }
+    say_line(line);
+    finish_said();
 }
 
 #[derive(Default)]
@@ -110,7 +151,11 @@ impl Output {
         let shared = Arc::new(Shared::default());
         let thread = std::thread::Builder::new().name(name.to_string()).spawn({
             let shared = shared.clone();
-            move || write_out(&shared, &mut to)
+            move || {
+                // One started by a real-time thread would be one too.
+                anyway_stream::realtime::demote_current_thread();
+                write_out(&shared, &mut to)
+            }
         })?;
         Ok(Output {
             shared,
@@ -222,10 +267,15 @@ pub struct Lines {
 }
 
 impl Lines {
+    /// What was said before goes on, ahead of what these say.
     pub fn start() -> io::Result<Lines> {
+        let err = match said().take() {
+            Some(output) => output,
+            None => Output::start("stderr", io::stderr())?,
+        };
         Ok(Lines {
             out: Output::start("stdout", io::stdout())?,
-            err: Output::start("stderr", io::stderr())?,
+            err,
             patience: FINISH,
         })
     }

@@ -26,7 +26,7 @@ use anyway_stream_audio as audio;
 use clap::{Args, Subcommand};
 
 use crate::wav::{WavFormat, WavWriter};
-use crate::{input_pick, link_status, print_input_error, running, until, Result};
+use crate::{input_error_line, input_pick, link_status, running, until, Result};
 
 /// What a player leaves beyond its card's own delay.
 const PLAYER_MS: u32 = 2;
@@ -218,7 +218,7 @@ fn sending(args: &LinkArgs) -> Result<Sending> {
         return Ok((None, None));
     }
     let input = audio::Input::open_at_rate(args.input_device.as_deref(), args.rate, |error| {
-        print_input_error(&mut std::io::stderr().lock(), error)
+        crate::lines::say_line(input_error_line(error))
     })?;
     eprintln!("Capturing from {}", input.description);
     let source = CaptureSource::for_stream(

@@ -9,7 +9,7 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::am824::ChannelStatus;
@@ -272,11 +272,63 @@ impl ResumeGate {
 /// The multicast address a stream is sent to when none is given: in the
 /// range Dante devices accept (239.69.x.x), and settled by the sender's
 /// address and the stream's name, so that it is the same every run and two
-/// streams from one machine do not share an address.
+/// streams from one machine do not share an address: hardly ever, as it is
+/// 16 bits of a hash. When two streams of one program do,
+/// [`SendSession::warnings`] of the second says so.
 pub fn default_group(interface: Ipv4Addr, name: &str) -> Ipv4Addr {
     let hash = stream_hash(interface, name);
     let folded = (hash ^ (hash >> 16) ^ (hash >> 32) ^ (hash >> 48)) as u16;
     Ipv4Addr::new(239, 69, (folded >> 8) as u8, folded as u8)
+}
+
+/// Where this process's open streams are sent, for [`InUse::take`].
+static IN_USE: Mutex<Vec<Goes>> = Mutex::new(Vec::new());
+
+/// Where one leg of a stream goes (from, to and the port), its session id and
+/// its name.
+#[derive(Clone, PartialEq)]
+struct Goes((Ipv4Addr, Ipv4Addr, u16), u64, String);
+
+/// A leg's place among [`IN_USE`], for as long as this lives.
+struct InUse(Goes);
+
+impl InUse {
+    /// Notes that stream `name` is sent `from` an interface `to` an address and port, with
+    /// what to say if another stream of this process is already: a receiver of either gets the
+    /// packets of both. No address is changed for it, as receivers may be set to it by hand.
+    /// Another program's streams are not known here.
+    /// One of the same session id is the same stream, opened again before it
+    /// is closed, whatever its name is now.
+    fn take(
+        from: Ipv4Addr,
+        to: Ipv4Addr,
+        port: u16,
+        stream: &StreamInfo,
+    ) -> (InUse, Option<String>) {
+        let sent = Goes((from, to, port), stream.session_id, stream.name.clone());
+        let mut all = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        let other = all
+            .iter()
+            .find(|other| other.0 == sent.0 && other.1 != sent.1);
+        let said = other.map(|other| {
+            format!(
+                "\"{}\" is sent there too, to {to}:{port}: a receiver of one gets the packets of \
+                 both. Give one of them another group",
+                anyway_stream_proto::text::shown(&other.2)
+            )
+        });
+        all.push(sent.clone());
+        (InUse(sent), said)
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let mut all = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = all.iter().position(|sent| *sent == self.0) {
+            all.swap_remove(index);
+        }
+    }
 }
 
 /// The number that identifies a sent stream's session (the `o=` line). A
@@ -378,7 +430,8 @@ pub struct SendConfig {
     /// The stream's name, as announced (the SDP `s=` line).
     pub name: String,
     /// The address to send to; by default a multicast group settled by
-    /// the sender's address and the stream's name (see [default_group]).
+    /// the sender's address and the stream's name (see [default_group]);
+    /// [`SendSession::stream`] says which it is.
     /// A unicast address may be given (ST 2110-10 clause 6.5): the stream
     /// is then not announced over SAP, and its description
     /// ([`SendSession::description`]) has no time to live on its `c=`
@@ -1829,6 +1882,8 @@ pub struct SendSession {
     /// multicast group. A stream to a unicast address is not (its
     /// description is [`SendSession::description`]).
     announce: bool,
+    /// Where it is sent, for this process's other streams to know.
+    _in_use: Vec<InUse>,
     /// The legs it is sent on: one, or two (SMPTE ST 2022-7), the first
     /// the primary.
     legs: Vec<LegOut>,
@@ -2170,6 +2225,15 @@ impl SendSession {
                 warnings.extend(same_route_warning(destination, to));
             }
         }
+        let mut in_use = Vec::with_capacity(MAX_LEGS);
+        for (from, to, port) in [Some((interface, destination, config.port)), secondary]
+            .into_iter()
+            .flatten()
+        {
+            let (leg, said) = InUse::take(from, to, port, &stream);
+            in_use.push(leg);
+            warnings.extend(said);
+        }
         let seed = local_now_ns() as u64 ^ stream.session_version;
         let mut packetizer = Packetizer::new(
             stream.payload_type,
@@ -2207,6 +2271,7 @@ impl SendSession {
             announced_version,
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
             announce,
+            _in_use: in_use,
             legs: legs_out,
             ttl,
             packetizer,
@@ -2418,8 +2483,9 @@ impl SendSession {
 
     /// What a host should show once about how the stream was opened,
     /// sending going on regardless: a leg's unicast datagrams that could
-    /// not be held to its interface, or two unicast legs whose
-    /// destinations the system routes by one interface. Empty for most
+    /// not be held to its interface, two unicast legs whose
+    /// destinations the system routes by one interface, or another stream
+    /// of this program sent to the same address and port. Empty for most
     /// streams. The DSCP marking has its own,
     /// [`SendSession::dscp_warning`].
     pub fn warnings(&self) -> &[String] {
@@ -5106,6 +5172,57 @@ pub(crate) mod tests {
             a,
             default_group(Ipv4Addr::new(192, 0, 2, 131), "Anyway test")
         );
+    }
+
+    /// Two names whose default groups are one, as 16 bits of a hash meet now and then: each keeps
+    /// its address, whatever is open and in whichever order, and the second is told of the first,
+    /// unless a receiver tells them apart by the port or they leave from different addresses.
+    #[test]
+    fn a_second_stream_on_one_group_and_port_is_said_and_no_address_changes() {
+        let (here, there) = (Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2));
+        let first = "Groups that meet";
+        let group = default_group(here, first);
+        let meets = |from| {
+            (0..)
+                .map(|n| format!("Groups that meet {n}"))
+                .find(|name| default_group(from, name) == group)
+                .unwrap()
+        };
+        let (second, elsewhere) = (meets(here), meets(there));
+        let open = |from, name: &str, port, to: Option<Ipv4Addr>| {
+            let mut config = SendConfig::new(name, 2);
+            (config.port, config.destination) = (port, to);
+            let session = SendSession::open(from, config, None, ClockModel::fixed(0, 0)).unwrap();
+            assert_eq!(session.stream().destination, group, "{name}");
+            let said = session.warnings().join("\n");
+            assert_eq!(said.contains("is sent there too"), !said.is_empty());
+            (session, said)
+        };
+        for (one, two) in [(first, second.as_str()), (&second, first)] {
+            let a = open(here, one, 5004, None);
+            assert_eq!(a.1, "");
+            let b = open(here, two, 5004, None);
+            assert!(b.1.contains(&format!("\"{one}\"")), "{}", b.1);
+            assert!(open(here, "Asked", 5004, Some(group)).1.contains(one));
+            // The same stream opened again before it is closed.
+            drop(b);
+            assert_eq!(open(here, one, 5004, None).1, "");
+            assert_eq!(open(here, two, 5006, None).1, "");
+        }
+        let _a = open(here, first, 5004, None);
+        // Opened again under a new name; and another stream of the same name.
+        for (name, id, said) in [
+            ("Renamed", session_id(here, first), false),
+            (first, 77, true),
+        ] {
+            let mut config = SendConfig::new(name, 2);
+            (config.destination, config.session_id) = (Some(group), Some(id));
+            let again = SendSession::open(here, config, None, ClockModel::fixed(0, 0)).unwrap();
+            assert_eq!(!again.warnings().is_empty(), said, "{name}");
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(open(there, &elsewhere, 5004, None).1, "");
+        }
     }
 
     #[test]

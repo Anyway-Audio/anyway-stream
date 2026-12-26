@@ -26,8 +26,10 @@
 //! loses frames while its thread is held off, so the one before them was late
 //! by another time). Sooner, as what a send holds runs out, those in a row are
 //! believed over [`SAME_FOR_NS`] when they are over [`LARGE_NS`] off and agree
-//! to [`SAME_NS`], after a time of [`CALM_NS`] with none off (a thread is not
-//! held off twice for the same time); and after [`GIVE_IN_NS`] in any case.
+//! to [`SAME_NS`], after a time of [`CALM_NS`] with none off (a thread is hardly
+//! ever held off twice for the same time); and after [`GIVE_IN_NS`] in any case.
+//! Where that is seen to happen all the same (such a step is taken back within
+//! [`TAKEN_BACK_NS`]), this input's are not believed sooner any more.
 //!
 //! **Before the line**: the card gave more frames, the clock was set back, or
 //! the line stands on late stamps. Stamps at the line or after it say
@@ -64,6 +66,8 @@ const SAME_NS: u64 = 100_000;
 const SAME_FOR_NS: i64 = 8_000_000;
 /// with none off the line for this long before them, are a step.
 const CALM_NS: i64 = 500_000_000;
+/// A step believed sooner than others that goes back by as much within this long was none.
+const TAKEN_BACK_NS: i64 = 1_000_000_000;
 /// This many times as many at the line as before it, and those before it are strays,
 const ALONE: u32 = 10;
 /// so long after the first of them.
@@ -127,6 +131,10 @@ pub(crate) struct StampLine {
     /// The blocks on the line, up to [`AGREE`]: until then it may have begun at a late stamp,
     /// and an earlier one is where it begins.
     begun: u32,
+    /// The last step believed sooner than others, and the time since then.
+    soon: Option<(i64, i64)>,
+    /// One was taken back: none is any more.
+    never_soon: bool,
     pub counts: Counts,
 }
 
@@ -140,6 +148,8 @@ impl StampLine {
             calm_ns: 0,
             after: None,
             begun: 0,
+            soon: None,
+            never_soon: false,
             counts: Counts::default(),
         }
     }
@@ -157,6 +167,10 @@ impl StampLine {
         let begins = self.begun < AGREE && off_ns < -DOUBT_NS;
         if let Some(early) = &mut self.early {
             early.for_ns = early.for_ns.saturating_add(passed_ns);
+        }
+        if let Some((_, since_ns)) = &mut self.soon {
+            *since_ns = since_ns.saturating_add(passed_ns);
+            self.soon.take_if(|(_, since_ns)| *since_ns > TAKEN_BACK_NS);
         }
         let step = if begins {
             self.begun = 0;
@@ -177,6 +191,15 @@ impl StampLine {
         };
         let line_ns = if let Some(by_ns) = step {
             self.counts.steps += u64::from(!begins);
+            if by_ns < 0 {
+                // Late stamps take it back in parts.
+                if let Some((left_ns, _)) = &mut self.soon {
+                    *left_ns = left_ns.saturating_add(by_ns);
+                    if *left_ns <= DOUBT_NS {
+                        (self.soon, self.never_soon) = (None, true);
+                    }
+                }
+            }
             (self.off, self.early, self.after) = (None, None, None);
             self.calm_ns = 0;
             due_ns.saturating_add(by_ns)
@@ -287,7 +310,14 @@ impl StampLine {
         if (off.agree >= AGREE && for_ns >= CONFIRM_NS) || for_ns >= GIVE_IN_NS {
             return Some(off.by_ns);
         }
-        let soon = off.calm && off.row.same && off.row.by_ns > LARGE_NS && row_ns >= SAME_FOR_NS;
+        let soon = !self.never_soon
+            && off.calm
+            && off.row.same
+            && off.row.by_ns > LARGE_NS
+            && row_ns >= SAME_FOR_NS;
+        if soon {
+            self.soon = Some((off.row.by_ns, 0));
+        }
         if soon || (off.row.blocks >= AGREE && row_ns >= CONFIRM_NS) {
             return Some(off.row.by_ns);
         }
@@ -446,6 +476,37 @@ mod tests {
         (0..3).for_each(|_| assert_eq!(card.stamp(0), -22 * MS));
         assert_eq!(card.stamp(0), 0);
         assert_eq!(card.line.counts.steps, 1);
+    }
+
+    /// A thread held off again and again so that two or three blocks in a row are late by the
+    /// same time: that is taken for a loss once, and taken back; not again for this input. A
+    /// real loss is followed after it too, at the fourth block.
+    #[test]
+    fn blocks_late_alike_make_one_false_step_and_no_more() {
+        for (blocks, block) in [(2, 480), (3, 480), (2, 960)] {
+            let mut card = Card::new(48_000, 20.0, &[block]);
+            let mut worst = 0;
+            for time in 0..10 {
+                (0..100).for_each(|_| {
+                    card.stamp(0);
+                });
+                for _ in 0..blocks {
+                    let off = card.stamp(12 * MS);
+                    if time > 0 {
+                        worst = worst.max(off.abs());
+                    }
+                }
+            }
+            (0..100).for_each(|_| {
+                card.stamp(0);
+            });
+            let what = format!("{blocks} of {block}: {:?}", card.line.counts);
+            assert_eq!(card.line.counts.steps, 2, "there and back, {what}");
+            assert!(worst < MS, "{worst} ns, {what}");
+            card.now_ns += 22e6;
+            (0..3).for_each(|_| assert!(card.stamp(0) < -20 * MS, "{what}"));
+            assert!(card.stamp(0).abs() <= 1_000, "{what}");
+        }
     }
 
     /// How a card loses frames: the thread is held off, so a stamp is late, and while it is, the
