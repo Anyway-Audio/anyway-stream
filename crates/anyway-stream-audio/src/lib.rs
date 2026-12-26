@@ -305,7 +305,9 @@ impl PlayerStats {
     /// outputs, a feed waits until its stream is there. A stream of which
     /// nothing comes in time to be heard never takes over; one that comes with holes does, after
     /// 2 s at most of packets with no gap, and after 200 ms from a feed whose
-    /// own stream has brought nothing for 5 s. Alone on its outputs a feed
+    /// own stream has brought nothing for 5 s (a feed whose stream has
+    /// brought no packet since it was added counts as gone at once, not
+    /// after 5 s). Alone on its outputs a feed
     /// begins after 200 ms, silent or not.
     pub fn start(&self) -> FeedStart {
         match self.start.load(Ordering::Acquire) {

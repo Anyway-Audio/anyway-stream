@@ -31,6 +31,7 @@ under them and stay as written.
   of it too late to be heard, never does. A gap that began less than some 5 ms
   before cannot be seen yet: with short blocks a feed may still begin just before it.
 - A feed whose stream has brought nothing for 5 s gives its outputs up after 200 ms to one that has packets.
+  A feed whose stream has brought no packet since it was added counts as gone at once, not after 5 s.
   Alone on its output a feed begins after 200 ms as before.
 - What is counted begins at the stream's last restart and at the channel's own first audio. A new feed plays
   nothing of a sender while another sends in its place, nor of what was sent before a pause.
