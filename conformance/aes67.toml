@@ -1491,23 +1491,29 @@ applies_if = "4.1-1"
 id = "A.2.3-1"
 level = "may"
 feature = "Options of IEEE 1588-2008 clause 17"
-answer = "no"
-note = "None is built"
+answer = "partial"
+value = "unicast discovery (17.5; 17.4 in the 2019 edition): `--ptp-unicast-master`"
+evidence = ["test:the_better_of_two_is_followed_and_the_other_takes_over"]
+note = "For a network that passes no multicast"
 
 [[section.statement]]
 id = "A.2.3-2"
 level = "may"
 feature = "Unicast negotiation (16.1)"
-answer = "no"
-note = "Not built"
+answer = "partial"
+evidence = ["test:a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over"]
+note = "As a TimeReceiver's: it asks, and grants nothing. Tried against linuxptp 4.4"
 
 [[section.statement]]
 id = "A.2.3-3"
 level = "shall"
 feature = "Those options are off until asked for"
 answer = "yes"
-evidence = ["code:crates/anyway-stream/src/ordinary_clock.rs"]
-note = "None is built"
+evidence = [
+  "test:a_clock_on_the_groups_sends_and_decides_as_before",
+  "code:crates/anyway-stream/src/ptp_unicast.rs",
+]
+note = "Without an address given, nothing changes on the wire"
 
 [[section.statement]]
 id = "A.2.3-4"

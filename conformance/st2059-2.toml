@@ -350,8 +350,9 @@ note = "Not built: its Delay_Req always goes to the group"
 id = "6.10.1-d"
 level = "may"
 feature = "A follower takes the unicast mode"
-answer = "no"
-note = "Not built"
+answer = "yes"
+evidence = ["test:the_st_2059_2_profile_is_followed_by_address"]
+note = "`--ptp-unicast-master`; negotiated, and with no multicast beside it (6.10.4). In simulation under this profile, and against linuxptp under AES67's"
 
 [[section.statement]]
 id = "6.10.1-e"
@@ -382,8 +383,9 @@ evidence = ["test:messages_of_another_sdo_or_marked_alternate_master_are_not_use
 id = "6.11-b"
 level = "may"
 feature = "Path trace, unicast negotiation and discovery, alternate timescales, acceptable masters"
-answer = "no"
-note = "None is built"
+answer = "partial"
+evidence = ["test:the_st_2059_2_profile_is_followed_by_address"]
+note = "Unicast negotiation and discovery, for a follower; the others are not built"
 
 [[section.statement]]
 id = "6.12-a"

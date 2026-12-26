@@ -279,7 +279,7 @@ loopback only; such a stream is not announced over SAP, so give its
 receiver the description from `--sdp-out`: a file is replaced whole, and
 with `--sdp-out -` standard output carries only the description, the
 status lines going to standard error), but asking a device to send
-unicast (RTSP SETUP or SIP), and unicast PTP, are not built. Unicast
+unicast (RTSP SETUP or SIP) is not built. Unicast
 receive (a description whose connection address is not a multicast
 group: nothing is joined, the port is bound on every address) is tested
 on loopback only, from a description file and over RTSP, bit for bit; a
@@ -834,6 +834,34 @@ given was 0 (the least of the window, a software stamp's error making
 some samples negative). Not
 tried: a hardware P2P device, or hardware timestamps on a P2P port.
 
+### PTP by address
+
+PTP goes by multicast, and most routers pass none. For a machine on another
+subnet than its clock there is `--ptp-unicast-master ADDR`: it asks the clock
+at that address for its messages (IEEE 1588-2019 16.1, unicast negotiation;
+17.4). Give it up to 8 times: the best of them is followed, as by multicast,
+and another takes over when it goes.
+
+- **What it costs.** The machine only follows: it gives no time to other
+  devices, and neither hears nor sends PTP multicast. Devices that took
+  their time from it need another clock. It needs UDP ports 319 and 320 to
+  itself, and does not start beside another Anyway program or ptp4l.
+- **Which clocks can be asked.** One that serves by address: linuxptp's
+  `ptp4l` with `unicast_listen 1` (tried, version 4.4), or a grandmaster
+  whose papers name unicast PTPv2 with negotiation (none tried).
+- **What the network must pass.** UDP 319 and 320, both ways, between the
+  two addresses. With 319 closed, `anyway ptp` says `granted, but no Sync
+  comes`.
+- **How right it is.** Worse than on one switch. Each router may delay the
+  two directions differently, and the clock is off by half the difference;
+  nothing in PTP shows it. The timestamps are software's. A way of over 10 ms
+  is refused, and said.
+- **Who is heard.** Only the addresses given, and only what they granted. A
+  router or a transparent clock that puts its own address into the messages
+  makes them unheard; `anyway ptp` names the address they come from.
+- **When a clock goes silent.** It is asked again at once, then after 1, 2, 4,
+  8 and every 16 s; every 4 s while there is no other clock.
+
 ### PTP management
 
 A clock answers IEEE 1588-2019 clause 15 management messages in its
@@ -885,7 +913,7 @@ Not built yet: encodings other than L16, L24, L20, AM824 and Anyway Stream's
 F32 (32-bit integer samples, and a registered float payload, of which
 there is none), sending data (non-PCM) in AM824, sending at 352.8 or 384 kHz, the Mac sound card
 at a rate other than 48 kHz, unicast stream
-setup and unicast PTP, following PTP over Wi-Fi, kernel or hardware
+setup, following PTP over Wi-Fi, kernel or hardware
 transmit timestamps, receiving redundant streams in the sound cards
 (ST 2022-7 sending and receiving are built in the library and the
 command: see [st2022-7.md](st2022-7.md)), control (AES70, NMOS),

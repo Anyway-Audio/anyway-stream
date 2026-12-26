@@ -268,7 +268,11 @@ id = "7.3.7-a"
 level = "shall"
 feature = "Each kind of message has a numbering of its own, going up by one"
 answer = "yes"
-evidence = ["test:each_kind_of_message_is_numbered_on_its_own_and_goes_up_by_one"]
+evidence = [
+  "test:each_kind_of_message_is_numbered_on_its_own_and_goes_up_by_one",
+  "test:delay_reqs_go_only_under_a_grant_and_at_its_interval",
+]
+note = "By address, each address has numberings of its own too"
 
 [[section.statement]]
 id = "7.4.2-a"
@@ -598,11 +602,12 @@ evidence = ["ci-test:a_follow_up_is_sent_before_the_next_sync in PTP between two
 [[section.statement]]
 id = "9.5.11.1-a"
 level = "shall"
-feature = "Delay_Req only while following, and by multicast"
+feature = "Delay_Req only while following, and by multicast, unless clocks are followed by address"
 answer = "yes"
 evidence = [
   "ci-test:the_system_clock_s_follower_only_ever_sends_delay_requests in PTP between two processes, on loopback",
   "ci:PTP, RTP, SAP and IGMP over the pair",
+  "test:a_clock_on_the_groups_sends_and_decides_as_before",
 ]
 note = "Nothing is sent while no master is heard; where they go is read off a veth pair"
 
@@ -640,7 +645,7 @@ level = "shall"
 feature = "At random moments, evenly spread from 0 to twice the interval"
 answer = "yes"
 evidence = ["test:delay_req_waits_are_drawn_uniformly_from_0_to_twice_the_interval"]
-note = "The clock wakes when one is due"
+note = "The clock wakes when one is due. To a clock followed by address they keep to 16.1.1 instead (16.1.1-c)"
 
 [[section.statement]]
 id = "9.5.12-a"
@@ -725,7 +730,10 @@ id = "13.3-b"
 level = "shall"
 feature = "The unicast flag is set on unicast messages"
 answer = "yes"
-evidence = ["test:a_unicast_delay_resp_carries_the_unicast_flag_and_a_multicast_one_does_not"]
+evidence = [
+  "test:a_unicast_delay_resp_carries_the_unicast_flag_and_a_multicast_one_does_not",
+  "test:a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over",
+]
 
 [[section.statement]]
 id = "13.3-c"
@@ -939,6 +947,72 @@ evidence = ["test:a_follower_follows_a_master_100_ppm_off"]
 note = "In simulation, within 2 µs"
 
 [[section]]
+clause = "16.1, 17.4"
+title = "Following by address (option, off unless addresses are given)"
+
+[[section.statement]]
+id = "16.1.2-a"
+level = "shall"
+feature = "Off by default: nothing is asked for, granted or answered"
+answer = "yes"
+evidence = [
+  "test:a_clock_on_the_groups_sends_and_decides_as_before",
+  "test:management_is_answered_to_the_table_and_the_own_subnet_only",
+]
+
+[[section.statement]]
+id = "17.4.2-a"
+level = "shall"
+feature = "The clocks to ask are a table that can be set"
+answer = "yes"
+value = "`--ptp-unicast-master`, 1 to 8 IPv4 addresses"
+evidence = [
+  "test:a_table_takes_one_machine_an_entry",
+  "test:the_better_of_two_is_followed_and_the_other_takes_over",
+]
+note = "Asked every 16 s when they refuse, every 2 s while no clock is followed. The table cannot be read by management"
+
+[[section.statement]]
+id = "16.1.1-a"
+level = "shall"
+feature = "Messages are asked for by TLV, for a time, and asked for again before it is over"
+answer = "yes"
+evidence = ["test:a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over"]
+note = "300 s at a time (A.9.4.2), again at half of it. Tried against linuxptp 4.4 between two subnets (`scripts/unicast-ptp-lab.sh`), not against a grandmaster of another make"
+
+[[section.statement]]
+id = "16.1.1-b"
+level = "shall"
+feature = "A grantor's cancel is acknowledged, and what it withdrew is no longer used"
+answer = "yes"
+evidence = [
+  "test:a_clock_that_withdraws_its_time_is_left_for_another",
+  "test:a_cancel_that_cancels_nothing_changes_nothing",
+]
+
+[[section.statement]]
+id = "16.1.1-c"
+level = "shall"
+feature = "Delay_Reqs go by unicast, only under a grant, and 90 % of them within 30 % of its interval"
+answer = "yes"
+evidence = ["test:delay_reqs_go_only_under_a_grant_and_at_its_interval"]
+
+[[section.statement]]
+id = "16.1.1-d"
+level = "shall"
+feature = "A request is answered with a grant or a refusal"
+answer = "no"
+note = "A clock that follows by address answers no request"
+
+[[section.statement]]
+id = "16.1.3-a"
+level = "shall"
+feature = "A cancel is repeated until it is acknowledged"
+answer = "yes"
+value = "3 times at most, 1 s apart; on leaving, once"
+evidence = ["test:leaving_gives_everything_back_once"]
+
+[[section]]
 clause = "Outside"
 title = "What this clock is not"
 
@@ -952,4 +1026,4 @@ value = "neither: one port, an ordinary clock"
 id = "16-a"
 level = "information"
 feature = "Options of clauses 16 and 17"
-value = "none built but 17.8, which strict turns off (I.3.3-a): no unicast negotiation, path trace, security TLV or enhanced accuracy"
+value = "unicast negotiation (16.1) and discovery (17.4), off unless clock addresses are given; and 17.8, which strict turns off (I.3.3-a). No path trace, security TLV or enhanced accuracy"

@@ -13,6 +13,24 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: PTP by address
+
+For a machine that no PTP multicast reaches, as behind a router
+(`anyway-stream`, `anyway-cli`). Off unless asked for; without it nothing
+changes on the wire. Needs `anyway-stream-proto`'s `ptp::signaling`.
+
+- `anyway ptp`, `receive` and `send` take `--ptp-unicast-master ADDR`, up to
+  8 times: the clocks at these addresses are asked for their time (IEEE
+  1588-2019 16.1, 17.4) and the best is followed. The machine then gives no
+  time to others, and says so as it starts. `anyway ptp` says of each address
+  what it does. IPv4 only.
+- In the library `PtpConfig::unicast` and `PtpService::unicast_status()`; new
+  module `ptp_unicast`; `Transmit::to`; `timestamping::Refusal::ByAddress`.
+- `anyway ptp --measure` has `minus_system_tai_ns`: the time given less the
+  system's own.
+- Tried between two subnets against linuxptp 4.4 (`scripts/unicast-ptp-lab.sh`),
+  on one computer. Not tried: a grandmaster of another make, macOS, Windows.
+
 ## Anyway Stream 0.1.0-beta.15 (2026-12-25)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
