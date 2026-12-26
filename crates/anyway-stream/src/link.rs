@@ -338,6 +338,79 @@ fn holders(interface: Ipv4Addr) -> Option<(bool, Vec<u32>)> {
     Some((present, indexes))
 }
 
+/// After a packet that came in on an interface not known to hold the
+/// address, the least time to the next look for such a packet: 100 ms, so
+/// that a flood from another network costs ten looks a second.
+const LOOK_AGAIN_NS: i64 = 100_000_000;
+
+/// The interfaces that hold an address, for a stream sent to it that is
+/// taken only as it comes in on one of them.
+#[derive(Debug)]
+pub(crate) struct Holders {
+    address: Ipv4Addr,
+    /// The system's indexes of those that held it at the last look that
+    /// found any. None: not known yet.
+    indexes: Vec<u32>,
+    next_check_ns: i64,
+    next_again_ns: i64,
+    look: fn(Ipv4Addr) -> Option<(bool, Vec<u32>)>,
+}
+
+impl Holders {
+    /// Those of `address`, looked for now.
+    pub(crate) fn of(address: Ipv4Addr) -> Self {
+        Self::found_by(address, holders)
+    }
+
+    fn found_by(address: Ipv4Addr, look: fn(Ipv4Addr) -> Option<(bool, Vec<u32>)>) -> Self {
+        let mut holders = Holders {
+            address,
+            indexes: Vec::new(),
+            next_check_ns: i64::MIN,
+            next_again_ns: i64::MIN,
+            look,
+        };
+        holders.look_now();
+        holders
+    }
+
+    fn look_now(&mut self) {
+        // While none holds it, those that did are remembered: what comes
+        // in on another is another network's still.
+        if let Some((_, indexes)) = (self.look)(self.address).filter(|(_, i)| !i.is_empty()) {
+            self.indexes = indexes;
+        }
+    }
+
+    /// Looks again, at most once every [`CHECK_NS`].
+    pub(crate) fn poll(&mut self, now_ns: i64) {
+        if now_ns >= self.next_check_ns {
+            self.next_check_ns = now_ns.saturating_add(CHECK_NS);
+            self.look_now();
+        }
+    }
+
+    /// Whether a packet read at `now_ns` that came in on the interface with
+    /// index `on` came in on one that holds the address, or from this
+    /// computer itself. For one that did not, it looks again first, at most
+    /// once every [`LOOK_AGAIN_NS`]: the interface may have been made anew.
+    /// Where either is not known it is taken to have: a stream is not to
+    /// fall silent for it.
+    pub(crate) fn take(&mut self, on: Option<u32>, now_ns: i64) -> bool {
+        // Loopback is the first interface of a system, by its index.
+        const LOOPBACK: u32 = 1;
+        let Some(on) = on.filter(|&on| on != LOOPBACK) else {
+            return true;
+        };
+        let known = |h: &Self| h.indexes.is_empty() || h.indexes.contains(&on);
+        if !known(self) && now_ns >= self.next_again_ns {
+            self.next_again_ns = now_ns.saturating_add(LOOK_AGAIN_NS);
+            self.look_now();
+        }
+        known(self)
+    }
+}
+
 /// Whether the interface holding `address` has a link: a cable with
 /// something at its other end, a Wi-Fi network joined. `None` when the
 /// system cannot say. `Some(false)` too when no interface of this machine
@@ -646,12 +719,6 @@ impl LinkWatch {
     /// another (or its own was made again) since this was last asked.
     fn take_moved_from(&mut self) -> Option<u32> {
         self.moved_from.take()
-    }
-
-    /// The system's index of the interface that held the address at the
-    /// last look that found it, where the system says.
-    pub(crate) fn index(&self) -> Option<u32> {
-        self.index
     }
 
     /// The address watched.
@@ -1236,6 +1303,49 @@ mod tests {
             assert_eq!(membership.poll(&pair.0, now * CHECK_NS), None);
         }
         assert_eq!((membership.moves(), membership.rejoins()), (1, 1));
+    }
+
+    /// Every interface that holds the address counts, one made anew from its
+    /// first packet on; another network's is left out, at ten looks a second
+    /// at most, and also while no interface holds the address.
+    #[test]
+    fn packets_are_taken_by_the_interfaces_that_hold_the_address() {
+        use std::sync::atomic::AtomicUsize;
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static HELD_BY: Mutex<Option<Vec<u32>>> = Mutex::new(None);
+        let looks = || LOOKS.load(Ordering::SeqCst);
+        let held_by = |indexes: Option<&[u32]>| {
+            *HELD_BY.lock().unwrap() = indexes.map(<[u32]>::to_vec);
+        };
+        let look = |_| {
+            LOOKS.fetch_add(1, Ordering::SeqCst);
+            let indexes = HELD_BY.lock().unwrap().clone();
+            indexes.map(|indexes| (!indexes.is_empty(), indexes))
+        };
+        // The system's list cannot be read: all is taken.
+        let mut holders = Holders::found_by(Ipv4Addr::LOCALHOST, look);
+        assert!(holders.take(Some(9), 0));
+        held_by(Some(&[7, 8]));
+        holders.poll(0);
+        for (on, taken) in [(Some(7), true), (Some(8), true), (Some(9), false)] {
+            assert_eq!(holders.take(on, 0), taken, "{on:?}");
+        }
+        assert!(holders.take(Some(1), 0), "from this computer");
+        assert!(holders.take(None, 0));
+        // A flood from another network: ten looks a second.
+        let before = looks();
+        for ms in 0..1_000 {
+            assert!(!holders.take(Some(9), 1_000_000 * ms));
+        }
+        assert_eq!(looks() - before, 9);
+        // Away: the other network's is none of ours.
+        held_by(Some(&[]));
+        holders.poll(CHECK_NS);
+        assert!(!holders.take(Some(9), 2 * CHECK_NS));
+        // Made anew: at its first packet, not at the next look.
+        held_by(Some(&[12]));
+        assert!(holders.take(Some(12), 2 * CHECK_NS + LOOK_AGAIN_NS));
+        assert!(!holders.take(Some(7), 2 * CHECK_NS + LOOK_AGAIN_NS));
     }
 
     /// Not a check: prints what [`link_up`] says of every interface and

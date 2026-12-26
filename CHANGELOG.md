@@ -14,7 +14,7 @@ under them and stay as written.
 ## Unreleased
 
 - **Added** (`anyway-stream`) what a computer in two networks needs to pass sound from one to the other; nothing in the `anyway` command uses it yet, and nothing changes for a stream that does not ask for it:
-  - `ReceiveTarget::by_its_interface_only()`: a stream sent to this computer's own address is taken only as it comes in on that interface, not through the other network's. Linux and macOS (tried on Linux); refused on Windows for now.
+  - `ReceiveTarget::by_its_interface_only()`: a stream sent to this computer's own address is taken only as it comes in on that interface, not through the other network's; by any interface that holds the address, and refused with no interface named (0.0.0.0). Linux and macOS (tried on Linux); refused on Windows for now.
   - `SendConfig::passed_on` and the module `passed_on`: a mark in a stream's description, `a=anyway-passed-on:NETWORK`, that says which network it was passed on from, and `is_passed_on()` to leave such a stream out, so that none goes round for ever. Without it descriptions are byte for byte what they were.
   - `ReceiveSession::transit_seen()`: how long the packets of the last second were under way by our clock. A sender on another clock is told by it, also one whose description says only that its time is traceable.
 

@@ -10,7 +10,8 @@ use crate::ring::Snapshot;
 
 const SECOND_NS: i64 = 1_000_000_000;
 
-/// The packets of one second, by the clock the stream is timed by: how long
+/// The packets of one second, all of one sender at one media clock offset
+/// (a second in which either changes is not told), by the clock the stream is timed by: how long
 /// after the time its timestamp stands for each arrived. On the sender's
 /// clock that is the network's delay and the packet's own length, some
 /// milliseconds at most and never below zero but for the two clocks' error.
@@ -63,12 +64,17 @@ impl Seen {
         (seen, SeenReader(told))
     }
 
+    /// The second starts again at the next packet; what was told stays.
+    pub(crate) fn reset(&mut self) {
+        self.now = NOTHING;
+    }
+
     /// A packet that arrived at local `arrival_ns`, `transit_ns` after its
     /// time; `None` when the clock gives no time: the second starts again.
     /// A few instructions, and no allocation.
     pub(crate) fn note(&mut self, arrival_ns: i64, transit_ns: Option<i64>) {
         let Some(transit) = transit_ns else {
-            self.now = NOTHING;
+            self.reset();
             return;
         };
         if self.now.packets > 0 && arrival_ns.saturating_sub(self.began_ns) >= SECOND_NS {

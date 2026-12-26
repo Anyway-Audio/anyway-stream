@@ -20,7 +20,7 @@ use crate::anchor::{
 use crate::clock::{ClockModel, ClockSource, MediaClock};
 use crate::leg_times::LegTimes;
 use crate::leg_watch::LegWatch;
-use crate::link::{LinkChange, LinkWatch, Membership};
+use crate::link::{Holders, LinkChange, Membership};
 use crate::media_clock::MediaClockKind;
 use crate::merge::{Disagreement, MergeConfig, Merger, Offer, LEG_COUNT_WORDS, MAX_LEGS};
 pub use crate::merge::{LegCounts, LegCountsReader, LegState, ReceiverClass};
@@ -488,8 +488,11 @@ impl ReceiveTarget {
     /// always taken so: see [`net::open_receiver`].) What this computer sends
     /// itself is taken.
     ///
-    /// Starting is refused for a unicast stream not sent to the interface's
-    /// address (InvalidInput), and where the system does not say on which
+    /// Where several interfaces hold the address, it is taken by any of them.
+    ///
+    /// Starting is refused with no interface named (0.0.0.0) and for a
+    /// unicast stream not sent to the interface's address (both
+    /// InvalidInput), and where the system does not say on which
     /// interface a packet came in (Unsupported: Windows for now).
     pub fn by_its_interface_only(mut self) -> ReceiveTarget {
         self.held = true;
@@ -1007,9 +1010,9 @@ struct LegSocket {
     /// says where each was sent: a leg of two or more, whose socket could
     /// otherwise be handed another leg's packets.
     sent_to: Option<Ipv4Addr>,
-    /// The interface packets are taken from, looked up once a second, when
-    /// the leg is held to it (unicast only).
-    held: Option<LinkWatch>,
+    /// The interfaces packets are taken from, when the leg is held to those
+    /// that hold its address (unicast only).
+    held: Option<Holders>,
     /// Whether the group is joined for those sources.
     ssm: bool,
     /// When the interface went away, while it is away.
@@ -1105,7 +1108,7 @@ impl LegSocket {
                     "this system does not say on which interface a packet came in",
                 ))
             }
-            true => Some(LinkWatch::new(leg.interface)),
+            true => Some(Holders::of(leg.interface)),
             false => None,
         };
         let mut membership = if ssm {
@@ -1135,16 +1138,17 @@ impl LegSocket {
     /// [`ReceiveSession::start_from`]).
     ///
     /// On a leg of two or more, also a packet said to be sent to another
-    /// address than the leg's (see [`LegSocket::open`]).
-    fn foreign(&self, addressing: &net::Addressing) -> bool {
+    /// address than the leg's (see [`LegSocket::open`]), and on one held to
+    /// its interface, one that came in on another. Read at `now_ns`.
+    fn foreign(&mut self, addressing: &net::Addressing, now_ns: i64) -> bool {
         let elsewhere = self
             .sent_to
             .is_some_and(|own| addressing.destination.is_some_and(|to| to != own));
         elsewhere
             || self
                 .held
-                .as_ref()
-                .is_some_and(|held| !came_in_on(held.index(), addressing.interface))
+                .as_mut()
+                .is_some_and(|held| !held.take(addressing.interface, now_ns))
             || !self.allowed.is_empty()
                 && addressing
                     .source
@@ -1172,19 +1176,6 @@ impl LegSocket {
                     .flatten()
             });
         }
-    }
-}
-
-/// Whether a packet that came in on the interface with index `on` came in
-/// on the one with index `own`, or from this computer itself. While either
-/// is not known (the interface away, say) it is taken to have: a stream is
-/// not to fall silent for it.
-fn came_in_on(own: Option<u32>, on: Option<u32>) -> bool {
-    // Loopback is the first interface of a system, by its index.
-    const LOOPBACK: u32 = 1;
-    match (own, on) {
-        (Some(own), Some(on)) => on == own || on == LOOPBACK,
-        _ => true,
     }
 }
 
@@ -1746,6 +1737,13 @@ impl ReceiveSession {
             join: !sources.is_empty(),
             allowed: sources,
         };
+        if held && interface.is_unspecified() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a stream is to be taken only as it comes in on its interface, but none is \
+                 named: 0.0.0.0 stands for any",
+            ));
+        }
         let legs = [LegPlan {
             held: held && !stream.destination.is_multicast(),
             ..LegPlan::of(interface, stream, check)
@@ -2710,7 +2708,7 @@ impl ReceiveSession {
                         let read_from = read_from.unwrap_or(0);
                         let (received, addressing) = match result {
                             // Left out for its source (see `start_from`).
-                            Ok((_, addressing)) if legs[read_from].foreign(&addressing) => {
+                            Ok((_, addressing)) if legs[read_from].foreign(&addressing, now) => {
                                 foreign.fetch_add(1, Ordering::Relaxed);
                                 if let Some(merging) = &mut merging {
                                     merging.foreign[read_from] += 1;
@@ -2831,6 +2829,12 @@ impl ReceiveSession {
                                 || reanchoring.holding()
                             {
                                 sync.reset();
+                            }
+                            // The second told is of one sender at one offset.
+                            // Not begun anew by a hold: a sender too far off
+                            // to be played is to be told of all the same.
+                            if !restarted.is_empty() || offset_changed || arrival_timed {
+                                seen.reset();
                             }
                             for kind in restarted {
                                 actions.extend(reanchoring.restarted(arrival, kind, &mut noticed));
@@ -4147,17 +4151,6 @@ pub(crate) mod tests {
         let ppm = found.expect("found");
         assert!((ppm + 100.0).abs() < 2.0, "{ppm}");
         assert!(spare.settled());
-    }
-
-    /// Only a packet known to have come in on another interface is left out,
-    /// and never this computer's own.
-    #[test]
-    fn a_leg_held_to_its_interface_leaves_out_what_is_known_to_be_elsewheres() {
-        assert!(came_in_on(Some(7), Some(7)));
-        assert!(!came_in_on(Some(7), Some(9)));
-        assert!(came_in_on(Some(7), Some(1)), "from this computer");
-        assert!(came_in_on(None, Some(9)));
-        assert!(came_in_on(Some(7), None));
     }
 
     /// With no interface named there is none to hold a stream to: refused,
