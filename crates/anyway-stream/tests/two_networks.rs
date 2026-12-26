@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! A computer in two networks (two cards, two VLANs, two bridges) hears
+//! only the one it was asked to listen in, also when both use the same
+//! multicast group and another socket or program of this computer listens
+//! to it in the other network. And what it should hear goes on: a stream
+//! sent to its address, one from this computer itself, and one whose
+//! interface address moves to another interface.
+//!
+//! Linux only, ignored by default, and each test does nothing unless
+//! `ANYWAY_STREAM_TWO_NETWORKS=PID_A,PID_B,INTERFACE_A` names a process in
+//! each sender's network namespace and the interface of the first network.
+//! `scripts/two-networks.sh` makes the namespaces and runs this in each
+//! arrangement. Never on a real network: documentation addresses only
+//! (RFC 5737), and the script's own namespaces.
+
+#![cfg(target_os = "linux")]
+
+#[path = "../src/env_alias.rs"]
+mod env_alias;
+
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyway_dns::browser::BrowseEvent;
+use anyway_dns::driver::{InterfaceChoice, Mdns, MdnsConfig};
+use anyway_dns::responder::ServiceSpec;
+use anyway_dns::sd::ServiceType;
+use anyway_stream::browse::{Browser, Lookup, StreamEvent};
+use anyway_stream::net;
+use anyway_stream::proto::pcm::Encoding;
+use anyway_stream::proto::sap;
+use anyway_stream::proto::sdp::{RefClock, StreamInfo};
+use anyway_stream::receive_session::{
+    Leg, LegState, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiverClass, RedundancyOptions,
+    StreamDescription,
+};
+use anyway_stream::redescribe::DescriptionSource;
+use anyway_stream::sender::Packetizer;
+
+/// This computer's addresses, and the senders'.
+const HERE_A: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
+const HERE_B: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2);
+const SENDER_A: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+const SECOND_IN_A: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 3);
+const SENDER_B: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+
+const GROUP: Ipv4Addr = Ipv4Addr::new(239, 69, 250, 90);
+const PORT: u16 = 5004;
+const FRAMES: u32 = 48;
+/// What the right device sends, and the wrong one.
+const RIGHT: f32 = 0.25;
+const WRONG: f32 = -0.25;
+
+struct Networks {
+    a: u32,
+    b: u32,
+    interface_a: String,
+    _one_at_a_time: MutexGuard<'static, ()>,
+}
+
+fn networks() -> Option<Networks> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let Ok(value) = env_alias::var("ANYWAY_STREAM_TWO_NETWORKS") else {
+        eprintln!("skipped: run scripts/two-networks.sh");
+        return None;
+    };
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut parts = value.split(',');
+    let mut next = || parts.next().expect("PID_A,PID_B,INTERFACE_A");
+    Some(Networks {
+        a: next().parse().unwrap(),
+        b: next().parse().unwrap(),
+        interface_a: next().to_string(),
+        _one_at_a_time: turn,
+    })
+}
+
+/// Runs `make` in the network namespace of process `pid`: the sockets and
+/// threads it makes stay there.
+fn inside<T: Send>(pid: u32, make: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let there = std::fs::File::open(format!("/proc/{pid}/ns/net")).unwrap();
+                // SAFETY: an open namespace file; only this thread moves.
+                let done = unsafe { libc::setns(there.as_raw_fd(), libc::CLONE_NEWNET) };
+                assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+                make()
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+/// A device: a socket in the namespace of `pid` that sends from `from`,
+/// and the RTP packets it sends.
+struct Device {
+    socket: UdpSocket,
+    packetizer: Packetizer,
+    level: f32,
+    next: u32,
+}
+
+impl Device {
+    fn at(pid: u32, from: Ipv4Addr, ssrc: u32, level: f32) -> Device {
+        let socket = inside(pid, || {
+            let socket = net::open_sender(from, 8, 0).unwrap();
+            // The interface, by its own index: B holds two addresses.
+            let far = net::interfaces()
+                .into_iter()
+                .find(|(name, _)| name == "far")
+                .unwrap()
+                .1;
+            socket2::SockRef::from(&socket)
+                .set_multicast_if_v4(&far)
+                .unwrap();
+            socket
+        });
+        Device::new(socket, ssrc, level)
+    }
+
+    fn new(socket: UdpSocket, ssrc: u32, level: f32) -> Device {
+        Device {
+            socket,
+            packetizer: Packetizer::new(97, Encoding::L24, 2, ssrc, 1000),
+            level,
+            next: 0,
+        }
+    }
+
+    fn send(&mut self, to: Ipv4Addr) {
+        let samples = vec![self.level; FRAMES as usize * 2];
+        let mut out = Vec::new();
+        self.packetizer
+            .packet(self.next * FRAMES, &samples, &mut out);
+        self.next += 1;
+        // Nobody there is no failure here.
+        let _ = self.socket.send_to(&out, SocketAddrV4::new(to, PORT));
+    }
+}
+
+/// The devices send to `to`, a packet a millisecond each, `count` times.
+fn play(devices: &mut [&mut Device], to: Ipv4Addr, count: u32) {
+    let start = Instant::now();
+    for i in 0..count {
+        for device in devices.iter_mut() {
+            device.send(to);
+        }
+        let due = start + Duration::from_millis(u64::from(i) + 1);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+fn stream(destination: Ipv4Addr) -> StreamInfo {
+    StreamInfo {
+        name: "programme".to_string(),
+        origin: SENDER_A,
+        session_id: 1,
+        session_version: 1,
+        destination,
+        port: PORT,
+        ttl: 8,
+        payload_type: 97,
+        encoding: Encoding::L24,
+        sample_rate: 48_000,
+        channels: 2,
+        frames_per_packet: FRAMES,
+        ref_clock: RefClock::Local,
+        media_clock_offset: Some(0),
+        source: None,
+    }
+}
+
+fn session(interface: Ipv4Addr, destination: Ipv4Addr) -> ReceiveSession {
+    ReceiveSession::start(
+        interface,
+        &stream(destination),
+        None,
+        ReceiveOptions::default(),
+    )
+    .expect("a session")
+}
+
+/// Another program that listens to `group` in the second network.
+fn another_program(group: Ipv4Addr, port: u16) -> UdpSocket {
+    net::open_receiver(group, port, HERE_B, true).expect("joins")
+}
+
+/// How many of the first `packets` packets are held as audio of the right
+/// device, and of the wrong one.
+fn audio(session: &ReceiveSession, packets: u32) -> (u32, u32) {
+    let mut reader = session.reader();
+    let mut out = vec![0.0f32; FRAMES as usize * 2];
+    let (mut right, mut wrong) = (0, 0);
+    for i in 0..packets {
+        reader.read(i * FRAMES, &mut out);
+        right += u32::from(out[0] > 0.1);
+        wrong += u32::from(out[0] < -0.1);
+    }
+    (right, wrong)
+}
+
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn a_stream_is_not_taken_from_the_other_network() {
+    let Some(n) = networks() else { return };
+    let heard = session(HERE_A, GROUP);
+    let _other = another_program(GROUP, PORT);
+    let mut wrong = Device::at(n.b, SENDER_B, 0xB, WRONG);
+    let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+    // The other network's device is there first, then both.
+    play(&mut [&mut wrong], GROUP, 200);
+    let counts = heard.counts();
+    println!("measured: the other network alone: {counts:?}");
+    println!(
+        "measured: audio held (right, wrong): {:?}",
+        audio(&heard, 200)
+    );
+    assert_eq!(counts.packets, 0, "the other network's device is played");
+    play(&mut [&mut right, &mut wrong], GROUP, 200);
+    let (right, wrong) = audio(&heard, 200);
+    assert!(right > 190, "{right} right, {wrong} wrong");
+    assert_eq!(wrong, 0);
+    assert_eq!(heard.counts().other_senders, 0);
+}
+
+/// A description that names its sender: the check on arrival leaves out
+/// the other network's device, but not one that has the same address
+/// there.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn nor_when_the_sender_is_named_and_has_its_address_in_both() {
+    let Some(n) = networks() else { return };
+    let mut taken = Vec::new();
+    for (from, what) in [
+        (SENDER_B, "another address"),
+        (SENDER_A, "the same address"),
+    ] {
+        for joined_for in [false, true] {
+            let options = ReceiveOptions::default();
+            let info = stream(GROUP);
+            let heard = match joined_for {
+                false => ReceiveSession::start_from(HERE_A, &info, None, options, SENDER_A),
+                true => {
+                    let fixed = DescriptionSource::Fixed;
+                    ReceiveSession::start_filtered(HERE_A, &info, None, options, fixed, &[SENDER_A])
+                }
+            }
+            .expect("a session");
+            let _other = another_program(GROUP, PORT);
+            let mut wrong = Device::at(n.b, from, 0xB, WRONG);
+            play(&mut [&mut wrong], GROUP, 100);
+            println!(
+                "measured: {what}, joined for the sender {joined_for}: {} taken, {} left out",
+                heard.counts().packets,
+                heard.foreign_packets()
+            );
+            taken.push(heard.counts().packets);
+            let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+            play(&mut [&mut right], GROUP, 100);
+            let (right, _) = audio(&heard, 100);
+            assert!(right > 90, "{right} right");
+        }
+    }
+    assert_eq!(taken, [0; 4]);
+}
+
+fn on_two_paths(legs: [Leg; 2]) -> ReceiveSession {
+    ReceiveSession::start_redundant(
+        &legs,
+        ReceiveClock::Ptp(None),
+        ReceiveOptions::default(),
+        RedundancyOptions::new(ReceiverClass::A),
+        StreamDescription::of(&legs[0].stream),
+    )
+    .expect("a session on two legs")
+}
+
+/// ST 2022-7, one group in both networks, told apart by the senders named:
+/// one path cut, the other's packets must not pass for its, or the stream
+/// is called protected and is not.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn a_path_that_is_cut_is_not_kept_up_by_the_other() {
+    let Some(n) = networks() else { return };
+    let heard = on_two_paths([
+        Leg::new(HERE_A, &stream(GROUP)).only_from(SENDER_A),
+        Leg::new(HERE_B, &stream(GROUP)).only_from(SENDER_B),
+    ]);
+    let mut a = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+    let mut b = Device::at(n.b, SENDER_B, 0xA, RIGHT);
+    let taken = |leg| heard.leg_counts(leg).unwrap();
+    play(&mut [&mut a, &mut b], GROUP, 300);
+    assert!(heard.protected());
+    let before = [taken(0), taken(1)];
+    play(&mut [&mut a], GROUP, 300);
+    println!(
+        "measured: {before:?}, then the second cut: {:?}, {:?}, left out {} and {}",
+        taken(1),
+        heard.leg_state(1),
+        heard.leg_foreign_packets(0),
+        heard.leg_foreign_packets(1)
+    );
+    assert_eq!(taken(1).packets, before[1].packets);
+    assert_ne!(heard.leg_state(1), Some(LegState::Active));
+    assert!(!heard.protected(), "called protected on one path");
+    assert_eq!([before[0].duplicates, before[1].duplicates], [0, 0]);
+    assert!(taken(0).packets > 590 && before[1].packets > 290);
+    assert_eq!(heard.leg_foreign_packets(0), 0);
+    assert_eq!(heard.leg_foreign_packets(1), 0);
+}
+
+/// ST 2022-7, a group for each path, no sender named: a device that sends
+/// to the first path's group in the second network is not the stream.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn a_path_does_not_take_its_group_from_the_other_network() {
+    let Some(n) = networks() else { return };
+    let second = Ipv4Addr::new(239, 69, 250, 91);
+    let heard = on_two_paths([
+        Leg::new(HERE_A, &stream(GROUP)),
+        Leg::new(HERE_B, &stream(second)),
+    ]);
+    let _other = another_program(GROUP, PORT);
+    let mut wrong = Device::at(n.b, SENDER_B, 0xB, WRONG);
+    play(&mut [&mut wrong], GROUP, 100);
+    let first = heard.leg_counts(0).unwrap().packets;
+    println!(
+        "measured: alone: {first} taken, audio (right, wrong) {:?}",
+        audio(&heard, 100)
+    );
+    let mut a = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+    let mut b = Device::at(n.b, SENDER_B, 0xA, RIGHT);
+    let start = Instant::now();
+    for i in 0..300u64 {
+        a.send(GROUP);
+        b.send(second);
+        wrong.send(GROUP);
+        let due = start + Duration::from_millis(i + 1);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let (right, played_wrong) = audio(&heard, 400);
+    println!("measured: with the stream: {right} right, {played_wrong} wrong of 300");
+    assert_eq!(first, 0);
+    assert!(right > 290 && played_wrong == 0);
+}
+
+/// SAP: what is announced in the other network is not listed.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn announcements_are_told_by_the_network_they_come_in_on() {
+    let Some(n) = networks() else { return };
+    let mut here = Browser::start(HERE_A, &Lookup::Multicast).expect("a browser");
+    let mut there = Browser::start(HERE_B, &Lookup::Multicast).expect("a browser");
+    let announce = |pid, from, name: &str, id| {
+        let device = Device::at(pid, from, 1, RIGHT);
+        let mut described = stream(GROUP);
+        described.name = name.to_string();
+        described.origin = from;
+        described.session_id = u64::from(id);
+        let packet = sap::write(false, id, from, &described.to_sdp());
+        for _ in 0..3 {
+            device
+                .socket
+                .send_to(&packet, (sap::MULTICAST, sap::PORT))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    announce(n.a, SENDER_A, "in A", 1);
+    announce(n.b, SENDER_B, "in B", 2);
+    let listed = |browser: &mut Browser| {
+        let mut events = Vec::new();
+        for _ in 0..12 {
+            browser.poll(&mut events).unwrap();
+        }
+        let mut names: Vec<String> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                StreamEvent::Found { stream, .. } => Some(stream.name),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let (in_a, in_b) = (listed(&mut here), listed(&mut there));
+    println!("measured: listed in A {in_a:?}, in B {in_b:?}");
+    assert_eq!(in_a, ["in A"]);
+    assert_eq!(in_b, ["in B"]);
+}
+
+/// Multicast DNS, as `RavennaBrowser` starts it: a driver for each
+/// interface never lists what is in the other network. Whether each finds
+/// what is in its own is only said: with `anyway-dns` 0.1.0-beta.15, two
+/// drivers of one program on two interfaces may each be handed the other's
+/// packets (`SO_REUSEPORT`, see `net::open_receiver`), and drop them.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn names_are_never_told_of_the_other_network() {
+    let Some(n) = networks() else { return };
+    let service = || ServiceType::new("_rtsp._tcp", "local").unwrap();
+    let start = |address: Ipv4Addr| {
+        let mut config = MdnsConfig::default();
+        config.interfaces = InterfaceChoice::Addresses(vec![address]);
+        Mdns::start(config).expect("a driver")
+    };
+    let browsers = [start(HERE_A), start(HERE_B)];
+    let browses = browsers
+        .each_ref()
+        .map(|mdns| mdns.browse(vec![service()]).unwrap());
+    let devices = [
+        inside(n.a, || start(SENDER_A)),
+        inside(n.b, || start(SENDER_B)),
+    ];
+    let _registered = [("in A", &devices[0]), ("in B", &devices[1])].map(|(name, mdns)| {
+        mdns.register(ServiceSpec::new(name, service(), 554))
+            .unwrap()
+    });
+    let mut found = [Vec::new(), Vec::new()];
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        for (browse, found) in browses.iter().zip(&mut found) {
+            if let Some(BrowseEvent::Found(info)) = browse.recv_timeout(Duration::from_millis(20)) {
+                found.push(info.instance);
+            }
+        }
+    }
+    let astray = browsers
+        .each_ref()
+        .map(|mdns| mdns.stats().unwrap().wrong_interface);
+    println!("measured: found {found:?}, handed the other network's packets {astray:?}");
+    assert!(!found[0].contains(&"in B".to_string()));
+    assert!(!found[1].contains(&"in A".to_string()));
+}
+
+/// Sockets on one group and port in both networks, two in the first (two
+/// programs), one in the second: each is given its own network's packets,
+/// all of them, whatever ports the senders have. Bound to the group, as an
+/// audio session's, or to the port, as a PTP service's.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn every_socket_gets_its_own_networks_packets_and_no_others() {
+    let Some(n) = networks() else { return };
+    let mut wrong = Vec::new();
+    for bind_group in [true, false] {
+        for port in 6000..6020 {
+            let open = |here| {
+                let socket = net::open_receiver(GROUP, port, here, bind_group).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(20)))
+                    .unwrap();
+                socket
+            };
+            let sockets = [open(HERE_A), open(HERE_A), open(HERE_B)];
+            let [a, b] =
+                [(n.a, SENDER_A), (n.b, SENDER_B)].map(|(pid, from)| Device::at(pid, from, 1, 0.0));
+            for _ in 0..5 {
+                a.socket.send_to(b"A", (GROUP, port)).unwrap();
+                b.socket.send_to(b"B", (GROUP, port)).unwrap();
+            }
+            let heard = sockets.each_ref().map(|socket| {
+                let (mut buf, mut heard) = ([0; 8], String::new());
+                while let Ok(length) = socket.recv(&mut buf) {
+                    heard.push_str(std::str::from_utf8(&buf[..length]).unwrap());
+                }
+                heard
+            });
+            if heard != ["AAAAA", "AAAAA", "BBBBB"] {
+                wrong.push((bind_group, port, heard));
+            }
+        }
+    }
+    println!("measured: {} of 40 wrong: {:?}", wrong.len(), wrong.first());
+    assert!(wrong.is_empty());
+}
+
+/// Two streams on one group and port in one network, told apart by their
+/// senders, each joined for its own (IGMPv3): each is heard.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn two_streams_of_one_group_are_told_apart_by_their_senders() {
+    let Some(n) = networks() else { return };
+    let mut heard = Vec::new();
+    for _ in 0..8 {
+        let from = |sender| {
+            let (info, options) = (stream(GROUP), ReceiveOptions::default());
+            let fixed = DescriptionSource::Fixed;
+            ReceiveSession::start_filtered(HERE_A, &info, None, options, fixed, &[sender]).unwrap()
+        };
+        let (one, two) = (from(SENDER_A), from(SECOND_IN_A));
+        let mut first = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+        let mut second = Device::at(n.a, SECOND_IN_A, 0xB, WRONG);
+        play(&mut [&mut first, &mut second], GROUP, 50);
+        heard.push((one.counts().packets, two.counts().packets));
+    }
+    println!("measured: taken, of 50 each: {heard:?}");
+    assert!(heard.iter().all(|&(a, b)| a > 45 && b > 45));
+}
+
+/// What must go on: a stream sent to this computer's own address, whatever
+/// interface it comes in on, and one this computer sends itself.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn a_unicast_stream_and_this_computers_own_are_heard() {
+    let Some(n) = networks() else { return };
+    let heard = session(HERE_A, HERE_A);
+    let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+    play(&mut [&mut right], HERE_A, 100);
+    assert!(heard.counts().packets > 90, "{:?}", heard.counts());
+    drop(heard);
+
+    // To the first network's address, in by the second.
+    let ip = |pid: Option<u32>, words: &str| {
+        let mut command = match pid {
+            Some(pid) => {
+                let mut command = Command::new("nsenter");
+                command.args(["-t", &pid.to_string(), "-n", "ip"]);
+                command
+            }
+            None => Command::new("ip"),
+        };
+        let done = command.args(words.split(' ')).status().unwrap();
+        assert!(done.success(), "ip {words}");
+    };
+    ip(
+        Some(n.b),
+        "route add 198.51.100.2/32 dev far src 203.0.113.1",
+    );
+    let heard = session(HERE_A, HERE_A);
+    let mut right = Device::at(n.b, SENDER_B, 0xA, RIGHT);
+    play(&mut [&mut right], HERE_A, 100);
+    ip(Some(n.b), "route del 198.51.100.2/32 dev far");
+    assert!(heard.counts().packets > 90, "{:?}", heard.counts());
+    drop(heard);
+
+    for own in [HERE_A, Ipv4Addr::LOCALHOST] {
+        let heard = session(own, GROUP);
+        let sender = net::open_sender(own, 8, 0).unwrap();
+        let mut right = Device::new(sender, 0xA, RIGHT);
+        play(&mut [&mut right], GROUP, 100);
+        assert!(heard.counts().packets > 90, "{own}: {:?}", heard.counts());
+    }
+}
+
+/// With no interface named (0.0.0.0) there is no other network: heard as
+/// ever wherever this computer listens.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn with_no_interface_named_every_network_is_heard() {
+    let Some(n) = networks() else { return };
+    let ip = |words: &str| {
+        let done = Command::new("ip").args(words.split(' ')).status().unwrap();
+        assert!(done.success(), "ip {words}");
+    };
+    ip(&format!("route add 224.0.0.0/4 dev {}", n.interface_a));
+    let heard = session(Ipv4Addr::UNSPECIFIED, GROUP);
+    ip(&format!("route del 224.0.0.0/4 dev {}", n.interface_a));
+    let _other = another_program(GROUP, PORT);
+    let mut right = Device::at(n.b, SENDER_B, 0xA, RIGHT);
+    play(&mut [&mut right], GROUP, 100);
+    assert!(heard.counts().packets > 90, "{:?}", heard.counts());
+}
+
+/// The address moves to another interface while the stream plays (a card
+/// put in a bridge, as a virtual machine host does), and another program
+/// listens there: the stream goes on. Named to run last: it changes the
+/// first network's interface, and puts it back.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn z_a_stream_goes_on_when_its_address_moves_to_another_interface() {
+    let Some(n) = networks() else { return };
+    let batch = |lines: &str| {
+        use std::io::Write;
+        let mut ip = Command::new("ip")
+            .args(["-batch", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        ip.stdin
+            .take()
+            .unwrap()
+            .write_all(lines.as_bytes())
+            .unwrap();
+        assert!(ip.wait().unwrap().success(), "{lines}");
+    };
+    if n.interface_a.starts_with("br-") {
+        eprintln!("a bridge cannot be put in a bridge: skipped");
+        return;
+    }
+    let card = &n.interface_a;
+    for (sources, others) in [(false, true), (false, false), (true, false)] {
+        batch("link add br-new type bridge forward_delay 0\n");
+        let heard = match sources {
+            false => session(HERE_A, GROUP),
+            true => ReceiveSession::start_filtered(
+                HERE_A,
+                &stream(GROUP),
+                None,
+                ReceiveOptions::default(),
+                DescriptionSource::Fixed,
+                &[SENDER_A],
+            )
+            .unwrap(),
+        };
+        let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+        play(&mut [&mut right], GROUP, 1500);
+        assert!(heard.counts().packets > 1400, "{:?}", heard.counts());
+        batch(&format!(
+            "link set {card} master br-new\naddr del {HERE_A}/24 dev {card}\n\
+             addr add {HERE_A}/24 dev br-new\nlink set br-new up\n"
+        ));
+        let _other = others.then(|| net::open_receiver(GROUP, PORT, HERE_A, true).unwrap());
+        let before = heard.counts().packets;
+        play(&mut [&mut right], GROUP, 4000);
+        let after = heard.counts().packets - before;
+        println!("measured: named {sources}, another program {others}: {after} of 4000 after it");
+        batch(&format!(
+            "addr del {HERE_A}/24 dev br-new\nlink set {card} nomaster\nlink del br-new\n\
+             addr add {HERE_A}/24 dev {card}\n"
+        ));
+        assert!(after > 2000, "{after} of 4000 heard");
+        drop(heard);
+    }
+}
