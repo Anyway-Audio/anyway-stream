@@ -3432,6 +3432,7 @@ impl Follower {
             }
             return;
         };
+        let mut late = false;
         // The master's time is where it was: the way has changed, and this is
         // how long it is.
         if let (true, Some(fit), Some(last)) = (usable, &self.fit, by_address.exchanges.back()) {
@@ -3443,8 +3444,15 @@ impl Follower {
                 self.settle_doubt(&[(tx_ns, right)], bound);
                 return;
             }
+            // The Delay_Req came when it should have, so the master's time did
+            // not move: it is the Syncs that are late.
+            let this_way = by_address.exchanges.iter().filter(|e| e.this_way);
+            let shortest_ns = this_way.map(|e| e.way_ns).min();
+            late = expected.zip(shortest_ns).is_some_and(|(expected, way_ns)| {
+                (last.offset_ns - expected + last.way_ns - way_ns).abs() <= alike_ns
+            });
         }
-        if usable && !doubt.shorter && agrees(delay.max(0)) {
+        if usable && !doubt.shorter && !late && agrees(delay.max(0)) {
             // The way is as it was: the master's time moved, or it was noise.
             by_address.doubted = None;
             self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0)));

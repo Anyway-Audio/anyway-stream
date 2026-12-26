@@ -927,8 +927,8 @@ fn a_blind_request_in_a_served_machines_name_prolongs_no_syncs() {
     }
     let out = net.sent_to(near(77)) - before;
     println!("10 blind messages in a served machine's name: {out} octets");
-    // Half a minute of what was granted by name, and Announces.
-    assert!(out < 100_000, "{out}");
+    // Half a minute of what was granted by name, and 500 s of Announces.
+    assert!(out < 120_000, "{out}");
 }
 
 /// Forged from beyond the link, again and again, in more names than there are

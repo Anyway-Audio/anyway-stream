@@ -389,14 +389,8 @@ fn of_a_change_in_one_direction_half_stays() {
         } else {
             assert!(!net.client.status().locked());
         }
-        // One about the lock's bound, 1 ms, is in it whole for a second or two,
-        // and may cost the lock for as long: the exchange before, which waited
-        // less, goes on counting. The other choice is to let Syncs held up for
-        // a second move the time (`syncs_held_up_for_a_second_move_no_time`),
-        // and a busy line is common, a way that changes in one direction alone
-        // rare.
-        assert!(seen.worst_ns < (half + 200_000).max(1_500_000), "{seen:?}");
-        assert!(back_us > 20_000 || seen.wrong_s < 3.0, "{seen:?}");
+        // One within the lock's bound, 1 ms, is in it whole at first.
+        assert!(seen.worst_ns < (half + 200_000).max(1_100_000), "{seen:?}");
     }
 }
 
@@ -571,12 +565,13 @@ fn delay_reqs_held_up_alone_move_no_time() {
 
 /// A busy line towards this side holds the Syncs up for a second, and nothing
 /// else. That makes the way of an exchange look longer, not shorter, and the
-/// time stays, however few the Syncs are. Before: up to 0.96 ms off at 8 a
-/// second, 2.0 ms at one a second, or no time for some seconds.
+/// time stays, however few the Syncs are; the lock may go while they are late
+/// by more than it allows. Before: 0.95 to 2 ms off for a second or more, and
+/// at one Sync a second 7 s without a time for each time.
 #[test]
 fn syncs_held_up_for_a_second_move_no_time() {
     for log in [0, -1, -3, -4] {
-        for held_us in [600, 1_900, 4_000] {
+        for held_us in [600, 1_200, 1_900, 2_100, 4_000] {
             let mut all = Seen::default();
             for moment in 0..8u64 {
                 let mut net = one();
@@ -591,11 +586,20 @@ fn syncs_held_up_for_a_second_move_no_time() {
                 net.servers[0].back_ns = None;
                 let after = net.see(28.0);
                 all.without_s += held.without_s + after.without_s;
+                all.wrong_s += held.wrong_s + after.wrong_s;
                 all.worst_ns = all.worst_ns.max(held.worst_ns).max(after.worst_ns);
             }
-            println!("Sync 2^{log} s, held up by {held_us} us: {all:?}");
-            assert!(all.worst_ns < 300_000, "2^{log} s, {held_us} us: {all:?}");
-            assert_eq!(all.without_s, 0.0, "2^{log} s, {held_us} us");
+            println!("Sync 2^{log} s, held up by {held_us} us, 8 times: {all:?}");
+            // At 16 a second, late ones fill the window the lock is claimed on
+            // within the second, and the time follows them for a moment.
+            let (most_ns, wrong_s) = if log == -4 {
+                (1_300_000, 0.5)
+            } else {
+                (100_000, 0.0)
+            };
+            assert!(all.worst_ns < most_ns, "2^{log} s, {held_us} us: {all:?}");
+            assert!(all.wrong_s <= wrong_s, "2^{log} s, {held_us} us: {all:?}");
+            assert!(all.without_s < 14.0, "2^{log} s, {held_us} us: {all:?}");
         }
     }
 }
