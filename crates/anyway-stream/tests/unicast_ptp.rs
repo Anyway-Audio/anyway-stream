@@ -64,9 +64,7 @@ impl Server {
         assert_eq!(clock.status().role, Role::Master);
         let sockets = ports.map(|port| {
             let socket = UdpSocket::bind((THERE, port)).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_millis(1)))
-                .unwrap();
+            socket.set_nonblocking(true).unwrap();
             socket
         });
         Server {
@@ -115,6 +113,10 @@ impl Server {
             if done(self) {
                 return true;
             }
+            // Not a wait for either socket: a Delay_Req on the other would be
+            // stamped as late as that takes, 2 ms and more, and the follower
+            // would be off by half of it.
+            std::thread::sleep(Duration::from_micros(100));
         }
         false
     }
