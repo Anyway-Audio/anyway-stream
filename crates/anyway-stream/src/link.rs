@@ -23,6 +23,12 @@
 //! makes the leave do the work) and the owner told. A join that fails is
 //! tried again at the next check.
 //!
+//! An address found on another interface than before without having been
+//! missed (a card put in a bridge, an adapter plugged in again between two
+//! looks) says nothing to the owner, but the group is left on the old
+//! interface and joined on the new one: a socket hears a group only on the
+//! interface it joined it on.
+//!
 //! A link that returns with the address kept is another matter. The system
 //! keeps the groups and tells nobody, but a switch that forwards multicast
 //! only where it is asked for (IGMP snooping) forgot, when the link went,
@@ -271,14 +277,26 @@ static AWAY_FOR_TEST: AtomicU32 = AtomicU32::new(0);
 /// interface's, though only 127.0.0.1 is listed). Reads the system's list
 /// of addresses: not for a real-time thread.
 pub fn interface_present(interface: Ipv4Addr) -> bool {
+    look_for(interface, None).0
+}
+
+/// As [`interface_present`], with the system's index of the interface that
+/// holds the address: `known` while that one does, among others or not, or
+/// when it cannot be told.
+fn look_for(interface: Ipv4Addr, known: Option<u32>) -> (bool, Option<u32>) {
     if away_for_test(interface) {
-        return false;
+        return (false, None);
     }
     if interface.is_unspecified() {
-        return true;
+        return (true, None);
     }
-    match if_addrs::get_if_addrs() {
-        Ok(all) => all.iter().any(|i| match &i.addr {
+    let Ok(all) = if_addrs::get_if_addrs() else {
+        // Cannot be told: taken to be there, as before this was watched.
+        return (true, known);
+    };
+    let mut first = None;
+    for i in &all {
+        let holds = match &i.addr {
             if_addrs::IfAddr::V4(v4) => {
                 // On Linux (and Android) the whole loopback network is the loopback
                 // interface's (127.0.0.2 answers with no alias); macOS
@@ -289,10 +307,15 @@ pub fn interface_present(interface: Ipv4Addr) -> bool {
                         && on_loopback(v4, interface))
             }
             _ => false,
-        }),
-        // Cannot be told: taken to be there, as before this was watched.
-        Err(_) => true,
+        };
+        if holds {
+            if known.is_some() && i.index == known {
+                return (true, known);
+            }
+            first = first.or(Some(i.index));
+        }
     }
+    (first.is_some(), first.flatten())
 }
 
 /// Whether the interface holding `address` has a link: a cable with
@@ -578,6 +601,12 @@ pub struct LinkWatch {
     /// Readings in a row that missed it while it was present.
     misses: u8,
     next_check_ns: Option<i64>,
+    /// The system's index of the interface that held it at the last look
+    /// that found it, where the system says.
+    index: Option<u32>,
+    /// That of the interface that held it before, when it was found on
+    /// another, until [`LinkWatch::take_moved_from`].
+    moved_from: Option<u32>,
 }
 
 impl LinkWatch {
@@ -588,7 +617,15 @@ impl LinkWatch {
             present: true,
             misses: 0,
             next_check_ns: None,
+            index: None,
+            moved_from: None,
         }
+    }
+
+    /// The interface that held the address before, if it has moved to
+    /// another (or its own was made again) since this was last asked.
+    fn take_moved_from(&mut self) -> Option<u32> {
+        self.moved_from.take()
     }
 
     /// The address watched.
@@ -645,7 +682,12 @@ impl LinkWatch {
         if self.next_check_ns.is_some_and(|due| now_ns < due) {
             return None;
         }
-        let change = self.observe(interface_present(self.interface));
+        let (present, index) = look_for(self.interface, self.index);
+        let change = self.observe(present);
+        if present && index.is_some() && index != self.index {
+            self.moved_from = self.index.or(self.moved_from);
+            self.index = index;
+        }
         let wait = if self.doubting() {
             CONFIRM_NS
         } else {
@@ -929,7 +971,16 @@ impl Membership {
         }
         let change = self.watch.poll(now_ns);
         let change = self.follow(socket, change);
-        if change.is_none() && self.watch.present() {
+        if let Some(old) = self.watch.take_moved_from() {
+            // By index: the address is another interface's now. Refused
+            // when the system left the group with the old interface.
+            let _ = socket2::SockRef::from(socket)
+                .leave_multicast_v4_n(&self.group, &socket2::InterfaceIndexOrAddress::Index(old));
+            if change.is_none() {
+                self.renewal.left_ns = None;
+                self.follow(socket, Some(LinkChange::Back));
+            }
+        } else if change.is_none() && self.watch.present() {
             self.renew(socket, now_ns, read_link);
         } else {
             // Joined afresh, or to be.
@@ -1086,6 +1137,21 @@ mod tests {
         let gone = Ipv4Addr::new(192, 0, 2, 1);
         assert_eq!(link_up(gone), Some(false));
         assert_eq!(link_up_on(&name, gone), Some(false));
+    }
+
+    /// The interface that holds the address is kept in mind while it does,
+    /// and said once when another does.
+    #[test]
+    fn an_address_on_another_interface_is_noticed_once() {
+        let mut watch = LinkWatch::new(Ipv4Addr::LOCALHOST);
+        assert_eq!(watch.poll(0), None);
+        let lo = crate::net::interface_index(Ipv4Addr::LOCALHOST);
+        assert!(lo.is_some());
+        assert_eq!((watch.index, watch.take_moved_from()), (lo, None));
+        watch.index = Some(4_000);
+        assert_eq!(watch.poll(CHECK_NS), None);
+        assert_eq!((watch.index, watch.take_moved_from()), (lo, Some(4_000)));
+        assert_eq!(watch.take_moved_from(), None);
     }
 
     /// Not a check: prints what [`link_up`] says of every interface and
