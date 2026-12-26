@@ -890,8 +890,9 @@ clocks followed by address only; by multicast nothing of this is changed.
    clock's time whatever the length of the way, if that is alike in both
    directions. So if the next one puts the clock's time where those of the last
    30 s did, the way has changed, and its new length is known at once.
-   Otherwise one new measurement that agrees with the old settles it, or the
-   shortest of three replaces it. If those are over 10 ms, there is none.
+   Otherwise one new measurement that agrees with the old settles it (not one
+   that shows the Syncs late and nothing else), or the shortest of three replaces
+   it. If those are over 10 ms, there is none.
    While locked, the same shows a time that a creeping way has drawn off, by
    over 0.3 ms (more on a noisy way), and it is put right.
 3. *It is locked* while a clock is followed, its Syncs come and agree, and it
@@ -914,12 +915,19 @@ clocks followed by address only; by multicast nothing of this is changed.
 
 So a change of the way costs about 1 s without a time at 8 Syncs a second, and
 7 to 15 s at one a second. Where the way creeps, or changes several times within
-seconds, the time may be up to 1.4 ms off while locked; in hours of random
-changes every 5 s it was over 1 ms off for 0.5 % of the time, and 3.2 ms at worst
-(simulated). Of a change in one direction alone half stays in the time for good:
-nothing in PTP shows that. Where one direction is held up for a while, as by
-this machine's own busy line, the time stays right for the first sixteen path
-delays.
+seconds, the time may be off while locked (all simulated): by up to 1.4 ms at 8
+Syncs a second and once the clock has been followed for half a minute; by up to
+2.6 ms just after another clock took over. In hours of random changes every 5 s
+it was over 1 ms off for 0.6 % of the time, and 3.6 ms at worst; at one Sync a
+second for 9 %, and 9 ms at worst. Of a change in one direction alone half
+stays in the time for good: nothing in PTP shows that.
+
+A busy line holds up one direction for a while and is free again. Up to some
+3 s, at 8 Syncs a second, that moves the time by over 1 ms hardly ever: 5 s in 12 hours with a
+hold-up every half minute, 1.5 ms at worst. The lock may go for about a second
+when the Syncs are late by more than it allows. Held up for longer, 3 to 12 s, the
+time was up to 0.7 ms off where this machine's Delay_Reqs wait, and up to 3 ms
+where the clock's Syncs do.
 
 The other end is `--ptp-unicast-serve`: while this machine's clock leads, it
 gives its time to those that ask. Its multicast goes on as it was, for the
@@ -944,8 +952,8 @@ devices on its own subnet.
   until the first time has been said, where the driver never says it, or the system keeps it from programs without
   privilege (`net.core.tstamp_allow_data` 0), and on macOS and Windows, is the
   time of the send call given, which is off by as long as the Sync waited. A
-  machine of which three Syncs in a row did not leave within 1 s is taken to
-  be gone, and is sent one after 0.25 s, then up to 2 s apart, until one leaves.
+  machine to which nothing left for about 3 s is taken to be gone, and is sent
+  one Sync after 0.25 s, then up to 2 s apart, until one leaves.
 - **Another PTP program.** It does not start beside one. One started later
   gets none of the messages sent to this machine's address; on Linux `anyway
   ptp` says that it is there.

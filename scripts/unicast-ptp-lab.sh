@@ -26,7 +26,7 @@ set -euo pipefail
 
 all=(follow restart longgrant two moves detour held firewall serve neighbour ours standby stranger flood
   longer nodelay remade bridged bridgedserver address nat busy late forged
-  limit creep again blind)
+  limit creep again blind syncs)
 
 if [ "${1:-}" != --inside ]; then
   [ $# -ge 1 ] || { sed -n '6,25s/^# \{0,1\}//p' "$0"; exit 2; }
@@ -433,6 +433,11 @@ case $name in
     say "$(ptp4l_says t)"
     say "$(tail -n 1 s.log)"
     if grep -i 'timed out\|fault' t.log; then fail "ptp4l lost ours"; fi
+    # Killed and started again it has its old name, and does not know ours.
+    had=$(grep -c 'master offset\|rms' t.log)
+    stop t KILL
+    start_server t
+    until_true "ptp4l, started again, measures" 25 measures t $((had + 1))
     stop dump
     far=$(tcpdump -Z root -vnr s.pcap 'src host 198.51.100.2 and dst host 198.51.100.3' 2>/dev/null | grep -c 'ttl 64' || true)
     [ "$far" = 0 ] || fail "$far messages to a neighbour that could leave the link"
@@ -817,6 +822,27 @@ PY
     say "5 blind messages in 20 s brought $got packets, $syncs of them Syncs; $(tail -n 1 s.log | sed 's/.*; serves/serves/')"
     [ "$got" -gt 0 ] || fail "nothing came: the case does not test anything"
     [ "$syncs" = 0 ] && [ "$got" -lt 45 ] || fail "more than Announces"
+    ;;
+  syncs)
+    # The way of the Syncs alone is held up for 1.2 s, eight times, by HELD us
+    # (1900): the time stays.
+    serve s 100
+    own_way 198.51.100.2/32
+    way 3000
+    follow 198.51.100.2
+    until_true "locked" 40 locked
+    sleep 25
+    before=$(lines)
+    for _ in 1 2 3 4 5 6 7 8; do
+      in_ns r tc qdisc change dev br1 parent 1:4 handle 40: netem delay $((3000 + ${HELD:-1900}))us limit 10000
+      sleep 1.2
+      in_ns r tc qdisc change dev br1 parent 1:4 handle 40: netem delay 3000us limit 10000
+      sleep 18.8
+    done
+    read -r over1 over3 most <<<"$(wrong "$before")"
+    say "of $(($(lines) - before)) s: $(unlocked_since "$before") without a time; locked and over 1 ms off $over1, over 3 ms $over3, $most ms at most"
+    under "$most" 0.3 || fail "the time moved"
+    [ "$(unlocked_since "$before")" -le 8 ] || fail "too long without a time"
     ;;
   *) echo "unicast-ptp-lab: no case $name" >&2; exit 2 ;;
 esac

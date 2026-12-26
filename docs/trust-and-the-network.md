@@ -49,7 +49,11 @@ What Anyway Stream bounds:
     meanwhile; machines that are served keep their time. None of it leaves the
     link.
   - *From beyond the link, in a neighbour's name,* without seeing the answer:
-    ten Announces for a message, however often.
+    ten Announces for a message, however often; to a machine that is being
+    served, up to 60. At most 16 machines are on their first grant at a time,
+    but somebody who forges 16 names again and again keeps nobody out: a machine
+    that asks this clock by its name, as each does with its second message,
+    takes the place of one that never did.
   - *In the name of an address you listed,* where the network lets forged
     sources through: one message brings it up to 300 s of messages, some
     375 kB, or 720 kB at the fastest rate, across the routers. And eight a
