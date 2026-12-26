@@ -23,8 +23,8 @@
 //!   ahead than the ring, is held back ([`Offer::HeldBack`]) while another
 //!   leg delivers the stream (G4 below);
 //! * a packet of a leg that brings the stream in another format than
-//!   described (see `frame_guard`) is held back while another leg brings it
-//!   as described: the receiver would play silence for it. With no such
+//!   described (see `frame_guard`) is held back while another leg brings one
+//!   of the same SSRC as described (another SSRC may be a stranger): the receiver would play silence for it. With no such
 //!   leg it goes on, for the receiver to say so;
 //! * what the receiver could not use anyway (not RTP, another payload
 //!   type, not whole frames) goes on untouched ([`Offer::Pass`]), for the
@@ -1634,11 +1634,15 @@ impl Merger {
     }
 
     /// Whether leg `leg` brings another format than described, and another
-    /// leg, within the down time, the one described.
+    /// leg, within the down time, the one described under the same SSRC, as
+    /// the two paths of a pair do. Under another one it may be a stranger,
+    /// which nothing else tells from a pair's right path: the wrong path does
+    /// not give way to it, and the receiver is silent.
     fn in_another_format(&self, leg: usize, now: i64) -> bool {
         self.legs[leg].guard.1.is_wrong()
             && self.legs.iter().enumerate().any(|(other, l)| {
                 other != leg
+                    && l.guard.0 == self.legs[leg].guard.0
                     && l.guard.1.is_right()
                     && l.fits_at
                         .is_some_and(|at| now.saturating_sub(at) <= self.down_ns)
@@ -5632,6 +5636,52 @@ mod books {
             assert_eq!(m.leg_state(wrong_leg, now), LegState::Disagrees, "{what}");
             assert_eq!(m.leg_state(1 - wrong_leg, now), LegState::Active, "{what}");
             assert!(r.counts().misframed < 60, "{what}: {:?}", r.counts());
+        }
+    }
+
+    /// A stranger on the other path, as described, is never heard for the true sender's being
+    /// in another format, from the start or for a while; the true one is, as soon as its format
+    /// is right. The same rule leaves a pair silent whose right path has another SSRC.
+    #[test]
+    fn a_path_in_another_format_does_not_give_way_to_a_stranger() {
+        use crate::receiver::{Receiver, ReceiverConfig};
+        let made = |encoding, ssrc, n: i64, level: f32| {
+            let mut out = Vec::new();
+            Packetizer::new(97, encoding, 1, ssrc, n as u16).packet(
+                (n * 48) as u32,
+                &[level; 48],
+                &mut out,
+            );
+            out
+        };
+        for true_leg in [0, 1] {
+            for (from, first) in [(1_000, 0), (0, 5), (1_000, 1_500)] {
+                let what = format!("true leg {true_leg}, wrong from {from}, stranger from {first}");
+                let mut m = Merger::new(config(2, 48));
+                let mut r = Receiver::new(ReceiverConfig::new(97, Encoding::L24, 1, 48_000, RING));
+                let mut heard = vec![0.0; 48];
+                for i in 0..4_000i64 {
+                    let encoding = match (from..3_000).contains(&i) {
+                        true => Encoding::L16,
+                        false => Encoding::L24,
+                    };
+                    let right = made(encoding, 7, i, 0.25);
+                    let other = (i >= first).then(|| made(Encoding::L24, 9, i, 0.5));
+                    for (leg, p) in [(true_leg, Some(right)), (1 - true_leg, other)] {
+                        let at = i * MS + leg as i64;
+                        if let Some(p) = p.filter(|p| m.offer(leg, p, at) == Offer::First) {
+                            r.push(&p, at, None).unwrap();
+                        }
+                    }
+                    if i >= 10 {
+                        r.reader().read((i - 6) as u32 * 48, &mut heard);
+                        assert!(heard.iter().all(|x| *x < 0.4), "{what}: at {i} ms");
+                    }
+                }
+                assert!(heard.iter().all(|x| *x > 0.2), "{what}: the true one again");
+                let state = m.leg_state(1 - true_leg, 4_000 * MS);
+                assert_eq!(state, LegState::Disagrees, "{what}");
+            }
         }
     }
 
