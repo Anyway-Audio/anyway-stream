@@ -43,6 +43,11 @@ changes on the wire. Needs `anyway-stream-proto`
 - Tried between two subnets against linuxptp 4.4 (`scripts/unicast-ptp-lab.sh`),
   on one computer. Not tried: a grandmaster of another make, macOS, Windows.
 
+### Fixed: the libraries print nothing on a sound thread
+
+- **Fixed** (`anyway-stream-audio`): the error callback of a capture started by `start_capture` wrote the device's error on stderr, on the device's thread. A terminal that is full or paused held that thread up, and a closed stderr made `eprintln!` panic. The error is counted for the input's priority watch, as before, and written nowhere.
+- **Fixed** (`anyway-card`, macOS): the sound card library wrote "Core Audio answered ... requests for the card's memory with values meant for other requests" on stderr once per process. It no longer writes; the caller has `AccessError::AnswerNotForUs`, and `AttachError::AnswerNotForUs` says the same words when displayed.
+
 ### Fixed: a change of a relay's taps had a gap of a packet or two
 
 - **Fixed** (`anyway-stream`): `RelayControl::set` took a source that runs for one that had stopped, until its next
