@@ -13,6 +13,10 @@ under them and stay as written.
 
 ## Unreleased
 
+- **Fixed** a computer in two networks (two cards, or two VLANs) that could play, or list, a device of the wrong one (`anyway-stream`, `anyway`): when both networks use the same multicast group, and another stream, session or program on the computer listened to that group in the other network, a receive was given that network's packets too. It played them unless the stream's description names its sender, and then too if the wrong device has the same address in its network. A stream on two paths with a group for each could take a wrong device's packets in the same way, and streams announced over SAP in one network were listed in both. Now each hears only the interface it was started on. Seen and mended in network namespaces with two cards, two VLANs and two bridges. Linux only: Windows keeps the networks apart by itself (seen on one real Windows 11 machine with two network ports, with packets it sent itself), and macOS too (read in its source, not tried). With interface 0.0.0.0, every network is heard as before.
+- **Fixed** on Linux, sockets of one program, or of two run by the same user, that listen to one group and port, and of which only one is to have a packet: the system could hand it to another of them, which dropped it (`SO_REUSEPORT`; measured on Linux 7.2). Of two streams on one group told apart by their senders, one stayed silent in 4 starts of 8. Two PTP services on two interfaces of one computer have the same cause to go deaf (not tried). A group's sockets share the port by `SO_REUSEADDR` now.
+- **Fixed** a receive that fell silent for good when its interface's address moved to another interface within a second (a card put in a bridge, an adapter plugged in again quickly): it joins its group there within about a second.
+
 ## Anyway Stream 0.1.0-beta.15 (2026-12-25)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
