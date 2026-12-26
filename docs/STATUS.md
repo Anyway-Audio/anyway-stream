@@ -929,17 +929,22 @@ research behind the route is not in the repository.
   hook for interface changes). The service's threads allocate a few small
   vectors per message sent or answered (about 10 a second); nothing on an
   audio thread changed.
-- PTP serving, two services on one machine (`send` and `receive`, say):
-  both share the PTP ports (`SO_REUSEADDR` on Linux). Multicast reaches
-  both. A Delay_Req sent by unicast to this machine (a hybrid follower)
-  reaches one only. On two interfaces, that is the service on the interface
-  it came in on: the event socket is held to it (`SO_BINDTOIFINDEX`, from
-  Linux 5.7, or with `CAP_NET_RAW`; measured on 5.15, 6.12 and 7.2,
-  2026-12-26). On one
-  interface it is the service started last, perhaps the one that is not
-  serving, which ignores it; that follower then gets no Delay_Resp. A
-  management request sent by unicast (port 320) goes to the service started
-  last in either case. Known; a single PTP service per host has neither.
+- PTP serving, two services on one machine (`send` and `receive`, say, or
+  one of ours and ptp4l): they share the PTP ports (`SO_REUSEADDR` on
+  Linux). Multicast reaches both. A Delay_Req sent by unicast to this
+  machine (a hybrid follower) reaches one only. While a service of ours
+  serves, its event socket is held to its interface (`SO_BINDTOIFINDEX`,
+  from Linux 5.7, or with `CAP_NET_RAW`; measured on 5.15, 6.12 and 7.2,
+  2026-12-26), so of two that serve on two interfaces each gets its own,
+  and one that serves gets them before one that does not. One that only
+  follows, or is quiet because a better clock serves, is held to none and
+  leaves them to ptp4l, which binds its sockets to its interface. Known:
+  of two that serve on one interface at the same time (in two domains) the
+  one started last gets them all; a follow-only service started after
+  another program's server that is bound to no interface takes them from
+  it, as before; and a management request sent by unicast (port 320) goes
+  to the service started last. A single PTP service per host has none of
+  this.
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
   which now takes evidence (see the behaviour change in the CHANGELOG's long form). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
