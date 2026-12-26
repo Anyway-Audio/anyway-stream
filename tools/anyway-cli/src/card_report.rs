@@ -6,6 +6,7 @@
 //! under the command, and the status line printed each second. Pure: no
 //! card, no network, so it is built and tested on every system.
 use std::fmt;
+use std::net::Ipv4Addr;
 
 use anyway_card_bridge::{
     BridgeConfig, BridgeState, CardClock, ClockPolicy, ClockState, FeedId, FeedState, MatchRefusal,
@@ -15,8 +16,9 @@ use anyway_stream::ptp_service::PtpOptions;
 
 use crate::mapping::Range;
 use anyway_stream::output_guard::{guard_words, GuardCounts};
-use anyway_stream::proto::sdp::StreamInfo;
+use anyway_stream::proto::sdp::{Sdp, StreamInfo};
 use anyway_stream::proto::text::shown;
+use anyway_stream::receive_session::StreamDescription;
 
 /// What is printed for a thing the main thread tells, if anything: a
 /// silence for a refused match is not (the [`Told::MatchRefused`] told
@@ -76,6 +78,13 @@ pub fn told_words(told: &Told) -> String {
                 ""
             }
         ),
+        Told::PtpLost { grandmaster, .. } => format!(
+            "The PTP clock is gone (grandmaster {grandmaster}): the card runs on from its last \
+             time, on this Mac's own clock."
+        ),
+        Told::PtpAgain { grandmaster, .. } => {
+            format!("The card follows PTP again (grandmaster {grandmaster}).")
+        }
         Told::SendsNotBack => "The old sends did not come back from the card's thread within 2 s; \
              the new ones are opened anyway (the card's thread lets go of the old ones \
              before it starts the new)."
@@ -236,6 +245,7 @@ pub fn silence_words(silence: &Silence) -> String {
         Silence::ClockSettling => "its clock is settling; the card will follow it".to_string(),
         Silence::Stopped => "its packets stopped; it is joined again when it returns".to_string(),
         Silence::Failed(error) => format!("could not join it: {error}; tried again until it joins"),
+        Silence::AwaitingDescription => "its packets are not as described (another media clock offset or format); heard again once a new description arrives".to_string(),
         other => format!("{other:?}"),
     }
 }
@@ -386,7 +396,7 @@ impl fmt::Display for ClockLine {
             ClockLine::Ptp(text) => f.write_str(text),
             ClockLine::StreamTimed(name) => write!(f, "stream-timed by \"{}\"", shown(name)),
             ClockLine::FreeRunning => f.write_str("free-running"),
-            ClockLine::Held => f.write_str("holding the last stream clock (its stream stopped)"),
+            ClockLine::Held => f.write_str("holding the last clock (it is gone)"),
             ClockLine::Unknown(text) => write!(f, "an unknown state ({text})"),
         }
     }
@@ -804,6 +814,15 @@ pub fn chosen_feed<E: fmt::Display>(
     }
 }
 
+/// The addresses the description `text` allows `found`, the stream read
+/// from it, to come from (its source filter's); none: any.
+pub fn allowed_sources(text: &str, found: Option<&StreamInfo>) -> Vec<Ipv4Addr> {
+    match (Sdp::parse(text), found) {
+        (Ok(sdp), Some(stream)) => StreamDescription::from_sdp(&sdp, stream).sources,
+        _ => Vec::new(),
+    }
+}
+
 /// What `anyway card` says on a system other than macOS.
 #[cfg(not(target_os = "macos"))]
 pub const NOT_MACOS: &str = "anyway card is for the Anyway Card on macOS. On Linux, \
@@ -812,6 +831,29 @@ pub const NOT_MACOS: &str = "anyway card is for the Anyway Card on macOS. On Lin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receive_of_the_card_takes_the_sources_its_description_allows() {
+        let text = |filter: &str| {
+            format!(
+                "v=0\r\no=- 7 1 IN IP4 192.0.2.5\r\ns=Desk\r\nc=IN IP4 239.69.1.1/32\r\nt=0 0\r\n\
+                 m=audio 5004 RTP/AVP 97\r\n{filter}a=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n"
+            )
+        };
+        let allowed = |filter: &str| {
+            let text = text(filter);
+            let stream = Sdp::parse(&text).unwrap().streams().remove(0);
+            allowed_sources(&text, Some(&stream))
+        };
+        let (one, two) = (Ipv4Addr::new(192, 0, 2, 5), Ipv4Addr::new(192, 0, 2, 6));
+        let named = "a=source-filter: incl IN IP4 239.69.1.1 192.0.2.5 192.0.2.6\r\n";
+        assert_eq!(allowed(named), [one, two]);
+        // Shut out, not allowed: any other may send.
+        let shut_out = "a=source-filter: excl IN IP4 239.69.1.1 192.0.2.6\r\n";
+        assert!(allowed(shut_out).is_empty());
+        assert!(allowed("").is_empty());
+        assert!(allowed_sources("", None).is_empty());
+    }
 
     #[test]
     fn the_cards_ptp_serves_by_quality_unless_no_serve_and_at_priority1_with_grandmaster() {
@@ -1151,6 +1193,19 @@ mod tests {
         assert_eq!(
             told_words(&Told::CardTrouble("the sound server is gone".into())),
             "The card reports trouble: the sound server is gone."
+        );
+    }
+
+    #[test]
+    fn a_ptp_clock_gone_and_back_is_said() {
+        assert_eq!(
+            told_words(&Told::ptp_lost("00-11-22-FF-FE-33-44-55")),
+            "The PTP clock is gone (grandmaster 00-11-22-FF-FE-33-44-55): the card runs on from \
+             its last time, on this Mac's own clock."
+        );
+        assert_eq!(
+            told_words(&Told::ptp_again("00-11-22-FF-FE-33-44-55")),
+            "The card follows PTP again (grandmaster 00-11-22-FF-FE-33-44-55)."
         );
     }
 
@@ -1496,7 +1551,7 @@ mod tests {
         );
         assert_eq!(
             line(ClockState::Held, None),
-            "holding the last stream clock (its stream stopped)"
+            "holding the last clock (it is gone)"
         );
         assert_eq!(
             line(ClockState::stream(FeedId::for_tests(0)), None),

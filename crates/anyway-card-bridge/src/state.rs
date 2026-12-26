@@ -278,6 +278,14 @@ pub struct FeedSpec {
     /// The stream; `None` while it is not found: the feed is silent
     /// ([`Silence::NotFound`]) until described.
     pub description: Option<StreamInfo>,
+    /// The addresses its description allows the stream to come from (its
+    /// include-mode source filter, RFC 4570): packets from any other are
+    /// not taken. None: any. A [`StreamInfo`] alone cannot say them
+    /// (`Sdp::include_sources` in `anyway_stream::proto::sdp` reads them
+    /// from the description); at most
+    /// `anyway_stream::receive_session::MAX_SOURCES`, or the stream is not
+    /// joined.
+    pub sources: Vec<Ipv4Addr>,
     /// For each stream channel (from 0), the card input it lands on (from
     /// 0), or `None` for a channel not heard. The stream must have exactly
     /// this many channels.
@@ -296,6 +304,7 @@ impl FeedSpec {
         FeedSpec {
             name: name.into(),
             description: None,
+            sources: Vec::new(),
             map,
         }
     }
@@ -392,7 +401,9 @@ pub enum ClockState {
     },
     /// On this Mac's clock.
     Mac,
-    /// On the last model of a clock that went away.
+    /// On the last model of a clock that went away: the stream it followed
+    /// stopped, or PTP has no grandmaster any more ([`Told::PtpLost`]). It
+    /// runs on this machine's own clock from there.
     Held,
 }
 
@@ -410,9 +421,7 @@ pub enum FeedState {
         /// Packets that came too late to be played, in all: too old to be
         /// kept, or kept but after the card had taken some of their frames
         /// (which it took as silence). The second kind is not counted
-        /// between a restart of the stream (its sender's) and the feed's
-        /// next description (the bridge reads by the old stream's positions
-        /// until then), so the count stays put meanwhile.
+        /// for up to 50 ms after a restart of the stream (its sender's).
         late: u64,
         /// The loudest sample put on the card since the state was last
         /// taken, measured before the guard that clamps what reaches the
@@ -436,7 +445,11 @@ pub struct SendState {
     pub packets: u64,
     /// The loudest sample sent since the state was last taken.
     pub peak: f32,
-    /// Packets sent without (all of) the card's audio.
+    /// Packets sent without (all of) the card's audio: the card had not been
+    /// given it (its sound server restarted; on the Mac also while a program
+    /// uses the card and none plays to it), had it no longer, or was
+    /// settling. Not while no program uses the card at all: the Mac's card
+    /// says so, and PipeWire gives silence to one that nobody plays to.
     pub without_audio: u64,
     /// Opened and on the real-time thread; not while it waits
     /// ([`SendState::waiting`]).
@@ -1002,7 +1015,8 @@ pub(crate) fn holds_needs(asked: (u32, u32), needs: (u32, u32)) -> Result<(), Br
 /// What the card's clock is doing, from the real-time thread's line state
 /// (0 no clock, 1 settling, 2 locked), the clock the card follows, how long
 /// it has been settling, why it might be, the PTP service's grandmaster and
-/// jitter (if there is a service), and the feed whose clock times the card.
+/// jitter (if there is a service, and it gives a time: none for one that has
+/// lost its lock), and the feed whose clock times the card.
 pub(crate) fn clock_state(
     line_state: u8,
     card: CardClock,
@@ -1027,11 +1041,7 @@ pub(crate) fn clock_state(
                 grandmaster,
                 jitter_ns,
             },
-            None => ClockState::Settling {
-                clock: CardClock::Ptp,
-                for_ns: 0,
-                why: None,
-            },
+            None => ClockState::Held,
         },
         (_, CardClock::Stream) => match stream {
             Some(feed) => ClockState::Stream { feed },
@@ -1451,6 +1461,11 @@ mod tests {
                 grandmaster: "gm".into(),
                 jitter_ns: 1_000.0
             }
+        );
+        // The lock lost: on its last model.
+        assert_eq!(
+            clock_state(2, CardClock::Ptp, None, why, None, None),
+            ClockState::Held
         );
         assert_eq!(
             clock_state(2, CardClock::Stream, None, why, None, Some(FeedId(3))),

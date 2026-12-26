@@ -33,9 +33,24 @@ use crate::{PlayerStats, NOT_KNOWN, RESERVED_FRAMES};
 /// The most feeds one mixer plays; another is refused.
 pub const MAX_FEEDS: usize = 64;
 
-/// How long a feed takes to fade in or out, and a channel taken over by
-/// another feed to fade out.
-const FADE_MS: u32 = 10;
+/// How long a feed takes to fade in or out, and to take an output over from
+/// the feeds before it. Long enough, along [`fade_curve`], that a changeover
+/// between unrelated sounds has no click; chosen by ear, against others.
+const FADE_MS: u32 = 5;
+
+/// The gains of a feed fading in, a frame at a time: a raised cosine, each
+/// frame at its middle, so that it runs the same both ways and what is left
+/// to the feed before (1 less the gain) is the same curve down. The two add
+/// up to 1: the same signal on both feeds is heard unchanged, and unrelated
+/// ones dip by 3 dB in the middle.
+fn fade_curve(device_rate: u32) -> Box<[f32]> {
+    let frames = (device_rate * FADE_MS / 1000).max(1);
+    let gain = |frame| {
+        let through = (f64::from(frame) + 0.5) / f64::from(frames);
+        (0.5 - 0.5 * (std::f64::consts::PI * through).cos()) as f32
+    };
+    (0..frames).map(gain).collect()
+}
 
 /// What a feed plays and where. `#[non_exhaustive]`: build one with
 /// [`FeedConfig::new`] and set the fields it leaves at a default.
@@ -131,7 +146,9 @@ pub enum MixerCommand {
     /// Starts playing a feed. One whose id is already playing, one beyond
     /// [`MAX_FEEDS`], or one made for another device is retired at once.
     Add(FeedId, Box<FeedState>),
-    /// Fades a feed out and then retires it.
+    /// Fades a feed out and then retires it. A feed that is silent (it
+    /// takes nothing, or has not begun to sound) goes at once, and gives
+    /// its place back in the same block.
     Remove(FeedId),
     /// Allows the network of these feeds this many microseconds, if that
     /// makes their delay shorter ([`LinkOffset::can_lower`]). The delay
@@ -172,11 +189,11 @@ pub struct FeedState {
     /// that is late from one that has stopped.
     last_newest: Option<u32>,
     stats: Arc<PlayerStats>,
-    /// Frames in a fade.
-    fade_frames: u32,
-    /// The feed's gain, in frames of a fade: 0 is silent, `fade_frames`
-    /// full.
-    level: u32,
+    /// The gains of a fade, worked out beforehand (see [`fade_curve`]).
+    fade: Box<[f32]>,
+    /// How far the feed has faded in, in frames of a fade: 0 is silent, all
+    /// of them full. Back down once it is being removed.
+    level: usize,
     /// The ring's head when it was first seen to have one: every frame
     /// from there on was received after the stream began.
     first_head: Option<u32>,
@@ -189,10 +206,14 @@ pub struct FeedState {
     sounding: bool,
     /// Whether the feed is fading out, to be retired.
     removing: bool,
-    /// Each output's own gain, in frames of a fade, by output channel: an
-    /// output a later feed has taken fades to nothing.
-    output_levels: Vec<u32>,
-    output_taken: Vec<bool>,
+    /// Whether the feed is taking its outputs over from the feeds before it,
+    /// and for how many frames it has been. What it takes stays taken, so
+    /// this goes on to the end even if the feed is removed meanwhile.
+    taking: bool,
+    taken_frames: usize,
+    /// The outputs that later feeds have taken for good, by output channel:
+    /// the feed is not heard there any more, and takes nothing there.
+    lost: Vec<bool>,
     /// Where the stream's media clock offset, and whether it may be played,
     /// come from, if it can change (see [`FeedState::anchor_to`]), and what
     /// it last said.
@@ -476,62 +497,86 @@ impl FeedState {
         true
     }
 
-    /// Adds the block just played into `data` by the map, at the feed's
-    /// and each channel's gain, moving the fades on a frame at a time.
-    /// Nearly every block has none to move and every gain at 1: then each
+    /// Adds the block just played into `data` by the map, moving the fades
+    /// on a frame at a time. Nearly every block has none to move: then each
     /// output the feed plays on is gone over by itself, for the same bits.
     fn mix_into(&mut self, data: &mut [f32]) {
-        let full = |level: &u32| *level == self.fade_frames;
-        let steady = !self.removing
-            && full(&self.level)
-            && self.output_levels.iter().all(full)
-            && !self.output_taken.contains(&true);
-        if !steady {
-            return self.mix_fading(data);
+        let audible = self.sounding && self.started;
+        if !audible && self.removing {
+            // Silent (its stream held, say), it has nothing left to fade.
+            self.level = 0;
+        }
+        if !audible && !self.taking {
+            return;
+        }
+        if self.removing || self.taking || self.level < self.fade.len() {
+            return self.mix_fading(data, audible);
         }
         for (output, source_channel) in self.map.iter().enumerate() {
-            let Some(source_channel) = source_channel else {
+            let Some(source_channel) = source_channel.filter(|_| !self.lost[output]) else {
                 continue;
             };
             let slots = data.iter_mut().skip(output).step_by(self.device_channels);
-            let samples = self.scratch.iter().skip(usize::from(*source_channel));
+            let samples = self.scratch.iter().skip(usize::from(source_channel));
             for (slot, sample) in slots.zip(samples.step_by(self.stream_channels)) {
                 *slot += *sample;
             }
         }
     }
 
-    /// [`FeedState::mix_into`] while something fades: every gain at every
-    /// frame.
-    fn mix_fading(&mut self, data: &mut [f32]) {
-        let fade = self.fade_frames as f32;
-        for (out, source) in data
-            .chunks_exact_mut(self.device_channels)
-            .zip(self.scratch.chunks_exact(self.stream_channels))
-        {
-            let feed_gain = self.level as f32 / fade;
-            for (output, (slot, source_channel)) in out.iter_mut().zip(&self.map).enumerate() {
-                if let Some(source_channel) = source_channel {
-                    let gain = feed_gain * (self.output_levels[output] as f32 / fade);
-                    *slot += source[*source_channel as usize] * gain;
+    /// [`FeedState::mix_into`] while something fades. `data` holds what the
+    /// feeds before this one are heard as: while it takes their outputs, it
+    /// turns that whole sum down, whatever fades are under way in it, by as
+    /// much as its own gain goes up. So any number of changes within one
+    /// fade each go on from what is heard, and never add up to a swell.
+    /// Not `audible` (its clock gone, say), it takes but adds nothing.
+    fn mix_fading(&mut self, data: &mut [f32], audible: bool) {
+        for (frame, out) in data.chunks_exact_mut(self.device_channels).enumerate() {
+            let left = match self.fade.get(self.taken_frames) {
+                Some(gain) if self.taking => {
+                    self.taken_frames += 1;
+                    1.0 - gain
                 }
-            }
-            if self.removing {
-                self.level = self.level.saturating_sub(1);
-            } else if self.level < self.fade_frames {
-                self.level += 1;
-            }
-            for (level, taken) in self.output_levels.iter_mut().zip(&self.output_taken) {
-                if *taken {
-                    *level = level.saturating_sub(1);
+                _ if self.taking => 0.0,
+                _ => 1.0,
+            };
+            let own = match (audible, self.removing) {
+                (false, _) => 0.0,
+                (true, true) if self.level == 0 => 0.0,
+                (true, true) => {
+                    self.level -= 1;
+                    self.fade[self.level]
+                }
+                (true, false) => {
+                    let gain = self.fade.get(self.level).copied();
+                    self.level += usize::from(gain.is_some());
+                    gain.unwrap_or(1.0)
+                }
+            };
+            for (output, (slot, source_channel)) in out.iter_mut().zip(&self.map).enumerate() {
+                let Some(source_channel) = source_channel.filter(|_| !self.lost[output]) else {
+                    continue;
+                };
+                if self.taking {
+                    *slot *= left;
+                }
+                if audible {
+                    let at = frame * self.stream_channels + usize::from(source_channel);
+                    *slot += self.scratch[at] * own;
                 }
             }
         }
     }
 
-    /// Whether it has faded out after being removed.
+    /// Whether nothing of it has been heard yet, nor taken from others.
+    fn unheard(&self) -> bool {
+        self.level == 0 && self.taken_frames == 0
+    }
+
+    /// Whether it has faded out after being removed, and what it was taking
+    /// is taken.
     fn finished(&self) -> bool {
-        self.removing && self.level == 0
+        self.removing && self.level == 0 && !self.taking
     }
 }
 
@@ -598,7 +643,6 @@ pub fn feed_state(
         ..PlayerStats::default()
     });
     stats.margin_us.store(i64::MAX, Ordering::Relaxed);
-    let fade_frames = (device_rate * FADE_MS / 1000).max(1);
     let model = clock.clock();
     Ok(Box::new(FeedState {
         id: None,
@@ -616,15 +660,16 @@ pub fn feed_state(
         model,
         last_newest: None,
         stats,
-        fade_frames,
+        fade: fade_curve(device_rate),
         level: 0,
         first_head: None,
         started: false,
         just_started: false,
         sounding: false,
         removing: false,
-        output_levels: vec![fade_frames; map.len()],
-        output_taken: vec![false; map.len()],
+        taking: false,
+        taken_frames: 0,
+        lost: vec![false; map.len()],
         map,
         anchor: None,
         restarts: 0,
@@ -730,11 +775,7 @@ impl Mixer {
         while self.retiring.len() < self.retiring.capacity() {
             match self.commands.try_recv() {
                 Ok(MixerCommand::Add(id, feed)) => self.add(id, feed),
-                Ok(MixerCommand::Remove(id)) => {
-                    if let Some(feed) = self.feeds.iter_mut().find(|f| f.id == Some(id)) {
-                        feed.removing = true;
-                    }
-                }
+                Ok(MixerCommand::Remove(id)) => self.remove(id),
                 Ok(MixerCommand::LowerNetwork(set, network_us)) => {
                     self.lower_network(&set, network_us);
                 }
@@ -747,47 +788,82 @@ impl Mixer {
         for feed in &mut self.feeds {
             feed.sounding = feed.play(frames, play_local_ns, ahead_ns);
         }
+        self.mix(data);
+    }
+
+    /// The block's second half: adds what each feed just played into
+    /// `data`, silent so far, and retires the feeds that have faded out.
+    fn mix(&mut self, data: &mut [f32]) {
         // A feed whose first audio plays now takes its outputs from the
         // feeds before it, which fade out on them as it fades in. Until
         // then they keep them, and they keep them for good if it never
-        // plays, or is removed before it sounds. An earlier feed that has
-        // not started yet has nothing to fade: it is silent there at once,
-        // as is one that starts in this very block. Fading in and out at
-        // once, it would add up to a quarter of its level to the two
-        // feeds that cross over.
+        // plays, or is removed before it sounds. An earlier feed not heard
+        // yet, for it has not started or starts in this very block, has
+        // nothing to fade: it loses them at once.
         for index in 0..self.feeds.len() {
-            let (earlier, rest) = self.feeds.split_at_mut(index);
-            let feed = &mut rest[0];
-            if !std::mem::take(&mut feed.just_started) || feed.removing {
-                continue;
-            }
-            for other in earlier {
-                for output in 0..other.output_taken.len() {
-                    if other.map[output].is_some() && feed.map[output].is_some() {
-                        other.output_taken[output] = true;
-                        if !other.started || other.level == 0 {
-                            other.output_levels[output] = 0;
-                        }
-                    }
-                }
+            let feed = &mut self.feeds[index];
+            if std::mem::take(&mut feed.just_started) && !feed.removing {
+                feed.taking = true;
+                self.hand_over(index, FeedState::unheard);
             }
         }
+        // In the order they came: each turns down what those before it put
+        // there.
         for feed in &mut self.feeds {
-            if feed.sounding && feed.started {
-                feed.mix_into(data);
+            feed.mix_into(data);
+        }
+        for index in 0..self.feeds.len() {
+            let feed = &mut self.feeds[index];
+            if feed.taking && feed.taken_frames == feed.fade.len() {
+                feed.taking = false;
+                self.hand_over(index, |_| true);
             }
         }
 
         let mut index = 0;
         while index < self.feeds.len() {
             if self.feeds[index].finished() && self.retiring.len() < self.retiring.capacity() {
-                let mut feed = self.feeds.remove(index);
-                feed.playout.end_silence();
-                self.retire(feed);
+                self.let_go(index);
             } else {
                 index += 1;
             }
         }
+    }
+
+    /// Gives the outputs of the feed at `index` to it for good, from those
+    /// before it that `from` picks.
+    fn hand_over(&mut self, index: usize, from: impl Fn(&FeedState) -> bool) {
+        let (earlier, rest) = self.feeds.split_at_mut(index);
+        let feed = &rest[0];
+        for other in earlier.iter_mut().filter(|other| from(other)) {
+            for (output, lost) in other.lost.iter_mut().enumerate() {
+                *lost |= feed.map[output].is_some() && !feed.lost[output];
+            }
+        }
+    }
+
+    /// Lets a feed go: once it has faded out if it is heard, or else at
+    /// once, so that its place is free for a feed added right after. The
+    /// caller makes sure there is room to keep it.
+    fn remove(&mut self, id: FeedId) {
+        let Some(index) = self.feeds.iter().position(|f| f.id == Some(id)) else {
+            return;
+        };
+        let feed = &mut self.feeds[index];
+        feed.removing = true;
+        if !feed.sounding {
+            feed.level = 0;
+        }
+        if feed.finished() {
+            self.let_go(index);
+        }
+    }
+
+    /// Takes out the feed at `index`, which is done with.
+    fn let_go(&mut self, index: usize) {
+        let mut feed = self.feeds.remove(index);
+        feed.playout.end_silence();
+        self.retire(feed);
     }
 
     fn add(&mut self, id: FeedId, mut feed: Box<FeedState>) {
@@ -1313,26 +1389,456 @@ mod tests {
                 for feed in [&mut now, &mut then] {
                     feed.scratch.clone_from(&scratch);
                     feed.removing |= removed;
+                    feed.started = true;
+                    feed.sounding = true;
                     if let Some(output) = taken {
-                        feed.output_taken[output] = true;
+                        feed.lost[output] = true;
                     }
                 }
-                match now.level == now.fade_frames
-                    && !now.removing
-                    && !now.output_taken.contains(&true)
-                {
+                match now.level == now.fade.len() && !now.removing {
                     true => steady += 1,
                     false => fading += 1,
                 }
                 now.mix_into(&mut a);
-                then.mix_fading(&mut b);
+                then.mix_fading(&mut b, true);
                 let same = a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same, "other bits in round {round}");
                 assert_eq!(now.level, then.level);
-                assert_eq!(now.output_levels, then.output_levels);
             }
         }
         assert!(steady > 1_000 && fading > 1_000, "{steady} {fading}");
+    }
+
+    /// The mixing alone, at any rate and in blocks of any size: feeds of
+    /// made-up audio that start and are removed at exact frames.
+    struct Hand {
+        mixer: Mixer,
+        rate: u32,
+        /// Each feed's id, start, removal and audio by frame.
+        feeds: Vec<HandFeed>,
+    }
+
+    type HandFeed = (FeedId, usize, usize, fn(usize) -> f32);
+
+    const NEVER: usize = usize::MAX;
+
+    impl Hand {
+        fn new(rate: u32, outputs: usize) -> Self {
+            let (_, commands) = sync_channel(1);
+            let (retired, _) = sync_channel(64);
+            Hand {
+                mixer: Mixer::new(outputs, rate, commands, retired),
+                rate,
+                feeds: Vec::new(),
+            }
+        }
+
+        /// Feeds of one channel, on the outputs named.
+        fn add(&mut self, outputs: &[usize], from: usize, to: usize, audio: fn(usize) -> f32) {
+            let all = self.mixer.device_channels;
+            let map = (0..all).map(|o| outputs.contains(&o).then_some(0));
+            let config = Bench::new(all).config(1000.0, 0.5, 1, map.collect());
+            let id = FeedId(self.feeds.len() as u32);
+            self.mixer
+                .add(id, feed_state(config, self.rate, all).unwrap());
+            self.feeds.push((id, from, to, audio));
+        }
+
+        /// `frames` frames in blocks of up to `block`, cut where a feed
+        /// starts or is removed, output by output.
+        fn play(&mut self, frames: usize, block: usize) -> Vec<Vec<f32>> {
+            let outputs = self.mixer.device_channels;
+            let mut out = vec![Vec::new(); outputs];
+            let mut at = 0;
+            while at < frames {
+                let events = self.feeds.iter().flat_map(|f| [f.1, f.2]);
+                let next = events.filter(|e| *e > at).min().unwrap_or(frames);
+                let end = next.min(at + block).min(frames);
+                for feed in &mut self.mixer.feeds {
+                    let known = self.feeds.iter().find(|f| Some(f.0) == feed.id);
+                    let (_, from, to, audio) = known.unwrap();
+                    feed.just_started = at == *from;
+                    feed.started = at >= *from;
+                    feed.removing = at >= *to;
+                    feed.sounding = true;
+                    feed.scratch = (at..end).map(audio).collect();
+                }
+                let mut data = vec![0.0; (end - at) * outputs];
+                self.mixer.mix(&mut data);
+                for (output, out) in out.iter_mut().enumerate() {
+                    out.extend(data.iter().skip(output).step_by(outputs));
+                }
+                at = end;
+            }
+            out
+        }
+    }
+
+    /// The curve chosen by ear, as the sample listened to was made: a raised
+    /// cosine, each frame at its middle.
+    fn curve(frame: usize, frames: usize) -> f64 {
+        let t = (frame as f64 + 0.5) / frames as f64;
+        0.5 - 0.5 * (std::f64::consts::PI * t).cos()
+    }
+
+    /// The largest change of the curve's gain from a frame to the next.
+    fn curve_step(frames: usize) -> f32 {
+        (std::f64::consts::PI / 2.0 / frames as f64) as f32
+    }
+
+    fn sine(frame: usize) -> f32 {
+        (frame as f64 * 0.13).sin() as f32 * 0.5
+    }
+
+    fn other_sine(frame: usize) -> f32 {
+        (frame as f64 * 0.31 + 1.0).sin() as f32 * 0.8
+    }
+
+    #[test]
+    fn a_fade_is_the_chosen_curve_over_5_ms_at_every_rate() {
+        for (rate, frames) in [(44_100, 220), (48_000, 240), (96_000, 480)] {
+            let mut hand = Hand::new(rate, 1);
+            hand.add(&[0], 0, 5_000, |_| 1.0);
+            hand.add(&[0], 2_000, NEVER, |_| 0.0);
+            hand.add(&[0], 3_000, NEVER, |_| 1.0);
+            hand.feeds[0].2 = NEVER;
+            let out = &hand.play(4_000, 128)[0];
+            for (from, rises) in [(0, true), (2_000, false), (3_000, true)] {
+                for frame in 0..frames {
+                    let gain = curve(frame, frames);
+                    let expected = if rises { gain } else { 1.0 - gain };
+                    let error = f64::from(out[from + frame]) - expected;
+                    assert!(error.abs() < 1e-6, "{rate} Hz, frame {frame}: {error}");
+                }
+                let after = &out[from + frames..from + 1_000];
+                let level = if rises { 1.0 } else { 0.0 };
+                assert!(after.iter().all(|s| *s == level), "{rate} Hz: not over");
+            }
+            // And a feed removed goes the same way down.
+            let mut hand = Hand::new(rate, 1);
+            hand.add(&[0], 0, 1_000, |_| 1.0);
+            let out = &hand.play(2_000, 128)[0];
+            for frame in 0..frames {
+                let error = f64::from(out[1_000 + frame]) - (1.0 - curve(frame, frames));
+                assert!(error.abs() < 1e-6, "{rate} Hz, frame {frame}: {error}");
+            }
+            assert!(out[1_000 + frames..].iter().all(|s| *s == 0.0));
+            assert!(hand.mixer.feeds.is_empty(), "the feed was not retired");
+        }
+    }
+
+    /// The same signal on both: no dip and no bump. Different ones: never
+    /// above the louder peak, nor further from the two than the curve has it.
+    #[test]
+    fn a_changeover_neither_swells_nor_dips() {
+        let mut hand = Hand::new(RATE, 1);
+        hand.add(&[0], 0, NEVER, sine);
+        hand.add(&[0], 1_000, NEVER, sine);
+        let out = &hand.play(2_000, 64)[0];
+        for (frame, sample) in out.iter().enumerate().skip(240) {
+            let error = sample - sine(frame);
+            assert!(error.abs() < 1e-6, "frame {frame}: {error} off");
+        }
+
+        let mut hand = Hand::new(RATE, 1);
+        hand.add(&[0], 0, NEVER, sine);
+        hand.add(&[0], 1_000, NEVER, other_sine);
+        let out = &hand.play(2_000, 64)[0];
+        for (frame, sample) in out.iter().enumerate().take(1_240).skip(1_000) {
+            let gain = curve(frame - 1_000, 240) as f32;
+            let expected = sine(frame) * (1.0 - gain) + other_sine(frame) * gain;
+            assert!((sample - expected).abs() < 1e-6, "frame {frame}");
+            assert!(sample.abs() <= 0.8 + 1e-6);
+        }
+    }
+
+    /// A third feed, or the first stream back again as a new feed, comes
+    /// `after` frames into the fade: what is heard goes on from where it is.
+    #[test]
+    fn a_change_within_a_fade_goes_on_from_the_present_level() {
+        for after in [1, 7, 48, 120, 200, 239, 240, 300] {
+            // The same signal on all: nothing at all is heard of it.
+            let mut hand = Hand::new(RATE, 1);
+            for from in [0, 1_000, 1_000 + after, 1_000 + 2 * after] {
+                hand.add(&[0], from, NEVER, sine);
+            }
+            let out = &hand.play(3_000, 48)[0];
+            for (frame, sample) in out.iter().enumerate().skip(240) {
+                let error = sample - sine(frame);
+                assert!(error.abs() < 1e-6, "{after}: frame {frame} is {error} off");
+            }
+            // Levels of 1, -1 and 1 again: each step is the curves' own, of
+            // two that overlap at most.
+            let mut hand = Hand::new(RATE, 1);
+            hand.add(&[0], 0, NEVER, |_| 1.0);
+            hand.add(&[0], 1_000, NEVER, |_| -1.0);
+            hand.add(&[0], 1_000 + after, NEVER, |_| 1.0);
+            let out = &hand.play(3_000, 48)[0][240..];
+            let step = largest_step(out);
+            assert!(
+                step <= 2.0 * 2.0 * curve_step(240),
+                "{after}: a step of {step}"
+            );
+            assert!(out.iter().all(|s| s.abs() <= 1.0 + 1e-6));
+            assert!(out[1_000 + after..].iter().all(|s| *s == 1.0));
+        }
+    }
+
+    /// The feed that takes an output is itself removed within the fade: it
+    /// goes back down, and what it took stays taken, without a jump.
+    #[test]
+    fn a_feed_removed_within_its_fade_leaves_no_step() {
+        for after in [1, 60, 120, 239] {
+            let mut hand = Hand::new(RATE, 2);
+            hand.add(&[0, 1], 0, NEVER, |_| 1.0);
+            hand.add(&[0], 1_000, 1_000 + after, |_| 1.0);
+            let out = hand.play(2_000, 48);
+            let step = largest_step(&out[0][240..]);
+            assert!(step <= 2.0 * curve_step(240), "{after}: a step of {step}");
+            assert!(out[0][1_240 + after..].iter().all(|s| *s == 0.0));
+            assert!(out[1][240..].iter().all(|s| *s == 1.0), "output 2 changed");
+            assert_eq!(hand.mixer.feeds.len(), 1, "the feed was not retired");
+            // A third takes the output while the second is going.
+            let mut hand = Hand::new(RATE, 1);
+            hand.add(&[0], 0, NEVER, |_| 1.0);
+            hand.add(&[0], 1_000, 1_000 + after, |_| 1.0);
+            hand.add(&[0], 1_000 + 2 * after, NEVER, |_| 1.0);
+            let out = hand.play(3_000, 48);
+            let step = largest_step(&out[0][240..]);
+            assert!(step <= 3.0 * curve_step(240), "{after}: a step of {step}");
+            assert!(out[0][1_240 + 2 * after..].iter().all(|s| *s == 1.0));
+        }
+    }
+
+    /// The feed that takes an output falls silent within the fade (its
+    /// clock gone, its stream held): the one before it goes on fading out.
+    #[test]
+    fn a_feed_that_falls_silent_within_its_fade_brings_nothing_back() {
+        let mut hand = Hand::new(RATE, 1);
+        hand.add(&[0], 0, NEVER, |_| 1.0);
+        hand.add(&[0], 960, NEVER, |_| 0.0);
+        let before = hand.play(1_080, 120)[0][1_079];
+        let mut rest = Vec::from([before]);
+        for _ in 0..4 {
+            for (feed, level) in hand.mixer.feeds.iter_mut().zip([1.0, 9.0]) {
+                feed.just_started = false;
+                feed.sounding = level == 1.0;
+                feed.scratch = vec![level; 60];
+            }
+            let mut data = [0.0; 60];
+            hand.mixer.mix(&mut data);
+            rest.extend(data);
+        }
+        assert!(largest_step(&rest) <= curve_step(240), "{rest:?}");
+        assert!(rest[121..].iter().all(|s| *s == 0.0));
+    }
+
+    /// Every place taken by feeds that have sounded and are silent now, their
+    /// streams held, their interface away or the machine having slept: all
+    /// removed, one added in the same breath plays.
+    #[test]
+    fn silent_feeds_removed_leave_their_places_at_once() {
+        use anyway_stream::anchor::AnchorWriter;
+        use anyway_stream::sleep::SleepMonitor;
+        for silence in ["held", "away", "asleep"] {
+            if silence == "asleep" && !cfg!(feature = "test-hooks") {
+                continue; // A sleep cannot be made up without them.
+            }
+            let sleeps: &'static SleepMonitor = Box::leak(Box::new(SleepMonitor::new()));
+            sleeps.poll();
+            let mut bench = Bench::new(MAX_FEEDS);
+            let mut anchors = Vec::new();
+            for id in 0..MAX_FEEDS {
+                let map = (0..MAX_FEEDS).map(|o| (o == id).then_some(0)).collect();
+                let config = bench.config(1000.0, 0.5, 1, map);
+                let mut feed = feed_state(config, RATE, MAX_FEEDS).unwrap();
+                let anchor = AnchorWriter::watching(MEDIA.offset, &sleeps.cursor());
+                feed.anchor_to(anchor.reader());
+                anchors.push(anchor);
+                let add = MixerCommand::Add(FeedId(id as u32), feed);
+                bench.commands.try_send(add).unwrap();
+            }
+            bench.run(SETTLED);
+            assert!(bench.mixer.feeds.iter().all(|f| f.started && f.sounding));
+            match silence {
+                "held" => anchors.iter_mut().for_each(|a| a.hold(MEDIA.offset)),
+                "away" => anchors.iter_mut().for_each(|a| a.set_away(true)),
+                #[cfg(feature = "test-hooks")]
+                _ => sleeps.fake_sleep_for_test(2_000_000_000),
+                #[cfg(not(feature = "test-hooks"))]
+                _ => unreachable!(),
+            }
+            bench.run(2);
+            assert!(bench.mixer.feeds.iter().all(|f| f.started && !f.sounding));
+            (0..MAX_FEEDS).for_each(|id| bench.remove(id as u32));
+            let map = (0..MAX_FEEDS).map(|o| (o == 0).then_some(0)).collect();
+            bench.add(1_000, 2000.0, 0.25, 1, map);
+            bench.run(SETTLED);
+            let gone = bench.retired.try_iter().count();
+            assert_eq!(gone, MAX_FEEDS, "{silence}: feeds given back");
+            let last = &bench.out[0][bench.out[0].len() - 10 * BLOCK..];
+            let error = db(amplitude(last, 2000.0)) - db(0.25);
+            assert!(
+                error.abs() < 0.1,
+                "{silence}: the new feed is {error} dB off"
+            );
+        }
+    }
+
+    /// Held in the very block of its removal, or removed while held in the
+    /// middle of taking an output: what is still heard there fades to its
+    /// end, and only then is the feed let go.
+    #[test]
+    fn a_silent_feed_removed_cuts_off_nothing_still_heard() {
+        let mut hand = Hand::new(RATE, 1);
+        hand.add(&[0], 0, NEVER, |_| 1.0);
+        hand.add(&[0], 960, NEVER, |_| 0.0);
+        let before = hand.play(1_080, 120)[0][1_079];
+        let mut rest = Vec::from([before]);
+        for block in 0..8 {
+            if let Some(feed) = hand.mixer.feeds.get_mut(1) {
+                feed.sounding = false;
+                feed.just_started = false;
+                feed.scratch = vec![9.0; 60];
+                assert!(block <= 2, "still there after block {block}");
+            }
+            if block == 0 {
+                hand.mixer.remove(FeedId(1));
+                assert_eq!(hand.mixer.feeds.len(), 2, "gone within its takeover");
+            }
+            hand.mixer.feeds[0].just_started = false;
+            hand.mixer.feeds[0].scratch = vec![1.0; 60];
+            let mut data = [0.0; 60];
+            hand.mixer.mix(&mut data);
+            rest.extend(data);
+        }
+        assert!(largest_step(&rest) <= curve_step(240), "{rest:?}");
+        assert!(rest[121..].iter().all(|s| *s == 0.0));
+        // One that sounds is faded, however soon after a silence.
+        let mut hand = Hand::new(RATE, 1);
+        hand.add(&[0], 0, NEVER, |_| 1.0);
+        hand.play(480, 48);
+        hand.mixer.remove(FeedId(0));
+        assert_eq!(hand.mixer.feeds.len(), 1, "a feed that sounds was cut off");
+    }
+
+    #[test]
+    fn blocks_of_any_size_give_the_same_samples() {
+        let run = |block: usize| {
+            let mut hand = Hand::new(RATE, 2);
+            hand.add(&[0, 1], 0, NEVER, sine);
+            hand.add(&[0], 1_000, NEVER, other_sine);
+            hand.add(&[0, 1], 1_100, 2_500, sine);
+            hand.add(&[1], 1_150, 1_250, other_sine);
+            hand.play(4_000, block)
+        };
+        let one = run(1);
+        for block in [32, 48, 64, 100, 128, 240, 256, 480, 512, 1_000, 1_024] {
+            assert!(run(block) == one, "blocks of {block}");
+        }
+    }
+
+    /// The whole mixer, its feeds timed and played as ever: from where the
+    /// second is first heard, the same samples whatever the block.
+    #[test]
+    fn a_real_changeover_is_the_same_in_blocks_of_32_to_1024() {
+        let run = |block: usize| {
+            let mut bench = Bench::new(1);
+            bench.add(1, 0.0, 0.5, 1, vec![Some(0)]);
+            let mut data = vec![0.0f32; block];
+            let mut out = Vec::new();
+            for at in 0..48_000 / block {
+                if at == 24_000 / block {
+                    bench.add(2, 0.0, 0.25, 1, vec![Some(0)]);
+                    let from = (at * block) as i64;
+                    bench.tones[1].next = MEDIA.frame(PTP_START) + from;
+                }
+                let frame = (at * block) as i64;
+                let now = MEDIA.frame(PTP_START) + frame;
+                bench.tones.iter_mut().for_each(|t| t.write_until(now));
+                let local = frame * 1_000_000_000 / i64::from(RATE);
+                bench.mixer.render(&mut data, local + AHEAD_NS, AHEAD_NS);
+                out.extend_from_slice(&data);
+            }
+            let settled = &out[24_000..];
+            let level = settled[0];
+            let first = settled.iter().position(|s| (*s - level).abs() > 1e-6);
+            settled[first.expect("no changeover")..][..1_000].to_vec()
+        };
+        let one = run(32);
+        assert!((one[999] - 0.25).abs() < 1e-4 && one[0] > 0.499);
+        for block in [48, 64, 128, 240, 256, 480, 512, 1_024] {
+            let out = run(block);
+            let apart = out.iter().zip(&one).map(|(a, b)| (a - b).abs());
+            let apart = apart.fold(0.0, f32::max);
+            assert!(apart < 1e-6, "blocks of {block}: {apart} apart");
+        }
+    }
+
+    /// Energy of `samples` between two frequencies, in dB of a full-scale
+    /// sine, through a Blackman-Harris window (sidelobes under -92 dB).
+    fn band_db(samples: &[f32], keep: impl Fn(f64) -> bool) -> f64 {
+        let n = samples.len() as f64;
+        let mut gain = 0.0;
+        let windowed: Vec<f64> = (samples.iter().enumerate())
+            .map(|(i, s)| {
+                let x = TAU * i as f64 / n;
+                let w = 0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos()
+                    - 0.01168 * (3.0 * x).cos();
+                gain += w * w;
+                f64::from(*s) * w
+            })
+            .collect();
+        let mut energy = 0.0;
+        for bin in 1..samples.len() / 2 {
+            let freq = bin as f64 * f64::from(RATE) / n;
+            if keep(freq) {
+                let (sin, cos) = (TAU * bin as f64 / n).sin_cos();
+                let (mut re, mut im, mut c, mut s) = (0.0, 0.0, 1.0f64, 0.0f64);
+                for x in &windowed {
+                    re += x * c;
+                    im += x * s;
+                    (c, s) = (c * cos - s * sin, s * cos + c * sin);
+                }
+                energy += re * re + im * im;
+            }
+        }
+        10.0 * (4.0 * energy / (n * gain) + 1e-30).log10()
+    }
+
+    /// What a changeover between two tones adds outside them, at twelve
+    /// places of their waves: the straight 10 ms it was until
+    /// 0.1.0-beta.14 against the smooth 5 ms.
+    #[test]
+    fn a_changeover_is_heard_only_as_the_two_tones() {
+        let mut worst = [f64::MIN; 3];
+        for place in 0..12 {
+            let mut bench = Bench::new(1);
+            bench.add(1, 440.0, 0.5, 1, vec![Some(0)]);
+            bench.run(SETTLED + place);
+            let start = bench.out[0].len();
+            bench.add(2, 1_010.0, 0.5, 1, vec![Some(0)]);
+            bench.run(SETTLED);
+            let mut second = Bench::new(1);
+            second.run(SETTLED + place);
+            second.add(2, 1_010.0, 0.5, 1, vec![Some(0)]);
+            second.run(SETTLED);
+            let heard = second.out[0].iter().position(|s| *s != 0.0).unwrap();
+            assert!(heard > start);
+            // 40 ms around the change, and as much of each tone alone.
+            let window = |from: usize| &bench.out[0][from..from + 1_920];
+            let change = window(heard - 720);
+            let near = |f: f64, by: f64| (f - 440.0).abs() < by || (f - 1_010.0).abs() < by;
+            let bands: [&dyn Fn(f64) -> bool; 3] =
+                [&|f| !near(f, 500.0), &|f| f > 2_500.0, &|f| f > 5_000.0];
+            for (worst, band) in worst.iter_mut().zip(bands) {
+                *worst = worst.max(band_db(change, band));
+            }
+            let alone = band_db(window(heard - 2_880), bands[2]);
+            assert!(alone < -100.0, "the tone alone is at {alone} dB");
+        }
+        println!("outside the tones by 500 Hz, above 2.5 kHz, above 5 kHz: {worst:.1?} dB");
+        assert!(worst[2] < -90.0, "{} dB above 5 kHz", worst[2]);
     }
 
     /// Two changes of one stream's map whose feeds start in the same block
@@ -2068,3 +2574,7 @@ mod tests {
         assert_eq!(ids, [Some(FeedId(1)), Some(FeedId(2))]);
     }
 }
+
+#[cfg(test)]
+#[path = "mixer_attack.rs"]
+mod attack;

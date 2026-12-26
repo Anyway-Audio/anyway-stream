@@ -709,6 +709,98 @@ fn a_leg_cut_for_two_seconds_and_back_leaves_no_gap() {
     });
 }
 
+/// Timed from its packets, the paths 9 ms apart, the first lost for six
+/// seconds and back: the recovered clock keeps the sender's rate, where it
+/// took the difference between the paths for one of up to 500 ppm.
+#[test]
+fn a_leg_cut_does_not_bend_the_clock_recovered_from_the_packets() {
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(43), group(44)], [LO, LO]) else {
+            return;
+        };
+        let clock = pair.session.clock();
+        let running_late = pair.session.running_late();
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                let (mut most, mut allowed) = (0.0f64, 0);
+                while !done.load(Ordering::Relaxed) {
+                    let drift = clock.clock().map_or(0.0, |model| model.drift);
+                    most = most.max(drift.abs() * 1e6);
+                    allowed = allowed.max(running_late.load(Ordering::Relaxed));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                (most, allowed)
+            }
+        });
+        let mut script = Script::new(16_000, 9);
+        script.drop_a = (8_000..14_000).collect();
+        let gaps = pair.send(&script);
+        done.store(true, Ordering::Relaxed);
+        let (ppm, allowed) = watcher.join().unwrap();
+        println!("measured: at most {ppm:.0} ppm off, {allowed} frames allowed");
+        assert_eq!(gaps, []);
+        assert!(ppm < 100.0, "{ppm} ppm");
+        assert!(allowed >= 9 * 48 - 24, "{allowed} frames for 9 ms");
+    });
+}
+
+/// Timed from its packets, both paths alike: the first takes 15 ms longer
+/// from 12 s on, the second brings every packet as before. The recovered
+/// clock stays where it was.
+#[test]
+fn a_leg_that_slows_down_does_not_move_the_clock_while_the_other_is_on_time() {
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        const LONGER: u32 = 15;
+        const FROM: u32 = 12_000;
+        const N: u32 = 24_000;
+        let groups = [group(45), group(46)];
+        let Some(pair) = Pair::groups(groups, [LO, LO]) else {
+            return;
+        };
+        let clock = pair.session.clock();
+        let sender = std::thread::spawn(move || {
+            let socket = net::open_sender(LO, 0, 0).unwrap();
+            let all = packets(N, SSRC, 0);
+            let start = Instant::now();
+            for tick in 0..N {
+                let due = start + Duration::from_millis(tick as u64);
+                while Instant::now() < due {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                late_by(due.elapsed());
+                if !(FROM..FROM + LONGER).contains(&tick) {
+                    let longer = if tick >= FROM { LONGER } else { 0 };
+                    let _ = socket.send_to(&all[(tick - longer) as usize], (groups[0], PORT));
+                }
+                let _ = socket.send_to(&all[tick as usize], (groups[1], PORT));
+            }
+        });
+        let from = Instant::now();
+        let (mut ppm, mut stood, mut moved_us) = (0.0f64, None, 0);
+        while !sender.is_finished() {
+            if let Some(model) = clock.clock().filter(|_| from.elapsed().as_secs() >= 10) {
+                ppm = ppm.max(model.drift.abs() * 1e6);
+                let now = local_now_ns();
+                let line = model.ptp_ns(now) - now;
+                moved_us = moved_us.max((line - *stood.get_or_insert(line)).abs() / 1_000);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sender.join().unwrap();
+        println!("measured: at most {ppm:.0} ppm off, the line moved {moved_us} us");
+        assert!(ppm < 100.0, "{ppm} ppm");
+        assert!(moved_us < 1_500, "{moved_us} us");
+    });
+}
+
 /// Design test 4, first half.
 #[test]
 fn a_leg_later_than_its_class_is_said_and_does_not_protect() {

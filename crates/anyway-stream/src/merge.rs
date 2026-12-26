@@ -1270,7 +1270,6 @@ impl Merger {
         let digest = digest(packet);
         let now = arrival_ns;
         let own = self.legs[leg].track.relate(h);
-        let repeats = self.legs[leg].track.duplicates;
         self.heard(leg, h, now);
         self.legs[leg].held_mark = None;
 
@@ -1281,8 +1280,7 @@ impl Merger {
         let again = matches!(own, Rel::Behind(_));
         if again {
             let far = |newest| behind(newest, h) > self.window_frames;
-            let had = self.legs[leg].track.duplicates > repeats
-                || held && self.table[slot].seen_by & (1 << leg) != 0
+            let had = held && self.table[slot].seen_by & (1 << leg) != 0
                 || matches!(rel, Rel::Behind(_)) && self.merged.newest.is_some_and(far);
             self.legs[leg].brings_again(h, had);
         } else {
@@ -5193,5 +5191,489 @@ mod tests {
         );
         eprintln!("exhaustive: {} paths", found.paths);
         assert!(found.paths > 1_000_000, "{}", found.paths);
+    }
+}
+
+/// What is booked, exactly, and the edges of the rules: written against
+/// the changes to this file that no test noticed.
+#[cfg(test)]
+mod books {
+    use super::*;
+    use crate::ring::Snapshot;
+    use crate::sender::Packetizer;
+
+    const MS: i64 = 1_000_000;
+    const RING: usize = 32_768;
+
+    fn config(legs: usize, frames: u32) -> MergeConfig {
+        MergeConfig {
+            legs,
+            class: ReceiverClass::A,
+            hbr: false,
+            sample_rate: 48_000,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            channels: 1,
+            packet_frames: frames,
+            ring_frames: RING,
+            on_disagreement: Disagreement::FirstWins,
+        }
+    }
+
+    /// Packet `i` of stream `ssrc`, `frames` frames each.
+    fn sized(ssrc: u32, i: i64, frames: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        Packetizer::new(97, Encoding::L24, 1, ssrc, i as u16).packet(
+            (i * frames) as u32,
+            &vec![0.25; frames as usize],
+            &mut out,
+        );
+        out
+    }
+
+    fn packet(i: i64) -> Vec<u8> {
+        sized(7, i, 48)
+    }
+
+    fn head(sequence: u16, timestamp: u32) -> Head {
+        Head {
+            ssrc: 7,
+            sequence,
+            timestamp,
+            frames: 48,
+        }
+    }
+
+    #[test]
+    fn counts_come_out_of_the_words_as_they_went_in() {
+        let words: [u64; LEG_COUNT_WORDS] = std::array::from_fn(|n| 1_000 + n as u64);
+        let counts = LegCounts::from_words(words);
+        assert_eq!(counts.words(), words);
+        assert_eq!((counts.packets, counts.foreign), (1_000, 1_025));
+        let shared =
+            std::sync::Arc::from([Snapshot::new([0; LEG_COUNT_WORDS]), Snapshot::new(words)]);
+        let reader = LegCountsReader::new(shared, 1);
+        assert_eq!(reader.read().words(), words);
+        assert_eq!(reader.try_read().map(|c| c.words()), Some(words));
+        assert!(format!("{reader:?}").contains("leg: 1"));
+        let said = [
+            LegDisagreement::Ssrc,
+            LegDisagreement::Timestamps,
+            LegDisagreement::Jump,
+        ]
+        .map(|d| d.to_string());
+        assert!(said.iter().all(|s| s.len() > 5), "{said:?}");
+    }
+
+    #[test]
+    fn the_sizes_are_what_the_configuration_asks_for() {
+        assert_eq!(ReceiverClass::C.pd_bound_ns(true), 150 * MS);
+        assert_eq!(ReceiverClass::C.pd_bound_ns(false), 450 * MS);
+        // The ring's packets, or twice the bound's and one, to a power of 2.
+        assert_eq!(slots(480, 32_768, 6), 8_192);
+        assert_eq!(slots(480 * 45, 4_800, 6), 8_192);
+        assert_eq!(slots(6_144, 48, 6), 4_096, "2 x 1,024 + 1");
+        assert_eq!(slots(480, 32_768, 48), MIN_SLOTS);
+        assert_eq!(slots(1 << 20, 48, 1), MAX_SLOTS);
+        let m = Merger::new(config(3, 6));
+        assert_eq!((m.sample_rate(), m.window_packets()), (48_000, 8_192));
+        assert_eq!(
+            m.memory_bytes(),
+            std::mem::size_of::<Merger>()
+                + 8_192 * std::mem::size_of::<Entry>()
+                + 3 * std::mem::size_of::<Leg>()
+                + 4 * SEEN * 4
+        );
+        // 20 packet times where that is more than 50 ms.
+        assert_eq!(m.silent_ns(), 50 * MS);
+        assert_eq!(Merger::new(config(2, 192)).silent_ns(), 80 * MS);
+    }
+
+    #[test]
+    fn where_a_packet_stands_in_its_stream() {
+        let first = head(65_530, 4_294_967_000);
+        // Every packet of a stream has one base, across both wraps.
+        for n in 0..70_000u32 {
+            let h = head(
+                first.sequence.wrapping_add(n as u16),
+                first.timestamp.wrapping_add(n * 48),
+            );
+            if u32::from(first.sequence) + n < 65_536 {
+                assert_eq!(base(h), base(first));
+            }
+            assert_eq!(steps(first, h, 48), Some(i64::from(n)), "{n}");
+        }
+        assert_ne!(base(head(5, 1_000)), base(head(5, 1_001)));
+        assert_ne!(base(head(5, 1_000)), base(head(6, 1_000)));
+        // Not whole packets on, or a packet of no size.
+        assert_eq!(steps(head(5, 1_000), head(5, 1_047), 48), None);
+        assert_eq!(steps(head(5, 1_000), head(5, 1_000), 0), None);
+        // One as far back as is remembered is not, and leaves the newest be.
+        let mut track = Track::new(None);
+        for n in 0..=SEEN as u32 {
+            let h = head(n as u16, n * 48);
+            track.take(track.relate(h), h);
+        }
+        for h in [head(0, 0), head(SEEN as u16, SEEN as u32 * 48)] {
+            track.take(track.relate(h), h);
+        }
+        assert_eq!((track.reordered, track.duplicates), (1, 1));
+    }
+
+    #[test]
+    fn the_digest_loses_neither_length_nor_bits() {
+        let zeros = [0u8; 200];
+        let all: std::collections::HashSet<u64> = (0..200).map(|n| digest(&zeros[..n])).collect();
+        assert_eq!(all.len(), 200);
+        let mut ones = [0u32; 64];
+        for n in 0..4_000u64 {
+            let d = digest(&n.to_le_bytes());
+            for (bit, count) in ones.iter_mut().enumerate() {
+                *count += (d >> bit) as u32 & 1;
+            }
+        }
+        assert!(ones.iter().all(|n| (1_700..2_300).contains(n)), "{ones:?}");
+        // A late byte reaches the lower half too.
+        let (a, mut b) = ([1u8; 15], [1u8; 15]);
+        b[14] ^= 0x80;
+        assert_ne!(digest(&a) as u32, digest(&b) as u32);
+    }
+
+    /// Two paths 15 ms apart (class A: 10), each losing a few packets, one
+    /// of them an unusable packet too: every count, and none twice.
+    #[test]
+    fn every_packet_of_two_late_and_lossy_legs_is_booked_once() {
+        let mut m = Merger::new(config(2, 48));
+        let (n, apart) = (600, 15);
+        let lost = [[100, 101, 102, 300], [200, 300, 401, 402]];
+        for t in 0..n + apart {
+            for (leg, i) in [(0, t), (1, t - apart)] {
+                if (0..n).contains(&i) && !lost[leg].contains(&i) {
+                    let want = match leg == 0 || lost[0].contains(&i) {
+                        true => Offer::First,
+                        false => Offer::Copy,
+                    };
+                    let now = t * MS + leg as i64;
+                    assert_eq!(m.offer(leg, &packet(i), now), want, "{leg} {i}");
+                }
+            }
+        }
+        // Another payload type, and half a frame.
+        let mut other = packet(n);
+        other[1] = 98;
+        let half = &packet(n)[..13];
+        for (leg, bytes) in [(0, &other[..]), (1, half), (1, &other[..])] {
+            assert_eq!(m.offer(leg, bytes, (n + apart) * MS), Offer::Pass);
+        }
+        m.settle();
+        m.settle();
+        let all = m.counts();
+        let want = MergeCounts {
+            first: 599,
+            copies: 593,
+            lost: 1,
+            reordered: 3,
+            passed: 3,
+            ..MergeCounts::default()
+        };
+        assert_eq!(all, want);
+        let [a, b] = [0, 1].map(|leg| m.leg_counts(leg));
+        assert_eq!((a.packets, a.first, a.copies, a.lost), (596, 596, 0, 4));
+        assert_eq!((b.packets, b.first, b.copies, b.lost), (596, 3, 593, 4));
+        // 200, 401 and 402 on A alone, 100 to 102 on B alone.
+        assert_eq!((a.only_here, b.only_here), (3, 3));
+        assert_eq!((a.unusable, b.unusable), (1, 2));
+        // 0 to 588 but for the four lost: from 589 on A has stopped, and
+        // B is 10 ms behind its newest or less.
+        assert_eq!((a.beyond_bound, b.beyond_bound), (0, 589 - 4));
+    }
+
+    #[test]
+    fn jitter_is_rfc_3550s_and_a_leg_left_alone_keeps_its_lag() {
+        let mut m = Merger::new(config(2, 48));
+        let late = |i: i64| (i * i * 37) % 700_000;
+        let mut jitter = 0.0;
+        for i in 0..500 {
+            m.offer(0, &packet(i), i * MS + late(i));
+            m.offer(1, &packet(i), (i + 3) * MS + late(i));
+            if i > 0 {
+                jitter += ((late(i) - late(i - 1)).abs() as f64 - jitter) / 16.0;
+            }
+        }
+        let booked = m.leg_counts(0).jitter_ns;
+        assert!((booked - jitter).abs() < 0.01, "{booked} not {jitter}");
+        let lag = m.leg_counts(1).lag_ns;
+        assert!(lag > 0.5e6, "{lag}");
+        // From 10 ms after the other's last on, it is the stream.
+        for i in 500..515 {
+            m.offer(1, &packet(i), (i + 3) * MS);
+        }
+        let alone = m.leg_counts(1).lag_ns;
+        for i in 515..900 {
+            m.offer(1, &packet(i), (i + 3) * MS);
+        }
+        assert_eq!(m.leg_counts(1).lag_ns, alone);
+    }
+
+    #[test]
+    fn a_leg_is_silent_after_its_time_and_not_at_it() {
+        let mut m = Merger::new(config(3, 48));
+        assert_eq!(m.leg_state(0, 0), LegState::Absent);
+        m.offer(0, &packet(0), 0);
+        assert_eq!(m.leg_state(0, 50 * MS), LegState::Active);
+        assert_eq!(m.leg_state(0, 50 * MS + 1), LegState::Silent);
+        // A gap that ends just then is still a loss; one later is not.
+        m.offer(0, &packet(50), 50 * MS);
+        assert_eq!((m.leg_counts(0).lost, m.leg_counts(0).silent), (49, 0));
+        m.offer(0, &packet(101), 100 * MS + 1);
+        assert_eq!((m.leg_counts(0).lost, m.leg_counts(0).silent), (49, 50));
+        m.note_away(0);
+        assert!(m.noted_away(0) && !m.noted_away(1));
+        m.offer(0, &packet(111), 110 * MS);
+        assert!(!m.noted_away(0));
+        assert_eq!((m.leg_counts(0).lost, m.leg_counts(0).away), (49, 9));
+    }
+
+    #[test]
+    fn the_leg_played_is_the_last_that_brought_the_stream_and_is_not_held() {
+        let mut m = Merger::new(config(3, 48));
+        assert_eq!([0, 1, 2].map(|leg| m.playing_leg(leg)), [1, 0, 0]);
+        m.offer(2, &packet(0), 0);
+        m.offer(1, &packet(0), MS);
+        assert_eq!([0, 1, 2].map(|leg| m.playing_leg(leg)), [1, 2, 1]);
+        m.offer(2, &packet(1), 2 * MS);
+        assert_eq!([0, 1, 2].map(|leg| m.playing_leg(leg)), [2, 2, 1]);
+        // Leg 0 brings another stream: held, and after the one that is not.
+        assert_eq!(m.offer(0, &sized(9, 0, 48), 3 * MS), Offer::HeldBack);
+        assert_eq!([0, 1, 2].map(|leg| m.held_back(leg)), [true, false, false]);
+        assert_eq!((m.playing_leg(2), m.playing_leg(1)), (1, 2));
+        assert_eq!((m.counts().held_back, m.leg_counts(0).ssrc_differs), (1, 1));
+    }
+
+    /// The numbers go on from the ring's end: at it, the packet is taken;
+    /// one frame further it is a jump. And behind: as far back as the ring
+    /// it is taken, and further it is stale.
+    #[test]
+    fn the_ring_is_the_edge_of_both_a_jump_and_a_repair() {
+        // 64 frames a packet: 512 packets are the ring exactly.
+        let at = |i: i64| sized(7, i, 64);
+        let ring = RING as i64 / 64;
+        for (ahead, want) in [(ring, Offer::First), (ring + 1, Offer::HeldBack)] {
+            let mut m = Merger::new(config(2, 64));
+            m.offer(0, &at(1_000), 0);
+            m.offer(1, &at(1_000), 0);
+            assert_eq!(m.offer(1, &at(1_000 + ahead), 0), want, "{ahead} on");
+        }
+        for (back, want) in [(ring, Offer::First), (ring + 1, Offer::Stale)] {
+            let mut m = Merger::new(config(2, 64));
+            m.offer(0, &at(1_000), 0);
+            for i in 1_001..=1_000 + back {
+                m.offer(0, &at(i + 1), (i - 1_000) * MS);
+            }
+            let now = (back + 1) * MS;
+            assert_eq!(m.offer(1, &at(1_001), now), want, "{back} back");
+            let (stale, beyond) = (m.leg_counts(1).outside_window, m.leg_counts(1).beyond_bound);
+            assert_eq!(
+                (stale, beyond),
+                if want == Offer::Stale { (1, 0) } else { (0, 1) }
+            );
+        }
+    }
+
+    /// Both legs lose 423 ms: the next packet's slot is held by one that the
+    /// ring could still hold as the stream stood, and no longer once this
+    /// one is handed on.
+    #[test]
+    fn the_packet_after_a_long_loss_on_both_legs_finds_its_place() {
+        let mut m = Merger::new(config(2, 48));
+        for i in 0..=600 {
+            m.offer(0, &packet(i), i * MS);
+        }
+        assert_eq!(m.window_packets(), 1_024);
+        assert_eq!(m.offer(1, &packet(1_024), 1_024 * MS), Offer::First);
+        assert_eq!(m.offer(0, &packet(1_024), 1_024 * MS), Offer::Copy);
+    }
+
+    /// Numbers that do not hold together: a packet of 48 frames after 1,101
+    /// of one frame. Its slot holds one still in the ring, which could come
+    /// again: that one stays.
+    #[test]
+    fn a_packet_whose_place_is_taken_is_not_handed_on() {
+        let mut m = Merger::new(config(2, 48));
+        for i in 0..1_101 {
+            assert_eq!(m.offer(0, &sized(7, i, 1), i * MS / 48), Offer::First);
+        }
+        let mut long = packet(0);
+        long[2..4].copy_from_slice(&1_101u16.to_be_bytes());
+        long[4..8].copy_from_slice(&1_101u32.to_be_bytes());
+        assert_eq!(m.offer(0, &long, 23 * MS), Offer::Stale);
+        assert_eq!(m.offer(1, &sized(7, 77, 1), 23 * MS), Offer::Copy);
+    }
+
+    /// 96 frames of one channel described, 48 of two sent: known for what it
+    /// is after three packets, and one stream from then on.
+    #[test]
+    fn a_stream_in_another_format_is_followed_by_its_true_frames() {
+        let mut m = Merger::new(config(2, 96));
+        let mut first = 0;
+        for i in 0..200i64 {
+            let mut p = sized(7, i, 96);
+            p[4..8].copy_from_slice(&(i as u32 * 48).to_be_bytes());
+            first += usize::from(m.offer(0, &p, i * MS) == Offer::First);
+            m.offer(1, &p, i * MS + 1);
+        }
+        assert!(first >= 195, "{first} of 200 handed on");
+        assert!(m.counts().restarts <= 3, "{:?}", m.counts());
+    }
+
+    /// The stream was found to be in another format; a new one comes, under
+    /// another SSRC and as described, of whose first packet each leg brings
+    /// another. Read as they are, both are of one stream, and followed at
+    /// once; as the format found before has it, they would not be.
+    #[test]
+    fn what_was_found_of_one_ssrc_is_not_held_against_the_next() {
+        let mut m = Merger::new(config(2, 96));
+        for i in 0..100i64 {
+            let mut p = sized(7, i, 96);
+            p[4..8].copy_from_slice(&(i as u32 * 48).to_be_bytes());
+            m.offer(0, &p, i * MS);
+            m.offer(1, &p, i * MS + 1);
+        }
+        let now = 130 * MS;
+        assert_eq!(m.offer(0, &sized(9, 5_000, 96), now), Offer::HeldBack);
+        assert_eq!(m.offer(1, &sized(9, 5_001, 96), now + 1), Offer::First);
+    }
+
+    /// Packets shorter than described: the table holds fewer of them than
+    /// the ring does, and one further back than the table is stale also
+    /// where its slot is empty.
+    #[test]
+    fn a_repair_from_further_back_than_the_table_is_stale() {
+        let mut m = Merger::new(config(2, 48));
+        let slots = m.window_packets() as i64;
+        assert_eq!(slots, 1_024);
+        for i in 0..5 * slots {
+            if i % slots != 77 {
+                m.offer(0, &sized(7, i, 6), i * MS / 8);
+            }
+        }
+        let now = 5 * slots * MS / 8;
+        let newest = 5 * slots - 1;
+        for (i, want) in [
+            (3 * slots + 77, Offer::Stale),
+            (4 * slots + 77, Offer::First),
+        ] {
+            assert!((newest - i) * 6 < RING as i64);
+            assert_eq!(m.offer(1, &sized(7, i, 6), now), want, "{i}");
+        }
+    }
+
+    /// What a leg brings again: numbers it had, some of them brought first
+    /// by the other leg, are a step back also where only the table knows
+    /// that; each twice is one run; the same few over and over are none.
+    #[test]
+    fn a_step_back_is_known_from_the_table_and_a_loop_is_none() {
+        let at = |i: i64| sized(7, i, 6);
+        let start = || {
+            let mut m = Merger::new(config(2, 6));
+            for i in 0..4_000 {
+                assert_eq!(m.offer(0, &at(i), i * MS / 8), Offer::First);
+                assert_eq!(m.offer(1, &at(i), i * MS / 8 + 1), Offer::Copy);
+            }
+            m
+        };
+        for twice in [false, true] {
+            let mut m = start();
+            let mut now = 520 * MS;
+            let mut followed = None;
+            for i in 0..1_000 {
+                now += MS / 8;
+                let offer = m.offer(1, &at(1_500 + i), now);
+                if offer == Offer::First {
+                    followed = Some(i);
+                    break;
+                }
+                if twice {
+                    assert_eq!(m.offer(1, &at(1_500 + i), now), Offer::Copy);
+                }
+            }
+            // 50 ms of 125 us packets.
+            assert_eq!(followed, Some(399), "twice: {twice}");
+            assert_eq!(m.counts().steps_back, 1);
+            // The other leg follows too: nothing it had before counts.
+            assert_eq!(m.offer(0, &at(1_900), now + 1), Offer::First);
+            assert_eq!(m.offer(1, &at(1_900), now + 2), Offer::Copy);
+            let [a, b] = [0, 1].map(|leg| m.leg_counts(leg));
+            assert_eq!(a.reordered + a.lost, 0);
+            // The restart is booked on the leg that brought it.
+            assert_eq!((a.sequence_restarts, b.sequence_restarts), (0, 1));
+        }
+        let mut m = start();
+        for n in 0..5_000 {
+            let offer = m.offer(1, &at(1_500 + n % 300), 520 * MS + n * MS / 8);
+            assert_eq!(offer, Offer::Copy, "{n}");
+        }
+    }
+
+    /// Re-patched and joined again, a leg's new numbers need a run; not
+    /// joined again, they are its path's sender restarting.
+    #[test]
+    fn a_leg_joined_again_has_to_bring_the_stream_again() {
+        for rejoined in [false, true] {
+            let mut m = Merger::new(config(2, 48));
+            for i in 0..100 {
+                m.offer(0, &packet(i), i * MS);
+                m.offer(1, &packet(i), i * MS + 1);
+            }
+            if rejoined {
+                m.note_rejoined(1);
+            }
+            let want = if rejoined {
+                Offer::HeldBack
+            } else {
+                Offer::First
+            };
+            let mut other = packet(500);
+            other[4..8].copy_from_slice(&7u32.to_be_bytes());
+            assert_eq!(m.offer(1, &other, 120 * MS), want);
+        }
+    }
+
+    /// Under [`Disagreement::Stop`] a copy with other bytes stops it, and
+    /// what comes after is counted, not judged.
+    #[test]
+    fn a_stopped_merge_counts_what_it_refuses() {
+        let mut m = Merger::new(MergeConfig {
+            on_disagreement: Disagreement::Stop,
+            ..config(2, 48)
+        });
+        m.offer(0, &packet(0), 0);
+        let mut other = packet(0);
+        other[20] ^= 1;
+        m.offer(1, &other, 1);
+        for i in 1..=3 {
+            assert_eq!(m.offer(0, &packet(i), i * MS), Offer::Stopped);
+        }
+        assert_eq!(
+            (m.counts().stopped, m.leg_state(0, 3 * MS)),
+            (3, LegState::Disagrees)
+        );
+    }
+
+    /// After 2^30 frames an epoch ends: what is in the table from before is
+    /// still known as copies, and nothing is a restart.
+    #[test]
+    fn an_epoch_of_the_table_ends_without_a_word() {
+        let mut m = Merger::new(config(2, 48));
+        // On a ring's length at a time, both legs alike.
+        let step = 600;
+        for n in 0..40_000i64 {
+            let i = n * step;
+            assert_eq!(m.offer(0, &packet(i), i * MS), Offer::First, "{n}");
+            assert_eq!(m.offer(1, &packet(i), i * MS + 1), Offer::Copy, "{n}");
+        }
+        assert_eq!(m.epoch, 2, "one at the start, one at 2^30");
+        assert!(m.advanced < EPOCH_FRAMES);
+        assert_eq!(m.counts().restarts, 0);
     }
 }

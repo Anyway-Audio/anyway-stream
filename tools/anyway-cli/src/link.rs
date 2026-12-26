@@ -462,6 +462,8 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
     let wants_playing = args.play || args.device.is_some();
     let mut player: Option<audio::Player> = None;
     let mut recorder: Option<Recorder> = None;
+    // Why the recording ended before the link did, if it did.
+    let mut unrecorded: Option<String> = None;
     let mut generation = 0;
     let mut next_line = local_now_ns();
     let mut last = LinkStatus::default();
@@ -502,8 +504,11 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
                 _ => {}
             }
         }
-        if let Some(recorder) = &mut recorder {
-            recorder.record()?;
+        // The link and the sound go on without the recording.
+        if let Some(Err(error)) = recorder.as_mut().map(Recorder::record) {
+            let why = format!("the recording stopped: {error}");
+            eprintln!("link: {why}. The link goes on.");
+            (recorder, unrecorded) = (None, Some(why));
         }
         if let Some(why) = player.as_ref().and_then(|player| player.failed()) {
             return Err(format!("the sound card output: {why}").into());
@@ -551,7 +556,10 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
         recorder.finish()?;
     }
     println!("Stopped. {}", status_line(&link.status()));
-    Ok(())
+    match unrecorded {
+        Some(why) => Err(why.into()),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

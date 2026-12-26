@@ -12,8 +12,14 @@ categories.workspace = true
 readme = "../../README.md"
 
 [dependencies]
-anyway-stream = { path = "../anyway-stream", version = "=0.1.0-beta.14" }
+anyway-stream = { path = "../anyway-stream", version = "=0.1.0-beta.15" }
 cpal = "0.18.2"
+
+# What cpal does not say: which devices a combined output is made of. The
+# versions are cpal's.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-core-foundation = { version = "0.3.1", default-features = false, features = ["std", "CFArray", "CFString"] }
 
 [features]
 # For this crate's own tests only (tests/restart.rs's sleeps, and

@@ -20,6 +20,7 @@
 //! every channel the card has, at the network's rate, and sends the
 //! channels picked, in the order picked.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::clock::{ClockModel, MediaClock};
@@ -29,6 +30,7 @@ use crate::ring::{self, RingReader, RingWriter, Snapshot};
 use crate::send_session::{
     check_channels, check_format, PacketSource, SendError, FRAMES_PER_PACKET, SAMPLE_RATE,
 };
+use crate::stamp_line::StampLine;
 
 /// How long after capture a sample is sent, by default: it must cover the
 /// sound card's block (10 ms is asked for on Linux) and the time the card
@@ -63,19 +65,46 @@ pub fn buffer(
 ) -> (CaptureWriter, CaptureReader) {
     let (ring, reader) = ring::ring(channels, capacity_frames);
     let anchor = Arc::new(Snapshot::new([0; 3]));
+    let counts = Arc::new(Counted::default());
     (
         CaptureWriter {
             ring,
             anchor: anchor.clone(),
             head: 0,
+            channels: channels.max(1),
+            line: StampLine::new(device_rate),
+            counts: counts.clone(),
         },
         CaptureReader {
             ring: reader,
             anchor,
+            counts,
             rate: device_rate,
             device_rate: device_rate as f64,
         },
     )
+}
+
+/// What became of the blocks' stamps since a capture buffer was made (see
+/// [`CaptureReader::stamp_counts`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StampCounts {
+    /// Blocks whose stamp was over 1 ms off and not believed, since a block
+    /// after them was where the card's frames say: the thread that takes
+    /// the card's audio was held off, and nothing of it is heard.
+    pub late: u64,
+    /// Times the stamps stayed off and were believed: the card lost frames
+    /// (its buffer ran over) or gave more, or the clock jumped. Each is a
+    /// break in what is sent.
+    pub steps: u64,
+}
+
+/// [`StampCounts`], as the writer shares them.
+#[derive(Default)]
+struct Counted {
+    late: AtomicU64,
+    steps: AtomicU64,
 }
 
 /// The sound card's side of a capture buffer.
@@ -86,14 +115,37 @@ pub struct CaptureWriter {
     anchor: Arc<Snapshot<3>>,
     /// The card's frame count: one past the newest frame held.
     head: u32,
+    channels: usize,
+    /// When its blocks were captured, by their stamps and their frames.
+    line: StampLine,
+    counts: Arc<Counted>,
 }
 
 impl CaptureWriter {
+    /// With the stamp as it is, to compare with.
+    #[cfg(test)]
+    pub(crate) fn write_raw(&mut self, samples: &[f32], at_ns: i64) {
+        self.anchor.write([1, self.head as u64, at_ns as u64]);
+        self.ring.put(self.head, samples);
+        self.head = self.ring.head().unwrap_or(self.head);
+    }
+
     /// Appends a block (interleaved) whose first frame was captured at
     /// `first_frame_local_ns`. Never waits and never asks for memory.
+    ///
+    /// The stamp may be late, as when the thread that takes the block is
+    /// held off before it reads the clock. One over 1 ms from where the
+    /// block before and its frames put it is not believed until the next
+    /// blocks agree with it, for 30 ms and four blocks (two blocks for one
+    /// over 8 ms late after a quiet time; 250 ms where they do not agree
+    /// with each other); until then the block follows the one before. See [`CaptureReader::stamp_counts`].
     pub fn write(&mut self, samples: &[f32], first_frame_local_ns: i64) {
-        self.anchor
-            .write([1, self.head as u64, first_frame_local_ns as u64]);
+        let frames = (samples.len() / self.channels) as u32;
+        let captured_ns = self.line.block(first_frame_local_ns, frames);
+        let counts = self.line.counts;
+        self.counts.late.store(counts.late, Ordering::Relaxed);
+        self.counts.steps.store(counts.steps, Ordering::Relaxed);
+        self.anchor.write([1, self.head as u64, captured_ns as u64]);
         self.ring.put(self.head, samples);
         self.head = self.ring.head().unwrap_or(self.head);
     }
@@ -112,6 +164,7 @@ impl CaptureWriter {
 pub struct CaptureReader {
     ring: RingReader,
     anchor: Arc<Snapshot<3>>,
+    counts: Arc<Counted>,
     rate: u32,
     device_rate: f64,
 }
@@ -120,6 +173,16 @@ impl CaptureReader {
     /// One past the newest frame held.
     pub fn head(&self) -> u32 {
         self.ring.head().unwrap_or(0)
+    }
+
+    /// What became of the stamps of the card's blocks (see
+    /// [`CaptureWriter::write`]), since the buffer was made. The same for
+    /// every reader of it.
+    pub fn stamp_counts(&self) -> StampCounts {
+        StampCounts {
+            late: self.counts.late.load(Ordering::Relaxed),
+            steps: self.counts.steps.load(Ordering::Relaxed),
+        }
     }
 
     /// The frame, whole and fraction, that was (or will be) captured at

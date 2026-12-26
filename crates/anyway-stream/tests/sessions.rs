@@ -549,6 +549,21 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
     sender.leave_announced();
     drop(sender);
     assert_eq!(withdrawals(&listener, "session replaced", 0), 0);
+    // Several together: each three times, in the time one takes.
+    let mut senders: Vec<_> = (20..36)
+        .map(|n| open(&format!("session together {n}"), n))
+        .collect();
+    senders
+        .iter_mut()
+        .for_each(|sender| announce(sender, &mut tone));
+    senders.push(open("session together unsent", 36));
+    let began = Instant::now();
+    SendSession::withdraw_all(&mut senders);
+    drop(senders);
+    // One by one they can't take less than 640 ms, on any machine.
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(620), "{took:?}");
+    assert_eq!(withdrawals(&listener, "session together", 48), 48);
 }
 
 #[test]

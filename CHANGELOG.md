@@ -13,6 +13,213 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.15 (2026-12-25)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.15. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.12 of its crates, or any later
+0.1, and is built and tested with 0.1.0-beta.15. Nothing breaks (checked with `cargo semver-checks` against 0.1.0-beta.14: no break
+found). Four entries change what a user hears or sees: the crossfade
+between streams, how a send follows a card that lost audio, `anyway
+receive NAME`, and the new list of sound outputs ("Changed" and "Added",
+below). Update from 0.1.0-beta.14 as it is.
+
+What is in it, what a user hears first: a cleaner change from one stream to
+another on an output, no double click in a send when the sound card's thread
+was held off, a stream on two paths that keeps its pitch when a path is lost
+or comes back, and cable-out and sleep cases that no longer leave silence or
+a held place. Known limits are given in each entry, as the branches say them.
+
+- **Fixed** the licence notices of the prebuilt programs (`scripts/third-party-notices.py`): a crate's licence files are read from below its top folder too (a vendored part under its own licence was missing), each text once; the Rust standard library is named, and, for a musl target (no release builds one yet), musl libc with its licence text.
+- **Changed** how one stream changes over to another on an output, and how a stream starts and stops (`anyway-stream-audio`, every take, no setting): a smooth 5 ms crossfade (a raised cosine) in place of a straight 10 ms. Between two tones, what the change adds above 5 kHz is 106 dB below full scale at worst, where it was 85 (measured in the mixer, no sound card). The two gains add up to 1, as before: the same programme on both is heard unchanged, unrelated sounds dip by 3 dB for a moment.
+- **Fixed** a change within the fade of the one before it (`anyway-stream-audio`): the sound swelled for some milliseconds. Now each change goes on from what is heard.
+- **Fixed** a feed removed while its stream was held, its interface away or the machine just back from sleep (`anyway-stream-audio`, a feed with an anchor): it kept one of the mixer's 64 places until its stream sounded again, or for good. It is let go at once now; one that is heard still fades out first.
+
+### Fixed: a double click in a send when the sound card's thread was held off
+
+- A sound input's block is stamped by the thread that takes it. Held off for more than 2 ms just before
+  that (a busy computer), it stamped one block late, and the send jumped back in the audio and forward
+  again 10 ms later: two clicks at every receiver, and nothing counted them. Now a stamp more than 1 ms
+  from where the blocks before put it is not believed until the next ones agree with it.
+- **Changed:** when the card really lost audio (its buffer ran over), that is followed a little later than
+  before, and a send is silent for longer. At the default delay of 25 ms, 22 ms lost are 16 ms of silence
+  instead of 8 with blocks of 10 ms, and 36 instead of 18 with blocks of 20 ms; on a computer that was busy
+  just before, 32 and 72. A loss of 8 ms or less is followed at the fourth block and 30 ms after it at the
+  soonest: silent only with long blocks (5 ms lost, blocks of 20 ms: 4 ms instead of 1).
+- A card that gives too much, or a clock set back, is followed 30 ms after it with punctual stamps, and
+  under load at the first punctual stamp from 250 ms on.
+- **Added** (`anyway-stream`) `CaptureReader::stamp_counts()`: how many late stamps were not believed
+  (`late`), and how many steps were (`steps`), since the input was opened.
+
+### Added: the list of sound outputs, and opening one by its ID
+
+`anyway-stream-audio`. `outputs()` gives the computer's sound outputs (the
+system's ID, name, channels and rate of each), `default_output()` the ID of
+the one the system uses, and `Output::open_id()` opens one by its ID. What is
+opened so stays on that device: it does not move with the system's default
+output, and when the device is unplugged it fails and is silent.
+`Output::open(None)` still follows the default on macOS and Windows.
+`output_holds()` says whether a combined output (macOS) plays on a device
+among others. Not yet tried on macOS or Windows.
+
+A wrong device never plays, and an opened output is that device and no other.
+With ALSA (Linux) there is no such ID, so `outputs()` lists nothing,
+`default_output()` is `None` and `open_id()` refuses ("choosing an output by ID
+isn't possible with ALSA: its names follow whichever card has them"): an ALSA
+card's name comes from the product's name, so another product can take it.
+Two outputs with one ID are both listed, but opening by that ID is refused
+with an error that says why, and `output_holds()` is `None` for it. Names have
+no control characters and at most 128 characters. A panic inside the system's
+listing (a risk on Windows) is caught per device and comes back as an error or
+a shorter list, and `open_id()` catches one while opening. `OutputInfo::id`
+says what an ID promises and what is not verified (USB devices without a
+serial number, two identical ones, iOS). `Output::open(Some(..))` stays as it
+was; `open_id()` is the strict one. Tests no longer open real sound devices
+or the microphone by default.
+
+### Changed: `anyway receive NAME` plays only the sender the stream names
+
+`anyway-cli`. A stream found by name was taken from any address that sent to
+its group, also where its description names the sender (`a=source-filter`), as
+`--sdp` and `--rtsp` already kept to. It is now taken from that sender only, as
+`anyway card` does from this release, and so is each leg of a stream sent
+twice. When nothing comes from there and another host sends to the group, one
+line says who: "Packets come to 239.69.1.1:5004 from 192.0.2.9, but the
+stream's description names 192.0.2.5 as its sender: they are not played." (Not
+on Windows, nor for a unicast stream.) A stream that goes through a gateway
+which passes its announcement on unchanged was heard before and is not now:
+receive it from a description file without that line
+(`docs/linking-sites.md`). A stream without a source filter is received as
+before. Tested on loopback on Linux.
+
+### Fixed: card sends without audio that were not counted
+
+`anyway-card-bridge`. When the card's outputs were given nothing more (after a
+restart of PipeWire, say), its sends went on with silence and
+`SendState::without_audio` stayed where it was: only the card's trouble told.
+Those packets are counted now, though not while no program uses the card. The
+audio does not change. On Linux a card that no program plays to misses nothing
+(measured in PipeWire 1.6.12: 144,000 of 144,000 frames), so nothing is
+counted then. The rest is tested with the fake card, not with a restart of
+PipeWire or on a Mac.
+
+### Fixed: a full disk ended `anyway receive`, and the sound with it
+
+`anyway-cli`. When a recording (`--wav`) could not be written any more, `receive
+--play --wav` ended, and the loudspeakers fell silent. It now says once that
+the recording stopped, and why, and plays on; the command ends with an error
+when the stream or its time is over. The file reads up to its last second or
+so. `anyway link --wav` does the same.
+
+### Fixed: `anyway send` stopped when its terminal was paused
+
+`anyway-cli`. The thread that sends the packets also printed the status line.
+Ctrl-S in the terminal, or a program that stops reading the command's output,
+held it up, and the stream stopped at every receiver without a word. `send`
+and `receive` now print from threads of their own: while the output is not
+read the stream goes on, and when it is read again the newest status line
+comes, not one for each second missed. More than 256 messages held up are left
+out, and counted. Told to end (Ctrl-C), a command whose output is not read
+does so within about a second or two. An output that is closed still ends the command, now with
+the stream withdrawn, and a log on a full disk no longer does. Tested on
+Linux; selecting text in a Windows console was not tried.
+
+### Fixed: more than a second of silence with many card sends when PTP takes over
+
+`anyway-stream`, `anyway-card-bridge`, and `anyway card`. When PTP locked
+after the card had started, its streams were withdrawn one after another, 40
+ms each, before the first was sent again: with 32 of them each was silent for
+1.3 to 1.4 s. They are withdrawn together now: 90 to 170 ms (measured on
+loopback). Stopping the card, and removing many sends at once, is faster in
+the same way (32 streams: 50 ms, from 1.3 s). A program that sends without the
+bridge has `SendSession::withdraw_all` (new).
+
+### Fixed: a card said to be on PTP after PTP was gone
+
+`anyway-card-bridge`, and `anyway card`. With the PTP lock lost, the card ran
+on from its last time, and its state went on saying PTP, with a grandmaster
+of zeros and a jitter of 0: the best reading there is. The state is now
+`ClockState::Held`, and the loss and the return are told (`Told::PtpLost` and
+`Told::PtpAgain`, new). What is heard does not change.
+
+### Fixed: "traceable time" said on after the grandmaster was gone
+
+`anyway-stream`, `anyway send`. When the PTP grandmaster disappeared and no
+other took over, a stream ran on, on the computer's own clock, and its
+description went on saying that its time is traceable (to GPS, say). It now
+drops that line at once, as a new version, announced again. The last
+grandmaster is still named: the time was taken from it. Tested between two
+processes on loopback; no real traceable grandmaster has been tried.
+
+### Fixed: a stream missing from the list on a host with many
+
+`anyway-stream`, and everything that lists streams. Announcements (SAP) carry
+a 16-bit number that is to tell a host's sessions apart. Two may have the same
+one: by chance (in 34 of 400 simulated hosts with 100 streams each), or
+because an older device writes 0 in all. The second stream was then never
+listed, its changes were not seen, and its withdrawal took the first off the
+list. Sessions are now told apart by what their description says (the origin's
+address and the session's number). A program that sends several streams also
+gives each a number of its own now, for receivers that go by it; two programs
+on one computer do not know each other's. A device that writes 0 and gives all
+its streams one session number as well still shows one of them. No device that
+writes 0 has been tried.
+
+### Fixed: another sender's audio on the card under the wanted stream's name
+
+`anyway-card-bridge`, and `anyway card`. A description may say which address
+its stream comes from (`a=source-filter`). The card took packets from anybody
+who sent to the same group, so when the wanted sender stopped, another on the
+group was heard in its place. `anyway card` now takes packets only from the
+addresses the description allows; without a filter it plays any sender, as
+before. A program that uses the bridge gives it the addresses:
+`FeedSpec::sources`, `Bridge::describe_feed_from` and
+`Bridge::remember_description_from` (new); with the calls it uses now, nothing
+is filtered. A sender that moves to a new address is followed half a second
+after the old one falls silent, once its new description is known.
+
+### Fixed: a card input silent for good after its sender came back on another offset
+
+`anyway-card-bridge`, and `anyway card`. A device or program that restarts
+within 5 s may come back with another media clock offset (`a=mediaclk`). The
+card's inputs were silent from then on, while the feed said it was receiving.
+Now the feed is joined again as soon as the new description is known, and
+until then it says that it waits for one (`Silence::AwaitingDescription`, new).
+A host that gives descriptions with `Bridge::remember_description` or
+`Bridge::describe_feed` has nothing to change. A new format after a restart is
+followed in the same way. Tested on loopback with the fake card, not with the
+card of a Mac. An offset less than a second from the old one is followed too,
+if the new description comes within 10 s of the restart; until then only the
+count of late packets may tell.
+
+### Fixed: a path lost or back bent the pitch of a stream on two paths
+
+`anyway-stream`. A stream sent twice (SMPTE ST 2022-7) and timed from its own
+packets (no PTP), whose paths are up to 20 ms apart, played up to 0.05 % too
+fast or too slow for some seconds after a path was lost or came back, most in
+its first minute, and could end in a jump of a few milliseconds. The clock
+recovered from the packets took the difference between the paths for the
+sender's rate. The last measured difference is now taken off while the earlier
+path is lost, and put back when it is there again (for paths no further apart
+than the receiver class allows). Nothing changes while no path is lost, nor for
+a stream on one path. The delay is as before; where a host lowers it
+(`MixerCommand::LowerNetwork`), it now stays long enough for the slower path.
+How it behaves, and what a second path costs in delay:
+[docs/st2022-7.md](docs/st2022-7.md).
+
+### Fixed: up to half a minute of silence after a cable was out for a moment
+
+`anyway-stream`. A switch that sends multicast only where it is asked for
+forgets, when a cable is pulled, what was asked for there, and the system asks
+again only when the switch next wants to know. A group that stays silent after
+its link returned is now left and joined again, at once and up to four times
+more in half a minute; one that is heard is left alone. With hundreds of
+groups they take turns, within two seconds. Announcements and PTP do the same. A returned link is told
+by the kernel on Linux; on macOS and Windows a pull under a second can be
+missed, and neither is tested on a real machine. New: `Membership::heard`
+and `Membership::seldom`, for a program that keeps a `Membership` of its own.
+
 ## Anyway Stream 0.1.0-beta.14 (2026-12-24)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
