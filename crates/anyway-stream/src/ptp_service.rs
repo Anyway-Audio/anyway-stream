@@ -2403,10 +2403,13 @@ impl PtpService {
                         let (due, serves) =
                             clock.with(|clock| (clock.next_due_ns(), clock.serves()));
                         let alone = clock.another.load(Ordering::Relaxed) == 1;
-                        if present && !reset_due && held != (serves && alone) {
-                            if hold_while(!held, &sockets.event, interface) {
-                                held = !held;
-                            }
+                        // Held only where the interface was found: else tried again.
+                        if present
+                            && !reset_due
+                            && held != (serves && alone)
+                            && hold_while(!held, &sockets.event, interface)
+                        {
+                            held = !held;
                         }
                         std::thread::sleep(until_next_pass(due, local_now_ns()));
                     }
