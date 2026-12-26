@@ -62,7 +62,7 @@ use anyway_stream::ptp_service::{
     HardwareTimestamps, IdentityKey, PeerDelayStatus, PortIntervals, PtpConfig, PtpOptions,
     PtpProfile, PtpService, Timestamping,
 };
-use anyway_stream::ptp_unicast::{UnicastState, UnicastStatus, UnicastTable};
+use anyway_stream::ptp_unicast::{UnicastClients, UnicastState, UnicastStatus, UnicastTable};
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
     ReceiverClass, RedundancyOptions, StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS,
@@ -154,6 +154,9 @@ enum OnOff {
 static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-unicast-master` once, before any PTP service starts.
 static PTP_UNICAST_MASTERS: std::sync::OnceLock<UnicastTable> = std::sync::OnceLock::new();
+/// Set from `--ptp-unicast-serve` and `--ptp-unicast-client` once.
+static PTP_UNICAST_CLIENTS: std::sync::OnceLock<Option<UnicastClients>> =
+    std::sync::OnceLock::new();
 /// Set from `--ptp-max-step` once, before any PTP service starts, in
 /// milliseconds; 0 when not given (the step guard off).
 static PTP_MAX_STEP_MS: AtomicU64 = AtomicU64::new(0);
@@ -357,6 +360,23 @@ struct Cli {
     /// PTP ports to itself: no other Anyway program or ptp4l beside it
     #[arg(long, global = true, value_name = "ADDR")]
     ptp_unicast_master: Vec<std::net::IpAddr>,
+    /// Give time to machines that ask for it by address, for a network
+    /// that passes no multicast (for `ptp`, `receive` and `send`): while
+    /// this machine's clock leads, those on its own subnet are served when
+    /// they ask (up to 64), others only when listed with
+    /// --ptp-unicast-client. The clock goes on by multicast beside it. No
+    /// other Anyway program or ptp4l may run on this machine
+    #[arg(long, global = true)]
+    ptp_unicast_serve: bool,
+    /// With --ptp-unicast-serve: serve the machine at this address too,
+    /// beyond this machine's own subnet. Up to 32 times
+    #[arg(
+        long,
+        global = true,
+        value_name = "ADDR",
+        requires = "ptp_unicast_serve"
+    )]
+    ptp_unicast_client: Vec<std::net::IpAddr>,
     /// Step guard (for `ptp`, `receive` and `send`): while the grandmaster
     /// stays the same, a jump in its time larger than this many
     /// milliseconds is not followed; the time held runs on and the jump is
@@ -1149,6 +1169,8 @@ fn run(mut cli: Cli) -> Result<()> {
     PTP_MANAGEMENT.store(cli.ptp_management == OnOff::On, Ordering::Relaxed);
     PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
     let _ = PTP_UNICAST_MASTERS.set(UnicastTable::new(&cli.ptp_unicast_master)?);
+    let clients = UnicastClients::new(&cli.ptp_unicast_client)?;
+    let _ = PTP_UNICAST_CLIENTS.set(cli.ptp_unicast_serve.then_some(clients));
     PTP_MAX_STEP_MS.store(cli.ptp_max_step.unwrap_or(0), Ordering::Relaxed);
     PTP_HARDWARE.store(
         match cli.ptp_hardware_timestamps {
@@ -1694,6 +1716,26 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
 
 /// Why `--ptp-unicast-master` does not go with the other flags.
 fn unicast_flags_refused(cli: &Cli) -> Option<&'static str> {
+    if cli.ptp_unicast_serve {
+        if matches!(cli.command, Command::Card { .. }) {
+            return Some(
+                "--ptp-unicast-serve is for `ptp`, `receive` and `send`. `card` does not \
+                 take it: its PTP serves by multicast",
+            );
+        }
+        if !cli.ptp_unicast_master.is_empty() {
+            return Some(
+                "--ptp-unicast-serve and --ptp-unicast-master do not go together: a clock \
+                 given the addresses of the clocks to follow gives no time to others",
+            );
+        }
+        if cli.no_serve || cli_profile(cli).follow_only() {
+            return Some(
+                "--ptp-unicast-serve needs a clock that may serve: not with --no-serve or \
+                 --ptp-profile st2059-2",
+            );
+        }
+    }
     if cli.ptp_unicast_master.is_empty() {
         return None;
     }
@@ -1741,6 +1783,10 @@ fn ptp_config_with_profile(
     let follows_only = no_serve || profile.follow_only() || !masters.is_empty();
     let mut config = ptp_config(options, follows_only, minor_version);
     config.unicast.masters = masters;
+    if let Some(Some(clients)) = PTP_UNICAST_CLIENTS.get() {
+        config.unicast.serve = true;
+        config.unicast.clients = *clients;
+    }
     config.profile = profile;
     config.on_link_only = PTP_ON_LINK_ONLY.load(Ordering::Relaxed);
     config.max_step_ns = max_step_ns(PTP_MAX_STEP_MS.load(Ordering::Relaxed));
@@ -2548,6 +2594,7 @@ fn ptp(
     let mut counted = String::new();
     let mut peer_said = String::new();
     let mut unicast_said = UnicastNarration::default();
+    let mut serving_said = Default::default();
     let mut quality_said = String::new();
     let mut card_said = (false, false);
     let mut departures_said = None;
@@ -2570,6 +2617,10 @@ fn ptp(
         println!("{}", ptp_serve_line(&status, service.link()));
         for line in unicast_said.lines(service.unicast_status()) {
             println!("{line}");
+        }
+        if let Some(serving) = service.unicast_serving().filter(|now| *now != serving_said) {
+            println!("  {serving}");
+            serving_said = serving;
         }
         if measure {
             println!("{}", measure_line(&service, &status));
@@ -6385,6 +6436,25 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("  clock 192.0.2.1: asked, no answer for "));
         assert!(said.lines(None).is_empty());
+    }
+
+    #[test]
+    fn serving_by_address_needs_a_clock_that_may_serve() {
+        let cli = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
+        let why = |args: &[&str]| unicast_flags_refused(&cli(args).unwrap());
+        assert!(!cli(&["ptp"]).unwrap().ptp_unicast_serve);
+        assert!(cli(&["ptp", "--ptp-unicast-client", "192.0.2.9"]).is_err());
+        let serve = [
+            "ptp",
+            "--ptp-unicast-serve",
+            "--ptp-unicast-client",
+            "192.0.2.9",
+        ];
+        assert_eq!(why(&serve), None);
+        let with = |more: &[&str]| why(&[&serve, more].concat()).unwrap();
+        assert!(with(&["--no-serve"]).contains("may serve"));
+        assert!(with(&["--ptp-profile", "st2059-2"]).contains("may serve"));
+        assert!(with(&["--ptp-unicast-master", "192.0.2.1"]).contains("do not go together"));
     }
 
     #[test]
