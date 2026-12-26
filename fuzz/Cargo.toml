@@ -18,7 +18,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 # For the PTP message types the ordinary clock's targets build.
-anyway-stream-proto = "0.1.0-beta.12"
+anyway-stream-proto = "0.1.0-beta.16"
 # For the AM824 reader and the receiver, which interpret what the parsers
 # read (no I/O is used).
 anyway-stream = { path = "../crates/anyway-stream" }
@@ -66,13 +66,3 @@ path = "fuzz_targets/nmea.rs"
 test = false
 doc = false
 bench = false
-
-# UNTIL BASE IS RELEASED: anyway-base's feat/rtcp (the module rtcp, and the
-# narrowed row aes67.unicast-keepalive). To be dropped for a requirement of
-# the release that has it.
-[patch.crates-io]
-anyway-stream-proto = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "76f10167cd9ca92c4e5b1a3352a7591531b5552f" }
-anyway-dns = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "76f10167cd9ca92c4e5b1a3352a7591531b5552f" }
-anyway-ptp-servo = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "76f10167cd9ca92c4e5b1a3352a7591531b5552f" }
-anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "76f10167cd9ca92c4e5b1a3352a7591531b5552f" }
-anyway-link-core = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "76f10167cd9ca92c4e5b1a3352a7591531b5552f" }

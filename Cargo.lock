@@ -185,16 +185,18 @@ dependencies = [
 
 [[package]]
 name = "anyway-conformance"
-version = "0.1.0-beta.15"
-source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=76f10167cd9ca92c4e5b1a3352a7591531b5552f#76f10167cd9ca92c4e5b1a3352a7591531b5552f"
+version = "0.1.0-beta.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db8e663526f9fd0ec880b9da7f01e3cd0749c97b67d86547e1a78870af8483c2"
 dependencies = [
  "toml",
 ]
 
 [[package]]
 name = "anyway-dns"
-version = "0.1.0-beta.15"
-source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=76f10167cd9ca92c4e5b1a3352a7591531b5552f#76f10167cd9ca92c4e5b1a3352a7591531b5552f"
+version = "0.1.0-beta.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c6961c5838c78b6d5d2d7d155eb68097ad786ab54a3cc5abf6d4080c22b2445"
 dependencies = [
  "if-addrs",
  "libc",
@@ -204,13 +206,15 @@ dependencies = [
 
 [[package]]
 name = "anyway-link-core"
-version = "0.1.0-beta.15"
-source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=76f10167cd9ca92c4e5b1a3352a7591531b5552f#76f10167cd9ca92c4e5b1a3352a7591531b5552f"
+version = "0.1.0-beta.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4386e0b65caf58dc9ab4e2490b0d0d15ef152afcd67fd288fded2cc526702192"
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.15"
-source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=76f10167cd9ca92c4e5b1a3352a7591531b5552f#76f10167cd9ca92c4e5b1a3352a7591531b5552f"
+version = "0.1.0-beta.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63c7dbd2ca96d5d7aa049b5cc8b43e7061be541389f0be61b83bcd10e273ef0f"
 
 [[package]]
 name = "anyway-stream"
@@ -247,8 +251,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.15"
-source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=76f10167cd9ca92c4e5b1a3352a7591531b5552f#76f10167cd9ca92c4e5b1a3352a7591531b5552f"
+version = "0.1.0-beta.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6744f77422e44b126d374870bd4398caf2b2abc022ca36be90eaed278f33c4fe"
 dependencies = [
  "anyway-dns",
 ]
