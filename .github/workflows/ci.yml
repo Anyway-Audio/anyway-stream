@@ -141,6 +141,7 @@ jobs:
           cargo test -p anyway-stream-audio --features test-hooks --test restart --test no_alloc
           cargo test -p anyway-stream --features test-hooks --test interface_away
           cargo test -p anyway-stream --features test-hooks --test send_two_legs
+          cargo test -p anyway-stream --features test-hooks --test unicast_ptp
           cargo test -p anyway-stream --features test-hooks --test redundant_receive --test redundant_end_to_end
           cargo test -p anyway-card-bridge --features test-hooks --test rt_no_alloc -- $CI_LONG_SKIPS
           cargo test -p anyway-card-bridge --features test-hooks --test follow_stream

@@ -102,6 +102,14 @@ srtp = [
 # The statement generator, for tests/conformance_statement.rs only.
 anyway-conformance = { version = "0.1.0-beta.12", features = ["statement"] }
 
+[[example]]
+name = "unicast_server"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "unicast_ptp"
+required-features = ["test-hooks"]
+
 [[test]]
 name = "ptp_master"
 required-features = ["test-hooks"]

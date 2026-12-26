@@ -142,6 +142,33 @@ impl Departures {
         })
     }
 
+    /// As [`Departures::send`], to one client of many: the stamp is waited
+    /// for no longer than `wait`, and one that does not come says nothing of
+    /// the driver, as the client may be gone: what is sent to an address
+    /// nobody answers for never leaves, and is never stamped.
+    pub(crate) fn send_to_client(
+        &self,
+        socket: &UdpSocket,
+        wait: std::time::Duration,
+        send: impl FnOnce() -> io::Result<usize>,
+    ) -> io::Result<Departure> {
+        let mut queue = recover(&self.queue);
+        let (sent, before, after) = self.time(send);
+        sent?;
+        let key = queue.next;
+        queue.next = queue.next.wrapping_add(1);
+        let (missed, retry) = (queue.missed, queue.retry_at_ns);
+        let stamp = self.kernel_stamp_within(socket, &mut queue, key, before, Some(wait));
+        if stamp.is_none() {
+            (queue.missed, queue.retry_at_ns) = (missed, retry);
+        }
+        Ok(match stamp {
+            Some(left) => Departure::Kernel(left),
+            None if queue.stamps => Departure::Missed(before, after),
+            None => Departure::Between(before, after),
+        })
+    }
+
     /// Runs `send` and gives its result with the local times just before
     /// and after.
     pub(crate) fn time<R>(&self, send: impl FnOnce() -> R) -> (R, i64, i64) {
@@ -157,13 +184,26 @@ impl Departures {
         (result, before, local_now_ns())
     }
 
-    #[cfg(target_os = "linux")]
     fn kernel_stamp(
         &self,
         socket: &UdpSocket,
         queue: &mut Queue,
         key: u32,
         before_ns: i64,
+    ) -> Option<i64> {
+        self.kernel_stamp_within(socket, queue, key, before_ns, None)
+    }
+
+    /// The kernel's stamp of the send numbered `key`, waited for as long as
+    /// this driver's have shown to need, and `most` if that is given.
+    #[cfg(target_os = "linux")]
+    fn kernel_stamp_within(
+        &self,
+        socket: &UdpSocket,
+        queue: &mut Queue,
+        key: u32,
+        before_ns: i64,
+        most: Option<std::time::Duration>,
     ) -> Option<i64> {
         if !self.asks.load(Ordering::Relaxed) {
             return None;
@@ -176,6 +216,7 @@ impl Departures {
             // driver not known to give any is not waited for long.
             (true, false) => super::service::KERNEL_STAMP_TIMEOUT,
         };
+        let timeout = most.map_or(timeout, |most| timeout.min(most));
         let deadline = std::time::Instant::now() + timeout;
         let withheld = self.unstamped_for_test.load(Ordering::Relaxed);
         let found = loop {
@@ -218,7 +259,14 @@ impl Departures {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn kernel_stamp(&self, _: &UdpSocket, _: &mut Queue, _: u32, _: i64) -> Option<i64> {
+    fn kernel_stamp_within(
+        &self,
+        _: &UdpSocket,
+        _: &mut Queue,
+        _: u32,
+        _: i64,
+        _: Option<std::time::Duration>,
+    ) -> Option<i64> {
         None
     }
 

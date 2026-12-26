@@ -1887,7 +1887,10 @@ pub(crate) fn open_ptp_at(address: Ipv4Addr, port: u16, alone: bool) -> io::Resu
     ignore_port_unreachable(&socket);
     if !alone {
         socket.set_reuse_address(true)?;
-        #[cfg(unix)]
+        // Not on Linux, which hands a datagram to any one of the sockets
+        // that share an address and port so; SO_REUSEADDR shares the port
+        // with the groups' sockets as well.
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         socket.set_reuse_port(true)?;
     }
     socket.bind(&SockAddr::from(SocketAddrV4::new(address, port)))?;

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! The sockets of a clock that follows by address
+//! The sockets of a clock that follows or serves by address
 //! ([`crate::ptp_unicast`]): bound to the interface's own address, never in
 //! a group, and opened again when the interface gets another address.
+//!
+//! A clock that serves by address has them beside its sockets on the
+//! groups. Whatever is sent to its address arrives here then: the
+//! Delay_Reqs of hybrid followers and management too, which are handled,
+//! and answered, just as before.
 //!
 //! **Alone on the ports.** Of two sockets on a port, one bound to the
 //! machine's address and one bound to any, the system hands every datagram
@@ -24,6 +29,9 @@ const LOOK_NS: i64 = 1_000_000_000;
 /// Why `config` cannot follow by address as asked, on `interface`.
 pub(super) fn refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String> {
     let unicast = &config.unicast;
+    if unicast.serve || unicast.clients.iter().next().is_some() {
+        return serving_refusal(config, interface);
+    }
     if unicast.masters.is_empty() {
         return None;
     }
@@ -54,26 +62,66 @@ pub(super) fn refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String>
             range.end()
         ));
     }
-    let broadcast = net::subnet_broadcast(interface);
-    for address in unicast.masters.iter() {
-        let std::net::IpAddr::V4(ip) = address.ip() else {
-            return Some(format!("{}: PTP runs over IPv4 only so far", address.ip()));
-        };
-        let own = ip == interface || net::interface_index_and_netmask(ip).is_some();
-        if own {
-            return Some(format!("{ip} is this machine's own address"));
-        }
-        if ip.is_loopback() != interface.is_loopback() {
-            return Some(format!("{ip} cannot be reached from {interface}"));
-        }
-        if Some(ip) == broadcast {
-            return Some(format!(
-                "{ip} is not the address of one machine: it is the broadcast address of \
-                 {interface}'s subnet"
-            ));
-        }
+    unicast
+        .masters
+        .iter()
+        .find_map(|address| unreachable_from(address, interface))
+}
+
+/// Why `config` cannot serve by address as asked, on `interface`.
+fn serving_refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String> {
+    let unicast = &config.unicast;
+    if !unicast.serve {
+        return Some(
+            "clients are listed for a clock that serves by address, and serving by \
+             address was not asked for"
+                .into(),
+        );
     }
-    None
+    if !unicast.masters.is_empty() {
+        return Some(
+            "a clock that follows by address gives no time to others, by address or \
+             otherwise: give clock addresses, or serve"
+                .into(),
+        );
+    }
+    if config.serve == Serve::Never {
+        return Some("a clock that only follows has no time to serve by address".into());
+    }
+    let mechanism = config
+        .delay_mechanism
+        .unwrap_or(config.profile.default_delay_mechanism());
+    if mechanism != DelayMechanism::E2E {
+        return Some(
+            "clients are served by address with the delay request-response mechanism only".into(),
+        );
+    }
+    unicast
+        .clients
+        .iter()
+        .find_map(|address| unreachable_from(address, interface))
+}
+
+/// Why nothing can be sent to `address` from `interface`.
+fn unreachable_from(
+    address: crate::ptp_unicast::UnicastAddress,
+    interface: Ipv4Addr,
+) -> Option<String> {
+    let std::net::IpAddr::V4(ip) = address.ip() else {
+        return Some(format!("{}: PTP runs over IPv4 only so far", address.ip()));
+    };
+    if ip == interface || net::interface_index_and_netmask(ip).is_some() {
+        return Some(format!("{ip} is this machine's own address"));
+    }
+    if ip.is_loopback() != interface.is_loopback() {
+        return Some(format!("{ip} cannot be reached from {interface}"));
+    }
+    (Some(ip) == net::subnet_broadcast(interface)).then(|| {
+        format!(
+            "{ip} is not the address of one machine: it is the broadcast address of \
+             {interface}'s subnet"
+        )
+    })
 }
 
 /// The two sockets at one address.
@@ -88,6 +136,54 @@ struct Pair {
     /// Held over each send on the general socket, whose marking and time to
     /// live are set for that send.
     general_sending: Mutex<()>,
+    /// Clients whose Syncs do not leave.
+    gone: Mutex<Gone>,
+}
+
+/// How long the stamp of a client's Sync is waited for. It is most often
+/// there when the call returns; an address looked up first (ARP) answers in
+/// less.
+const CLIENT_STAMP_WAIT: Duration = Duration::from_millis(1);
+/// How long a client whose Sync did not leave is sent none: twice as long
+/// each time, from the first to the last of these.
+const GONE_NS: (i64, i64) = (250_000_000, 2_000_000_000);
+
+/// Clients that seem gone: a Sync to an address nobody answers for waits in
+/// the system and never leaves. Going on at the full rate for as long as
+/// was granted would hold up the Syncs of all others, by the wait for a
+/// stamp that never comes and by the room the waiting ones take.
+#[derive(Default)]
+struct Gone(Vec<(Ipv4Addr, i64, i64)>);
+
+impl Gone {
+    /// Whether a Sync to `ip` is held back at `now_ns`.
+    fn holds(&self, ip: Ipv4Addr, now_ns: i64) -> bool {
+        self.0
+            .iter()
+            .any(|&(at, until, _)| at == ip && now_ns < until)
+    }
+
+    /// Notes whether a Sync to `ip` left.
+    fn sent(&mut self, ip: Ipv4Addr, left: bool, now_ns: i64) {
+        let known = self.0.iter().position(|&(at, ..)| at == ip);
+        match (known, left) {
+            (Some(n), true) => {
+                self.0.swap_remove(n);
+            }
+            (Some(n), false) => {
+                let (_, until, wait) = &mut self.0[n];
+                *wait = (*wait * 2).min(GONE_NS.1);
+                *until = now_ns + *wait;
+            }
+            (None, true) => {}
+            (None, false) => {
+                // No client is served that long without being heard.
+                self.0
+                    .retain(|&(_, until, _)| now_ns - until < 600_000_000_000);
+                self.0.push((ip, now_ns + GONE_NS.0, GONE_NS.0));
+            }
+        }
+    }
 }
 
 /// The sockets of a clock that follows by address, and what is needed to
@@ -102,17 +198,24 @@ pub(super) struct ByAddress {
     opened: AtomicU64,
     marking_lost: Arc<AtomicBool>,
     unaddressed: AtomicU64,
+    /// Whether it has the ports to itself; otherwise the groups' sockets
+    /// of the same clock hold them too.
+    alone: bool,
 }
 
 /// Opens both ports at `address`, for this program alone.
-fn open_pair(address: Ipv4Addr, network: Network) -> io::Result<(Pair, Option<String>)> {
+fn open_pair(
+    address: Ipv4Addr,
+    network: Network,
+    alone: bool,
+) -> io::Result<(Pair, Option<String>)> {
     let open = |port| {
-        net::open_ptp_at(address, port, true).map_err(|error| match error.kind() {
+        net::open_ptp_at(address, port, alone).map_err(|error| match error.kind() {
             io::ErrorKind::AddrInUse => io::Error::new(
                 error.kind(),
                 format!(
                     "another program on this machine holds PTP port {port} (another Anyway \
-                     program, or ptp4l). A clock that follows by address needs both PTP \
+                     program, or ptp4l). A clock that follows or serves by address needs both PTP \
                      ports to itself: it would take the messages sent to that program, \
                      whose followers would lose their path delay. Stop the other program \
                      first"
@@ -148,11 +251,148 @@ fn open_pair(address: Ipv4Addr, network: Network) -> io::Result<(Pair, Option<St
         departures,
         stamps,
         general_sending: Mutex::new(()),
+        gone: Mutex::default(),
     };
     Ok((pair, warning))
 }
 
+/// Fails when another program holds a PTP port at `address`, by opening both
+/// for this one alone and closing them.
+pub(super) fn ports_are_free(address: Ipv4Addr, network: Network) -> io::Result<()> {
+    open_pair(address, network, true).map(|_| ())
+}
+
+/// The interface's name, by its address.
+fn name_of(interface: Ipv4Addr) -> Option<String> {
+    net::interfaces()
+        .into_iter()
+        .find(|(_, ip)| *ip == interface)
+        .map(|(name, _)| name)
+}
+
+/// Holds back a flood of requests before they reach the clock, by the
+/// address they come from: 8 a second and 8 at once for each of 256 lots of
+/// addresses, twice what the clock answers one. So at most 2048 a second
+/// are looked at, and a client is held back only by a flood from its own
+/// lot. It keeps nothing of anybody.
+pub(super) struct Sieve(Vec<crate::ordinary_clock::Bucket>);
+
+impl Default for Sieve {
+    fn default() -> Self {
+        Sieve(vec![crate::ordinary_clock::Bucket::full(8, 0); 256])
+    }
+}
+
+impl Sieve {
+    pub(super) fn passes(&mut self, from: Option<SocketAddrV4>, now_ns: i64) -> bool {
+        let Some(from) = from else {
+            return false;
+        };
+        let lot = from
+            .ip()
+            .octets()
+            .into_iter()
+            .fold(0, |lot, octet| lot ^ octet);
+        let bucket = &mut self.0[usize::from(lot)];
+        let passes = bucket.ready(8, 8, now_ns);
+        if passes {
+            bucket.take();
+        }
+        passes
+    }
+}
+
+/// Tells the clock the subnets around `interface`.
+pub(super) fn tell_now(clock: &mut OrdinaryClock, interface: Ipv4Addr) {
+    clock.set_subnets(surroundings(interface).1);
+}
+
+/// When the interface was last looked at, for a clock that serves by
+/// address.
+pub(super) struct Looks {
+    looked: i64,
+    away: bool,
+}
+
+impl Looks {
+    pub(super) fn new() -> Self {
+        Looks {
+            looked: local_now_ns(),
+            away: false,
+        }
+    }
+
+    /// Once a second: the sockets at the interface's address are set up
+    /// again after it was away, and the clock told its subnets as they are.
+    pub(super) fn look_beside(&mut self, sockets: &ByAddress, clock: &Shared) {
+        if local_now_ns().saturating_sub(self.looked) < LOOK_NS {
+            return;
+        }
+        self.looked = local_now_ns();
+        let (there, _) = sockets.look(self.away);
+        self.away = !there;
+        let (_, subnets) = surroundings(sockets.pair().address);
+        clock.with(|clock| clock.set_subnets(subnets));
+    }
+}
+
+/// Sends without ever waiting for room: what waits in the system for an
+/// address nobody answers for must not hold up the rest.
+fn send_now(socket: &UdpSocket, bytes: &[u8], to: SocketAddrV4) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        SockRef::from(socket).send_to_with_flags(bytes, &to.into(), libc::MSG_DONTWAIT)
+    }
+    #[cfg(not(unix))]
+    {
+        socket.send_to(bytes, to)
+    }
+}
+
 impl ByAddress {
+    /// The sockets of a clock that serves by address, beside its sockets on
+    /// the groups.
+    pub(super) fn beside(
+        interface: Ipv4Addr,
+        network: Network,
+        marking_lost: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        let (pair, _) = open_pair(interface, network, false)?;
+        Ok(ByAddress {
+            network,
+            name: name_of(interface),
+            pair: Mutex::new(Arc::new(pair)),
+            opened: AtomicU64::new(0),
+            marking_lost,
+            unaddressed: AtomicU64::new(0),
+            alone: false,
+        })
+    }
+
+    /// Starts the threads that receive on them.
+    pub(super) fn receive_beside(
+        self: &Arc<Self>,
+        clock: &Arc<Shared>,
+        groups: &Arc<Sockets>,
+        stop: &Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        let pair = self.pair();
+        let arrivals = Arrivals::on(pair.address, false);
+        for (name, port, socket) in [
+            ("ptp-event-own", Port::Event, pair.event.try_clone()?),
+            ("ptp-general-own", Port::General, pair.general.try_clone()?),
+        ] {
+            let outgoing = Outgoing::Clients(groups.clone(), self.clone());
+            spawn_receiver(name, port, socket, arrivals.clone(), clock, outgoing, stop)?;
+        }
+        Ok(())
+    }
+
+    /// Sends one message that has an address, and gives what follows it.
+    pub(super) fn send_to_one(&self, clock: &Shared, transmit: Transmit) -> Vec<Transmit> {
+        self.send_one(&self.pair(), clock, transmit, None)
+    }
+
     fn pair(&self) -> Arc<Pair> {
         recover(&self.pair).clone()
     }
@@ -235,16 +475,42 @@ impl ByAddress {
                 bytes.first().is_some_and(|b| clock_class(b & 0x0f)),
                 &self.marking_lost,
                 |tos| socket.set_tos_v4(tos),
-                || pair.general.send_to(&bytes, to),
+                || send_now(&pair.general, &bytes, to),
             );
             return Vec::new();
         }
         // One at a time there: the kernel's numbers are counted.
-        let sent = pair.departures.send(&pair.event, || {
+        let send = || {
             SockRef::from(&pair.event).set_ttl_v4(ttl)?;
-            pair.event.send_to(&bytes, to)
-        });
+            send_now(&pair.event, &bytes, to)
+        };
+        let sent = if matches!(transmit.report, Some(Sent::UnicastSync { .. })) {
+            let now = local_now_ns();
+            if recover(&pair.gone).holds(*to.ip(), now) {
+                return Vec::new();
+            }
+            let sent = pair
+                .departures
+                .send_to_client(&pair.event, CLIENT_STAMP_WAIT, send);
+            let left = matches!(sent, Ok(Departure::Kernel(_) | Departure::Between(..)));
+            recover(&pair.gone).sent(*to.ip(), left, now);
+            sent
+        } else {
+            pair.departures.send(&pair.event, send)
+        };
         match (sent, transmit.report) {
+            // Counted, but kept out of what the clock says of itself to all:
+            // these sockets are timed by other means than the groups' may be.
+            (Ok(departure), Some(report @ Sent::UnicastSync { .. })) => {
+                clock.departures.note(departure);
+                let left = match departure {
+                    Departure::Kernel(at) => at,
+                    Departure::Between(before, after) | Departure::Missed(before, after) => {
+                        before + (after - before) / 2
+                    }
+                };
+                clock.with(|clock| clock.sent(report, left))
+            }
             (Ok(departure), Some(report)) => clock.left(report, departure),
             _ => Vec::new(),
         }
@@ -265,6 +531,9 @@ impl ByAddress {
         }
         let now = if there {
             Some(address)
+        } else if !self.alone {
+            // The clock on the groups waits for its address too.
+            None
         } else {
             all.iter()
                 .find(|(name, _)| Some(name) == self.name.as_ref())
@@ -277,7 +546,7 @@ impl ByAddress {
         if now == address {
             return self.replace_at_same(now);
         }
-        match open_pair(now, self.network) {
+        match open_pair(now, self.network, self.alone) {
             Ok((pair, _)) => {
                 self.replace(pair);
                 (true, true)
@@ -346,7 +615,7 @@ pub(super) fn launch_follower(
         }
         _ => HardwareRefusal::ByAddress,
     };
-    let (pair, dscp_warning) = open_pair(interface, network)?;
+    let (pair, dscp_warning) = open_pair(interface, network, true)?;
     let kernel_timestamps = pair.stamps;
     let (event, general) = (pair.event.try_clone()?, pair.general.try_clone()?);
     let mut config = plan.clock;
@@ -367,14 +636,12 @@ pub(super) fn launch_follower(
     let marking_lost = Arc::new(AtomicBool::new(false));
     let sockets = Arc::new(ByAddress {
         network,
-        name: net::interfaces()
-            .into_iter()
-            .find(|(_, ip)| *ip == interface)
-            .map(|(name, _)| name),
+        name: name_of(interface),
         pair: Mutex::new(Arc::new(pair)),
         opened: AtomicU64::new(0),
         marking_lost: marking_lost.clone(),
         unaddressed: AtomicU64::new(0),
+        alone: true,
     });
     let stop = Arc::new(AtomicBool::new(false));
     for (name, port, socket) in [
@@ -445,4 +712,50 @@ pub(super) fn launch_follower(
         advertised: None,
         by_address: Some(sockets),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_whose_syncs_do_not_leave_is_sent_fewer_until_one_does() {
+        let mut gone = Gone::default();
+        let (dead, live) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let mut sent = 0;
+        // 8 a second for 60 s.
+        for n in 0..480i64 {
+            let now = n * 125_000_000;
+            if !gone.holds(dead, now) {
+                sent += 1;
+                gone.sent(dead, false, now);
+            }
+            assert!(!gone.holds(live, now));
+            gone.sent(live, true, now);
+        }
+        assert!((30..=36).contains(&sent), "{sent}");
+        gone.sent(dead, true, 60_000_000_000);
+        assert!(!gone.holds(dead, 60_000_000_000));
+        assert!(gone.0.is_empty());
+    }
+
+    #[test]
+    fn a_flood_is_held_back_by_where_it_comes_from() {
+        let mut sieve = Sieve::default();
+        let from = |last| Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 320));
+        // 100,000 a second from 200 addresses for a second, and one client
+        // of another that asks twice.
+        let mut passed = 0;
+        let mut client = 0;
+        for n in 0..100_000i64 {
+            let now = 1_000_000_000 + n * 10_000;
+            passed += u32::from(sieve.passes(from((n % 200) as u8), now));
+            if n % 50_000 == 49_999 {
+                client += u32::from(sieve.passes(from(250), now));
+            }
+        }
+        assert!((1_600..=3_400).contains(&passed), "{passed}");
+        assert_eq!(client, 2);
+        assert!(!sieve.passes(None, 0));
+    }
 }
