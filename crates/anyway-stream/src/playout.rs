@@ -1209,9 +1209,12 @@ pub enum OffsetStep {
 }
 
 impl LinkOffset {
-    /// For how many milliseconds of its frames a new playout says
+    /// For how many milliseconds of its frames a new offset says
     /// [`OffsetStep::Settling`], learning the card: nothing of it is heard
-    /// before, and it may be in the very block that ends them.
+    /// before, and it may be in the very block that ends them. Less by what
+    /// it is told of the card beforehand ([`LinkOffset::card_was`]), so it
+    /// does not say how long a feed of a mixer is silent: that depends on how
+    /// long its card has run.
     pub const SETTLES_MS: u32 = SETTLE_MS;
 
     /// The card's delay, as learned while settling, plus `network_frames`
@@ -1297,6 +1300,23 @@ impl LinkOffset {
     /// Times the offset was raised after it was set.
     pub fn raises(&self) -> u32 {
         self.raises
+    }
+
+    /// What the card needed for a block before this offset's first one, as
+    /// [`LinkOffset::before_block`] takes it: told these, the oldest first,
+    /// it goes on as if it had been there. What is left of the time it
+    /// listens for ([`LinkOffset::SETTLES_MS`]) it listens itself, the first
+    /// block it plays at least. Nothing once it plays.
+    pub fn card_was(&mut self, card_frames: u32, block_frames: u32) {
+        if self.settle_left == 0 {
+            return;
+        }
+        let block = block_frames.max(1);
+        self.card_most = self.card_most.max(card_frames);
+        self.short.card = (card_frames, self.short.card.0);
+        self.weigh_card(card_frames, block);
+        self.settle_need = self.settle_need.max(card_frames);
+        self.settle_left = self.settle_left.saturating_sub(block).max(1);
     }
 
     /// Before each block. `card_frames` is what the card needs, in stream
@@ -2641,6 +2661,38 @@ mod tests {
         assert_eq!(step, OffsetStep::Play { raised: false });
         assert_eq!(offset.frames(), 1536 + 512 + 10 * MS);
         assert_eq!(offset.raises(), 0);
+    }
+
+    /// Told what a card needed, an offset goes on as if it had listened: for
+    /// what is left of the 200 ms, and for one block at least.
+    #[test]
+    fn an_offset_told_of_the_card_listens_for_the_rest() {
+        let cards = |n: usize| 960 + (n as u32 * 37) % 200;
+        for told in 0..30 {
+            let mut listened = LinkOffset::automatic(48_000, 480);
+            let mut offset = LinkOffset::automatic(48_000, 480);
+            for n in 0..told {
+                listened.before_block(cards(n), 480);
+                offset.card_was(cards(n), 480);
+            }
+            let mut silent = 0;
+            while offset.before_block(cards(told + silent), 480) == OffsetStep::Settling {
+                assert_eq!(
+                    listened.before_block(cards(told + silent), 480),
+                    OffsetStep::Settling
+                );
+                silent += 1;
+            }
+            assert_eq!(silent, 19usize.saturating_sub(told));
+            if told < 20 {
+                listened.before_block(cards(told + silent), 480);
+                assert_eq!(offset.frames(), listened.frames());
+            }
+            // Nothing once it plays.
+            let frames = offset.frames();
+            offset.card_was(9_000, 480);
+            assert_eq!((offset.frames(), offset.raises()), (frames, 0));
+        }
     }
 
     #[test]
