@@ -457,7 +457,10 @@ fn a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over() {
     let status = net.client.unicast_status(net.now).unwrap();
     assert_eq!(status.silences, 0);
     assert_eq!(status.not_granted, 0);
-    let UnicastState::Followed { granted_s, too_far } = net.state(0) else {
+    let UnicastState::Followed {
+        granted_s, too_far, ..
+    } = net.state(0)
+    else {
         panic!("{:?}", net.states());
     };
     assert!(granted_s.is_some_and(|s| (150..300).contains(&s)));

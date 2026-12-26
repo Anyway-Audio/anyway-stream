@@ -324,3 +324,89 @@ fn a_second_clock_is_found_soon_while_the_first_gives_no_time() {
     println!("mean {:.1} s, worst {worst:.1} s", all / 20.0);
     assert!(worst < 10.0, "{worst}");
 }
+
+/// Half of what one direction alone takes longer is in the time, unseen; no
+/// more than that.
+#[test]
+fn of_a_change_in_one_direction_half_stays() {
+    for back_us in [1_300, 4_300, 8_300, 25_300] {
+        let mut net = settled(one());
+        net.servers[0].back_ns = Some(back_us * US);
+        let seen = net.see(300.0);
+        println!("back 300 -> {back_us} us: {seen:?} {:?}", net.states());
+        let half = (back_us - 300) * US / 2;
+        if back_us < 20_000 {
+            assert!(net.client.status().locked());
+            let off = net.off().unwrap().abs();
+            assert!((off - half).abs() < 100_000, "{off}");
+        } else {
+            assert!(!net.client.status().locked());
+        }
+        // One within the lock's bound, 1 ms, is in it whole at first.
+        assert!(seen.worst_ns < (half + 200_000).max(1_100_000), "{seen:?}");
+    }
+}
+
+/// Hours in which the ways change by up to 9 ms again and again, with loss,
+/// noise, restarts and other addresses. Before, in 60 runs of 2 h: up to
+/// 8.9 ms off while locked, and over 1 ms in 11,139 s of 432,000.
+#[test]
+fn long_random_runs_over_ways_that_change() {
+    let runs = std::env::var("ANYWAY_STREAM_UNICAST_RUNS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(2u64);
+    let mut all = Seen::default();
+    let (mut seconds, mut there_s, mut missing_s) = (0.0, 0.0, 0.0);
+    for run in 1..=runs {
+        let mut net = two();
+        net.seed = run.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        net.wander_ns = 100_000;
+        for server in &mut net.servers {
+            server.drift = 30e-6;
+        }
+        for _ in 0..720 {
+            let n = net.random(2) as usize;
+            match net.random(14) {
+                0 | 1 => net.servers[n].running = false,
+                2..=5 => {
+                    for server in net.servers.iter_mut().filter(|s| !s.running) {
+                        server.restart();
+                    }
+                }
+                6 => net.servers[n].leads = !net.servers[n].leads,
+                7 => net.lossy = [0, 0, 50, 10, 5][net.random(5) as usize],
+                8 => net.servers[n].most_s = [1, 5, 20, 60, 300][net.random(5) as usize],
+                9 => net.servers[n].restart(),
+                10 => net.servers[n].path_ns = 200 * US + net.random(9_000) as i64 * US,
+                11 => {
+                    net.client.address_changed(net.now);
+                    for server in &mut net.servers {
+                        server.contracts = [None; 3];
+                    }
+                }
+                12 => net.wander_ns = [20_000, 100_000, 400_000][net.random(3) as usize],
+                _ => {}
+            }
+            let there = net.servers.iter().any(|s| s.running && s.leads);
+            let seen = net.see(10.0);
+            seconds += 10.0;
+            if there {
+                there_s += 10.0;
+                missing_s += seen.without_s;
+            }
+            all.wrong_s += seen.wrong_s;
+            all.worst_ns = all.worst_ns.max(seen.worst_ns);
+        }
+    }
+    println!(
+        "{runs} runs, {seconds} s: {:.1} s wrong, worst {:.3} ms; a clock there {there_s} s, \
+         without a time then {missing_s:.0} s",
+        all.wrong_s,
+        all.worst_ns as f64 / 1e6
+    );
+    // Changes within the lock's bound, which noise widens, take up to
+    // sixteen path delays to be followed.
+    assert!(all.wrong_s < seconds / 200.0, "{all:?}");
+    assert!(all.worst_ns < 5 * MS, "{all:?}");
+}

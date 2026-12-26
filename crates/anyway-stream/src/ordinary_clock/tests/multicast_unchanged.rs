@@ -267,8 +267,8 @@ fn networks() -> Vec<(&'static str, Vec<OrdinaryClock>)> {
 }
 
 /// The clock works in `f64`, whose last bits another processor's
-/// instructions may round otherwise: compared where the hashes were taken.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// instructions may round otherwise: this module is built only where the
+/// hashes were taken.
 #[test]
 fn a_clock_on_the_groups_sends_and_decides_as_before() {
     /// For each network and seed, the hash and how many messages were sent.

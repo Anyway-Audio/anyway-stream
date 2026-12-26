@@ -71,6 +71,18 @@ const CANCEL_GAP_NS: i64 = S;
 const MAX_GRANT_S: u32 = 86_400;
 /// TLVs of one message acted on.
 const MAX_TLVS: usize = 4;
+/// How long an address at which a service failed gives way to another
+/// address of the same clock.
+const FAILED_NS: i64 = 60 * S;
+/// Requests for one service in a row without an answer after which it has
+/// failed.
+const UNANSWERED_REQUESTS: u32 = 3;
+/// The longest from a Delay_Req to its Delay_Resp of a clock whose time can
+/// be taken: the longest path delay taken, both ways, and 2 ms for the
+/// clock itself.
+const LONGEST_ROUND_NS: i64 = 22_000_000;
+/// Longer rounds in a row that say the way is too long.
+const LONG_ROUNDS: u32 = 3;
 /// How long a message with a known clock's identity from another address is
 /// told of.
 const ELSEWHERE_NS: i64 = 60 * S;
@@ -301,6 +313,9 @@ pub enum UnicastState {
     },
     /// Another address of the table is the same clock, and is used.
     SameClockAs(IpAddr),
+    /// The way to it takes over the 10 ms this clock takes; another clock,
+    /// or another address of it, is used.
+    TooFar,
     /// This clock follows it.
     Followed {
         /// For how many seconds more its Syncs are granted, unless asked
@@ -309,6 +324,11 @@ pub enum UnicastState {
         /// Its path delay is over the 10 ms this clock takes, so no time is
         /// taken from it.
         too_far: bool,
+        /// Seconds since its path delay was last measured, when it no
+        /// longer answers Delay_Reqs: its time is taken on the path delay
+        /// it had, until that is 128 s old or its Syncs show that the way
+        /// or its time changed.
+        unmeasured_s: Option<u32>,
     },
 }
 
@@ -370,6 +390,8 @@ pub struct UnicastMaster {
     pub elsewhere: Option<IpAddr>,
 }
 
+const TOO_FAR: &str = "the way to it takes over 10 ms, too long to take its time over";
+
 impl std::fmt::Display for UnicastMaster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: ", self.address.0)?;
@@ -397,14 +419,24 @@ impl std::fmt::Display for UnicastMaster {
                 second_choice: false,
             } => f.write_str("answers, not followed")?,
             UnicastState::SameClockAs(ip) => write!(f, "the same clock as {ip}, which is used")?,
-            UnicastState::Followed { granted_s, too_far } => {
+            UnicastState::TooFar => f.write_str(TOO_FAR)?,
+            UnicastState::Followed {
+                granted_s,
+                too_far,
+                unmeasured_s,
+            } => {
                 f.write_str("followed")?;
                 if let Some(granted_s) = granted_s {
                     write!(f, ", granted for {granted_s} s more")?;
                 }
                 if too_far {
-                    f.write_str(
-                        "; the way to it takes over 10 ms, too long to take its time over",
+                    write!(f, "; {TOO_FAR}")?;
+                }
+                if let Some(s) = unmeasured_s {
+                    write!(
+                        f,
+                        "; Delay_Reqs get no answer, its path delay is {s} s old and is \
+                         used until it is 128 s old (UDP port 319 towards it?)"
                     )?;
                 }
             }
@@ -506,12 +538,75 @@ struct Entry {
     signaling_sequence: u16,
     delay_sequence: u16,
     elsewhere: Option<(IpAddr, i64)>,
+    /// Of several addresses of one clock, the one in use.
+    speaks: bool,
+    /// What kept it from being used last: the service (`None` for the way),
+    /// how, and when it was last so. It goes once that service comes.
+    failure: Option<(Option<Service>, UnicastState, i64)>,
+    /// That was under [`FAILED_NS`] ago.
+    failed: bool,
+    trial: Trial,
+}
+
+/// Whether a clock waiting to be followed answers Delay_Reqs, and how soon:
+/// tried before the one that gives the time now is left for it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Trial {
+    /// The last Delay_Req: its sequenceId, and when it left.
+    sent: Option<(u16, i64)>,
+    next_ns: i64,
+    long_rounds: u32,
+    passed: bool,
 }
 
 impl Entry {
     /// Its Announces come: it may speak for its clock.
     fn announces(&self) -> bool {
         self.contracts[0].grant.is_some() && self.contracts[0].came
+    }
+
+    /// The service asked of it that it does not give, and how.
+    fn fails(&self) -> Option<(Service, UnicastState)> {
+        SERVICES.into_iter().find_map(|service| {
+            let contract = &self.contracts[service as usize];
+            if !contract.wanted {
+                return None;
+            }
+            let state = if contract.withdrawn {
+                UnicastState::Withdrew
+            } else if contract.refused && contract.grant.is_none() {
+                UnicastState::Refuses
+            } else if let Some(log) = contract.wrong_interval {
+                UnicastState::WrongInterval(log)
+            } else if contract.silent > 0 {
+                UnicastState::Silent(service)
+            } else if contract.unanswered >= UNANSWERED_REQUESTS {
+                UnicastState::NoAnswer { for_s: 0 }
+            } else {
+                return None;
+            };
+            Some((service, state))
+        })
+    }
+
+    /// A Delay_Resp came at `now_ns`: what it says of a clock on trial.
+    fn tried(&mut self, sequence: u16, now_ns: i64) {
+        let Some((_, at)) = self.trial.sent.filter(|sent| sent.0 == sequence) else {
+            return;
+        };
+        self.trial.sent = None;
+        if now_ns.saturating_sub(at) > LONGEST_ROUND_NS {
+            self.trial.long_rounds += 1;
+            return;
+        }
+        self.trial.passed = true;
+        if self
+            .failure
+            .is_some_and(|(_, state, _)| state == UnicastState::TooFar)
+        {
+            self.failure = None;
+            self.failed = false;
+        }
     }
 }
 
@@ -531,9 +626,9 @@ pub(crate) struct Asker {
     asking: Option<usize>,
     /// The subnets of the interface's own addresses, for management.
     subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
-    /// The follower's count of refused Delay_Resps when it took up the
-    /// clock it follows.
-    refused_before: (Option<PortIdentity>, u64),
+    /// The clock followed and the entry that spoke for it, as of the last
+    /// [`Asker::poll`].
+    followed: Option<(PortIdentity, usize)>,
     rng: u64,
     /// Everything was given back ([`Asker::leave`]).
     left: bool,
@@ -547,10 +642,28 @@ pub(crate) struct Followed {
     pub(crate) master: Option<PortIdentity>,
     /// The port waiting to take over.
     pub(crate) waiting: Option<PortIdentity>,
-    /// Whether a path delay is held.
-    pub(crate) has_delay: bool,
-    /// Delay_Resps the follower refused, since its start.
-    pub(crate) delay_resps_refused: u64,
+    /// Whether its time is given.
+    pub(crate) locked: bool,
+    /// How long ago its path delay was measured, while one is held that
+    /// counts.
+    pub(crate) delay_age_ns: Option<i64>,
+    /// The way to it is too long.
+    pub(crate) too_long: bool,
+}
+
+/// What [`Asker::poll`] gives.
+#[derive(Debug, Default)]
+pub(crate) struct Polled {
+    /// To send on the general port.
+    pub(crate) general: Vec<(UnicastAddress, Vec<u8>)>,
+    /// To send on the event port: Delay_Reqs that only try a clock.
+    pub(crate) trials: Vec<(UnicastAddress, Vec<u8>)>,
+    /// The clock followed is followed by another of its addresses now.
+    pub(crate) other_way: bool,
+    /// No time can be taken from the clock followed.
+    pub(crate) gives_none: bool,
+    /// None could be taken from the one waiting to take over.
+    pub(crate) waiting_gives_none: bool,
 }
 
 /// What came of a Signaling message ([`Asker::signaling`]).
@@ -591,11 +704,15 @@ impl Asker {
                     signaling_sequence: 0,
                     delay_sequence: 0,
                     elsewhere: None,
+                    speaks: false,
+                    failure: None,
+                    failed: false,
+                    trial: Trial::default(),
                 })
                 .collect(),
             asking: None,
             subnets: Vec::new(),
-            refused_before: (None, 0),
+            followed: None,
             rng: seed,
             left: false,
             counts: UnicastStatus::default(),
@@ -629,14 +746,19 @@ impl Asker {
         self.entries.iter().position(|e| e.address.0 == from)
     }
 
-    /// The entry that speaks for `port`: of several addresses of one clock,
-    /// the first whose Announces come.
+    /// The entry that speaks for `port`. Of several addresses of one clock
+    /// that is the one in use for as long as its Announces come and nothing
+    /// asked of it fails, so that two do not take turns; then the first of
+    /// which that is so; then, all having failed, one whose Announces come.
     fn entry_for(&self, port: PortIdentity) -> Option<usize> {
-        let of = |e: &&Entry| e.identity == Some(port);
-        let speaks = |e: &&Entry| of(e) && e.announces();
-        let found = self.entries.iter().find(speaks);
-        let entry = found.or_else(|| self.entries.iter().find(of))?;
-        self.entry_at(entry.address.0)
+        let rank = |e: &Entry| (e.announces() && !e.failed, e.announces(), e.speaks);
+        let entries = self.entries.iter().enumerate();
+        entries
+            .filter(|(_, e)| e.identity == Some(port))
+            // The first of the highest.
+            .rev()
+            .max_by_key(|(_, e)| rank(e))
+            .map(|(n, _)| n)
     }
 
     /// The other entry that is the same clock as `n` and speaks for it.
@@ -658,6 +780,9 @@ impl Asker {
     /// Everything is asked afresh: after a sleep, or on another address.
     pub(crate) fn start_again(&mut self, now_ns: i64) {
         for entry in &mut self.entries {
+            entry.failure = None;
+            entry.failed = false;
+            entry.trial = Trial::default();
             for contract in &mut entry.contracts {
                 *contract = Contract {
                     wanted: contract.wanted,
@@ -721,6 +846,16 @@ impl Asker {
             contract.came = true;
             contract.silent = 0;
             contract.delay_reqs = 0;
+            if entry
+                .failure
+                .is_some_and(|(failed, ..)| failed == Some(service))
+            {
+                entry.failure = None;
+                entry.failed = false;
+            }
+            if service == Service::DelayResp {
+                entry.tried(header.sequence_id, now_ns);
+            }
         }
         if self.speaker_instead_of(n).is_some() {
             return None;
@@ -896,27 +1031,132 @@ impl Asker {
         signaling::write(&header, target, tlvs)
     }
 
-    /// What is due to be sent, each with its address. Call every few
-    /// milliseconds, with what the follower is doing.
-    pub(crate) fn poll(&mut self, now_ns: i64, now: Followed) -> Vec<(UnicastAddress, Vec<u8>)> {
-        if self.refused_before.0 != now.master {
-            self.refused_before = (now.master, now.delay_resps_refused);
-        }
-        let mut out = Vec::new();
+    /// What is due to be sent, each with its address, and what the follower
+    /// is to do. Call every few milliseconds, with what the follower is
+    /// doing.
+    pub(crate) fn poll(&mut self, now_ns: i64, now: Followed) -> Polled {
+        let mut due = Polled::default();
         if self.left {
-            return out;
+            return due;
         }
         for n in 0..self.entries.len() {
             self.want(n, now_ns, now);
-            self.watch(n, now_ns, now.master.is_some());
-            if let Some(bytes) = self.requests(n, now_ns, now.master.is_some()) {
-                out.push((self.entries[n].address, bytes));
+            self.watch(n, now_ns, now.locked);
+            if let Some(bytes) = self.requests(n, now_ns, now.locked) {
+                due.general.push((self.entries[n].address, bytes));
             }
             if let Some(bytes) = self.cancels(n, now_ns) {
-                out.push((self.entries[n].address, bytes));
+                due.general.push((self.entries[n].address, bytes));
             }
         }
-        out
+        self.judge(now_ns, now, &mut due);
+        self.speak(now, &mut due);
+        if let Some(n) = now.waiting.and_then(|port| self.entry_for(port)) {
+            if let Some(bytes) = self.try_out(n, now_ns) {
+                due.trials.push((self.entries[n].address, bytes));
+            }
+        }
+        due
+    }
+
+    /// Notes which addresses fail, and whether a time can be taken from the
+    /// clock followed and the one waiting.
+    fn judge(&mut self, now_ns: i64, now: Followed, due: &mut Polled) {
+        for entry in &mut self.entries {
+            if let Some((service, state)) = entry.fails() {
+                entry.failure = Some((Some(service), state, now_ns));
+            }
+        }
+        let followed = now.master.and_then(|port| self.entry_for(port));
+        let waiting = now.waiting.and_then(|port| self.entry_for(port));
+        if let Some(n) = followed.filter(|_| now.delay_age_ns.is_some()) {
+            let entry = &mut self.entries[n];
+            entry.failure = entry
+                .failure
+                .filter(|(_, state, _)| *state != UnicastState::TooFar);
+        }
+        let too_far = [
+            followed.filter(|_| now.too_long),
+            waiting.filter(|&n| self.entries[n].trial.long_rounds >= LONG_ROUNDS),
+        ];
+        for n in too_far.into_iter().flatten() {
+            let entry = &mut self.entries[n];
+            entry.failure = Some((None, UnicastState::TooFar, now_ns));
+            entry.trial.long_rounds = 0;
+        }
+        for entry in &mut self.entries {
+            entry.failed = entry
+                .failure
+                .is_some_and(|(.., at)| now_ns.saturating_sub(at) < FAILED_NS);
+        }
+        // Announce and Sync are the follower's own to miss.
+        let no_delay = |n: usize| {
+            let entry = &self.entries[n];
+            entry.failed
+                && entry.failure.is_some_and(|(service, state, at)| {
+                    at == now_ns
+                        && (service == Some(Service::DelayResp) || state == UnicastState::TooFar)
+                })
+        };
+        due.gives_none = now.delay_age_ns.is_none() && followed.is_some_and(no_delay);
+        due.waiting_gives_none = waiting.is_some_and(no_delay);
+    }
+
+    /// Settles which address speaks for each clock.
+    fn speak(&mut self, now: Followed, due: &mut Polled) {
+        let speakers: Vec<bool> = (0..self.entries.len())
+            .map(|n| {
+                self.entries[n]
+                    .identity
+                    .is_some_and(|port| self.entry_for(port) == Some(n))
+            })
+            .collect();
+        for (entry, speaks) in self.entries.iter_mut().zip(speakers) {
+            entry.speaks = speaks;
+        }
+        let followed = now
+            .master
+            .and_then(|port| Some((port, self.entry_for(port)?)));
+        if let (Some((before, from)), Some((port, n))) = (self.followed, followed) {
+            due.other_way = before == port && from != n;
+            // Another address of the clock is tried before another clock.
+            due.gives_none &= !due.other_way;
+        }
+        self.followed = followed;
+    }
+
+    /// Whether the clock waiting to take over is known to answer Delay_Reqs
+    /// in time.
+    pub(crate) fn passed(&self, port: PortIdentity) -> bool {
+        self.entry_for(port)
+            .is_some_and(|n| self.entries[n].trial.passed)
+    }
+
+    /// The next Delay_Req to the clock waiting to take over, at the interval
+    /// it granted, until one is answered in time.
+    fn try_out(&mut self, n: usize, now_ns: i64) -> Option<Vec<u8>> {
+        let entry = &self.entries[n];
+        let grant = entry.contracts[Service::DelayResp as usize].grant?;
+        if entry.trial.passed || now_ns < entry.trial.next_ns {
+            return None;
+        }
+        // Not under a second: it is one clock's word for a few seconds.
+        let wait = self.jittered(crate::ordinary_clock::log_interval_ns(grant.log).max(S));
+        let entry = &mut self.entries[n];
+        entry.delay_sequence = entry.delay_sequence.wrapping_add(1);
+        entry.contracts[Service::DelayResp as usize].delay_reqs += 1;
+        entry.trial.sent = Some((entry.delay_sequence, now_ns));
+        entry.trial.next_ns = now_ns + wait;
+        let header = Header {
+            message_type: ptp::DELAY_REQ,
+            domain: self.domain,
+            flags: ptp::FLAG_UNICAST,
+            correction: 0,
+            source: self.own,
+            sequence_id: entry.delay_sequence,
+            log_interval: 0x7f,
+        };
+        ptp::write(&header, &ptp::Message::DelayReq { origin_ns: 0 })
     }
 
     /// Announce is wanted of every clock; Sync and Delay_Resp of the one
@@ -928,6 +1168,9 @@ impl Asker {
             .any(|port| self.entry_for(port) == Some(n));
         for service in SERVICES {
             let wanted = service == Service::Announce || chosen;
+            if service == Service::DelayResp && !wanted {
+                self.entries[n].trial = Trial::default();
+            }
             let contract = &mut self.entries[n].contracts[service as usize];
             if wanted && !contract.wanted {
                 contract.wanted = true;
@@ -946,7 +1189,8 @@ impl Asker {
         }
     }
 
-    /// Grants that ran out or fell silent, and the waits after a refusal.
+    /// Grants that ran out or fell silent, and the waits after a refusal:
+    /// short ones unless a time is given (`following`).
     fn watch(&mut self, n: usize, now_ns: i64, following: bool) {
         let mut fell_silent = false;
         for service in SERVICES {
@@ -1198,29 +1442,27 @@ impl Asker {
                     for_s: for_s as u32,
                 };
             }
-            if contract.withdrawn {
-                return UnicastState::Withdrew;
+            // While the path delay it had is used, its time is taken.
+            if service == Service::DelayResp && followed && now.locked {
+                continue;
             }
-            if contract.refused && contract.grant.is_none() {
-                return UnicastState::Refuses;
-            }
-            if let Some(log) = contract.wrong_interval {
-                return UnicastState::WrongInterval(log);
-            }
-            if contract.silent > 0 {
-                return UnicastState::Silent(service);
+            if let Some((_, state)) = entry.fails().filter(|(fails, _)| *fails == service) {
+                return state;
             }
         }
+        let seconds = |ns: i64| (ns / S).clamp(0, i64::from(u32::MAX)) as u32;
         if followed {
-            let left = |grant: Grant| ((grant.until_ns - now_ns) / S).max(0) as u32;
+            let fails = entry
+                .fails()
+                .is_some_and(|(service, _)| service == Service::DelayResp);
             return UnicastState::Followed {
-                granted_s: sync.grant.map(left),
-                too_far: !now.has_delay
-                    && now
-                        .delay_resps_refused
-                        .saturating_sub(self.refused_before.1)
-                        >= 3,
+                granted_s: sync.grant.map(|grant| seconds(grant.until_ns - now_ns)),
+                too_far: now.too_long,
+                unmeasured_s: now.delay_age_ns.filter(|_| fails).map(seconds),
             };
+        }
+        if let Some((.., state, _)) = entry.failure {
+            return state;
         }
         if let Some(speaker) = self.speaker_instead_of(n) {
             return UnicastState::SameClockAs(self.entries[speaker].address.0);

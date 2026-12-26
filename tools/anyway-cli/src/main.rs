@@ -1863,9 +1863,14 @@ impl UnicastNarration {
         for (said, master) in self.said.iter_mut().zip(masters) {
             let state = match master.state {
                 UnicastState::NoAnswer { .. } => UnicastState::NoAnswer { for_s: 0 },
-                UnicastState::Followed { too_far, .. } => UnicastState::Followed {
+                UnicastState::Followed {
+                    too_far,
+                    unmeasured_s,
+                    ..
+                } => UnicastState::Followed {
                     granted_s: None,
                     too_far,
+                    unmeasured_s: unmeasured_s.map(|_| 0),
                 },
                 other => other,
             };

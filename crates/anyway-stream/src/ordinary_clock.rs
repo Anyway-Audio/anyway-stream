@@ -3333,13 +3333,18 @@ impl OrdinaryClock {
     }
 
     /// What the follower is doing, for the requester.
-    fn followed(&self) -> ptp_unicast::Followed {
+    fn followed(&self, now_ns: i64) -> ptp_unicast::Followed {
         let status = self.follower.status();
         ptp_unicast::Followed {
             master: status.master,
             waiting: self.follower.candidate_port(),
-            has_delay: status.path_delay_ns.is_some(),
-            delay_resps_refused: self.follower.delay_resps_refused(),
+            locked: status.state == LockState::Locked,
+            delay_age_ns: self
+                .follower
+                .has_delay()
+                .then(|| self.follower.delay_age_ns(now_ns))
+                .flatten(),
+            too_long: self.follower.way_too_long(),
         }
     }
 
@@ -3355,6 +3360,14 @@ impl OrdinaryClock {
             if let Some(last) = unicast.delay_sequence(master, self.follower.delay_sequence()) {
                 self.follower.set_delay_sequence(last);
             }
+            // Make before break: the better clock takes over once it is
+            // known to answer Delay_Reqs too, if there is a time to lose.
+            let holds = self.follower.locked()
+                && self
+                    .follower
+                    .candidate_port()
+                    .is_some_and(|port| !unicast.passed(port));
+            self.follower.hold_candidate(holds);
         }
         let request = self.follower.poll_delay_req(now_ns);
         // The poll may have left that master for another, which has granted
@@ -3370,13 +3383,26 @@ impl OrdinaryClock {
                 });
             }
         }
-        let followed = self.followed();
-        let due = self
-            .unicast
-            .as_mut()
-            .map(|unicast| unicast.poll(now_ns, followed));
-        for (to, bytes) in due.into_iter().flatten() {
+        let followed = self.followed(now_ns);
+        let Some(unicast) = self.unicast.as_mut() else {
+            return out;
+        };
+        let due = unicast.poll(now_ns, followed);
+        if due.other_way {
+            // What was measured is of the other way.
+            self.follower.resumed(now_ns);
+        }
+        if due.waiting_gives_none {
+            self.follower.refuse_candidate(now_ns);
+        }
+        if due.gives_none {
+            self.follower.give_up_for_another(now_ns);
+        }
+        for (to, bytes) in due.general {
             out.push(self.to_address(Destination::given(to), Port::General, bytes));
+        }
+        for (to, bytes) in due.trials {
+            out.push(self.to_address(Destination::given(to), Port::Event, bytes));
         }
         out
     }
@@ -3485,7 +3511,7 @@ impl OrdinaryClock {
     /// address; `None` for every other.
     pub fn unicast_status(&self, now_ns: i64) -> Option<UnicastStatus> {
         let unicast = self.unicast.as_ref()?;
-        Some(unicast.status(now_ns, self.followed()))
+        Some(unicast.status(now_ns, self.followed(now_ns)))
     }
 
     /// Gives back what other clocks granted, and withdraws what this one
@@ -3516,6 +3542,8 @@ impl OrdinaryClock {
     pub(crate) fn address_changed(&mut self, now_ns: i64) {
         if let Some(unicast) = self.unicast.as_mut() {
             unicast.start_again(now_ns);
+            // The way is another one too.
+            self.follower.resumed(now_ns);
         }
         if let Some(grantor) = self.grantor.as_mut() {
             grantor.forget();
@@ -4715,6 +4743,7 @@ impl OrdinaryClock {
 #[cfg(test)]
 mod tests {
     mod by_address;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     mod multicast_unchanged;
     mod served_by_address;
     mod standards;
