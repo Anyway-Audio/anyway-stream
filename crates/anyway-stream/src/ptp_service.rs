@@ -1466,8 +1466,9 @@ struct Arrivals {
     /// The interface's addresses and netmasks, and when last read.
     subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
     read_at_ns: Option<i64>,
-    /// How the interface's index is found from its address.
-    lookup: fn(Ipv4Addr) -> Option<u32>,
+    /// How the interface's index is found from its address, given the one
+    /// that held it before ([`crate::link::interface_index`]).
+    lookup: fn(Ipv4Addr, Option<u32>) -> Option<u32>,
     /// When it was last looked up again, whether it was found, and
     /// whether it is to be looked up at the next message from another
     /// index whenever that was (the link came back).
@@ -1484,7 +1485,7 @@ impl Default for Arrivals {
             on_link_only: false,
             subnets: Vec::new(),
             read_at_ns: None,
-            lookup: |interface| net::interface_index_and_netmask(interface).map(|(i, _)| i),
+            lookup: crate::link::interface_index,
             looked_up_at: None,
             unknown: false,
             relook: false,
@@ -1510,15 +1511,21 @@ impl Arrivals {
             on_link_only,
             ..Arrivals::default()
         };
-        arrivals.index = (arrivals.lookup)(interface);
+        arrivals.index = (arrivals.lookup)(interface, None);
         arrivals.refresh(local_now_ns());
         arrivals
     }
 
-    /// The link came back: the interface is looked up again at the next
-    /// message from another index.
-    fn link_back(&mut self) {
+    /// The link came back, or the address is on another interface: that is
+    /// looked up now, and again at the next message from another index.
+    fn link_back(&mut self, now_ns: i64) {
         self.relook = true;
+        if let Some(index) = (self.lookup)(self.interface, None) {
+            self.index = Some(index);
+            self.unknown = false;
+            self.read_at_ns = None;
+            self.refresh(now_ns);
+        }
     }
 
     /// Whether a message that came in on interface `on` at `now_ns`, as
@@ -1534,7 +1541,7 @@ impl Arrivals {
             if due {
                 self.relook = false;
                 self.looked_up_at = Some(now_ns);
-                match (self.lookup)(self.interface) {
+                match (self.lookup)(self.interface, self.index) {
                     Some(index) => {
                         self.unknown = false;
                         if Some(index) != self.index {
@@ -1696,18 +1703,32 @@ fn configure_socket(
     Ok(warning)
 }
 
-/// Sets up both PTP sockets to send on `interface` ([`configure_socket`]):
-/// the one way it is done, when the service starts and again when its
-/// interface comes back.
+/// Sets up both PTP sockets, the event one first, to send on `interface`
+/// ([`configure_socket`]): the one way it is done, when the service starts
+/// and again when its interface comes back or its address has moved.
+///
+/// The event socket is then held to the interface, where the system lets it
+/// ([`net::hold_to_interface`]): of two services in two networks, the one
+/// started last is given what is sent to either's address otherwise, and
+/// the followers of the other that ask by unicast get no answer. Not the
+/// general one, whose replies would not reach a program on this computer
+/// that asks from another interface's address (measured on Linux 7.2). What
+/// the event socket sends goes to a group only, by that interface as it is.
 fn configure_sockets(
     sockets: [&UdpSocket; 2],
     interface: Ipv4Addr,
     network: Network,
 ) -> io::Result<Option<String>> {
+    let event = SockRef::from(sockets[0]);
+    // Held to another interface, it is refused this one to send by.
+    net::let_go_of_interface(&event);
     let mut warning = None;
     for socket in sockets {
         let this = configure_socket(socket, interface, network)?;
         warning = warning.or(this);
+    }
+    if let Some(index) = crate::link::interface_index(interface, None) {
+        net::hold_to_interface(&event, index);
     }
     Ok(warning)
 }
@@ -2252,7 +2273,9 @@ impl PtpService {
                     for (membership, _) in &mut groups {
                         *membership = membership.seldom();
                     }
-                    // Back, the sockets' sending interface is set again
+                    // Back, or its address found on another interface (or
+                    // on its own made again) without having been missed,
+                    // the sockets' sending interface is set again
                     // (`IP_MULTICAST_IF` names the address, and a system
                     // may have let go of the interface it stood for): at
                     // once, then after 1, 2, 4 s, up to every 30 s, until
@@ -2299,19 +2322,25 @@ impl PtpService {
                             if heard != 0 {
                                 membership.heard(heard);
                             }
+                            let moves = membership.moves();
                             match membership.poll(socket, now) {
-                                Some(LinkChange::Gone) => away.store(true, Ordering::SeqCst),
-                                Some(LinkChange::Back) => {
+                                Some(LinkChange::Gone) => {}
+                                None if membership.moves() == moves => {}
+                                Some(LinkChange::Back) | None => {
                                     rejoins.fetch_add(1, Ordering::Relaxed);
                                     // It may be back under another index.
                                     clock.link_backs.fetch_add(1, Ordering::Relaxed);
                                     reset_due = true;
                                     retry.reset();
                                 }
-                                None => {}
                             }
                         }
                         let present = groups.iter().all(|(membership, _)| membership.present());
+                        if !present {
+                            // Also when its address moved and the join on
+                            // the other interface was refused.
+                            away.store(true, Ordering::SeqCst);
+                        }
                         if present && reset_due && retry.due(now) {
                             retry.set_scale(resets.scale_for_test.load(Ordering::Relaxed));
                             resets.attempts.fetch_add(1, Ordering::SeqCst);
@@ -2322,6 +2351,8 @@ impl PtpService {
                                 }
                                 Err(_) => {
                                     resets.failures.fetch_add(1, Ordering::SeqCst);
+                                    // It cannot send.
+                                    away.store(true, Ordering::SeqCst);
                                     retry.tried(now);
                                 }
                             }
@@ -2367,7 +2398,9 @@ impl PtpService {
 
     /// Tries at setting its sockets' sending interface again
     /// (`IP_MULTICAST_IF`, with the time to live, loop and marking set at
-    /// start) after its interface came back. The sockets are bound to the
+    /// start) after its interface came back, or its address was found on
+    /// another (or on its own made again: a USB adapter plugged in again
+    /// within a second). The sockets are bound to the
     /// PTP ports on any address, not to the interface's, so they are kept;
     /// but the sending interface names the address, and a system may have
     /// let go of the interface it stood for while it was away (thought to
@@ -2403,7 +2436,8 @@ impl PtpService {
         self.resets.scale_for_test.store(scale, Ordering::Relaxed);
     }
 
-    /// Times its groups were joined again after its interface came back
+    /// Times its groups were joined again after its interface came back, or
+    /// its address was found on another
     /// (each of its two ports' counts).
     pub fn interface_rejoins(&self) -> u64 {
         self.rejoins.load(Ordering::Relaxed)
@@ -2841,7 +2875,7 @@ fn spawn_receiver(
                 let backs = clock.link_backs.load(Ordering::Relaxed);
                 if backs != link_backs {
                     link_backs = backs;
-                    arrivals.link_back();
+                    arrivals.link_back(local_now_ns());
                 }
                 let heard = match net::recv_addressed_on(&socket, &mut buf) {
                     Ok((received, addressing, on)) => {
@@ -3031,7 +3065,7 @@ mod tests {
         };
         let mut arrivals = Arrivals {
             index: Some(3),
-            lookup: |_| match INDEX.load(Ordering::SeqCst) {
+            lookup: |_, _| match INDEX.load(Ordering::SeqCst) {
                 0 => None,
                 index => Some(index as u32),
             },
@@ -3047,7 +3081,7 @@ mod tests {
         assert_eq!(arrivals.hear(from, Some(4), 3), Heard::OtherInterface);
         // Back from away: looked up at once, here to index 9.
         INDEX.store(9, Ordering::SeqCst);
-        arrivals.link_back();
+        arrivals.link_back(4);
         assert_eq!(arrivals.hear(from, Some(9), 4), Heard::Yes);
         assert_eq!(arrivals.index, Some(9));
         // The interface not found: heard (this check fails open), counted.

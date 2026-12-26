@@ -35,12 +35,14 @@ use anyway_stream::net;
 use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::sap;
 use anyway_stream::proto::sdp::{RefClock, StreamInfo};
+use anyway_stream::ptp_service::{PtpConfig, PtpOptions, PtpService};
 use anyway_stream::receive_session::{
     Leg, LegState, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget, ReceiverClass,
     RedundancyOptions, StreamDescription,
 };
 use anyway_stream::redescribe::DescriptionSource;
 use anyway_stream::sender::Packetizer;
+use socket2::{Domain, Socket, Type};
 
 /// This computer's addresses, and the senders'.
 const HERE_A: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
@@ -466,13 +468,7 @@ fn every_socket_gets_its_own_networks_packets_and_no_others() {
                 a.socket.send_to(b"A", (GROUP, port)).unwrap();
                 b.socket.send_to(b"B", (GROUP, port)).unwrap();
             }
-            let heard = sockets.each_ref().map(|socket| {
-                let (mut buf, mut heard) = ([0; 8], String::new());
-                while let Ok(length) = socket.recv(&mut buf) {
-                    heard.push_str(std::str::from_utf8(&buf[..length]).unwrap());
-                }
-                heard
-            });
+            let heard = sockets.each_ref().map(all_heard);
             if heard != ["AAAAA", "AAAAA", "BBBBB"] {
                 wrong.push((bind_group, port, heard));
             }
@@ -682,35 +678,311 @@ fn with_no_interface_named_every_network_is_heard() {
     assert!(heard.counts().packets > 90, "{:?}", heard.counts());
 }
 
+/// Two programs, or two parts of one, each on the PTP of its own network:
+/// each hears its clock, whichever ports the system gives them.
+#[test]
+#[ignore = "in network namespaces: scripts/two-networks.sh"]
+fn a_clock_in_each_network_is_heard_by_the_one_that_listens_there() {
+    let Some(networks) = networks() else {
+        return;
+    };
+    let leader = |pid, address| {
+        inside(pid, move || {
+            let mut options = PtpOptions::follow(110);
+            options.grandmaster = true;
+            options.priority1 = 100;
+            PtpService::start(address, options).unwrap()
+        })
+    };
+    let leaders = [leader(networks.a, SENDER_A), leader(networks.b, SENDER_B)];
+    let serving = Instant::now() + Duration::from_secs(20);
+    while !leaders.iter().all(|leader| leader.status().serving()) {
+        assert!(Instant::now() < serving, "no leader");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Which socket was given whose packets went by chance: 12 of these 16
+    // clocks were deaf before the ports were shared as they are.
+    let mut deaf = Vec::new();
+    for start in 1..=8 {
+        let here = [HERE_A, HERE_B]
+            .map(|address| PtpService::start_with(address, PtpConfig::follow(110)).unwrap());
+        let until = Instant::now() + Duration::from_secs(10);
+        while !here.iter().all(|clock| clock.status().locked()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (clock, leader) in here.iter().zip(&leaders) {
+            if clock.status().grandmaster() != Some(leader.status().identity) {
+                deaf.push((start, clock.receive_counts()));
+            }
+            assert!(!clock.status().serving());
+        }
+    }
+    assert!(deaf.is_empty(), "{} of 16 deaf: {deaf:?}", deaf.len());
+}
+
+/// A program of the same user that shares `GROUP`'s port by `SO_REUSEPORT`
+/// alone, listening in the second network.
+fn a_program_with_reuse_port_alone(port: u16) -> UdpSocket {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+    socket.set_reuse_port(true).unwrap();
+    socket.bind(&SocketAddrV4::new(GROUP, port).into()).unwrap();
+    socket.join_multicast_v4(&GROUP, &HERE_B).unwrap();
+    socket.into()
+}
+
+/// The same when the port is held by a program that shares it by
+/// `SO_REUSEPORT` alone. Before, about half of the sockets alone
+/// beside it were given the other network's packets.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn nor_beside_a_program_that_shares_the_port_by_reuse_port_alone() {
+    let Some(n) = networks() else { return };
+    let mut wrong = Vec::new();
+    for port in 6100..6140 {
+        let _other = a_program_with_reuse_port_alone(port);
+        let open = |here| {
+            let socket = net::open_receiver(GROUP, port, here, true).unwrap();
+            let wait = Some(Duration::from_millis(20));
+            socket.set_read_timeout(wait).unwrap();
+            socket
+        };
+        // Alone beside it, or with a second one in the other network.
+        let first = open(HERE_A);
+        let second = (port % 2 == 0).then(|| open(HERE_B));
+        let [a, b] =
+            [(n.a, SENDER_A), (n.b, SENDER_B)].map(|(pid, from)| Device::at(pid, from, 1, 0.0));
+        for _ in 0..5 {
+            a.socket.send_to(b"A", (GROUP, port)).unwrap();
+            b.socket.send_to(b"B", (GROUP, port)).unwrap();
+        }
+        let heard = (all_heard(&first), second.as_ref().map(all_heard));
+        if heard.0 != "AAAAA" || heard.1.is_some_and(|heard| heard != "BBBBB") {
+            wrong.push((port, heard.0));
+        }
+    }
+    println!("measured: {} of 40 wrong: {:?}", wrong.len(), wrong.first());
+    assert!(wrong.is_empty());
+}
+
+fn all_heard(socket: &UdpSocket) -> String {
+    let (mut buf, mut heard) = ([0; 8], String::new());
+    while let Ok(length) = socket.recv(&mut buf) {
+        heard.push_str(std::str::from_utf8(&buf[..length]).unwrap());
+    }
+    heard
+}
+
+/// Runs `ip` with each of `lines`, in one go.
+fn ip(lines: &str) {
+    use std::io::Write;
+    let mut ip = Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = ip.stdin.take().unwrap();
+    input.write_all(lines.as_bytes()).unwrap();
+    drop(input);
+    assert!(ip.wait().unwrap().success(), "{lines}");
+}
+
+/// A clock that serves on `address`, once it does.
+fn serving(address: Ipv4Addr) -> PtpService {
+    let mut options = PtpOptions::follow(110);
+    options.grandmaster = true;
+    options.priority1 = 100;
+    let clock = PtpService::start(address, options).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while !clock.status().serving() {
+        assert!(Instant::now() < until, "does not serve");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    clock
+}
+
+/// How many of 10 Delay_Reqs sent to `to` by unicast (a hybrid follower)
+/// from `from` are answered. `pid`: the namespace asked from, or this one.
+fn answers(pid: Option<u32>, from: Ipv4Addr, to: Ipv4Addr) -> usize {
+    let open = |port| {
+        let bind = || {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+            socket.set_reuse_address(true).unwrap();
+            socket.bind(&SocketAddrV4::new(from, port).into()).unwrap();
+            let wait = Some(Duration::from_millis(200));
+            socket.set_read_timeout(wait).unwrap();
+            UdpSocket::from(socket)
+        };
+        match pid {
+            Some(pid) => inside(pid, bind),
+            None => bind(),
+        }
+    };
+    let (event, general) = (open(0), open(320));
+    (0..10u8)
+        .filter(|&number| {
+            let mut ask = [0u8; 44];
+            (ask[0], ask[1], ask[3], ask[4], ask[6]) = (1, 2, 44, 110, 4);
+            ask[20..28].fill(0xe5);
+            (ask[29], ask[31], ask[32], ask[33]) = (1, number, 1, 0x7f);
+            event.send_to(&ask, (to, 319)).unwrap();
+            let mut answer = [0u8; 200];
+            while let Ok(length) = general.recv(&mut answer) {
+                if length >= 54 && answer[0] & 0x0f == 9 && answer[31] == number {
+                    return true;
+                }
+            }
+            false
+        })
+        .count()
+}
+
+/// Two clocks that serve, one in each network: each answers the followers
+/// that ask it by unicast, whichever was started last. And it answers one
+/// on this computer, asking from the other network's address.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn each_clock_answers_who_asks_it_by_unicast() {
+    let Some(n) = networks() else { return };
+    let _a = serving(HERE_A);
+    let alone = (
+        answers(Some(n.a), SENDER_A, HERE_A),
+        answers(None, HERE_B, HERE_A),
+    );
+    println!("measured: alone: {alone:?} of 10 answered");
+    let _b = serving(HERE_B);
+    let both = [
+        answers(Some(n.a), SENDER_A, HERE_A),
+        answers(Some(n.b), SENDER_B, HERE_B),
+    ];
+    println!("measured: two clocks: {both:?} of 10 answered");
+    assert_eq!((alone, both), ((10, 10), [10, 10]));
+}
+
+/// PTP event messages heard in the first network from now on.
+fn events_heard(n: &Networks, seconds: u64) -> usize {
+    let ear = inside(n.a, || {
+        net::open_receiver(Ipv4Addr::new(224, 0, 1, 129), 319, SENDER_A, true).unwrap()
+    });
+    let (mut buf, mut heard) = ([0; 200], 0);
+    let until = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < until {
+        heard += usize::from(ear.recv(&mut buf).is_ok());
+    }
+    heard
+}
+
+/// The interface of a clock that serves is made again within a second (an
+/// adapter plugged in again), and its address moves to a new interface
+/// beside the old: it goes on serving, by multicast and by unicast.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn z_a_clock_goes_on_serving_when_its_interface_is_made_again() {
+    let Some(n) = networks() else { return };
+    let card = &n.interface_a;
+    // An address is told of by its own interface only.
+    std::fs::write("/proc/sys/net/ipv4/conf/all/arp_ignore", "1").unwrap();
+    let make = |name: &str| {
+        format!(
+            "link add {name} link {card} type macvlan mode bridge\nlink set {name} up\n\
+             addr add {HERE_A}/24 dev {name}\n"
+        )
+    };
+    ip(&format!("addr del {HERE_A}/24 dev {card}\n{}", make("one")));
+    let clock = serving(HERE_A);
+    let mut told = Vec::new();
+    for (change, clean) in [
+        (format!("link del one\n{}", make("two")), ""),
+        (
+            format!("addr del {HERE_A}/24 dev two\n{}", make("three")),
+            "link del two\n",
+        ),
+    ] {
+        ip(&change);
+        std::thread::sleep(Duration::from_secs(3));
+        let events = events_heard(&n, 3);
+        // The far end asks for the address anew.
+        inside(n.a, || ip("neigh flush dev far\n"));
+        let answered = answers(Some(n.a), SENDER_A, HERE_A);
+        println!(
+            "measured: {events} event messages in 3 s, {answered} of 10 answered, {} resets, away {}",
+            clock.interface_resets(),
+            clock.interface_away()
+        );
+        told.push((
+            events > 10,
+            answered,
+            clock.interface_resets(),
+            clock.interface_away(),
+        ));
+        ip(clean);
+    }
+    drop(clock);
+    ip(&format!(
+        "link del three\naddr add {HERE_A}/24 dev {card}\n"
+    ));
+    std::fs::write("/proc/sys/net/ipv4/conf/all/arp_ignore", "0").unwrap();
+    assert_eq!(told, [(true, 10, 1, false), (true, 10, 2, false)]);
+}
+
+/// Two interfaces hold the address when the stream is started, and the one
+/// the system joined it on goes away: the stream goes on by the other.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn z_a_stream_goes_on_by_the_other_interface_that_holds_its_address() {
+    let Some(n) = networks() else { return };
+    let mut heard = Vec::new();
+    for sources in [&[][..], &[SENDER_A][..]] {
+        ip(&format!(
+            "link add beside link {} type macvlan mode bridge\nlink set beside up\n\
+             addr add {HERE_A}/24 dev beside\n",
+            n.interface_a
+        ));
+        let session = ReceiveSession::start_filtered(
+            HERE_A,
+            &stream(GROUP),
+            None,
+            ReceiveOptions::default(),
+            DescriptionSource::Fixed,
+            sources,
+        )
+        .unwrap();
+        let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+        play(&mut [&mut right], GROUP, 1500);
+        let before = session.counts();
+        ip("link del beside\n");
+        play(&mut [&mut right], GROUP, 4000);
+        let after = session.counts().packets - before.packets;
+        println!("measured: sources {sources:?}: {before:?}, then {after} of 4000");
+        heard.push((
+            before.packets > 1400 && before.duplicates == 0,
+            after > 2000,
+        ));
+    }
+    assert_eq!(heard, [(true, true); 2]);
+}
+
 /// The address moves to another interface while the stream plays (a card
 /// put in a bridge, as a virtual machine host does), and another program
-/// listens there: the stream goes on. Named to run last: it changes the
-/// first network's interface, and puts it back.
+/// listens there: the stream goes on, also where the port is shared with a
+/// program that does so by `SO_REUSEPORT` alone. Named to run last: it
+/// changes the first network's interface, and puts it back.
 #[test]
 #[ignore = "needs namespaces: scripts/two-networks.sh"]
 fn z_a_stream_goes_on_when_its_address_moves_to_another_interface() {
     let Some(n) = networks() else { return };
-    let batch = |lines: &str| {
-        use std::io::Write;
-        let mut ip = Command::new("ip")
-            .args(["-batch", "-"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        ip.stdin
-            .take()
-            .unwrap()
-            .write_all(lines.as_bytes())
-            .unwrap();
-        assert!(ip.wait().unwrap().success(), "{lines}");
-    };
     if n.interface_a.starts_with("br-") {
         eprintln!("a bridge cannot be put in a bridge: skipped");
         return;
     }
     let card = &n.interface_a;
-    for (sources, others) in [(false, true), (false, false), (true, false)] {
-        batch("link add br-new type bridge forward_delay 0\n");
+    for (sources, others, alone) in [
+        (false, true, false),
+        (false, false, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let _alone = alone.then(|| a_program_with_reuse_port_alone(PORT));
+        ip("link add br-new type bridge forward_delay 0\n");
         let heard = match sources {
             false => session(HERE_A, GROUP),
             true => ReceiveSession::start_filtered(
@@ -726,7 +998,7 @@ fn z_a_stream_goes_on_when_its_address_moves_to_another_interface() {
         let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
         play(&mut [&mut right], GROUP, 1500);
         assert!(heard.counts().packets > 1400, "{:?}", heard.counts());
-        batch(&format!(
+        ip(&format!(
             "link set {card} master br-new\naddr del {HERE_A}/24 dev {card}\n\
              addr add {HERE_A}/24 dev br-new\nlink set br-new up\n"
         ));
@@ -734,8 +1006,11 @@ fn z_a_stream_goes_on_when_its_address_moves_to_another_interface() {
         let before = heard.counts().packets;
         play(&mut [&mut right], GROUP, 4000);
         let after = heard.counts().packets - before;
-        println!("measured: named {sources}, another program {others}: {after} of 4000 after it");
-        batch(&format!(
+        println!(
+            "measured: named {sources}, another program {others}, one with SO_REUSEPORT alone \
+             {alone}: {after} of 4000 after it"
+        );
+        ip(&format!(
             "addr del {HERE_A}/24 dev br-new\nlink set {card} nomaster\nlink del br-new\n\
              addr add {HERE_A}/24 dev {card}\n"
         ));
