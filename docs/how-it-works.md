@@ -881,7 +881,8 @@ clocks followed by address only; by multicast nothing of this is changed.
    measurement that agrees with it settles that; three that do not replace it.
    If those are over 10 ms, there is none.
 3. *It is locked* while a clock is followed, its Syncs come and agree, and it
-   has a path delay that counts and is not in doubt. Otherwise not. A clock
+   has a path delay that counts and is not in doubt. Otherwise not. One that
+   falls silent altogether is called locked for 6 s more. A clock
    that no longer answers Delay_Reqs keeps the lock for those 128 s at most,
    and `anyway ptp` says so meanwhile.
 4. *A clock is given up for another* when no time can be taken from it: its

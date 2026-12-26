@@ -3519,6 +3519,25 @@ impl Follower {
         {
             self.forget_delay();
         }
+        // Nor is a clock that has gone quiet called locked for longer than its
+        // granted intervals say. The time-outs above grow with the gaps that
+        // loss made, as by multicast nobody knows the interval for certain.
+        if self.by_address.is_some() {
+            let (profile, receipt) = (self.profile, self.receipt_timeout);
+            if let Some(master) = self.master.as_mut() {
+                let quiet = |since: i64, most: i64| now_local_ns.saturating_sub(since) > most;
+                let log = master.interval.log;
+                if quiet(
+                    master.last_seen_ns,
+                    receipt_timeout_ns(profile, receipt, log),
+                ) && quiet(
+                    master.sync.last_ns,
+                    sync_timeout_ns(master.sync.stated_log.unwrap_or(0)),
+                ) {
+                    master.sync.silent = true;
+                }
+            }
+        }
         self.count_missing(now_local_ns);
         self.master.as_ref()?;
         // A P2P port sends no Delay_Req: its delay is the link's.

@@ -325,6 +325,28 @@ fn a_second_clock_is_found_soon_while_the_first_gives_no_time() {
     assert!(worst < 10.0, "{worst}");
 }
 
+/// Loss makes the gaps between Announces longer, and the time-out grew with
+/// them. Before: called locked for 8.7 s here, and over 15 s in a long random
+/// run, after the clock had
+/// stopped leading, on the rate it had.
+#[test]
+fn a_clock_that_stops_is_not_called_locked_for_longer_after_loss() {
+    for seed in 1..=10u64 {
+        let mut net = one();
+        net.seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut net = settled(net);
+        net.lossy = 3;
+        net.run(60.0);
+        net.lossy = 0;
+        net.run(3.0);
+        assert!(net.follows(0));
+        net.servers[0].leads = false;
+        let locked_s = 40.0 - net.see(40.0).without_s;
+        println!("stops leading after loss: locked for {locked_s:.1} s more");
+        assert!(locked_s < 7.5, "{locked_s}");
+    }
+}
+
 /// Half of what one direction alone takes longer is in the time, unseen; no
 /// more than that.
 #[test]
