@@ -2059,6 +2059,13 @@ pub struct ClockStatus {
     /// came in on another index (the check fails open). Counted by
     /// `PtpService`; 0 from an [`OrdinaryClock`] itself.
     pub arrivals_unchecked: u64,
+    /// Another PTP program (ptp4l, a vendor's service, another that uses
+    /// this library) runs on this computer: it has the PTP event port too. The two may not hear each
+    /// other, so both may serve one domain, and what followers ask by unicast
+    /// reaches one of them only. Looked for every 5 s, on Linux; false where
+    /// it cannot be told. Said by `PtpService`; false from an
+    /// [`OrdinaryClock`] itself.
+    pub another_program: bool,
     /// Masters this clock stopped following because they announced but
     /// their Syncs did not come ([`PtpEvent::NoSync`]); starts at 0.
     pub no_sync: u64,
@@ -4425,6 +4432,12 @@ impl OrdinaryClock {
         self.config.utc_offset_valid = valid;
     }
 
+    /// Whether it is the grandmaster, serving time
+    /// ([`ClockStatus::serving`]).
+    pub(crate) fn serves(&self) -> bool {
+        self.role == Role::Master
+    }
+
     /// When [`OrdinaryClock::poll`] next has a message to send, local time,
     /// for a caller that would sleep until then; `None` with none planned.
     /// Time-outs are not in it, so poll a few times a second at least.
@@ -4709,6 +4722,7 @@ impl OrdinaryClock {
             },
             off_link_discarded: 0,
             arrivals_unchecked: 0,
+            another_program: false,
             refused_grandmasters: {
                 let mut shown = [None; REFUSED_KEPT];
                 let mut refused: Vec<RefusedGrandmaster> =

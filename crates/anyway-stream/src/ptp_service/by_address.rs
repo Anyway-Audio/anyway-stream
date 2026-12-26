@@ -203,7 +203,7 @@ fn open_pair(
         // Out by the interface it was told to use, whatever the routes say:
         // the answers come to its address.
         if !address.is_loopback() {
-            if let Some(index) = net::interface_index(address) {
+            if let Some(index) = crate::link::interface_index(address, None) {
                 let _ = net::hold_unicast_to_interface(socket, index);
                 held = index;
             }
@@ -592,8 +592,8 @@ impl ByAddress {
         let all = net::interfaces();
         let there = all.iter().any(|(_, ip)| *ip == address);
         if there && !was_away {
-            let index = net::interface_index(address);
             let held = self.pair().index.load(Ordering::Relaxed);
+            let index = crate::link::interface_index(address, Some(held));
             if index.is_none_or(|index| index == held) {
                 return (true, false);
             }
@@ -637,7 +637,7 @@ impl ByAddress {
             held &= configure_socket(socket, address, self.network).is_ok();
         }
         // It may be back under another index.
-        if let Some(index) = net::interface_index(address).filter(|_| held) {
+        if let Some(index) = crate::link::interface_index(address, None).filter(|_| held) {
             for socket in [&pair.event, &pair.general] {
                 held &= net::hold_unicast_to_interface(socket, index).is_ok();
             }

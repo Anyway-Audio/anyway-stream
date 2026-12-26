@@ -744,7 +744,7 @@ jobs:
   wire:
     name: DSCP and IGMP on the wire (a veth pair across two namespaces)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -760,7 +760,7 @@ jobs:
       - name: Packets larger than a link takes
         run: scripts/path-mtu.sh --sudo
       # A computer with two cards, two VLANs or two bridges, the same
-      # group in both networks. About 80 s.
+      # group in both networks. About 6 minutes.
       - name: Only the network it listens in
         run: scripts/two-networks.sh --sudo
       # A computer that starts before its network: the DNS server's way

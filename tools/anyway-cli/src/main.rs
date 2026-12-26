@@ -2603,6 +2603,7 @@ fn ptp(
     let mut jitter_hint = JitterHint::default();
     let mut next_status = local_now_ns() + 1_000_000_000;
     let mut counted = String::new();
+    let mut another_program = false;
     let mut peer_said = String::new();
     let mut unicast_said = UnicastNarration::default();
     let mut serving_said = Default::default();
@@ -2676,6 +2677,11 @@ fn ptp(
         if let Some(line) = peer_delay_line(&status.peer_delay).filter(|line| *line != peer_said) {
             println!("{line}");
             peer_said = line;
+        }
+        // ptp4l, say, beside this one: when it comes and when it goes.
+        if status.another_program != another_program {
+            another_program = status.another_program;
+            say!("{}", another_program_line(another_program));
         }
         // What was not measured, when it changes.
         if let Some(line) = ptp_counted_line(&status).filter(|line| *line != counted) {
@@ -2872,6 +2878,17 @@ fn quality_line(quality: GrandmasterQuality) -> String {
         quality.clock_accuracy,
         quality.time_source
     )
+}
+
+/// Said when another PTP program is found on this computer, and when it has
+/// gone ([`ClockStatus::another_program`]).
+fn another_program_line(there: bool) -> &'static str {
+    if there {
+        "PTP: another PTP program, or another Anyway, runs on this computer (it has UDP port 319 \
+         too). Let only one of them serve: they may not hear each other"
+    } else {
+        "PTP: the other PTP program on this computer has gone"
+    }
 }
 
 /// What the PTP service dropped, did not answer, or noticed, since it
@@ -5741,6 +5758,12 @@ mod tests {
             "  counted: 3 duplicate Syncs, 12 messages from another \
              interface or subnet"
         );
+    }
+
+    #[test]
+    fn another_ptp_program_is_said_when_it_comes_and_goes() {
+        assert!(another_program_line(true).contains("runs on this computer"));
+        assert!(another_program_line(false).contains("has gone"));
     }
 
     #[test]

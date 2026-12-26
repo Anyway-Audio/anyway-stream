@@ -63,6 +63,7 @@ mod identity_claim;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod judged;
+mod leg_senders;
 mod leg_times;
 mod leg_watch;
 pub mod levels;
@@ -73,10 +74,12 @@ mod merge;
 pub mod net;
 pub mod ordinary_clock;
 pub mod output_guard;
+pub mod passed_on;
 pub mod peer_delay;
 pub mod phc_tools;
 pub mod playout;
 mod ptp_management;
+mod ptp_neighbour;
 pub mod ptp_service;
 pub mod ptp_unicast;
 pub mod ravenna;
@@ -98,6 +101,7 @@ mod srtp;
 pub mod stream_clock;
 pub mod sync_watch;
 pub mod timestamping;
+mod transit_seen;
 #[cfg(windows)]
 mod windows;
 

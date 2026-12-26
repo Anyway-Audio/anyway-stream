@@ -924,6 +924,9 @@ devices on its own subnet.
   time of the send call given, which is off by as long as the Sync waited. A
   machine of which three Syncs in a row did not leave within 1 s is taken to
   be gone, and is sent one every 2 s until one leaves.
+- **Another PTP program.** It does not start beside one. One started later
+  gets none of the messages sent to this machine's address; on Linux `anyway
+  ptp` says that it is there.
 - **When the clock does not lead.** It refuses, and withdraws what it gave
   when it stops leading. A follower given both addresses goes to the other.
 - **Software timestamps** for these machines, also where the network card
