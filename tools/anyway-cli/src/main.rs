@@ -76,6 +76,7 @@ use anyway_stream::send_session::{
 use anyway_stream::sleep::through_sleep_ns;
 use anyway_stream_audio as audio;
 use clap::{Parser, Subcommand, ValueEnum};
+use lines::say;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -888,6 +889,7 @@ fn main() {
         lines::last_words(format!("error: {error}"));
         std::process::exit(1);
     }
+    lines::finish_said();
 }
 
 /// The departures the command line's flags switch on, for
@@ -935,7 +937,7 @@ fn conformance_flags(cli: &Cli) -> conformance::Flags {
 /// commands into `cli`.
 fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
     if cli.aes67_defaults {
-        eprintln!("{}", conformance::aes67_defaults_warning());
+        say!("{}", conformance::aes67_defaults_warning());
     }
     let setting = conformance::setting(cli.conformance.as_deref(), cli.aes67_defaults)?;
     let given = cli.conformance.is_some() || cli.aes67_defaults;
@@ -967,7 +969,7 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
                 choice
                     .stays
                     .insert(anyway_stream::conformance::id("st2110-10.tsmode"));
-                eprintln!(
+                say!(
                     "Conformance: with --card, TSMODE and TSDELAY are not said \
                      (st2110-10.tsmode stays on): the card's delay to the send is not known"
                 );
@@ -976,7 +978,7 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
         _ => {}
     }
     if choice.given {
-        eprintln!("{}", choice.status_line());
+        say!("{}", choice.status_line());
         let runs_ptp = matches!(
             cli.command,
             Command::Ptp { .. }
@@ -986,7 +988,7 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
         );
         let card = matches!(cli.command, Command::Card { .. });
         for warning in choice.warnings(runs_ptp.then(|| cli_profile(cli)), card) {
-            eprintln!("{warning}");
+            say!("{warning}");
         }
     }
     Ok(choice)
@@ -1024,7 +1026,10 @@ fn run_part(args: &[OsString]) -> Result<()> {
         .args(&args[1..])
         .status()
     {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Ok(status) => {
+            lines::finish_said();
+            std::process::exit(status.code().unwrap_or(1))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let near = <Cli as clap::CommandFactory>::command()
                 .get_subcommands()
@@ -1113,7 +1118,7 @@ fn run(mut cli: Cli) -> Result<()> {
                 .into_iter()
                 .next()
                 .ok_or("no network interface with an IPv4 address")?;
-            eprintln!("Using interface {name} ({address}); choose another with --interface");
+            say!("Using interface {name} ({address}); choose another with --interface");
             address
         }
     };
@@ -1226,6 +1231,7 @@ fn run(mut cli: Cli) -> Result<()> {
             if code != 0 {
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
+                lines::finish_said();
                 std::process::exit(code);
             }
             Ok(())
@@ -1783,16 +1789,16 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
             profile,
         ),
     )?;
-    eprintln!("{}", ptp_sends_line(ptp.status().ptp_minor_version));
+    say!("{}", ptp_sends_line(ptp.status().ptp_minor_version));
     if ptp.identity_is_for_this_run_only() {
-        eprintln!(
+        say!(
             "PTP: this clock's identity is made up for this run, as the system gave \
              no card address to make it from (or none could be held); other devices \
              will see a new clock at each start (give one with --clock-id)"
         );
     }
     if let Some(key) = ptp.identity_key() {
-        eprintln!(
+        say!(
             "PTP: this clock's identity {} is made from the network card's address and keyed \
              with {key}{}",
             ptp.status().identity,
@@ -1806,13 +1812,13 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
         );
     }
     if let Some(warning) = ptp.dscp_warning() {
-        eprintln!("PTP: {warning}");
+        say!("PTP: {warning}");
     }
     if let Some(warning) = ptp.on_link_warning() {
-        eprintln!("PTP: {warning}");
+        say!("PTP: {warning}");
     }
     match (ptp.hardware_status(), ptp.hardware_refusal()) {
-        (Some(card), _) => eprintln!(
+        (Some(card), _) => say!(
             "PTP: hardware timestamps from the network card's clock /dev/ptp{}{}",
             card.phc_index,
             if card.steering {
@@ -1822,7 +1828,7 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
             }
         ),
         (None, Some(HardwareRefusal::Off)) | (None, None) => {}
-        (None, Some(why)) => eprintln!("PTP: software timestamps: {}", why.explain()),
+        (None, Some(why)) => say!("PTP: software timestamps: {}", why.explain()),
     }
     Ok(ptp)
 }
@@ -1933,7 +1939,7 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
     let mut last = String::new();
     while !stopped() && local_now_ns() < give_up {
         if let Some(model) = ptp.clock() {
-            eprintln!("{}", ptp_serve_line(&ptp.status(), ptp.link()));
+            say!("{}", ptp_serve_line(&ptp.status(), ptp.link()));
             return Some(model);
         }
         let status = ptp.status();
@@ -1951,7 +1957,7 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
             },
         };
         if line != last {
-            eprintln!("{line}");
+            say!("{line}");
             last = line;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1966,14 +1972,14 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
     let mut told = browser.ravenna_unavailable().is_some();
     match lookup {
         Lookup::Multicast => {
-            eprintln!("Listening for SAP announcements and RAVENNA sessions for {seconds} s...")
+            say!("Listening for SAP announcements and RAVENNA sessions for {seconds} s...")
         }
-        Lookup::Dns { server, domain } => eprintln!(
+        Lookup::Dns { server, domain } => say!(
             "Asking the DNS server {server} for RAVENNA sessions in {domain} for {seconds} s \
              (no multicast)..."
         ),
         // A way of looking a newer library added.
-        _ => eprintln!("Looking for streams for {seconds} s..."),
+        _ => say!("Looking for streams for {seconds} s..."),
     }
     let mut ravenna_sessions: Vec<SessionKey> = Vec::new();
     let mut events = Vec::new();
@@ -2013,13 +2019,13 @@ fn discover(interface: Ipv4Addr, seconds: u64, lookup: &Lookup) -> Result<()> {
             }
         }
     }
-    eprintln!(
+    say!(
         "{} session(s) announced over SAP, {} listed by RAVENNA devices.",
         browser.sap_sessions(),
         ravenna_sessions.len()
     );
     if browser.left_out() > 0 {
-        eprintln!(
+        say!(
             "{} stream(s) left out (marked !): over a limit, protected (SRTP), or in a profile or an encoding it cannot read, not offered.",
             browser.left_out()
         );
@@ -2057,8 +2063,8 @@ fn start_browser(interface: Ipv4Addr, lookup: &Lookup) -> Result<Browser> {
 /// again: a way to the DNS server may come and go while a program runs.
 fn say_unavailable(browser: &Browser, told: &mut bool) {
     match browser.ravenna_unavailable() {
-        Some(error) if !*told => eprintln!("Not looking for RAVENNA sessions: {error}"),
-        None if *told => eprintln!("Looking for RAVENNA sessions."),
+        Some(error) if !*told => say!("Not looking for RAVENNA sessions: {error}"),
+        None if *told => say!("Looking for RAVENNA sessions."),
         _ => {}
     }
     *told = browser.ravenna_unavailable().is_some();
@@ -2157,7 +2163,7 @@ fn find_stream(
     let mut browser = start_browser(interface, lookup)?;
     let mut told = browser.ravenna_unavailable().is_some();
     let mut events = Vec::new();
-    eprintln!(
+    say!(
         "Looking for a stream named like \"{}\" (up to 35 s)...",
         shown(text)
     );
@@ -2473,7 +2479,7 @@ fn ptp(
     measure: bool,
 ) -> Result<()> {
     let service = start_ptp(interface, options)?;
-    eprintln!(
+    say!(
         "PTP domain {}, {}",
         options.domain,
         stamping_words(service.timestamping(), service.kernel_timestamps())
@@ -2515,20 +2521,20 @@ fn ptp(
             let now = (card.fallen_back, card.failing);
             if now != card_said {
                 if card.failing {
-                    eprintln!(
+                    say!(
                         "PTP: ERROR: the network card stopped stamping PTP messages and \
                          --ptp-hardware-timestamps required forbids software stamps: not timing \
                          (setting read and set again {} times)",
                         card.heals
                     );
                 } else if card.fallen_back {
-                    eprintln!(
+                    say!(
                         "PTP: the network card stopped stamping PTP messages: software \
                          timestamps until it stamps again (fallback {})",
                         card.fallbacks
                     );
                 } else if card_said.0 {
-                    eprintln!("PTP: the network card stamps again: hardware timestamps");
+                    say!("PTP: the network card stamps again: hardware timestamps");
                 }
                 card_said = now;
             }
@@ -2554,7 +2560,7 @@ fn ptp(
             counted = line;
         }
         if let Some(line) = jitter_hint.status(&status, service.link()) {
-            eprintln!("{line}");
+            say!("{line}");
         }
         if let (LockState::Locking, Some(a)) = (status.follower.state, status.follower.announce) {
             println!(
@@ -3065,7 +3071,7 @@ fn receive(
         two_legs.primary_only,
     );
     if let Some(note) = &plan.note {
-        eprintln!("{note}");
+        say!("{note}");
     }
     // The group's first leg, where the stream chosen is another of its
     // legs: what is received alone, and what a fallback to one leg takes.
@@ -3080,9 +3086,9 @@ fn receive(
         // taken for the session.
         described = described.sources(Vec::new());
     }
-    eprintln!("Receiving {stream}");
+    say!("Receiving {stream}");
     if let Some(note) = encoding_note(stream.encoding) {
-        eprintln!("receive: {note}.");
+        say!("receive: {note}.");
     }
 
     let rate = stream.sample_rate;
@@ -3135,7 +3141,7 @@ fn receive(
             Err(error) => {
                 // Played on one leg, as before ST 2022-7, rather than not
                 // at all.
-                eprintln!(
+                say!(
                     "receive: the stream's legs cannot be received together ({error}); \
                      receiving its first leg alone (--primary-only says so from the start)."
                 );
@@ -3157,13 +3163,13 @@ fn receive(
         )?,
     };
     if let Some(legs) = &legs {
-        eprintln!(
+        say!(
             "{}",
             redundant::start_line(legs, two_legs.class, redundancy.network_allowance_ms())
         );
         for leg in 0..legs.len() {
             if let Some(warning) = session.leg_source_warning(leg) {
-                eprintln!("receive: leg {}: {warning}", redundant::leg_name(leg));
+                say!("receive: leg {}: {warning}", redundant::leg_name(leg));
             }
         }
     }
@@ -3181,7 +3187,7 @@ fn receive(
         None => vec![path(interface, &stream, &sources)],
     });
     if let Some(warning) = session.source_warning() {
-        eprintln!("receive: {warning}");
+        say!("receive: {warning}");
     }
     // Changed when a description read again re-times the stream (see
     // `ReceiveEvent::RetimedFromPackets`).
@@ -3190,7 +3196,7 @@ fn receive(
         Timing::Ptp => {
             if let (Some(ptp), RefClock::Ptp { grandmaster, .. }) = (&ptp, &stream.ref_clock) {
                 if ptp.status().grandmaster() != Some(*grandmaster) {
-                    eprintln!(
+                    say!(
                         "warning: the stream is timed by grandmaster {grandmaster}, \
                          but this network's grandmaster is {}",
                         ptp.status().grandmaster().unwrap_or_default()
@@ -3202,21 +3208,19 @@ fn receive(
             if let Some(refused) = fallback_refused(why, SYNC_FALLBACK.load(Ordering::Relaxed)) {
                 return Err(refused.into());
             }
-            eprintln!("Timing from the stream's own packets: {}.", why_words(why))
+            say!("Timing from the stream's own packets: {}.", why_words(why))
         }
         // A way of timing a newer library added.
-        other => eprintln!("Timing: {other:?}."),
+        other => say!("Timing: {other:?}."),
     }
     if legs.is_some() && stream_timed {
-        eprintln!(
+        say!(
             "receive: timed from its own packets, the network is allowed {STREAM_ALLOWANCE_MS} ms: \
              losing either leg is not heard while they are no further apart than the class allows."
         );
     }
     if hold_delay && !stream_timed {
-        eprintln!(
-            "--hold-delay applies only when the stream is timed from its own packets; ignored."
-        );
+        say!("--hold-delay applies only when the stream is timed from its own packets; ignored.");
     }
     // A lock that comes after all is worth a word.
     let mut awaiting_lock = stream_timed && ptp.is_some() && !locked;
@@ -3284,7 +3288,7 @@ fn receive(
                 session.anchor(),
                 audio::OutputOptions::default().with_card_headroom(card_headroom),
             )?;
-            eprintln!("Playing on {}", player.description);
+            say!("Playing on {}", player.description);
             Some(player)
         }
         None => None,
@@ -3360,7 +3364,7 @@ fn receive(
         Some(ask) => {
             let (force, said) = ask.plan(rate);
             for line in said {
-                eprintln!("{line}");
+                lines.say(line);
             }
             let card = card::start_source(&ask.name, channels, rate, cycle, force)?;
             card_watch = Some(rate_match::Watch::new(
@@ -3371,13 +3375,13 @@ fn receive(
             if card_headroom {
                 card.allow_headroom();
             }
-            eprintln!(
+            lines.say(format!(
                 "Programs can record from {}, {:.0} ms behind the stream",
                 card.description,
                 frames_to_ms(link_offset as f64)
-            );
+            ));
             if !anyway_stream::realtime::promote_current_thread(1_000_000, 100_000) {
-                eprintln!("Real-time scheduling was refused; the card's timing will be looser.");
+                lines.say("Real-time scheduling was refused; the card's timing will be looser.");
             }
             Some(card)
         }
@@ -3900,11 +3904,11 @@ struct InputSource {
     source: CaptureSource,
 }
 
-/// Prints an error the input device reported, as the command always has.
-/// It may run on the audio thread: it formats straight into `out`, asking
-/// for no memory, and takes only `out`'s lock, as `eprintln!` did.
-fn print_input_error(out: &mut impl std::io::Write, error: &dyn std::fmt::Display) {
-    let _ = writeln!(out, "audio device: {error}");
+/// An error the input device reported, as the command says it. It may be
+/// told on the audio thread, which must not wait for a terminal: so by
+/// `say!`.
+fn input_error_line(error: &dyn std::fmt::Display) -> String {
+    format!("audio device: {error}")
 }
 
 /// The device channels a stream of `channels` sends: in order, and the
@@ -4446,7 +4450,7 @@ impl DescriptionWriter {
                     drop(taken);
                     let text = String::from_utf8_lossy(&spare);
                     if let Err(error) = write_description(&path, &text) {
-                        eprintln!("The new description could not be written: {error}");
+                        say!("The new description could not be written: {error}");
                     }
                 }
             })?;
@@ -4642,7 +4646,7 @@ impl ServingSdp {
             )
         })?;
         let address = server.local_addr();
-        eprintln!(
+        say!(
             "Serving the description at http://{address}{} and rtsp://{address}{} (from \
              loopback, this interface's subnet{})",
             described.id_path(),
@@ -4661,12 +4665,12 @@ impl ServingSdp {
             Ok(mdns) => match describe_server::advertise(&mdns, &described, address.port()) {
                 Ok(advertised) => Some((mdns, advertised)),
                 Err(error) => {
-                    eprintln!("The stream is not listed the RAVENNA way: {error}.");
+                    say!("The stream is not listed the RAVENNA way: {error}.");
                     None
                 }
             },
             Err(error) => {
-                eprintln!(
+                say!(
                     "The stream is not listed the RAVENNA way: multicast DNS could not start \
                      ({error})."
                 );
@@ -4688,7 +4692,7 @@ impl ServingSdp {
                     stopped.recv_timeout(Duration::from_secs(1))
                 {
                     for line in reporter.report() {
-                        eprintln!("{line}");
+                        say!("{line}");
                     }
                 }
                 // The listing's goodbye goes, and the server stops, here.
@@ -4907,17 +4911,17 @@ fn send(
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
-        eprintln!("send: {warning}");
+        say!("send: {warning}");
     }
-    eprintln!("Sending {}", session.stream());
+    say!("Sending {}", session.stream());
     if let Some(note) = encoding_note(format.encoding) {
-        eprintln!("send: {note}.");
+        say!("send: {note}.");
     }
     if let Some(line) = legs_line(&session, ptp.is_some()) {
-        eprintln!("{line}");
+        say!("{line}");
     }
     for warning in session.warnings() {
-        eprintln!("send: {warning}");
+        say!("send: {warning}");
     }
     // The first description is written here, an error stopping the send;
     // new versions by the writer's thread, off the sending thread.
@@ -4949,10 +4953,10 @@ fn send(
         Source::Input { device, delay_ms } => {
             // Printed as the device reports them, fatal or passing.
             let input = audio::Input::open_at_rate(device.as_deref(), format.rate, |error| {
-                print_input_error(&mut std::io::stderr().lock(), error)
+                say!("{}", input_error_line(error))
             })?;
-            eprintln!("Capturing from {}", input.description);
-            eprintln!(
+            say!("Capturing from {}", input.description);
+            say!(
                 "{}",
                 input_rate_line(
                     input.rate(),
@@ -4979,7 +4983,7 @@ fn send(
             let (cycle_packets, cycle) = card::cycle_for(format.rate, format.frames, ask.cycle_ms);
             let (force, said) = ask.plan(format.rate);
             for line in said {
-                eprintln!("{line}");
+                say!("{line}");
             }
             let card = card::start(
                 &ask.name,
@@ -4989,7 +4993,7 @@ fn send(
                 cycle,
                 force,
             )?;
-            eprintln!("Programs can play to {}", card.description);
+            say!("Programs can play to {}", card.description);
             Feeding::Card(Box::new(CardSource {
                 card,
                 watch: rate_match::Watch::new(format.rate, force.is_some(), local_now_ns()),
@@ -5007,7 +5011,7 @@ fn send(
     // Not printed by this thread, which sends (see `lines`).
     let mut lines = lines::Lines::start()?;
     if !anyway_stream::realtime::promote_current_thread(1_000_000, 100_000) {
-        eprintln!("Real-time scheduling was refused; packet timing will be looser.");
+        lines.say("Real-time scheduling was refused; packet timing will be looser.");
     }
     let mut next_report = local_now_ns() + 1_000_000_000;
     let (mut resyncs, mut worst_late) = (0u64, 0i64);
@@ -6804,9 +6808,10 @@ mod tests {
 
     #[test]
     fn an_input_device_error_is_printed_as_it_always_was() {
-        let mut out = Vec::new();
-        print_input_error(&mut out, &"the device was unplugged");
-        assert_eq!(out, b"audio device: the device was unplugged\n");
+        assert_eq!(
+            input_error_line(&"the device was unplugged"),
+            "audio device: the device was unplugged"
+        );
     }
 
     #[test]

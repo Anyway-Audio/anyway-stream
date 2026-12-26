@@ -189,6 +189,76 @@ fn a_command_whose_output_is_not_read_ends_when_told_to() {
     let _ = std::fs::remove_file(&sdp);
 }
 
+/// `send` and `receive` whose standard error takes nothing from the start send
+/// and receive all the same, and end when they are told to.
+#[test]
+fn a_standard_error_not_read_from_the_start_holds_nothing_up() {
+    let sdp = std::env::temp_dir().join(format!("anyway-held-start-{}.sdp", std::process::id()));
+    let path = sdp.to_str().unwrap();
+    let group = Ipv4Addr::new(239, 69, 216, 5);
+    let socket = UdpSocket::bind((group, 5004)).unwrap();
+    socket
+        .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+        .unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let held = |args: &[&str], stdout: Stdio| {
+        let (read, write) = pipe();
+        fill(&write);
+        let child = Command::new(env!("CARGO_BIN_EXE_anyway"))
+            .args(["--interface", "127.0.0.1"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(write)
+            .spawn()
+            .unwrap();
+        (Reap(child), read)
+    };
+    let group = group.to_string();
+    let send = [
+        "send",
+        "--free-run",
+        "--name",
+        "Held start",
+        "--dest",
+        &group,
+    ];
+    let (mut sender, _not_read) = held(&[&send[..], &["--sdp-out", path]].concat(), Stdio::null());
+    packets(&socket, Duration::from_millis(1_500));
+    let sent = packets(&socket, Duration::from_secs(1));
+    assert!(sent > 500, "{sent} packets in a second");
+    // The receiver takes the port.
+    drop(socket);
+
+    let (mut out, write) = pipe();
+    let (mut receiver, _not_read) = held(&["receive", "--sdp", path], write.into());
+    let (text, all) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut some = [0; 4096];
+        while let Ok(n @ 1..) = out.read(&mut some) {
+            let _ = text.send(String::from_utf8_lossy(&some[..n]).into_owned());
+        }
+    });
+    let began = Instant::now();
+    let mut said = String::new();
+    while !said.contains(" pkt/s") {
+        assert!(began.elapsed() < Duration::from_secs(10), "{said:?}");
+        said.extend(all.recv_timeout(Duration::from_millis(100)));
+    }
+    for (what, child) in [("send", &mut sender), ("receive", &mut receiver)] {
+        // SAFETY: a signal to the child this test started.
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) };
+        let told = Instant::now();
+        while child.0.try_wait().unwrap().is_none() {
+            assert!(told.elapsed() < Duration::from_secs(5), "{what} goes on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = std::fs::remove_file(&sdp);
+}
+
 /// `receive` whose recording meets a full disk says so once, receives on,
 /// and ends with an error.
 #[test]

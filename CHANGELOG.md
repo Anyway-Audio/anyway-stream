@@ -16,8 +16,8 @@ under them and stay as written.
 ### Added: a unicast send stops when its receiver is gone (AES67-2023 6.3)
 
 - **Changed** `anyway send --dest <unicast address>`: it watches the receiver,
-  stops within 60 s when it is gone, looks for it every 2 s, and goes on by
-  itself when it is back. Before, it sent for ever. A receiver never heard is still sent
+  stops within 60 s when it is gone, asks for it every 2 s, and goes on by
+  itself when it is heard. Before, it sent for ever. A receiver never heard is still sent
   to, now with a warning; `--conformance aes67=strict` gives it up.
   `--keep-alive watch` never stops, `--keep-alive off` is as before.
 - **Added** RTCP reports on unicast streams, both ways, about every 5 s, on the
@@ -27,10 +27,78 @@ under them and stay as written.
 - **Added** (`anyway-stream`) the module `keepalive`; `SendConfig::keep_alive`
   and `reports`; `SendSession::keep_alive`, `stopped` and
   `leg_stopped_packets`; `Sent::stopped`; `ReceiveOptions::no_reports`. A
-  unicast `SendSession` now has a thread of its own for each leg. For a host
-  that ends its unicast sends by a rule of its own: `KeepAlive::Watch`.
+  unicast `SendSession` now has a thread of its own for each leg. In the
+  library nothing stops unless asked: `KeepAlive::Watch` is the default,
+  `KeepAlive::Stop` is what the command uses.
 - Tried on Linux, between Anyway Stream programs. On macOS and Windows, pings
   and refused ports are built and not tried.
+
+### Changed: the thread that takes a sound input's audio is real-time (Linux)
+
+- It had ordinary priority, so a busy computer could hold it off: late stamps, and audio lost once the
+  card's buffer ran over. Now it asks for real-time priority itself, some three seconds after the input is
+  opened, below the threads that send, play and keep the clock. Where the system refuses, and on a computer
+  with one processor, everything is as before.
+- Only a thread that is seen to wait for its device is promoted. One that goes round without waiting
+  (ALSA's `null` device) would keep a processor for itself: it never is, and a promoted one that begins to
+  is put back within a second, also when the device gives neither audio nor an error (for good then). After
+  three errors in a row, or a lump of audio after a stall, it is tried again after ten good seconds.
+- **Added** (`anyway-stream-audio`) `Input::priority()` and `Recorder::priority()` with `InputPriority`;
+  (`anyway-stream`) `realtime::current_thread_use()` with `ThreadUse`,
+  `realtime::promote_current_thread_below()` and `realtime::demote_current_thread()`.
+- Not yet tried with a real sound card.
+
+### Fixed: a redundant pair, one path of which comes in another format
+
+- A path in another sample format than described (other channels, or 16 bits for 24) is not played while
+  the other path brings the same stream (the same SSRC, as a true pair has) as described. Before, the pair
+  was silent when the wrong path's packets came first, and the wrong path showed as active when they came
+  second.
+- Such a path is said to disagree after a second, and does not count as protection.
+- With no such path, the stream is silent and counted in `misframed`, as before: a right path under another
+  SSRC is not taken, as nothing tells it from another sender.
+- **Added** (`anyway-stream`) `LegCounts::format_differs` and `LegDisagreement::Format`.
+
+### Fixed: one sender could keep every new device off the list (SAP)
+
+- The list has 1,024 places (4 MiB), and they went to the first who came: one host with that many
+  announcements kept every new device out. Now there is a quarter more for senders with few sessions, while
+  another has many. Nothing that is listed gives way.
+- One sender takes at most half of what is left of that quarter, so it takes about ten addresses to fill it.
+- A new version of a listed session, of up to 2 KiB, is always taken; it was refused, and the old one
+  dropped, when the 4 MiB were full.
+- So more is held than `MAX_SESSIONS` and `DirectoryLimits` say: **added** `MOST_SESSIONS` (1,280),
+  `DirectoryLimits::most_sessions()` and `most_bytes()`. A program that keeps a list of its own of what is
+  announced needs room for that many: what it leaves out is not told again.
+  With `usize::MAX` for "no limit" in `DirectoryLimits`, both add up with saturation (they overflowed).
+
+### Added: two sends of one program to the same multicast group are said
+
+- The default group is 16 bits of a hash of the sender's address and the stream's name, so two streams get
+  the same one now and then (of 64 streams, in 3 of 100 programs). When another stream of the program is
+  sent from the same address to the same group and port, `SendSession::warnings()` names it (for programs
+  that embed the library), for a person to give one of them another group. No address changes by itself.
+- Not looked at: the streams of other programs and devices. Anyway's receivers take only the packets of the
+  sender that the stream's description names.
+
+### Fixed: `anyway send` and `receive` hung when standard error was not read from the start
+
+- What they say as they start waited for a paused terminal, or a pipe that nobody reads, before anything was
+  sent or received. It is written by a thread of its own now, like what they say later, and the errors of a
+  sound input too. So are the first lines of the other commands. Not what the system's sound library writes
+  there by itself (ALSA, when an input cannot be opened).
+
+### Fixed: a double click in a send at each hold-up of the same length
+
+- Blocks of a sound input held off alike, two or three in a row by the same time, passed for a loss each time
+  and made a double click. After one that was taken back, that input waits for the fourth block. So it comes
+  once as a rule; on a busy computer now and then a few times.
+
+### Fixed: a computer in two networks, and sockets of one user that share a port (Linux)
+
+- **Fixed** a computer in two networks (two cards, or two VLANs) that could play, or list, a device of the wrong one (`anyway-stream`, `anyway`): when both networks use the same multicast group, and another stream, session or program on the computer listened to that group in the other network, a receive was given that network's packets too. It played them unless the stream's description names its sender, and then too if the wrong device has the same address in its network. A stream on two paths with a group for each could take a wrong device's packets in the same way, and streams announced over SAP in one network were listed in both. Now each hears only the interface it was started on. Seen and mended in network namespaces with two cards, two VLANs and two bridges. Linux only: Windows keeps the networks apart by itself (seen on one real Windows 11 machine with two network ports, with packets it sent itself), and macOS too (read in its source, not tried). With interface 0.0.0.0, every network is heard as before.
+- **Fixed** on Linux, sockets of one program, or of two run by the same user, that listen to one group and port, and of which only one is to have a packet: the system could hand it to another of them, which dropped it (`SO_REUSEPORT`; Linux 6.9 and later, read in its source; measured on 7.2). Of two streams on one group told apart by their senders, one stayed silent in 4 starts of 8. Two PTP services on two interfaces of one computer have the same cause to go deaf (not tried). A group's sockets share the port by `SO_REUSEADDR` now. **What is left:** another program of the same user that holds the port by `SO_REUSEPORT` alone: the fault can remain with it, and one started after ours cannot share the port (its bind is refused).
+- **Fixed** a receive that fell silent for good when its interface's address moved to another interface within a second (a card put in a bridge, an adapter plugged in again quickly): it joins its group there within about a second.
 
 ## Anyway Stream 0.1.0-beta.15 (2026-12-25)
 
