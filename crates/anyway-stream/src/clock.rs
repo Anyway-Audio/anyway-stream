@@ -93,6 +93,19 @@ pub trait ClockSource: Send + Sync {
     fn stream_timed(&self) -> Option<bool> {
         None
     }
+    /// For a stream's own clock ([`ClockSource::stream_timed`]): the local
+    /// time ([`crate::net::local_now_ns`]) of the first packet it has been
+    /// recovered from since it last began afresh. In its first moments it
+    /// still moves to the earliest packets, so what plays by it may want to
+    /// listen for a while. `None` (the default) for any other clock, and when
+    /// it does not say. A clock that passes another's time on has to pass
+    /// this on too, as well as [`ClockSource::stream_timed`]: a stream's own
+    /// clock that does not say is listened to for 200 ms by every feed, and
+    /// two feeds of one stream may then play apart. Never waits: for a
+    /// real-time thread.
+    fn began_ns(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// Converts between PTP time and a stream's frame count.

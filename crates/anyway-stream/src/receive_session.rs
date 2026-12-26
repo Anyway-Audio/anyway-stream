@@ -564,6 +564,10 @@ impl ClockSource for SessionClock {
     fn stream_timed(&self) -> Option<bool> {
         Some(self.ptp.is_none() || self.arrival.load(Ordering::Acquire))
     }
+
+    fn began_ns(&self) -> Option<i64> {
+        self.in_use().began_ns()
+    }
 }
 
 /// The most events a session keeps for [`ReceiveSession::events`].
@@ -2365,7 +2369,10 @@ impl ReceiveSession {
                                         matches!(retime, Retime::Arrival(Why::SyncFailure { .. }));
                                     clocks.retime(arrival, kept, rate, options.hold_delay);
                                     let followed = clocks.recovering.as_ref().filter(|_| kept);
-                                    recovered.publish(followed.and_then(StreamClock::model));
+                                    match followed {
+                                        Some(clock) => recovered.publish_from(clock),
+                                        None => recovered.publish(None),
+                                    }
                                     running_late.store(
                                         followed.map_or(0, |c| {
                                             (c.lateness_ns() * rate as i64 / 1_000_000_000) as u32
@@ -2412,7 +2419,7 @@ impl ReceiveSession {
                         let Some(recovering) = &clocks.recovering else {
                             return;
                         };
-                        recovered.publish(recovering.model());
+                        recovered.publish_from(recovering);
                         settled.store(recovering.settled(), Ordering::Relaxed);
                         let late = recovering.lateness_ns();
                         let late = merging.map_or(late, |m| m.times.allow_ns(late));

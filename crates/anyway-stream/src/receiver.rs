@@ -493,6 +493,11 @@ impl Tracker {
 /// a packet that continues the stream ends it.
 const SLEEP_GAP_WITHIN_NS: i64 = 1_000_000_000;
 
+/// A packet that carries the stream on this much later than its timestamp says
+/// (0.9 s) comes after a pause of its sender's. More than any playout's delay
+/// for the network, so that what was held had its time.
+const PAUSED_NS: i64 = 900_000_000;
+
 /// No packet for this long (5 s) and the stream is taken to have stopped:
 /// what comes after is a stream that returned, whose gap is not loss.
 pub const STOPPED_AFTER_NS: i64 = 5_000_000_000;
@@ -694,6 +699,7 @@ impl Receiver {
             Some(sender) if sender != packet.header.ssrc => {
                 self.stats.other_senders += 1;
                 self.foreign_run += 1;
+                self.ring.note_stranger(true);
                 if self.foreign_run < RESTART_AFTER {
                     return Ok(None);
                 }
@@ -704,7 +710,9 @@ impl Receiver {
             _ => {}
         }
         self.sender = Some(packet.header.ssrc);
-        self.foreign_run = 0;
+        if std::mem::take(&mut self.foreign_run) > 0 {
+            self.ring.note_stranger(false);
+        }
         self.stats.packets += 1;
         let timestamp = packet.header.timestamp;
 
@@ -812,6 +820,18 @@ impl Receiver {
             self.restart_unstored = true;
             if let Some(am824) = &mut self.am824 {
                 am824.reset();
+            }
+        }
+
+        // A sender that paused, and goes on with the next timestamp: what it
+        // sent before the pause was heard long ago, and is not to be heard
+        // again just before what comes now. (Or a network that stood still
+        // that long: then what was before is past too.)
+        if let Some((last_ns, last_timestamp)) = self.last_arrival {
+            let sent = i64::from(timestamp.wrapping_sub(last_timestamp) as i32) * 1_000_000_000
+                / i64::from(self.config.sample_rate);
+            if arrival_local_ns - last_ns - sent >= PAUSED_NS && arrival == Arrival::InOrder {
+                self.ring.note_resumed(timestamp);
             }
         }
 
@@ -1786,6 +1806,51 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0.0), "the gap is silent");
         reader.read(1000, &mut out);
         assert!(out.iter().all(|&s| s == 0.0), "beyond the ring is silent");
+    }
+
+    /// What was sent before a pause goes when the sender carries on with the
+    /// next timestamp; not for a network that stood still for a while, whose
+    /// packets come all at once. No loss and no restart is counted.
+    #[test]
+    fn what_was_sent_before_a_pause_is_forgotten() {
+        for (stood_ms, forgotten) in [(100, false), (600, false), (1_000, true), (60_000, true)] {
+            let mut r = receiver();
+            let all = packets(1000, 12);
+            let period = FRAMES as i64 * 1_000_000_000 / 48_000;
+            for (n, p) in all.iter().enumerate() {
+                let stood = if n >= 6 { stood_ms * 1_000_000 } else { 0 };
+                r.push(p, n as i64 * period + stood, None).unwrap();
+            }
+            let resumed = 1000 + 6 * FRAMES as u32;
+            let from = if forgotten { resumed } else { 1000 };
+            assert_eq!(r.reader().stream_from(), Some(from), "{stood_ms} ms");
+            check(&r, from, (resumed + 6 * FRAMES as u32 - from) as usize, &[]);
+            assert_eq!((r.counts().lost, r.counts().restarts()), (0, 0));
+        }
+    }
+
+    /// While another sender's packets come, nobody begins with what the ring
+    /// holds: it may be the last of a sender that is gone. An intruder beside
+    /// the stream's own sender stops nobody for long.
+    #[test]
+    fn nobody_begins_with_the_audio_of_a_sender_being_replaced() {
+        let mut r = receiver();
+        for p in packets(1000, 5) {
+            r.push(&p, 0, None).unwrap();
+        }
+        let reader = r.reader();
+        assert_eq!(reader.held_from(), Some(1000));
+        let strangers = packets_from(0x9999, 500_000, RESTART_AFTER as usize, 0.5);
+        r.push(&strangers[0], 0, None).unwrap();
+        assert_eq!(reader.held_from(), None);
+        r.push(&packets(1000, 6)[5], 0, None).unwrap();
+        assert_eq!(reader.held_from(), Some(1000), "its own again");
+        for (n, p) in strangers.iter().enumerate() {
+            assert!(n == 0 || reader.held_from().is_none());
+            r.push(p, 0, None).unwrap();
+        }
+        let taken = 500_000 + (RESTART_AFTER - 1) * FRAMES as u32;
+        assert_eq!(reader.held_from(), Some(taken), "the new sender's");
     }
 
     #[test]
