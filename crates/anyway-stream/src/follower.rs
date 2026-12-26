@@ -831,6 +831,9 @@ struct Exchange {
     /// Syncs about it: right on every way that is alike in both directions,
     /// however it changed before.
     offset_ns: i64,
+    /// Half of how long the two took together: the length of the way, and
+    /// what they waited in queues.
+    way_ns: i64,
     /// The drift of the fit then.
     drift: f64,
     /// Whether the time given then agreed with it.
@@ -839,12 +842,19 @@ struct Exchange {
     this_way: bool,
 }
 
-/// The path delay that makes the time given by `fit` right by exchanges of
-/// this way: the shortest, as queueing only ever adds. Taken against the fit
-/// as it is now, not as it was at each: it may have followed since.
+/// The path delay that makes the time given by `fit` right by the exchange of
+/// this way that waited least: queueing only ever adds to `way_ns`, while a
+/// Sync held up makes the offset smaller and a Delay_Req held up makes it
+/// larger. Taken against the fit as it is now, not as it was at each: it may
+/// have followed since. Only exchanges of the time the fit is made over: its
+/// drift is not to be stretched further back.
 fn shortest_way(exchanges: &VecDeque<Exchange>, fit: &Fit) -> Option<i64> {
-    let right = |e: &Exchange| e.offset_ns.saturating_sub(fit.at(e.at_ns)).max(0);
-    exchanges.iter().filter(|e| e.this_way).map(right).min()
+    let newest_ns = exchanges.back()?.at_ns;
+    exchanges
+        .iter()
+        .filter(|e| e.this_way && newest_ns.saturating_sub(e.at_ns) <= WINDOW_NS)
+        .min_by_key(|e| e.way_ns)
+        .map(|e| e.offset_ns.saturating_sub(fit.at(e.at_ns)).max(0))
 }
 
 /// Where the exchanges in which the time given was right put the master's
@@ -3508,8 +3518,9 @@ impl Follower {
 
     /// By address: an exchange. `outward_ns` is the master's time at which the
     /// Delay_Req came less the local time `tx_ns` it left at. The shortest of
-    /// the Syncs about it and it together give the length of the way and,
-    /// whatever that is, the offset, if it is alike in both directions.
+    /// the Syncs about it, each taken to `tx_ns` by the drift of the fit, and it
+    /// together give the length of the way and, whatever that is, the offset, if
+    /// it is alike in both directions.
     fn exchanged(&mut self, fit: &Fit, outward_ns: i64, tx_ns: i64) {
         let given = self
             .delay_ns
@@ -3520,8 +3531,11 @@ impl Follower {
             return;
         };
         let near = |&&(at, _): &&(i64, i64)| (at - tx_ns).abs() <= TRACK_SYNCS_NS;
-        let shortest = by_address.syncs.iter().filter(near).map(|&(_, y)| y).max();
-        let Some(inward) = shortest.or(by_address.syncs.back().map(|&(_, y)| y)) else {
+        let then = |&(at, y): &(i64, i64)| {
+            y.saturating_add((tx_ns.saturating_sub(at) as f64 * fit.drift) as i64)
+        };
+        let shortest = by_address.syncs.iter().filter(near).map(then).max();
+        let Some(inward) = shortest.or(by_address.syncs.back().map(then)) else {
             return;
         };
         let way = outward_ns.saturating_sub(inward) / 2;
@@ -3552,6 +3566,7 @@ impl Follower {
         exchanges.push_back(Exchange {
             at_ns: tx_ns,
             offset_ns,
+            way_ns: way,
             drift: fit.drift,
             agreed,
             this_way: false,

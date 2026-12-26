@@ -389,8 +389,14 @@ fn of_a_change_in_one_direction_half_stays() {
         } else {
             assert!(!net.client.status().locked());
         }
-        // One within the lock's bound, 1 ms, is in it whole at first.
-        assert!(seen.worst_ns < (half + 200_000).max(1_100_000), "{seen:?}");
+        // One about the lock's bound, 1 ms, is in it whole for a second or two,
+        // and may cost the lock for as long: the exchange before, which waited
+        // less, goes on counting. The other choice is to let Syncs held up for
+        // a second move the time (`syncs_held_up_for_a_second_move_no_time`),
+        // and a busy line is common, a way that changes in one direction alone
+        // rare.
+        assert!(seen.worst_ns < (half + 200_000).max(1_500_000), "{seen:?}");
+        assert!(back_us > 20_000 || seen.wrong_s < 3.0, "{seen:?}");
     }
 }
 
