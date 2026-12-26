@@ -51,6 +51,36 @@ changes on the wire. Needs `anyway-stream-proto`
   tap the shift and a packet before you set it. One set later than that, or whose source brought nothing, is
   silent until something new comes, as before.
 
+### Fixed: a link that had just begun could ask late for what was lost
+
+- **Fixed** (`anyway-stream`): in the first moments of a link its round trip is not known yet, and 100 ms was
+  taken for it. On a line that is quicker than that, a copy of a lost packet could be taken for a packet out of
+  order. The link then waited up to 160 ms before it asked for a lost packet, for the next 10 to 20 s, and a
+  copy that was lost too was not asked for in time: a break of a millisecond or more in the audio. It asks
+  after 3 to 4 ms now, as it does later.
+
+### Added: a unicast send stops when its receiver is gone (AES67-2023 6.3)
+
+- **Changed** `anyway send --dest <unicast address>`: it watches the receiver,
+  stops within 60 s when it can tell that it is gone, asks for it every 2 s,
+  and goes on by itself when it is heard. A machine that is there but never says
+  that a port is closed (many firewalls) is sent to on and on. Before, it sent for ever. A receiver never heard is still sent
+  to, now with a warning; `--conformance aes67=strict` gives it up.
+  `--keep-alive watch` never stops, `--keep-alive off` is as before.
+- **Added** RTCP reports on unicast streams, both ways, about every 5 s, on the
+  port after the stream's (`--rtcp off` on `send` and `receive`). None on
+  multicast streams. A receiver's firewall has to let that port in; without it
+  the sender goes by pings and refused ports.
+- **Added** (`anyway-stream`) the module `keepalive`; `SendConfig::keep_alive`
+  and `reports`; `SendSession::keep_alive`, `stopped` and
+  `leg_stopped_packets`; `Sent::stopped`; `ReceiveOptions::no_reports`. A
+  unicast `SendSession` now has a thread of its own for each leg. In the
+  library nothing stops unless asked: `KeepAlive::Watch` is the default,
+  `KeepAlive::Stop` is what the command uses.
+- Tried on Linux, between Anyway Stream programs. On one real Windows 11 machine,
+  pings and refused ports within the machine itself. On macOS they are built and
+  not tried.
+
 ## Anyway Stream 0.1.0-beta.16 (2026-12-26)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

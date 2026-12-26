@@ -30,7 +30,7 @@ const ANNEX_A: [&str; 3] = [
 /// The registry is a crate of its own, taken by a caret requirement, so a
 /// newer one can hold a row this program knows nothing of: such a row is
 /// said to be residual, never passed over as carried out.
-const CARRIED_OUT: [&str; 16] = [
+const CARRIED_OUT: [&str; 17] = [
     ANNEX_A[0],
     ANNEX_A[1],
     ANNEX_A[2],
@@ -45,6 +45,7 @@ const CARRIED_OUT: [&str; 16] = [
     "ptp.first-delay-req",
     "aes67.sync-fallback",
     "aes67.late-burst",
+    "aes67.unicast-keepalive",
     "st2110-10.tsmode",
     "st2110-10.fragments",
 ];
@@ -99,6 +100,8 @@ pub(crate) struct Flags {
     pub allow_list: bool,
     /// `receive --sync-failure retime`, given.
     pub sync_failure_retime: bool,
+    /// `send --keep-alive watch` or `off`.
+    pub never_stops: bool,
 }
 
 impl Flags {
@@ -139,6 +142,9 @@ pub(crate) struct Choice {
     /// A sender woken late sends all that fell due (`aes67.late-burst`):
     /// off, it skips what is later than AES67-2023 7.5's limit.
     pub late_burst: bool,
+    /// A unicast send whose receiver was never heard goes on
+    /// (`aes67.unicast-keepalive`): off, it stops as AES67-2023 6.3 says.
+    pub unheard_goes_on: bool,
     /// A send whose packets are larger than its interface takes goes, in
     /// fragments (`st2110-10.fragments`): off, it is refused.
     pub fragments: bool,
@@ -340,6 +346,16 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
             all(true),
         )));
     }
+    if flags.never_stops && !on("aes67.unicast-keepalive") {
+        let mut fix = *resolved.spec();
+        let _ = fix.set_departure(id("aes67.unicast-keepalive"), Some(true));
+        return Err(Refused(format!(
+            "error: --keep-alive watch and off depart from AES67-2023 6.3\n  \
+             (departure aes67.unicast-keepalive).\n  \
+             It is off here (from --conformance).\n  \
+             To allow it: --conformance {fix}"
+        )));
+    }
     if flags.sync_failure_retime && !on("aes67.sync-fallback") {
         let mut fix = *resolved.spec();
         let _ = fix.set_departure(id("aes67.sync-fallback"), Some(true));
@@ -370,6 +386,7 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
         timestamp_mode: !on("st2110-10.tsmode"),
         stays: not_carried_out(&resolved, &CARRIED_OUT),
         late_burst: on("aes67.late-burst"),
+        unheard_goes_on: on("aes67.unicast-keepalive"),
         fragments: on("st2110-10.fragments"),
         sync_failure_report: !on("aes67.sync-fallback"),
         given,
@@ -420,6 +437,27 @@ mod tests {
         // Left on by the setting, it is active and not residual.
         let c = chosen(Some("anyway"), false, Flags::default()).unwrap();
         assert_eq!(not_carried_out(&c.resolved, &[]), DepartureSet::EMPTY);
+    }
+
+    #[test]
+    fn a_receiver_never_heard_is_given_up_with_aes67_strict() {
+        for (spec, on) in [
+            ("anyway", true),
+            ("ptp=strict", true),
+            ("strict", false),
+            ("aes67=strict", false),
+            ("strict,aes67.unicast-keepalive=on", true),
+        ] {
+            let c = chosen(Some(spec), false, Flags::default()).unwrap();
+            assert_eq!(c.unheard_goes_on, on, "{spec}");
+        }
+        // A send that never stops contradicts strict, and is refused.
+        let never = Flags {
+            never_stops: true,
+            ..Flags::default()
+        };
+        assert!(chosen(Some("aes67=strict"), false, never).is_err());
+        assert!(chosen(None, false, never).is_ok());
     }
 
     #[test]

@@ -185,9 +185,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-conformance"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "298df6865faee5450c8b1f22888e66656ecf03a9bcd2c9677e167ca328fb24c8"
+checksum = "db8e663526f9fd0ec880b9da7f01e3cd0749c97b67d86547e1a78870af8483c2"
 dependencies = [
  "toml",
 ]
@@ -206,15 +206,15 @@ dependencies = [
 
 [[package]]
 name = "anyway-link-core"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "611647885f1c77a607c826fe14429eee5015ba344ff3586cbe7f745b84b2e208"
+checksum = "4386e0b65caf58dc9ab4e2490b0d0d15ef152afcd67fd288fded2cc526702192"
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a478302bee9796047af2d2e09edc9270b8c35bb0d122659891e1dcd2eb45332"
+checksum = "63c7dbd2ca96d5d7aa049b5cc8b43e7061be541389f0be61b83bcd10e273ef0f"
 
 [[package]]
 name = "anyway-stream"

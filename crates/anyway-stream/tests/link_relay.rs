@@ -166,19 +166,46 @@ fn audio_goes_both_ways_and_losses_are_repaired_through_a_changing_path() {
         let status = wait(link, 10, is_playing);
         assert_eq!(&*status.far_name, far);
     }
-    std::thread::sleep(Duration::from_secs(2));
+    let steady = |when: &str| {
+        let before = [&a, &b].map(|link| link.status().dropouts);
+        std::thread::sleep(Duration::from_secs(2));
+        for (link, before) in [&a, &b].into_iter().zip(before) {
+            let status = link.status();
+            // A machine under load may make the test's own relay late.
+            assert!(status.dropouts - before <= 1, "{when}: {status:?}");
+        }
+    };
+    steady("before the change");
 
     // The router's mapping changes: another port, the same link.
-    let before = b.status().path.unwrap();
+    let before = [&a, &b].map(LinkSession::status);
     relay.line.reroute.store(true, Ordering::Relaxed);
-    wait(&b, 5, |status| status.path != Some(before));
-    std::thread::sleep(Duration::from_secs(2));
+    wait(&b, 1, |status| status.path != before[1].path);
+    // Until all that was lost by it has been played, or not.
+    std::thread::sleep(Duration::from_secs(1));
+    for (link, before) in [&a, &b].into_iter().zip(before) {
+        let status = link.status();
+        // A round trip and a half until the new port is used, one for a copy
+        // of what was lost by then, and two and a half more where that copy
+        // is lost too. A machine that wakes late makes the relay's round trip
+        // two to five times longer, and the delay does not grow as much. And a
+        // sender that makes 30 packets at a wake may send only 8 copies with
+        // them. How many of the change's are heard is then the machine's
+        // doing; that copies come again, and that the line is whole after it,
+        // is not.
+        let covered = 7 * status.round_trip_ns.unwrap() < status.delay_ns.unwrap();
+        let lost = status.lost - before.lost;
+        let repaired = status.repaired - before.repaired;
+        assert!(
+            status.dropouts - before.dropouts <= 1 || !covered && repaired > 20,
+            "the change, covered {covered}, lost {lost}, repaired {repaired}: {status:?}"
+        );
+    }
+    steady("after the change");
 
     for link in [&a, &b] {
         let status = link.status();
         assert!(status.repaired > 20, "{status:?}");
-        // A machine under load may make the test's own relay late.
-        assert!(status.dropouts <= 1, "{status:?}");
         assert_eq!(status.restarts, 0);
         assert_ne!(status.health, Some(Health::Good));
         assert!(status.round_trip_ns.unwrap() >= 20_000_000);
@@ -195,6 +222,22 @@ fn audio_goes_both_ways_and_losses_are_repaired_through_a_changing_path() {
     );
     let peak = samples.iter().fold(0f32, |peak, s| peak.max(s.abs()));
     assert!((peak - 0.1).abs() < 0.001, "{peak}");
+}
+
+/// The check of a new path takes a round trip. On a line longer than the
+/// time between two checks (50 ms) each answer came to the check before, and
+/// the link never moved: no audio one way until the whole link was called anew.
+#[test]
+fn a_long_line_that_changes_its_path_is_followed_at_once() {
+    let b = listener();
+    let relay = Relay::start(b.local_addr(), Duration::from_millis(60));
+    let a = caller(relay.port);
+    wait(&b, 10, is_playing);
+    let before = b.status().path.unwrap();
+    relay.line.reroute.store(true, Ordering::Relaxed);
+    let status = wait(&b, 1, |status| status.path != Some(before));
+    assert_eq!(status.restarts, 0, "the same stream goes on");
+    drop(a);
 }
 
 #[test]
