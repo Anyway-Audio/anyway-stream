@@ -913,9 +913,11 @@ fn a_clock_that_does_not_serve_leaves_what_is_asked_to_the_one_beside_it() {
     // Longer than it waits before it looks again.
     std::thread::sleep(Duration::from_secs(11));
     let beside_a_server = others();
-    println!("measured: ours serves too: {beside_a_server:?}");
+    let said = ours.status().another_program;
+    println!("measured: ours serves too: {beside_a_server:?}, the other said {said}");
     drop(other);
     std::thread::sleep(Duration::from_secs(11));
+    let said = [said, ours.status().another_program];
 
     let last = PtpService::start_with(HERE_B, PtpConfig::follow(110)).unwrap();
     let ask = || answers(Some(n.a), SECOND_IN_A, HERE_A);
@@ -947,6 +949,7 @@ fn a_clock_that_does_not_serve_leaves_what_is_asked_to_the_one_beside_it() {
     drop(last);
     assert_eq!((beside_a_follower, beside_a_server), ((0, 10), (0, 10)));
     assert_eq!(told, [10, 0, 10, 0, 10]);
+    assert_eq!(said, [true, false], "whether another PTP program runs here");
 }
 
 /// PTP event messages heard in the first network from now on.

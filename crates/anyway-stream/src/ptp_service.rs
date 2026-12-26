@@ -127,6 +127,7 @@ use crate::ordinary_clock::{
     Timed, Transmit,
 };
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
+use crate::ptp_neighbour::{self, Neighbour};
 use crate::ring::Snapshot;
 use crate::sleep::{self, SleepCursor, SleepMonitor};
 use crate::timestamping::departures::{Departure, Departures};
@@ -751,6 +752,11 @@ struct Shared {
     last_refusal: AtomicU8,
     /// The interface's index as found at start, 0 when not found.
     interface_index: AtomicU32,
+    /// The event socket among the computer's, where that can be told, and
+    /// whether another PTP program runs beside it: 0 not known, 1 none,
+    /// 2 one.
+    neighbour: Option<Neighbour>,
+    another: AtomicU8,
 }
 
 /// Why a `PtpService` last refused a message it received
@@ -1118,6 +1124,8 @@ impl Shared {
             last_arrival_index: AtomicU32::new(0),
             last_refusal: AtomicU8::new(0),
             interface_index: AtomicU32::new(0),
+            neighbour: None,
+            another: AtomicU8::new(0),
         }
     }
 
@@ -1707,7 +1715,7 @@ fn configure_socket(
 /// ([`configure_socket`]): the one way it is done, when the service starts
 /// and again when its interface comes back or its address has moved.
 ///
-/// The event socket is held to no interface then: see [`Hold`].
+/// The event socket is held to no interface then: see [`hold_while`].
 fn configure_sockets(
     sockets: [&UdpSocket; 2],
     interface: Ipv4Addr,
@@ -1731,44 +1739,22 @@ fn configure_sockets(
 /// given what is sent to either's address otherwise, and the followers of
 /// the other that ask by unicast get no answer. One that does not serve has
 /// no use for what is asked, and held it would take it from a server beside
-/// it on the same interface, ptp4l say. Nor is one held that serves beside
-/// such a server, which has bound its socket to the interface (it is
-/// not heard by ours: ptp4l keeps its multicast from its own computer);
-/// where the system does not say whether there is one, neither.
+/// it on the same interface, ptp4l say. Nor is one held that serves while
+/// another PTP program runs on the computer ([`crate::ptp_neighbour`]), or
+/// may, for all the system says: it would take from that one what it is
+/// given now. (Ours does not hear it if it is ptp4l, which keeps its
+/// multicast from its own computer.)
 ///
 /// Not the general socket, whose replies would not reach a program on this
 /// computer that asks from another interface's address (measured on Linux
 /// 7.2). What the event socket sends goes to a group only, by that
 /// interface as it is.
-#[derive(Default)]
-struct Hold {
-    held: bool,
-    /// While it serves and is not held: when to look again.
-    next_ns: Option<i64>,
-}
-
-/// How often a service that serves and could not hold its event socket
-/// tries again: the server beside it may have gone.
-const HOLD_AGAIN_NS: i64 = 10_000_000_000;
-
-impl Hold {
-    /// For every pass of the sending thread: mostly a comparison.
-    fn keep(&mut self, serves: bool, event: &UdpSocket, interface: Ipv4Addr, now_ns: i64) {
-        if !serves {
-            if std::mem::take(self).held {
-                net::let_go_of_interface(&SockRef::from(event));
-            }
-            return;
-        }
-        if self.held || self.next_ns.is_some_and(|at| now_ns < at) {
-            return;
-        }
-        self.next_ns = Some(now_ns.saturating_add(HOLD_AGAIN_NS));
-        let port = event.local_addr().map_or(0, |address| address.port());
-        self.held = crate::link::interface_index(interface, None).is_some_and(|index| {
-            net::port_held_on(port, index) == Some(false)
-                && net::hold_to_interface(&SockRef::from(event), index)
-        });
+fn hold_while(wanted: bool, event: &UdpSocket, interface: Ipv4Addr) {
+    let event = SockRef::from(event);
+    if !wanted {
+        net::let_go_of_interface(&event);
+    } else if let Some(index) = crate::link::interface_index(interface, None) {
+        net::hold_to_interface(&event, index);
     }
 }
 
@@ -2242,6 +2228,7 @@ impl PtpService {
         // For CLOCK_DESCRIPTION (management): the port's addresses.
         ordinary.set_port_addresses(interface, net::hardware_address(interface));
         let mut shared = Shared::new_on(ordinary, config.domain, monitor);
+        shared.neighbour = Neighbour::of(&event);
         if hardware.is_none() {
             shared.departures.ask(&event);
         }
@@ -2320,8 +2307,9 @@ impl PtpService {
                     // once, then after 1, 2, 4 s, up to every 30 s, until
                     // it works. Away until then.
                     let mut reset_due = false;
-                    // Forgotten by a reset, which lets go of the socket.
-                    let mut hold = Hold::default();
+                    // Whether the event socket was last held
+                    // ([`hold_while`]); a reset lets go of it.
+                    let mut held = false;
                     let mut retry = Retry::new();
                     let mut sync_checked = local_now_ns();
                     let mut host_utc = net::HostUtc::default();
@@ -2388,7 +2376,7 @@ impl PtpService {
                             match resets.set_again(&sockets, interface) {
                                 Ok(()) => {
                                     reset_due = false;
-                                    hold = Hold::default();
+                                    held = false;
                                     retry.reset();
                                 }
                                 Err(_) => {
@@ -2404,8 +2392,10 @@ impl PtpService {
                         }
                         let (due, serves) =
                             clock.with(|clock| (clock.next_due_ns(), clock.serves()));
-                        if present && !reset_due {
-                            hold.keep(serves, &sockets.event, interface, now);
+                        let alone = clock.another.load(Ordering::Relaxed) == 1;
+                        if present && !reset_due && held != (serves && alone) {
+                            held = !held;
+                            hold_while(held, &sockets.event, interface);
                         }
                         std::thread::sleep(until_next_pass(due, local_now_ns()));
                     }
@@ -2565,6 +2555,7 @@ impl PtpService {
         status.stale_discarded = self.clock.discarded.load(Ordering::Relaxed);
         status.off_link_discarded = self.clock.off_link.load(Ordering::Relaxed);
         status.arrivals_unchecked = self.clock.unchecked.load(Ordering::Relaxed);
+        status.another_program = self.clock.another.load(Ordering::Relaxed) == 2;
         status
     }
 
@@ -2913,7 +2904,18 @@ fn spawn_receiver(
             crate::realtime::promote_current_thread(125_000_000, 100_000);
             let mut buf = [0u8; 1500];
             let mut link_backs = clock.link_backs.load(Ordering::Relaxed);
+            let mut look_ns = i64::MIN;
             while !stop.load(Ordering::Relaxed) {
+                // By this thread, which nothing waits for: general messages
+                // are not timed.
+                if port == Port::General && local_now_ns() >= look_ns {
+                    look_ns = local_now_ns().saturating_add(ptp_neighbour::LOOK_NS);
+                    if let Some(another) = clock.neighbour.as_ref().and_then(Neighbour::another) {
+                        clock
+                            .another
+                            .store(1 + u8::from(another), Ordering::Relaxed);
+                    }
+                }
                 // After a sleep, what was queued before it is old: Syncs
                 // and Delay_Resps that would feed the new fit.
                 clock.drain_if_asked(port, &socket);

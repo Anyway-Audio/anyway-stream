@@ -78,6 +78,7 @@ pub mod peer_delay;
 pub mod phc_tools;
 pub mod playout;
 mod ptp_management;
+mod ptp_neighbour;
 pub mod ptp_service;
 pub mod ravenna;
 pub mod realtime;

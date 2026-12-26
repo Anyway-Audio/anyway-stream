@@ -939,18 +939,26 @@ research behind the route is not in the repository.
     So of two that serve on two interfaces each gets its own, and one that
     serves gets them before one of ours that does not.
   - It is not held while it only follows, or is quiet because a better
-    clock serves, nor while another program's socket is bound to that
-    interface and port, as ptp4l's is (asked of the system's `udp_diag`;
-    where that is missing, never held). Those get them, as before. It
-    looks again every 10 s.
+    clock serves, nor while another program has UDP port 319 too, on
+    whatever interface (`/proc/net/udp`, looked at every 5 s, does not say
+    which). Where that cannot be read (a container without `/proc`), it is
+    never held.
+  - Of two sockets bound to one interface, the one bound last gets them.
+    So a ptp4l started while ours is held gets them at once.
+  - Known: two programs of ours that serve in two networks take each other
+    for strangers: the one started last gets what is asked of either, as
+    before. One program with a clock in each network does not have this.
+  - Known: of two services of one program that serve on one interface, in
+    two domains, one gets all that is asked of either.
   - Known: a ptp4l on the same interface gets them also when it only
-    follows, and ours serves; a service of ours started after a server that
+    follows and ours serves; a service of ours started after a server that
     is bound to no interface takes them from it; a management request sent
     by unicast (port 320) goes to the service started last. A single PTP
     service per host has none of this.
   - Known: ours does not hear a ptp4l on the same computer (ptp4l does not
     let its own computer hear its multicast), so both may serve in one
-    domain. Run one of them.
+    domain. `ClockStatus::another_program` and `anyway ptp` say that there
+    is one. Let only one of them serve.
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
   which now takes evidence (see the behaviour change in the CHANGELOG's long form). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are
