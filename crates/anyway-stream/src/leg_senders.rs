@@ -1061,7 +1061,7 @@ mod tests {
     #[test]
     fn a_name_taken_back_is_forgotten() {
         let brings = |ms: i64| {
-            let first = ms < 1_000 || ms >= 3_000;
+            let first = !(1_000..3_000).contains(&ms);
             let second = (1_000..4_000).contains(&ms) || ms >= 6_000;
             [
                 vec![first.then_some((OTHER, 8, ms))],
