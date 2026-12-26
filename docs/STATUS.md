@@ -932,19 +932,25 @@ research behind the route is not in the repository.
 - PTP serving, two services on one machine (`send` and `receive`, say, or
   one of ours and ptp4l): they share the PTP ports (`SO_REUSEADDR` on
   Linux). Multicast reaches both. A Delay_Req sent by unicast to this
-  machine (a hybrid follower) reaches one only. While a service of ours
-  serves, its event socket is held to its interface (`SO_BINDTOIFINDEX`,
-  from Linux 5.7, or with `CAP_NET_RAW`; measured on 5.15, 6.12 and 7.2,
-  2026-12-26), so of two that serve on two interfaces each gets its own,
-  and one that serves gets them before one that does not. One that only
-  follows, or is quiet because a better clock serves, is held to none and
-  leaves them to ptp4l, which binds its sockets to its interface. Known:
-  of two that serve on one interface at the same time (in two domains) the
-  one started last gets them all; a follow-only service started after
-  another program's server that is bound to no interface takes them from
-  it, as before; and a management request sent by unicast (port 320) goes
-  to the service started last. A single PTP service per host has none of
-  this.
+  machine (a hybrid follower) reaches one only, by these rules on Linux
+  (measured on 7.2 with ptp4l, 2026-12-26):
+  - While a service of ours serves, its event socket is held to its
+    interface (`SO_BINDTOIFINDEX`, from Linux 5.7, or with `CAP_NET_RAW`).
+    So of two that serve on two interfaces each gets its own, and one that
+    serves gets them before one of ours that does not.
+  - It is not held while it only follows, or is quiet because a better
+    clock serves, nor while another program's socket is bound to that
+    interface and port, as ptp4l's is (asked of the system's `udp_diag`;
+    where that is missing, never held). Those get them, as before. It
+    looks again every 10 s.
+  - Known: a ptp4l on the same interface gets them also when it only
+    follows, and ours serves; a service of ours started after a server that
+    is bound to no interface takes them from it; a management request sent
+    by unicast (port 320) goes to the service started last. A single PTP
+    service per host has none of this.
+  - Known: ours does not hear a ptp4l on the same computer (ptp4l does not
+    let its own computer hear its multicast), so both may serve in one
+    domain. Run one of them.
 - PTP serving and `net::link_kind`: serving needs a link read as `Wired`,
   which now takes evidence (see the behaviour change in the CHANGELOG's long form). On Linux
   that is a heuristic for USB tethers (`rndis_host` and `ipheth` are

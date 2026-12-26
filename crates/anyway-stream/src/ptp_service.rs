@@ -1707,13 +1707,7 @@ fn configure_socket(
 /// ([`configure_socket`]): the one way it is done, when the service starts
 /// and again when its interface comes back or its address has moved.
 ///
-/// The event socket is then held to the interface, where the system lets it
-/// ([`net::hold_to_interface`]): of two services in two networks, the one
-/// started last is given what is sent to either's address otherwise, and
-/// the followers of the other that ask by unicast get no answer. Not the
-/// general one, whose replies would not reach a program on this computer
-/// that asks from another interface's address (measured on Linux 7.2). What
-/// the event socket sends goes to a group only, by that interface as it is.
+/// The event socket is held to no interface then: see [`Hold`].
 fn configure_sockets(
     sockets: [&UdpSocket; 2],
     interface: Ipv4Addr,
@@ -1727,10 +1721,55 @@ fn configure_sockets(
         let this = configure_socket(socket, interface, network)?;
         warning = warning.or(this);
     }
-    if let Some(index) = crate::link::interface_index(interface, None) {
-        net::hold_to_interface(&event, index);
-    }
     Ok(warning)
+}
+
+/// The event socket of a service, held to its interface while it serves,
+/// where the system lets it ([`net::hold_to_interface`]).
+///
+/// Of two services that serve in two networks, the one started last is
+/// given what is sent to either's address otherwise, and the followers of
+/// the other that ask by unicast get no answer. One that does not serve has
+/// no use for what is asked, and held it would take it from a server beside
+/// it on the same interface, ptp4l say. Nor is one held that serves beside
+/// such a server, which has bound its socket to the interface (it is
+/// not heard by ours: ptp4l keeps its multicast from its own computer);
+/// where the system does not say whether there is one, neither.
+///
+/// Not the general socket, whose replies would not reach a program on this
+/// computer that asks from another interface's address (measured on Linux
+/// 7.2). What the event socket sends goes to a group only, by that
+/// interface as it is.
+#[derive(Default)]
+struct Hold {
+    held: bool,
+    /// While it serves and is not held: when to look again.
+    next_ns: Option<i64>,
+}
+
+/// How often a service that serves and could not hold its event socket
+/// tries again: the server beside it may have gone.
+const HOLD_AGAIN_NS: i64 = 10_000_000_000;
+
+impl Hold {
+    /// For every pass of the sending thread: mostly a comparison.
+    fn keep(&mut self, serves: bool, event: &UdpSocket, interface: Ipv4Addr, now_ns: i64) {
+        if !serves {
+            if std::mem::take(self).held {
+                net::let_go_of_interface(&SockRef::from(event));
+            }
+            return;
+        }
+        if self.held || self.next_ns.is_some_and(|at| now_ns < at) {
+            return;
+        }
+        self.next_ns = Some(now_ns.saturating_add(HOLD_AGAIN_NS));
+        let port = event.local_addr().map_or(0, |address| address.port());
+        self.held = crate::link::interface_index(interface, None).is_some_and(|index| {
+            net::port_held_on(port, index) == Some(false)
+                && net::hold_to_interface(&SockRef::from(event), index)
+        });
+    }
 }
 
 /// Setting the sockets' sending interface again after the interface came
@@ -2281,6 +2320,8 @@ impl PtpService {
                     // once, then after 1, 2, 4 s, up to every 30 s, until
                     // it works. Away until then.
                     let mut reset_due = false;
+                    // Forgotten by a reset, which lets go of the socket.
+                    let mut hold = Hold::default();
                     let mut retry = Retry::new();
                     let mut sync_checked = local_now_ns();
                     let mut host_utc = net::HostUtc::default();
@@ -2347,6 +2388,7 @@ impl PtpService {
                             match resets.set_again(&sockets, interface) {
                                 Ok(()) => {
                                     reset_due = false;
+                                    hold = Hold::default();
                                     retry.reset();
                                 }
                                 Err(_) => {
@@ -2360,7 +2402,11 @@ impl PtpService {
                         if present && !reset_due {
                             away.store(false, Ordering::SeqCst);
                         }
-                        let due = clock.with(|clock| clock.next_due_ns());
+                        let (due, serves) =
+                            clock.with(|clock| (clock.next_due_ns(), clock.serves()));
+                        if present && !reset_due {
+                            hold.keep(serves, &sockets.event, interface, now);
+                        }
                         std::thread::sleep(until_next_pass(due, local_now_ns()));
                     }
                 })?;

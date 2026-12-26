@@ -273,7 +273,10 @@ known:
   PTP is unauthenticated. "Traceable" in a sender's description is only
   as trustworthy as the PTP domain it was learned from.
 - Messages that came in on another interface are not heard (Linux and
-  macOS; Windows does not say which interface, so there they are). By
+  macOS; Windows does not say which interface, so there they are). On
+  Linux, while this clock serves, the system itself keeps away an event
+  message sent by unicast that came in on another interface, so it is not
+  counted in `off_link_discarded`. By
   default a host on the same link but another subnet, or one routing PTP
   onto the link, is heard; `--ptp-on-link-only` stops those (not a host
   that takes an address on the link's subnet or a link-local one). An

@@ -220,7 +220,10 @@ the lock (`path_delay_changes`: a path delay that wanders, as on some
 Wi-Fi), Delay_Reqs unanswered while serving (`delay_reqs_refused`), and
 times the master was contested. A climbing
 count of dropped Syncs or off-link messages with a master behaving
-normally means another host is sending PTP into the domain. If a master
+normally means another host is sending PTP into the domain. On Linux an
+event message sent by unicast that came in on another interface is not
+in `off_link_discarded` while this clock serves: the system keeps it
+away. If a master
 you expect is not heard with `--ptp-on-link-only`, it is on another
 subnet: leave the flag off.
 

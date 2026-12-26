@@ -4026,6 +4026,12 @@ impl OrdinaryClock {
         self.config.utc_offset_valid = valid;
     }
 
+    /// Whether it is the grandmaster, serving time
+    /// ([`ClockStatus::serving`]).
+    pub(crate) fn serves(&self) -> bool {
+        self.role == Role::Master
+    }
+
     /// When [`OrdinaryClock::poll`] next has a message to send, local time,
     /// for a caller that would sleep until then; `None` with none planned.
     /// Time-outs are not in it, so poll a few times a second at least.
