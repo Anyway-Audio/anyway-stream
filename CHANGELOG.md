@@ -45,6 +45,7 @@ under them and stay as written.
   announcements kept every new device out. Now there is a quarter more for senders with few sessions, while
   another has many. Nothing that is listed gives way.
 - One sender takes at most half of what is left of that quarter, so it takes about ten addresses to fill it.
+- `MAX_SESSIONS` and `DirectoryLimits` are passed by up to that quarter then.
 
 ### Added: two sends of one program to the same multicast group are said
 

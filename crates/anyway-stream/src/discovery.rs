@@ -245,20 +245,21 @@ pub enum Event {
     },
 }
 
-/// The most sessions a directory holds, so that a flood of announcements
-/// from ever-changing origins cannot grow it without end. When it is full,
-/// a new session takes the place of the newest one of the sender that has
-/// the most, if that one still has as many as the new one's sender then
-/// (so no sender's only session gives way); otherwise it is dropped.
-/// Sessions already held still refresh.
+/// The most sessions a directory holds. A new session beyond it is dropped
+/// (sessions already held still refresh), so a flood of announcements
+/// from ever-changing origins cannot grow it without end. A quarter more is
+/// kept for senders with few sessions while another sender has over a
+/// sixteenth of the list, so that one host with a thousand of them keeps no
+/// new device out: a sender may have as many in all as places are left
+/// there, so none takes them all. Nothing that is held gives way.
 pub const MAX_SESSIONS: usize = 1024;
 
 /// The most bytes of descriptions a directory holds: each session's
 /// description plus its streams' copies of the session name
-/// ([`Session::held_bytes`]). For a new session that would take it past
-/// this, those of the sender with the most bytes give way, as with
-/// [`MAX_SESSIONS`], or it is dropped and counted; a new version of a
-/// session held that finds no room is dropped and counted too, and
+/// ([`Session::held_bytes`]). A new session that would take it past this
+/// is dropped and counted, as one beyond [`MAX_SESSIONS`] is (with the same
+/// quarter more for senders with little); a new
+/// version of a session held that would is dropped and counted too, and
 /// the old version is removed ([`Event::Removed`]): its sender has
 /// replaced it, and holding nothing is safer than offering it stale. Descriptions
 /// devices send are under 2 KiB, so 1024 of them fit in a quarter of it;
@@ -306,10 +307,7 @@ pub struct Directory {
     /// whose gaps are known, an outage is one long gap among them, which the
     /// lower median leaves out.
     gone: Vec<(IpAddr, IpAddr, u64, i64, Gaps)>,
-    /// Sessions that gave way to another sender's, for
-    /// [`Directory::expire`] to tell of.
-    gave_way: Vec<Session>,
-    /// Sessions dropped because the directory was full.
+    /// New sessions dropped because the directory was full.
     dropped: u64,
     /// The sum of the sessions' [`Session::held_bytes`].
     held_bytes: usize,
@@ -325,8 +323,8 @@ impl Directory {
     }
 
     /// Holds at most `limits` from now on. What is held already stays until
-    /// it stops being announced, or gives way (see [`MAX_SESSIONS`]); new
-    /// sessions are dropped, and counted, while there is more. A new version of a session held replaces it
+    /// it stops being announced; new sessions are dropped, and counted,
+    /// while there is more. A new version of a session held replaces it
     /// even then if it takes no more bytes than the old one; a longer one
     /// is dropped, and the old one with it, as when the directory is full.
     pub fn set_limits(&mut self, limits: DirectoryLimits) {
@@ -346,9 +344,8 @@ impl Directory {
         self.held_bytes
     }
 
-    /// How many sessions have been dropped because [`MAX_SESSIONS`]
-    /// were held, or [`MAX_DIRECTORY_BYTES`] would have been passed: new
-    /// ones, and those that gave way to another sender's.
+    /// How many new sessions have been dropped because [`MAX_SESSIONS`]
+    /// were held, or [`MAX_DIRECTORY_BYTES`] would have been passed.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -537,12 +534,8 @@ impl Directory {
         // where the limit was set below what is held.
         let longer = session.held_bytes() > freed;
         let past = self.held_bytes - freed + session.held_bytes() > self.limits.max_bytes;
-        let giving_way = if full || (longer && past) {
-            self.giving_way(heard_from, session.held_bytes(), replaced)
-        } else {
-            Some(Vec::new())
-        };
-        let Some(giving_way) = giving_way else {
+        if (full || (longer && past)) && !self.has_spare(heard_from, session.held_bytes(), replaced)
+        {
             self.dropped += 1;
             // A new version too big to hold: the old one goes too, as its
             // sender has replaced it. Nothing is safer than a stale
@@ -552,96 +545,55 @@ impl Directory {
                 self.held_bytes -= freed;
                 Event::Removed(old)
             });
-        };
+        }
         if let Some(index) = replaced {
             self.sessions.remove(index);
         }
         self.held_bytes = self.held_bytes - freed + session.held_bytes();
-        for index in giving_way {
-            // The indexes are from the end, and none is the one replaced.
-            let index = index - usize::from(replaced.is_some_and(|r| r < index));
-            let old = self.sessions.remove(index);
-            self.held_bytes -= old.held_bytes();
-            self.dropped += 1;
-            self.gave_way.push(old);
-        }
-        // It is held again, so it is not to be told as gone. For a caller that
-        // never asks, no more is kept than a directory holds.
-        self.gave_way.retain(|s| {
-            (s.origin, s.heard_from(), s.session_id()) != (session.origin, heard_from, session_id)
-        });
-        let mut bytes: usize = self.gave_way.iter().map(Session::held_bytes).sum();
-        while self.gave_way.len() > MAX_SESSIONS || bytes > MAX_DIRECTORY_BYTES {
-            bytes -= self.gave_way.remove(0).held_bytes();
-        }
         self.left_out += session.left_out.len() as u64;
         self.sessions.push(session.clone());
         Some(Event::Added(session))
     }
 
-    /// The sessions, by their places from the last to the first, that give
-    /// way to one of `bytes` bytes from `sender` in a full directory
-    /// (`replaced`: the place of the version it replaces): the newest of
-    /// the sender that holds the most, and so on until there is room. `None`
-    /// if none has more than `sender` would have.
-    fn giving_way(
-        &self,
-        sender: IpAddr,
-        bytes: usize,
-        replaced: Option<usize>,
-    ) -> Option<Vec<usize>> {
-        let mut held: HashMap<IpAddr, (usize, usize)> = HashMap::new();
-        for (index, session) in self.sessions.iter().enumerate() {
-            if Some(index) != replaced {
-                let (sessions, bytes) = held.entry(session.heard_from()).or_default();
-                *sessions += 1;
-                *bytes += session.held_bytes();
+    /// Whether one of `bytes` bytes from `sender` is taken although the
+    /// directory is full, in place of the one at `replaced` if that is
+    /// given: see [`MAX_SESSIONS`].
+    fn has_spare(&self, sender: IpAddr, bytes: usize, replaced: Option<usize>) -> bool {
+        let limits = self.limits;
+        let kept = |index: &usize| Some(*index) != replaced;
+        let mut own = (0, 0);
+        let mut held = 0;
+        for session in (0..self.sessions.len())
+            .filter(kept)
+            .map(|i| &self.sessions[i])
+        {
+            held += session.held_bytes();
+            if session.heard_from() == sender {
+                own = (own.0 + 1, own.1 + session.held_bytes());
             }
         }
-        let own = held.remove(&sender).unwrap_or_default();
-        let (sessions, bytes) = (own.0 + 1, own.1 + bytes);
-        let mut total = held.values().fold(own.1, |sum, (_, bytes)| sum + bytes);
-        // Above a limit set below what is held, a place is only passed on.
-        let most = self.limits.max_bytes.max(self.held_bytes);
-        let mut full = replaced.is_none() && self.sessions.len() >= self.limits.max_sessions;
-        let mut out: Vec<usize> = Vec::new();
-        while full || total - own.1 + bytes > most {
-            let more = held.iter().filter(|(_, has)| {
-                has.0 > 1
-                    && if full {
-                        has.0 > sessions
-                    } else {
-                        has.1 > bytes
-                    }
-            });
-            let from = *more
-                .max_by_key(|(sender, has)| (if full { has.0 } else { has.1 }, **sender))?
-                .0;
-            let index = (0..self.sessions.len())
-                .rev()
-                .find(|index| self.sessions[*index].heard_from() == from && !out.contains(index))?;
-            let freed = self.sessions[index].held_bytes();
-            if let Some(has) = held.get_mut(&from) {
-                *has = (has.0 - 1, has.1 - freed);
-            }
-            total -= freed;
-            full = false;
-            out.push(index);
+        let places = limits.max_sessions + limits.max_sessions / 4;
+        let left = places.saturating_sub(self.sessions.len() - usize::from(replaced.is_some()));
+        let room = (limits.max_bytes + limits.max_bytes / 4).saturating_sub(held);
+        if own.0 >= left || own.1 + bytes > room {
+            return false;
         }
-        out.sort_unstable_by(|a, b| b.cmp(a));
-        Some(out)
+        // Another sender has much: over a sixteenth, and more than one.
+        let mut others: HashMap<IpAddr, (usize, usize)> = HashMap::new();
+        for session in &self.sessions {
+            if session.heard_from() != sender {
+                let has = others.entry(session.heard_from()).or_default();
+                *has = (has.0 + 1, has.1 + session.held_bytes());
+            }
+        }
+        others.values().any(|has| {
+            has.0 > 1 && (has.0 > limits.max_sessions / 16 || has.1 > limits.max_bytes / 16)
+        })
     }
 
     /// Drops sessions that have stopped announcing (unheard for longer than
-    /// [`Session::expiry_ns`]), returning them, with those that gave way to
-    /// another sender's since the last call (see [`MAX_SESSIONS`]).
+    /// [`Session::expiry_ns`]), returning them.
     pub fn expire(&mut self, now_ns: i64) -> Vec<Session> {
-        let mut gave_way = std::mem::take(&mut self.gave_way);
-        gave_way.extend(self.expire_unheard(now_ns));
-        gave_way
-    }
-
-    fn expire_unheard(&mut self, now_ns: i64) -> Vec<Session> {
         self.gone
             .retain(|g| now_ns.saturating_sub(g.3) <= MAX_EXPIRY_NS);
         if !self
@@ -1154,103 +1106,78 @@ mod tests {
         sessions.filter(|s| s.heard_from() == sender).count()
     }
 
-    /// One host that fills the directory, by number or by bytes, gives way to every device that
-    /// comes after it, and what gave way is told by `expire`, once.
+    /// One host that fills the directory, by number or by bytes, keeps out no device that comes
+    /// after it, and nothing that is held goes for that.
     #[test]
     fn one_sender_of_many_sessions_keeps_no_device_out() {
         let flood = IpAddr::from([198, 51, 100, 9]);
         let device = |n: u32| IpAddr::from([192, 0, 2, n as u8]);
-        for (padding, most) in [(0, MAX_SESSIONS), (50_000, 90)] {
+        for padding in [0, 50_000] {
             let mut directory = Directory::new();
             for n in 0..2_000 {
                 directory.handle_packet_from(&numbered(n, 1, padding), flood, 0);
             }
             let before = held_by(&directory, flood);
-            assert!(before > 50 && before <= most, "{before}");
+            assert!(before > 50, "{before}");
             for n in 0..40 {
-                // Under a version of its own that needs more room, too.
+                // A new version that needs more room, too.
                 for version in 1..=2 {
                     let packet = numbered(5_000 + n, version, 2_000 * version as usize);
                     let event = directory.handle_packet_from(&packet, device(n), 1);
                     assert!(matches!(event, Some(Event::Added(_))), "{n}: {event:?}");
                 }
-                // The flood goes on, and takes nothing back.
+                // The flood goes on, and gets no more.
                 directory.handle_packet_from(&numbered(9_000 + n, 1, padding), flood, 1);
             }
-            for n in 0..40 {
-                assert_eq!(held_by(&directory, device(n)), 1);
-            }
-            assert!(directory.sessions().len() <= MAX_SESSIONS);
-            assert!(directory.held_bytes() <= MAX_DIRECTORY_BYTES);
+            assert!((0..40).all(|n| held_by(&directory, device(n)) == 1));
+            assert_eq!(held_by(&directory, flood), before);
+            assert!(directory.expire(2).is_empty());
             let held: usize = directory.sessions().iter().map(Session::held_bytes).sum();
             assert_eq!(directory.held_bytes(), held);
-            let told = directory.expire(2);
-            assert_eq!(told.len(), before - held_by(&directory, flood));
-            assert!(told.iter().all(|s| s.heard_from() == flood));
-            assert!(directory.expire(2).is_empty());
+            assert!(held <= MAX_DIRECTORY_BYTES / 4 * 5);
         }
     }
 
-    /// Two senders with much each settle at a fair share, without taking places from each other
-    /// for ever; and nobody's only session gives way.
+    /// What is listed stays, whoever announces how much; the places kept for senders with few
+    /// are not taken by one of them, and end.
     #[test]
-    fn places_are_shared_and_do_not_go_back_and_forth() {
-        let (a, b) = (IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2]));
-        let mut directory = Directory::new();
-        directory.set_limits(DirectoryLimits {
-            max_sessions: 9,
-            ..DirectoryLimits::default()
-        });
-        let hear = |directory: &mut Directory| {
-            for n in 0..20 {
-                directory.handle_packet_from(&numbered(n, 1, 0), a, 0);
+    fn a_gateway_that_is_listed_stays_whole_under_any_flood() {
+        let gateway = IpAddr::from([192, 0, 2, 5]);
+        let address = |n: u32| IpAddr::from([198, 51, (n >> 8) as u8, n as u8]);
+        for (streams, addresses, each, padding) in [
+            (64, 1, 1_000, 0),
+            (64, 32, 32, 0),
+            (64, 1_023, 1, 0),
+            (600, 2, 1_000, 0),
+            (900, 80, 1, 60_000),
+        ] {
+            let what = format!("{streams} streams, {addresses} x {each} of {padding}");
+            let mut directory = Directory::new();
+            for n in 0..streams {
+                directory.handle_packet_from(&numbered(n, 1, 200), gateway, 0);
             }
-            for n in 20..40 {
-                directory.handle_packet_from(&numbered(n, 1, 0), b, 0);
+            for n in 0..addresses * each {
+                let packet = numbered(100_000 + n, 1, padding);
+                directory.handle_packet_from(&packet, address(n % addresses), 1);
             }
-        };
-        hear(&mut directory);
-        assert_eq!((held_by(&directory, a), held_by(&directory, b)), (5, 4));
-        let names = |d: &Directory| -> Vec<String> {
-            d.sessions().iter().map(|s| s.name().to_string()).collect()
-        };
-        let settled = names(&directory);
-        directory.expire(0);
-        (0..5).for_each(|_| hear(&mut directory));
-        assert_eq!(names(&directory), settled);
-        assert!(directory.expire(0).is_empty());
-        // Nine senders of one each: a tenth finds no place.
-        let mut directory = Directory::new();
-        directory.set_limits(DirectoryLimits {
-            max_sessions: 9,
-            ..DirectoryLimits::default()
-        });
-        for n in 0..10u32 {
-            let sender = IpAddr::from([192, 0, 2, 10 + n as u8]);
-            directory.handle_packet_from(&numbered(n, 1, 0), sender, 0);
+            assert_eq!(held_by(&directory, gateway), streams as usize, "{what}");
+            assert!(directory.expire(2).is_empty(), "{what}");
+            assert!(directory.sessions().len() <= MAX_SESSIONS / 4 * 5, "{what}");
+            assert!(
+                directory.held_bytes() <= MAX_DIRECTORY_BYTES / 4 * 5,
+                "{what}"
+            );
         }
-        assert_eq!((directory.sessions().len(), directory.dropped()), (9, 1));
-    }
-
-    /// One that gave way and came back before `expire` was asked is not told as gone.
-    #[test]
-    fn a_session_that_came_back_is_not_told_as_gone() {
-        let (a, b) = (IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2]));
+        // A second host with a thousand takes half of the places kept, a third half of the rest.
         let mut directory = Directory::new();
-        directory.set_limits(DirectoryLimits {
-            max_sessions: 2,
-            ..DirectoryLimits::default()
-        });
-        directory.handle_packet_from(&numbered(1, 1, 0), a, 0);
-        directory.handle_packet_from(&numbered(2, 1, 0), a, 0);
-        directory.handle_packet_from(&numbered(3, 1, 0), b, 0);
-        assert_eq!(held_by(&directory, a), 1);
-        directory.set_limits(DirectoryLimits::default());
-        assert!(directory
-            .handle_packet_from(&numbered(2, 1, 0), a, 0)
-            .is_some());
-        assert!(directory.expire(0).is_empty());
-        assert_eq!(directory.sessions().len(), 3);
+        for host in 0..3 {
+            for n in 0..2_000 {
+                let packet = numbered(host * 10_000 + n, 1, 0);
+                directory.handle_packet_from(&packet, address(host), 0);
+            }
+        }
+        let has = [0, 1, 2].map(|host| held_by(&directory, address(host)));
+        assert_eq!(has, [1_024, 128, 64]);
     }
 
     /// A program with little memory holds less, never more than the
