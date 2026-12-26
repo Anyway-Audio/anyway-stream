@@ -758,6 +758,10 @@ jobs:
         run: scripts/wire-marking.sh --sudo
       - name: Packets larger than a link takes
         run: scripts/path-mtu.sh --sudo
+      # A computer with two cards, two VLANs or two bridges, the same
+      # group in both networks. About 80 s.
+      - name: Only the network it listens in
+        run: scripts/two-networks.sh --sudo
       # A computer that starts before its network: the DNS server's way
       # comes up while the browser is asking. About 15 s.
       - name: RAVENNA through a DNS server, the network up after the start

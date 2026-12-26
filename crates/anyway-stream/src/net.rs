@@ -1786,11 +1786,21 @@ fn dns_server_in(resolv_conf: &str) -> Option<Ipv4Addr> {
 /// Opens a socket receiving datagrams sent to `destination:port`, joining
 /// the group on `interface` when the destination is multicast.
 ///
+/// Of a group it hears only what comes in on `interface`, though another
+/// socket or program of this computer listens to the same group in another
+/// network. Linux needs an option for that (`IP_MULTICAST_ALL` off). macOS
+/// does so of itself (read in XNU's `udp_input` and `imo_multi_filter`, not
+/// tried on a Mac in two networks). So does Windows, whose documentation
+/// does not say: seen on a real Windows 11 machine with a port in each of
+/// two networks, with packets it sent itself, not with another computer's.
+/// With an `interface` of 0.0.0.0 (any) it hears the group wherever it is
+/// heard.
+///
 /// With `bind_group`, a multicast socket is bound to the group address so
-/// it hears that group only; without it the socket hears everything sent
-/// to the port, and can also be used to send. On Windows, which cannot
-/// bind a group address, it is bound to 0.0.0.0, or to 127.0.0.1 when
-/// `interface` is loopback.
+/// it hears that group only; without it the socket hears what is sent to
+/// this computer on the port too, and can also be used to send. On
+/// Windows, which cannot bind a group address, it is bound to 0.0.0.0, or
+/// to 127.0.0.1 when `interface` is loopback.
 pub fn open_receiver(
     destination: Ipv4Addr,
     port: u16,
@@ -1832,8 +1842,23 @@ pub fn open_receiver_from(
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     ignore_port_unreachable(&socket);
     socket.set_reuse_address(true)?;
+    // Not for a group on Linux. There (measured on 7.2), a multicast packet
+    // that one socket alone is to have goes to any one of the sockets of
+    // the same user, address and port that have SO_REUSEPORT, by a hash of
+    // its addresses, whatever they joined: of two sockets on one group in
+    // two networks each may get the other's packets and not its own.
+    // SO_REUSEADDR shares the port as well, with sockets that have both too.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    let linux_group =
+        cfg!(any(target_os = "linux", target_os = "android")) && destination.is_multicast();
     #[cfg(unix)]
-    socket.set_reuse_port(true)?;
+    if !linux_group {
+        socket.set_reuse_port(true)?;
+    }
+    if destination.is_multicast() && !interface.is_unspecified() {
+        // Before the bind: from then on packets are queued.
+        set_multicast_all(&socket, false);
+    }
     let bind_to = if destination.is_multicast() && bind_group && cfg!(unix) {
         destination
     } else if cfg!(windows) && interface.is_loopback() {
@@ -1846,7 +1871,16 @@ pub fn open_receiver_from(
     } else {
         Ipv4Addr::UNSPECIFIED
     };
-    socket.bind(&SockAddr::from(SocketAddrV4::new(bind_to, port)))?;
+    let bind_to = SockAddr::from(SocketAddrV4::new(bind_to, port));
+    match socket.bind(&bind_to) {
+        // Held by a program that shares it by SO_REUSEPORT alone.
+        #[cfg(unix)]
+        Err(error) if linux_group && error.kind() == io::ErrorKind::AddrInUse => {
+            socket.set_reuse_port(true)?;
+            socket.bind(&bind_to)?;
+        }
+        bound => bound?,
+    }
     let mut joined = GroupJoin {
         source_specific: false,
         warning: None,
@@ -2485,9 +2519,11 @@ pub(crate) fn recv_addressed(
 /// Asks Linux to give a socket bound to the wildcard address only the
 /// multicast of groups joined on that socket (`IP_MULTICAST_ALL` off),
 /// not that of every group any socket of this machine joined on its port.
-/// Returns whether the system agreed; false elsewhere, where there is no
-/// such option (the socket hears the groups joined on its port).
-pub(crate) fn set_multicast_all(socket: &UdpSocket, on: bool) -> bool {
+/// Nor is it given what comes to a group it joined on one interface when
+/// it comes in on another. Returns whether the system agreed; false
+/// elsewhere, where there is no such option (see [`open_receiver`] for what
+/// macOS and Windows do).
+pub(crate) fn set_multicast_all(socket: &Socket, on: bool) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
@@ -4778,8 +4814,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn a_socket_with_multicast_all_off_hears_only_the_groups_it_joined() {
         // Two sockets on one port, each joining its own group: with
-        // IP_MULTICAST_ALL on (the default), the system gives each what
-        // was sent to either group.
+        // IP_MULTICAST_ALL on (the system's default), each would be given
+        // what was sent to either group.
         let (joined, other) = (
             Ipv4Addr::new(239, 255, 83, 220),
             Ipv4Addr::new(239, 255, 83, 221),
@@ -4787,7 +4823,6 @@ mod tests {
         let first = open_receiver(joined, 0, Ipv4Addr::LOCALHOST, false).expect("a socket");
         let port = first.local_addr().unwrap().port();
         let _second = open_receiver(other, port, Ipv4Addr::LOCALHOST, false).expect("a socket");
-        assert!(set_multicast_all(&first, false));
         let sender = loopback_sender(Ipv4Addr::LOCALHOST).expect("a loopback sender");
         sender.send_to(b"other", (other, port)).unwrap();
         sender.send_to(b"joined", (joined, port)).unwrap();
@@ -4801,6 +4836,30 @@ mod tests {
             recv_addressed(&first, &mut buf).is_err(),
             "heard another group's"
         );
+    }
+
+    /// A group's port held by a program that shares it by SO_REUSEPORT
+    /// alone, or by both options, is shared with it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_groups_port_is_shared_with_every_program_that_shares_it() {
+        let group = Ipv4Addr::new(239, 255, 83, 223);
+        for reuse_address in [false, true] {
+            let theirs = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+            theirs.set_reuse_address(reuse_address).unwrap();
+            theirs.set_reuse_port(true).unwrap();
+            theirs
+                .bind(&SockAddr::from(SocketAddrV4::new(group, 0)))
+                .unwrap();
+            let port = theirs
+                .local_addr()
+                .unwrap()
+                .as_socket_ipv4()
+                .unwrap()
+                .port();
+            open_receiver(group, port, Ipv4Addr::LOCALHOST, true)
+                .unwrap_or_else(|e| panic!("reuse_address {reuse_address}: {e}"));
+        }
     }
 
     #[test]

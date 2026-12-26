@@ -2143,9 +2143,9 @@ impl PtpService {
             // It also says the interface each message came in on.
             net::enable_destination_address(socket);
             // Only the PTP group joined here, not every group another
-            // program joined on these ports (Linux; elsewhere no such
-            // option).
-            net::set_multicast_all(socket, false);
+            // program joined on these ports (Linux; with no interface named
+            // too).
+            net::set_multicast_all(&SockRef::from(socket), false);
         }
         let arrivals = Arrivals::on(interface, plan.on_link_only);
         let on_link_warning = arrivals.unmasked_warning();

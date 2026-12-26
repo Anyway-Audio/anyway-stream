@@ -295,12 +295,14 @@ pub struct DirectoryLimits {
 impl DirectoryLimits {
     /// The most sessions held under these limits.
     pub fn most_sessions(&self) -> usize {
-        self.max_sessions + self.max_sessions / 4
+        self.max_sessions.saturating_add(self.max_sessions / 4)
     }
 
     /// The most bytes held under these limits.
     pub fn most_bytes(&self) -> usize {
-        self.max_bytes + self.max_bytes / 4 + self.most_sessions() * self.small()
+        self.max_bytes
+            .saturating_add(self.max_bytes / 4)
+            .saturating_add(self.most_sessions().saturating_mul(self.small()))
     }
 
     /// The bytes up to which a new version of a session held is always
@@ -607,7 +609,10 @@ impl Directory {
         }
         let places = limits.most_sessions();
         let left = places.saturating_sub(self.sessions.len() - usize::from(replaced.is_some()));
-        let room = (limits.max_bytes + limits.max_bytes / 4).saturating_sub(held);
+        let room = limits
+            .max_bytes
+            .saturating_add(limits.max_bytes / 4)
+            .saturating_sub(held);
         if own.0 >= left || own.1 + bytes > room {
             return false;
         }
@@ -1092,6 +1097,35 @@ mod tests {
         ));
         assert!(directory.sessions().is_empty());
         assert!(directory.handle_packet(&deletion, 4).is_none());
+    }
+
+    /// A program may set `usize::MAX` for "no limit": the sums saturate.
+    #[test]
+    fn the_most_a_directory_holds_saturates_for_limits_without_end() {
+        for (max_sessions, max_bytes) in [
+            (usize::MAX, usize::MAX),
+            (usize::MAX, 0),
+            (0, usize::MAX),
+            (usize::MAX - 1, usize::MAX - 1),
+        ] {
+            let limits = DirectoryLimits {
+                max_sessions,
+                max_bytes,
+            };
+            assert!(limits.most_sessions() >= max_sessions);
+            assert!(limits.most_bytes() >= max_bytes);
+        }
+        let limits = DirectoryLimits {
+            max_sessions: usize::MAX,
+            max_bytes: usize::MAX,
+        };
+        assert_eq!(
+            (limits.most_sessions(), limits.most_bytes()),
+            (usize::MAX, usize::MAX)
+        );
+        // As before where nothing overflows.
+        let limits = DirectoryLimits::default();
+        assert_eq!(limits.most_sessions(), MOST_SESSIONS);
     }
 
     #[test]
