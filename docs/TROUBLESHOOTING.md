@@ -240,7 +240,7 @@ prints a line for each address when its state changes:
 
 | It says | Look at |
 |---|---|
-| `asked, no answer for 12 s` | the address, the way to it, and UDP port 320 in both directions |
+| `asked, no answer for 12 s` | the address, the PTP domain (a serving Anyway counts those of another), the way to it, and UDP port 320 in both directions |
 | `refuses; asked again` | the clock: it does not lead now, or serves no more clients |
 | `granted, but no Sync comes (a firewall on UDP port 319?)` | UDP port 319 towards this machine |
 | `granted, but Delay_Reqs get no answer` | UDP port 319 towards the clock |

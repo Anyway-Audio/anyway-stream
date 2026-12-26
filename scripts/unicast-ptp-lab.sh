@@ -25,7 +25,8 @@
 set -euo pipefail
 
 all=(follow restart longgrant two moves detour held firewall serve neighbour ours standby stranger flood
-  longer nodelay remade bridged bridgedserver address nat busy late forged)
+  longer nodelay remade bridged bridgedserver address nat busy late forged
+  limit creep again blind)
 
 if [ "${1:-}" != --inside ]; then
   [ $# -ge 1 ] || { sed -n '6,25s/^# \{0,1\}//p' "$0"; exit 2; }
@@ -149,6 +150,31 @@ to_bridge() { # NAMESPACE ADDRESS
   ip -n "$1" addr del "$2/24" dev eth0
   ip -n "$1" addr add "$2/24" dev br0
   ip -n "$1" route replace default via "${2%.*}.254"
+}
+# The way between c and the clocks at NET gets a queue of its own; then `way`
+# sets how many us longer it is, each way.
+own_way() {
+  local dev
+  for dev in br1 br2; do
+    in_ns r tc qdisc add dev $dev root handle 1: prio bands 4
+    in_ns r tc qdisc add dev $dev parent 1:4 handle 40: netem delay 0us limit 10000
+  done
+  in_ns r tc filter add dev br1 parent 1: protocol ip u32 match ip dst 192.0.2.1/32 match ip src "$1" flowid 1:4
+  in_ns r tc filter add dev br2 parent 1: protocol ip u32 match ip src 192.0.2.1/32 match ip dst "$1" flowid 1:4
+}
+way() {
+  local dev
+  for dev in br1 br2; do
+    in_ns r tc qdisc change dev $dev parent 1:4 handle 40: netem delay "$1us" limit 10000
+  done
+}
+# Since line FROM: seconds locked and over 1 ms off, over 3 ms, and the most.
+wrong() {
+  awk -v from="$1" '/^measure/ { if (++n <= from || !/ locked=true /) next
+      match($0, /minus_system_tai_ns=-?[0-9]+/); x = substr($0, RSTART + 20, RLENGTH - 20) + 0
+      if (x < -18e9) x += 37e9; if (x < 0) x = -x
+      if (x > 1e6) a++; if (x > 3e6) b++; if (x > m) m = x }
+    END { printf "%d %d %.2f", a, b, m / 1e6 }' c.log
 }
 # A follower by multicast beside the server, for comparison: t. Ours leads by
 # a time of its own, which leaves the system's by some us a second.
@@ -714,6 +740,83 @@ PY
     together 30
     sleep 62
     tail -n 1 s.log | grep -q 'serves 1 client ' || fail "still served: $(tail -n 1 s.log)"
+    ;;
+  limit)
+    # The better clock is 10.4 ms away, just over what is taken; a second one
+    # is near: the two do not take turns.
+    serve s 100
+    serve t 110
+    own_way 198.51.100.2/32
+    way 10400
+    follow 198.51.100.2 198.51.100.3
+    until_true "locked" 30 locked
+    sleep 20
+    before=$(lines)
+    sleep 200
+    say "$(unlocked_since "$before") s without a time of $(($(lines) - before)); $(grep '  clock 198.51.100.2' c.log | tail -n 1)"
+    [ "$(unlocked_since "$before")" = 0 ] || fail "the time went"
+    ;;
+  creep | again)
+    # The way grows by 0.9 ms every 2 s to 8.1 ms, three times; or it is too
+    # long for 9 s and right for 9 s, eight times. Seconds locked and wrong.
+    serve s 100
+    own_way 198.51.100.0/24
+    follow 198.51.100.2
+    until_true "locked" 25 locked
+    sleep 20
+    before=$(lines)
+    if [ "$name" = creep ]; then
+      for _ in 1 2 3; do
+        for step in 1 2 3 4 5 6 7 8 9; do way $((step * 900)); sleep 2; done
+        sleep 20
+        way 0
+        sleep 10
+      done
+    else
+      for _ in 1 2 3 4 5 6 7 8; do way 12000; sleep 9; way 0; sleep 9; done
+    fi
+    read -r over1 over3 most <<<"$(wrong "$before")"
+    say "of $(($(lines) - before)) s: $(unlocked_since "$before") without a time; locked and over 1 ms off $over1, over 3 ms $over3, $most ms at most"
+    [ "$over3" = 0 ] && [ "$over1" -le 6 ] || fail "locked with the wrong time"
+    locked || fail "not locked at the end"
+    ;;
+  blind)
+    # From beyond the router, where that lets it through: requests in a
+    # neighbour's name that do not name the clock, again and again.
+    in_ns r sh -c 'for f in /proc/sys/net/ipv4/conf/*/rp_filter; do echo 0 >$f; done'
+    ours s 198.51.100.2 100
+    until_true "ours leads" 15 leads s
+    in_ns t tcpdump -Z root -i eth0 -w t.pcap -U udp portrange 319-320 and dst host 198.51.100.3 2>/dev/null &
+    pid[dump]=$!
+    sleep 1
+    in_ns n python3 -I - <<'PY'
+import socket, struct, time
+def total(b):
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xffff)
+    return ~(s + (s >> 16)) & 0xffff
+raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+raw.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+tlvs = b"".join(struct.pack("!HHBbI", 4, 6, kind << 4, log, 300)
+                for kind, log in ((0xb, 0), (0, -4), (9, 0)))
+ptp = (struct.pack("!BBHBBH8x4x", 0x0c, 2, 44 + len(tlvs), 110, 0, 0x0400)
+       + bytes([2, 0, 0, 0xff, 0xfe, 0, 0, 3]) + b"\0\1"
+       + struct.pack("!HBB", 1, 5, 0x7f) + b"\xff" * 10 + tlvs)
+udp = struct.pack("!HHHH", 320, 320, 8 + len(ptp), 0) + ptp
+head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0,
+                   socket.inet_aton("198.51.100.3"), socket.inet_aton("198.51.100.2"))
+head = head[:10] + struct.pack("!H", total(head)) + head[12:]
+for _ in range(5):
+    raw.sendto(head + udp, ("198.51.100.2", 0))
+    time.sleep(4)
+PY
+    sleep 20
+    stop dump
+    got=$(tcpdump -Z root -nr t.pcap 2>/dev/null | wc -l)
+    syncs=$(tcpdump -Z root -nr t.pcap 'udp port 319' 2>/dev/null | wc -l)
+    say "5 blind messages in 20 s brought $got packets, $syncs of them Syncs; $(tail -n 1 s.log | sed 's/.*; serves/serves/')"
+    [ "$got" -gt 0 ] || fail "nothing came: the case does not test anything"
+    [ "$syncs" = 0 ] && [ "$got" -lt 45 ] || fail "more than Announces"
     ;;
   *) echo "unicast-ptp-lab: no case $name" >&2; exit 2 ;;
 esac

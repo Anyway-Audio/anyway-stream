@@ -43,13 +43,13 @@ What Anyway Stream bounds:
   of address, so somebody can ask in another machine's name:
   - *On the link, in a neighbour's name.* One message of 102 octets brings
     that neighbour 10 s of messages (some 13 kB, or 24 kB at the fastest rate
-    given); a second one 3 s later up to 60 s more (80 or 150 kB in all). By
+    given); a second one 3 to 10 s later up to 60 s more (up to 88 or 168 kB in all). By
     asking again it goes on, for every place not kept for a listed machine: 64
     in all, together up to 160 kB a second. New neighbours are refused
     meanwhile; machines that are served keep their time. None of it leaves the
     link.
   - *From beyond the link, in a neighbour's name,* without seeing the answer:
-    ten Announces.
+    ten Announces for a message, however often.
   - *In the name of an address you listed,* where the network lets forged
     sources through: one message brings it up to 300 s of messages, some
     375 kB, or 720 kB at the fastest rate, across the routers. And eight a

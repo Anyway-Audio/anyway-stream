@@ -876,30 +876,40 @@ clocks followed by address only; by multicast nothing of this is changed.
 2. *A path delay counts* until its newest measurement is 128 s old, or until
    sixteen in a row were over 10 ms. It is in doubt when the Syncs, or a new
    measurement, move by more than the lock allows (1 ms; up to 10 ms on a noisy
-   way): then the way or the clock's time has changed, and nobody can tell
-   which. One new measurement that agrees with it settles that, unless a much
-   shorter one had raised the doubt, as queueing only ever adds. Otherwise the
-   shortest of three new ones replaces it. If those are over 10 ms, there is
-   none.
+   way), and after a way that was too long. An exchange of messages gives the
+   clock's time whatever the length of the way, if that is alike in both
+   directions. So if the next one puts the clock's time where those of the last
+   30 s did, the way has changed, and its new length is known at once.
+   Otherwise one new measurement that agrees with the old settles it, or the
+   shortest of three replaces it. If those are over 10 ms, there is none.
+   While locked, the same shows a time that a creeping way has drawn off, by
+   over 0.3 ms (more on a noisy way), and it is put right.
 3. *It is locked* while a clock is followed, its Syncs come and agree, and it
    has a path delay that counts and is not in doubt. Otherwise not. One that
-   falls silent altogether is called locked for 6 s more. A clock
-   that no longer answers Delay_Reqs keeps the lock for those 128 s at most,
-   and `anyway ptp` says so meanwhile.
+   falls silent altogether is called locked for 6 s more. A clock that no
+   longer answers Delay_Reqs keeps the lock for those 128 s at most, and
+   `anyway ptp` says so meanwhile.
 4. *A clock is given up for another* when no time can be taken from it: its
    Announces stop; its Syncs do not come; or it has no path delay that counts,
    and refuses or does not answer Delay_Reqs (five in a row), or is over 10 ms
    away. This only if there is another. It is then not heard for 10 s, and up
-   to 60 s when that happens again. While there is a time, a better clock takes
-   over only once its Syncs come and it has answered a Delay_Req within 22 ms.
+   to 60 s when that happens again, but at once when no other is left. While
+   there is a time, a better clock takes over only once its Syncs come and it
+   has answered a Delay_Req within 20 ms, or 18 ms after it was given up as too
+   far. A clock that is over 10 ms away on average is never used, however good
+   it is.
 5. *Of two addresses of one clock*, the one in use stays in use until
    something asked of it fails; then the other is used, and the first is not
    gone back to while that one works.
 
-So a change of the way costs some 3 s without a time. A change too small for
-that is followed within sixteen path delays (some 16 s), and is in the time
-until then. Of a change in one direction alone half stays in it for good:
-nothing in PTP shows that.
+So a change of the way costs about 1 s without a time at 8 Syncs a second, and
+7 to 15 s at one a second. Where the way creeps, or changes several times within
+seconds, the time may be up to 1.4 ms off while locked; in hours of random
+changes every 5 s it was over 1 ms off for 0.5 % of the time, and 3.2 ms at worst
+(simulated). Of a change in one direction alone half stays in the time for good:
+nothing in PTP shows that. Where one direction is held up for a while, as by
+this machine's own busy line, the time stays right for the first sixteen path
+delays.
 
 The other end is `--ptp-unicast-serve`: while this machine's clock leads, it
 gives its time to those that ask. Its multicast goes on as it was, for the
@@ -913,17 +923,19 @@ devices on its own subnet.
   then 60 s at a time, and Syncs only when it asks this clock by its name,
   which it learns from the first answer. A listed one gets up to 300 s.
 - **How many.** 64 machines, with a place kept for each listed one; 2 at one
-  address. A machine that is served is not put out for another.
+  address. A machine that is served is not put out for another. One that starts
+  again holds a second place for up to a minute, so after a power cut of more
+  than some 30 machines the last may wait that long.
 - **What it sends each.** About 1.3 kB a second at the usual rates (8 Syncs
   and an Announce a second), and an answer a second; at most 16 Syncs a second.
 - **On a busy link.** A Sync is timed as it leaves, not as it is sent, however
   long it waited in the queue: the Follow_Up goes when the system has said the
   time (Linux). Without that there is no Follow_Up, so no guessed time. Only
-  where the driver never says it, or the system keeps it from programs without
+  until the first time has been said, where the driver never says it, or the system keeps it from programs without
   privilege (`net.core.tstamp_allow_data` 0), and on macOS and Windows, is the
   time of the send call given, which is off by as long as the Sync waited. A
   machine of which three Syncs in a row did not leave within 1 s is taken to
-  be gone, and is sent one every 2 s until one leaves.
+  be gone, and is sent one after 0.25 s, then up to 2 s apart, until one leaves.
 - **Another PTP program.** It does not start beside one. One started later
   gets none of the messages sent to this machine's address; on Linux `anyway
   ptp` says that it is there.
