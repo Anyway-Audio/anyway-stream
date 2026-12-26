@@ -363,7 +363,7 @@ impl Browser {
     }
 
     /// Holds at most `limits` of what is announced over SAP from now on
-    /// ([`Directory::set_limits`]): for a program with little memory, right
+    /// ([`Directory::set_limits`], which says what is held beyond them): for a program with little memory, right
     /// after [`Browser::start`].
     pub fn limit_announcements(&mut self, limits: DirectoryLimits) {
         self.directory.set_limits(limits);

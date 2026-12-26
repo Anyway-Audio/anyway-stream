@@ -57,6 +57,8 @@ pub(crate) struct FrameGuard {
     suspect: Option<(Heard, u32)>,
     /// The stream is in another format; the frames of its packets.
     wrong: Option<u32>,
+    /// The latest step from one packet to the next was as described.
+    fitted: bool,
 }
 
 impl FrameGuard {
@@ -85,11 +87,13 @@ impl FrameGuard {
         };
         if fits {
             self.wrong = None;
+            self.fitted = true;
             return Verdict::Fits;
         }
         if packets != 1 {
             return self.as_before();
         }
+        self.fitted = false;
         let Some(bits) = frame_bits(last.bytes, moved) else {
             return self.as_before();
         };
@@ -117,6 +121,16 @@ impl FrameGuard {
             Verdict::Fits => now.frames,
             Verdict::Found(_, sent) | Verdict::Wrong(sent) => sent,
         }
+    }
+
+    /// Whether the stream is found to be in another format than described.
+    pub(crate) fn is_wrong(&self) -> bool {
+        self.wrong.is_some()
+    }
+
+    /// Whether the latest packets say that it is in the format described.
+    pub(crate) fn is_right(&self) -> bool {
+        self.fitted
     }
 
     fn as_before(&self) -> Verdict {
