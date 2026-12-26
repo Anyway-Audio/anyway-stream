@@ -761,8 +761,9 @@ struct Shared {
     announces: AtomicU64,
     accepted: AtomicU64,
     /// Requests by address dropped before the clock saw them
-    /// ([`by_address::Sieve`]): too many, and from addresses not listed.
-    sieved: [AtomicU64; 2],
+    /// ([`by_address::Sieve`]): too many, from addresses not listed, and not
+    /// for this clock.
+    sieved: [AtomicU64; 3],
     stale_read: AtomicU64,
     own_announces: AtomicU64,
     syncs: AtomicU64,
@@ -2609,9 +2610,10 @@ impl PtpService {
     /// `None` when it was not asked to, or may not serve at all.
     pub fn unicast_serving(&self) -> Option<UnicastServing> {
         let mut serving = recover(&self.clock.clock).unicast_serving(local_now_ns())?;
-        let [too_many, not_listed] = &self.clock.sieved;
+        let [too_many, not_listed, not_for_us] = &self.clock.sieved;
         serving.ignored_too_many += too_many.load(Ordering::Relaxed);
         serving.ignored_not_listed += not_listed.load(Ordering::Relaxed);
+        serving.ignored_not_for_us += not_for_us.load(Ordering::Relaxed);
         Some(serving)
     }
 
@@ -3234,10 +3236,11 @@ fn spawn_receiver(
                             let now = local_now_ns();
                             if let Err(why) = sieve.passes(message, addressing.source, reach, now) {
                                 clock.classify(message);
-                                let [too_many, not_listed] = &clock.sieved;
+                                let [too_many, not_listed, not_for_us] = &clock.sieved;
                                 let count = match why {
                                     by_address::Sieved::NotListed => not_listed,
-                                    _ => too_many,
+                                    by_address::Sieved::Unreadable => not_for_us,
+                                    by_address::Sieved::TooMany => too_many,
                                 };
                                 count.fetch_add(1, Ordering::Relaxed);
                                 continue;

@@ -13,8 +13,8 @@
 //! the middle of the call taken, at once, as for the clock's multicast Syncs.
 //!
 //! What is sent to an address that nobody answers for waits in the system
-//! and never leaves, nor is it stamped. A client of which that is so for
-//! [`UNSTAMPED`] Syncs in a row, each [`LATE_NS`] old, is taken to be gone:
+//! and never leaves, nor is it stamped. A client of which that is so
+//! [`UNSTAMPED`] times in a row, [`LATE_NS`] each, is taken to be gone:
 //! it is sent one now and then until one leaves. Otherwise what waits for
 //! the dead would take the socket's room from the living.
 
@@ -24,8 +24,9 @@ use super::*;
 const LATE_NS: i64 = 1_000_000_000;
 /// It is waited for this long, as a sign of life.
 const KEPT_NS: i64 = 10_000_000_000;
-/// Syncs in a row whose stamp did not come after which a client is taken to
-/// be gone.
+/// Times in a row that no stamp came after which a client is taken to be
+/// gone. Syncs sent within half of [`LATE_NS`] count once: a queue that
+/// drops some may drop a few in a row.
 const UNSTAMPED: u32 = 3;
 /// Syncs to one address that may wait for their stamp at a time: at 16 a
 /// second they are a quarter of a second.
@@ -48,6 +49,7 @@ struct Waiting {
 struct Unstamped {
     to: Ipv4Addr,
     in_a_row: u32,
+    counted_ns: i64,
     /// None is sent until then, and for how long the last time.
     until_ns: i64,
     wait_ns: i64,
@@ -74,12 +76,17 @@ impl Book {
                 self.unstamped.push(Unstamped {
                     to: sync.to,
                     in_a_row: 0,
+                    counted_ns: now_ns - LATE_NS,
                     until_ns: now_ns,
                     wait_ns: GONE_NS.0 / 2,
                 });
                 self.unstamped.len() - 1
             });
             let client = &mut self.unstamped[n];
+            if now_ns - client.counted_ns < LATE_NS / 2 {
+                continue;
+            }
+            client.counted_ns = now_ns;
             client.in_a_row += 1;
             if client.in_a_row >= UNSTAMPED {
                 client.wait_ns = (client.wait_ns * 2).min(GONE_NS.1);
@@ -115,7 +122,12 @@ impl Book {
             .waiting
             .iter()
             .position(|s| s.to == to && s.sequence == sequence)?;
-        Some(self.waiting.swap_remove(n))
+        let sync = self.waiting.swap_remove(n);
+        // What was sent to it before is not still in the queue: it was
+        // dropped there, and says nothing of the client.
+        self.waiting
+            .retain(|other| other.to != to || other.call.0 > sync.call.0);
+        Some(sync)
     }
 }
 
@@ -322,6 +334,30 @@ mod tests {
         let (_, live, _) = minute(1_500);
         println!("queue 1500 ms: {live} to the live");
         assert!(live > 60, "{live}");
+    }
+
+    /// A queue that drops one in four: the client is sent on all the same.
+    /// Before: pauses of 6.5 s at one in five, 12.5 s at three in ten.
+    #[test]
+    fn syncs_that_a_queue_drops_do_not_stop_the_next() {
+        let mut book = Book::default();
+        let (mut sent, mut longest, mut last, mut seed) = (0, 0, 0, 7u32);
+        for n in 0..4_800i64 {
+            let now = n * 125 * MS;
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            if !send(&mut book, LIVE, n as u16, now) {
+                continue;
+            }
+            sent += 1;
+            if (seed >> 16) % 4 != 0 {
+                longest = longest.max(now - last);
+                last = now;
+                assert!(book.left(LIVE, n as u16).is_some());
+            }
+        }
+        println!("{sent} of 4800 sent, longest gap {} ms", longest / MS);
+        assert!(sent > 4_700, "{sent}");
+        assert!(longest <= 2_500 * MS, "{longest}");
     }
 
     /// What the review found on 2026-12-26: 512 sends took 560 ms while the

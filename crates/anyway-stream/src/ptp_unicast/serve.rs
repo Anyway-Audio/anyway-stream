@@ -16,14 +16,16 @@
 //! second to an address, and 64 in all to neighbours. A neighbour that is
 //! new gets Syncs only when it asks this clock by its name, which it knows
 //! from the first grant: whoever forges a neighbour's address from beyond
-//! the link, and does not see the answer, gets it ten Announces.
+//! the link, and does not see the answer, gets it ten Announces for a
+//! message, however often.
 //!
 //! A neighbour that is not listed is granted 10 s at first, and then 60 s
 //! at a time once it has asked again 3 s later or more. That second message
-//! proves nothing, as it can be forged like the first. So, for somebody on
-//! the link who sends two messages of 102 octets in a neighbour's name, that
-//! neighbour gets up to 61 s of messages: some 80 kB at 8 Syncs a second,
-//! 150 kB at 16, the most that is granted. For one message it is 10 s. At
+//! proves nothing, as it can be forged like the first by somebody on the
+//! link, who hears this clock's name; without the name it changes nothing.
+//! So, for two messages of 102 octets in a neighbour's name, that neighbour
+//! gets up to 70 s of messages: some 88 kB at 8 Syncs a second, 168 kB at 16,
+//! the most that is granted. For one message it is 10 s. At
 //! most 16 first grants stand at a time; by asking again, such a forger can
 //! hold every place but those kept for the listed, [`MAX_CLIENTS`] in all,
 //! and new neighbours are refused meanwhile. All of it stays on the link.
@@ -136,6 +138,8 @@ pub struct UnicastServing {
     pub ignored_not_listed: u64,
     /// Messages not answered: more than are answered.
     pub ignored_too_many: u64,
+    /// Messages not answered: of another PTP domain, or not readable.
+    pub ignored_not_for_us: u64,
     /// Delay_Reqs not answered: more than were granted.
     pub delay_reqs_refused: u64,
 }
@@ -157,6 +161,10 @@ impl std::fmt::Display for UnicastServing {
                 "not answered: from another subnet and not listed",
             ),
             (self.ignored_too_many, "not answered: too many"),
+            (
+                self.ignored_not_for_us,
+                "not answered: of another PTP domain, or not readable",
+            ),
             (self.delay_reqs_refused, "Delay_Reqs over the rate granted"),
         ] {
             if count > 0 {
@@ -512,7 +520,9 @@ impl Grantor {
         };
         let client = &mut self.clients[n];
         client.heard_ns = now_ns;
-        client.proven |= now_ns.saturating_sub(client.since_ns) >= PROVEN_NS;
+        // Not by a request that does not name this clock: who forges it from
+        // beyond the link does not know the name, however often it asks.
+        client.proven |= named && now_ns.saturating_sub(client.since_ns) >= PROVEN_NS;
         let most = match (client.listed, client.proven) {
             (true, _) => MAX_GRANT_S,
             (false, true) => NEIGHBOUR_GRANT_S,
