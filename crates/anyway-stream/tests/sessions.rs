@@ -560,9 +560,9 @@ fn a_stream_is_withdrawn_once_however_it_ends() {
     let began = Instant::now();
     SendSession::withdraw_all(&mut senders);
     drop(senders);
-    // One by one: 640 ms.
+    // One by one they can't take less than 640 ms, on any machine.
     let took = began.elapsed();
-    assert!(took < Duration::from_millis(400), "{took:?}");
+    assert!(took < Duration::from_millis(620), "{took:?}");
     assert_eq!(withdrawals(&listener, "session together", 48), 48);
 }
 

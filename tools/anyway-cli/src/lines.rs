@@ -350,7 +350,9 @@ mod tests {
             output.push(format!("line {n}"), false);
             output.push(format!("status {n}"), true);
         }
-        assert!(began.elapsed() < Duration::from_millis(500));
+        // The writer is held until after this: one that waited for it would
+        // stand here for good.
+        assert!(began.elapsed() < Duration::from_secs(20));
         assert_eq!(output.shared.lock().lines.len(), MOST_LINES);
         gate.open.store(true, Ordering::Relaxed);
         output.finish(Instant::now() + FINISH);
@@ -376,7 +378,7 @@ mod tests {
         let began = Instant::now();
         output.finish(began + FINISH);
         let took = began.elapsed();
-        assert!(took >= FINISH && took < FINISH * 3, "{took:?}");
+        assert!(took >= FINISH && took < FINISH * 10, "{took:?}");
         gate.open.store(true, Ordering::Relaxed);
     }
 

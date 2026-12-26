@@ -6,6 +6,6 @@
 # make them again is in crates/anyway-stream/tests/conformance_statement.rs.
 product = "stream"
 name = "Anyway Stream"
-version = "0.1.0-beta.14"
+version = "0.1.0-beta.15"
 setting = "--conformance"
 flags = "docs/COMMAND.md"

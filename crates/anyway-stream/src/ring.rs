@@ -2425,15 +2425,18 @@ mod tests {
     #[test]
     fn lanes_change_hands_under_a_writer_and_readers_with_no_scrap_heard() {
         use std::sync::atomic::AtomicBool;
-        let (mut writer, reader) = some(3, 1024, &[0, 1]);
+        const SETS: [&[u16]; 7] = [&[0, 1], &[1, 2], &[2], &[2, 0], &[0], &[], &[0, 1, 2]];
+        let (mut writer, mut reader) = some(3, 1024, &[0, 1]);
         let channels = writer.channels();
         let done = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(AtomicU64::new(0));
+        // What each reader heard of each channel, as it goes.
+        let heard: Arc<[[AtomicU64; 3]; 2]> = Arc::default();
         let readers: Vec<_> = (0..2)
-            .map(|_| {
+            .map(|n| {
                 let (mut reader, done) = (reader.clone(), done.clone());
+                let all = heard.clone();
                 std::thread::spawn(move || {
-                    let mut heard = [0u64; 3];
                     let mut out = [9.0; 3 * 100];
                     while !done.load(ORDER) {
                         let Some(head) = reader.head() else { continue };
@@ -2446,22 +2449,28 @@ mod tests {
                                         *sample == 0.0 || *sample == own,
                                         "channel {channel} sounds {sample}"
                                     );
-                                    heard[channel] += u64::from(*sample == own);
+                                    if *sample == own {
+                                        all[n][channel].fetch_add(1, ORDER);
+                                    }
                                 }
                             }
                         }
                     }
-                    heard
                 })
             })
             .collect();
         let asks = {
-            let (done, asked) = (done.clone(), asked.clone());
+            let (channels, done, asked) = (channels.clone(), done.clone(), asked.clone());
             std::thread::spawn(move || {
                 while !done.load(ORDER) {
-                    for used in [&[0, 1][..], &[1, 2], &[2], &[2, 0], &[0], &[], &[0, 1, 2]] {
+                    for used in SETS {
                         channels.set(ChannelSet::of(used.iter().copied())).unwrap();
                         asked.fetch_add(1, ORDER);
+                    }
+                    // All three kept for a moment now and then, for a machine
+                    // that runs the others only when this thread waits.
+                    if asked.load(ORDER).is_multiple_of(7 * 50) {
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                 }
             })
@@ -2469,14 +2478,25 @@ mod tests {
         let packet = own(3, 48);
         let began = Instant::now();
         let mut at = 0u32;
-        // Until the channels have changed hands 100 times too: on a machine
-        // with few cores these threads leave the asking one little.
-        while began.elapsed() < Duration::from_millis(1_500) || asked.load(ORDER) <= 100 {
+        // Until the channels have changed hands 100 times, and each reader
+        // has heard each, too: on a machine with few cores these threads
+        // leave the asking one little, and it may stand still at one set for
+        // most of the time.
+        let count = |heard: &[AtomicU64; 3]| heard.each_ref().map(|n| n.load(ORDER));
+        let each_heard = || heard.iter().all(|one| count(one).iter().all(|n| *n > 0));
+        while began.elapsed() < Duration::from_millis(1_500)
+            || asked.load(ORDER) <= 100
+            || !each_heard()
+        {
+            if readers.iter().any(|reader| reader.is_finished()) {
+                break; // It heard a scrap, and says so below.
+            }
             let ran = began.elapsed();
             if ran >= Duration::from_secs(60) {
                 // The other threads end too, not to slow the tests after.
                 done.store(true, ORDER);
-                panic!("{} turns in {ran:?}", asked.load(ORDER));
+                let heard = heard.each_ref().map(count);
+                panic!("{} turns in {ran:?}, heard {heard:?}", asked.load(ORDER));
             }
             // Now and then out of order, and now and then a jump.
             if at & 7 == 3 {
@@ -2488,8 +2508,29 @@ mod tests {
         done.store(true, ORDER);
         asks.join().unwrap();
         for reader in readers {
-            let heard = reader.join().expect("no channel heard as another");
-            assert!(heard.iter().all(|n| *n > 0), "each was heard: {heard:?}");
+            reader.join().expect("no channel heard as another");
+        }
+        // The ring they left: each set is heard whole, and nothing else.
+        for used in SETS {
+            channels.set(ChannelSet::of(used.iter().copied())).unwrap();
+            let mut first = at;
+            for _ in 0..1024 / 48 {
+                writer.put(at, &packet);
+                at = at.wrapping_add(48);
+            }
+            first = first.wrapping_add(48);
+            let mut out = [9.0; 3 * 48];
+            while first != at {
+                reader.read(first, &mut out);
+                for frame in out.chunks(3) {
+                    for (channel, sample) in (0u16..).zip(frame) {
+                        let own = f32::from(channel) + 1.0;
+                        let wanted = if used.contains(&channel) { own } else { 0.0 };
+                        assert_eq!(*sample, wanted, "channel {channel} of {used:?}");
+                    }
+                }
+                first = first.wrapping_add(48);
+            }
         }
     }
 

@@ -500,7 +500,7 @@ mod tests {
     /// whatever the paths do, all is as before, bit for bit.
     #[test]
     fn with_no_path_lost_nothing_is_changed() {
-        for seed in 0..40 {
+        for seed in crate::seeds::seeds(0, 40) {
             let (paths, (new, old, same)) = any(seed, 60, false);
             assert!(same, "seed {seed}: {paths:#?}");
             assert_eq!((new.ppm, new.line_ms), (old.ppm, old.line_ms), "{seed}");
