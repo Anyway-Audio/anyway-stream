@@ -39,6 +39,18 @@ under them and stay as written.
   SSRC is not taken, as nothing tells it from another sender.
 - **Added** (`anyway-stream`) `LegCounts::format_differs` and `LegDisagreement::Format`.
 
+### Fixed: a stranger on one path of a redundant pair was let in by two seconds of silence
+
+- When another sender used the address of a pair's second path, 0.1 s of silence from the true sender let
+  it in, and it stayed after the true one was back (beta.14 and 15 too). Now a sender heard beside the stream
+  for a second or more is not played when the stream falls silent; one that came just before may be a restart
+  and is, but the true sender takes its place again within about 0.1 s of coming back.
+- A sender that restarts under a new SSRC is back as soon as before, on both paths or one.
+- **Changed:** two paths with two SSRCs are no pair (ST 2022-7), and where the stream's own path is cut the
+  other is no longer played in its place. The session says so, **added** (`anyway-stream`)
+  `ReceiveEvent::LegNotFollowed`, and `ReceiveSession::follow_leg()` plays it all the same, for a program
+  that knows from the announcement which sender is the right one.
+
 ### Fixed: one sender could keep every new device off the list (SAP)
 
 - The list has 1,024 places (4 MiB), and they went to the first who came: one host with that many

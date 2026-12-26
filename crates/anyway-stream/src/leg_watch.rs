@@ -95,6 +95,8 @@ pub(crate) struct LegWatch {
     lost_said: bool,
     /// `only_here` was settled since every leg fell silent.
     settled: bool,
+    /// [`ReceiveEvent::LegNotFollowed`] was said of this silence.
+    refused_said: bool,
 }
 
 impl LegWatch {
@@ -109,6 +111,7 @@ impl LegWatch {
             protected: false,
             lost_said: false,
             settled: false,
+            refused_said: false,
         }
     }
 
@@ -128,6 +131,11 @@ impl LegWatch {
         mut say: impl FnMut(ReceiveEvent),
     ) {
         let grace = merger.silent_ns();
+        let refused = (0..self.count).find(|&leg| merger.not_followed(leg, now_ns));
+        if let Some(leg) = refused.filter(|_| !self.refused_said) {
+            say(ReceiveEvent::LegNotFollowed { leg });
+        }
+        self.refused_said = refused.is_some();
         let mut states = [LegState::Absent; MAX_LEGS];
         for (leg, state) in states.iter_mut().enumerate().take(self.count) {
             *state = merger.leg_state(leg, now_ns);

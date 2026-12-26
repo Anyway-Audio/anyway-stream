@@ -104,6 +104,24 @@
 //!   under a new SSRC). Held packets are not kept: the slower
 //!   leg's copies bring them.
 //!
+//! A stranger. A sender that restarts stops being the one it was, so an SSRC
+//! that a leg brought *beside* the stream, for [`DISAGREE_AFTER_NS`] while
+//! another leg delivered it, is another sender's, and the rules above do
+//! not follow it when the stream falls silent (unless both legs bring it):
+//! the merger hands on nothing ([`Merger::not_followed`]) until the stream
+//! is back, a new SSRC comes, or it is told which leg to take
+//! ([`Merger::choose`]). One seen beside it for less than that is followed as a
+//! restart, since it may be one. Then, if the SSRC the stream had before
+//! comes back on a leg that never brought the new one, at about its place in
+//! real time, for a run of [`FOLLOW_AFTER`] packets and
+//! [`FOLLOW_FLOOR_NS`], it was no restart, and the stream goes back to it
+//! although the other is still delivered. (A path that is merely late by
+//! more than the ring brings the old stream too, but behind its place.) What
+//! cannot be known: which of two is the right one where the stranger was
+//! heard first, or where the true sender comes back under a new SSRC while a
+//! stranger is followed. Only the SSRC tells here: a stranger with the
+//! stream's own is judged by the rules above.
+//!
 //! A sender restart is outside the hitless guarantee: it breaks the audio
 //! anyway. In steady state the merger is never worse than one leg. A
 //! restart with no other fault loses at most the larger of the difference
@@ -926,6 +944,12 @@ struct Leg {
     /// agreement for [`DOWN_FLOOR_NS`]-ish (the down time) only, and is
     /// cleared when another leg brings the stream or the leg goes away.
     held_mark: Option<(u32, u32, i64)>,
+    /// The SSRC it brought beside the stream, for a second or more while
+    /// another leg delivered that: another sender's, not a restart.
+    beside: Option<u32>,
+    /// Packets in a row of the stream before the last change of SSRC, and
+    /// the media time they span: that sender is back.
+    back: (u32, u64),
     /// When it last brought the stream (a packet handed on, or a copy of
     /// one in the current epoch): its path has carried the stream, so a
     /// new stream on it is that path's sender restarting.
@@ -954,6 +978,8 @@ impl Leg {
             run: 0,
             run_frames: 0,
             held_mark: None,
+            beside: None,
+            back: (0, 0),
             brought: None,
             away: false,
             again: None,
@@ -1044,6 +1070,11 @@ pub(crate) struct Merger {
     /// The leg whose packet started the stream or made the last restart
     /// followed.
     restarted_by: Option<usize>,
+    /// The stream before a change of SSRC that was taken for a restart: its
+    /// newest packet, when that came, and when it was left.
+    left: Option<(Head, i64, i64)>,
+    /// The leg whose stream is to be taken next ([`Merger::choose`]).
+    chosen: Option<usize>,
     /// Copies disagreed under [`Disagreement::Stop`].
     stopped: bool,
 }
@@ -1090,6 +1121,8 @@ impl Merger {
             newest_at: None,
             restarted_at: None,
             restarted_by: None,
+            left: None,
+            chosen: None,
             stopped: false,
         }
     }
@@ -1117,6 +1150,8 @@ impl Merger {
             l.told = false;
             l.end_run();
             l.held_mark = None;
+            l.beside = None;
+            l.back = (0, 0);
             l.brought = None;
             l.away = false;
             l.again = None;
@@ -1127,6 +1162,7 @@ impl Merger {
         self.newest_at = None;
         self.restarted_at = None;
         self.restarted_by = None;
+        (self.left, self.chosen) = (None, None);
         self.stopped = false;
     }
 
@@ -1248,6 +1284,57 @@ impl Merger {
         self.legs[leg].differs_since.is_some()
     }
 
+    /// The stream is the one leg `leg` brings: taken with the leg's next
+    /// packet, whatever the others bring, whose streams are then others'.
+    /// For who knows more than the packets say (an announcement, an
+    /// address).
+    pub(crate) fn choose(&mut self, leg: usize) {
+        self.chosen = (leg < self.legs.len()).then_some(leg);
+    }
+
+    /// Whether the stream is silent while leg `leg` brings another sender's,
+    /// not followed because it was heard beside the stream. Not for a while
+    /// more than the leg-silent time, as both may have ended.
+    pub(crate) fn not_followed(&self, leg: usize, now_ns: i64) -> bool {
+        let within = |at: Option<i64>, ns| at.is_some_and(|at| now_ns.saturating_sub(at) <= ns);
+        let l = &self.legs[leg];
+        l.beside.is_some()
+            && l.beside == Some(l.guard.0)
+            && within(l.heard, self.silent_ns)
+            && !within(self.newest_at, 3 * self.silent_ns)
+    }
+
+    /// Whether leg `leg`, which brought `h`, brings the sender back that the
+    /// stream was left for another's by mistake: see the module's text.
+    fn comes_back(&self, leg: usize, h: Head, now: i64) -> bool {
+        let Some((last, last_at, left_at)) = self.left else {
+            return false;
+        };
+        let l = &self.legs[leg];
+        let (run, frames) = l.back;
+        if h.ssrc != last.ssrc
+            || run < FOLLOW_AFTER
+            || frames < self.follow_frames
+            || l.brought.is_some_and(|at| at >= left_at)
+        {
+            return false;
+        }
+        let passed_ns = i128::from(now.saturating_sub(last_at));
+        let due = passed_ns * i128::from(self.config.sample_rate) / 1_000_000_000;
+        // Late, if on the timeline it had; begun again if on another.
+        let late = due + i128::from(behind(last, h));
+        self.merged.continues(last, h).is_none() || late <= i128::from(self.window_frames)
+    }
+
+    /// The streams the legs other than `leg` bring are other senders'.
+    fn others_are_beside(&mut self, leg: usize, ssrc: u32) {
+        for (other, l) in self.legs.iter_mut().enumerate() {
+            if other != leg && l.heard.is_some() && l.guard.0 != ssrc {
+                l.beside = Some(l.guard.0);
+            }
+        }
+    }
+
     /// How leg `leg` is doing at local time `now_ns`.
     pub(crate) fn leg_state(&self, leg: usize, now_ns: i64) -> LegState {
         let l = &self.legs[leg];
@@ -1316,6 +1403,24 @@ impl Merger {
         let slot = h.sequence as usize & (self.table.len() - 1);
         let held = self.table[slot].holds(h);
         let rel = self.merged.relate(h);
+        let back = &mut self.legs[leg].back;
+        *back = match self.left {
+            Some((last, ..)) if last.ssrc == h.ssrc => (
+                back.0.saturating_add(1),
+                back.1.saturating_add(h.frames.into()),
+            ),
+            _ => (0, 0),
+        };
+        let chosen = self.chosen.take_if(|chosen| *chosen == leg).is_some();
+        let another = matches!(rel, Rel::Old(_) | Rel::Disc);
+        if another && (chosen || self.comes_back(leg, h, now)) {
+            let offer = self.emit(leg, slot, h, Rel::Disc, digest, now);
+            self.legs[leg].beside = None;
+            self.others_are_beside(leg, h.ssrc);
+            (self.left, self.epoch_start) = (None, None);
+            (self.restarted_at, self.restarted_by) = (Some(now), Some(leg));
+            return offer;
+        }
         // Before its own newest: late, repeated, or the stream went back.
         let again = matches!(own, Rel::Behind(_));
         if again {
@@ -1396,7 +1501,10 @@ impl Merger {
                     self.legs[leg].held_mark = Some((h.ssrc, base(h), now));
                     offer
                 }
-                _ => {
+                why => {
+                    if let (Hold::Ssrc, Some(newest)) = (why, self.merged.newest) {
+                        self.left = Some((newest, self.newest_at.unwrap_or(now), now));
+                    }
                     let offer = self.emit(leg, slot, h, Rel::Disc, digest, now);
                     // Only a return to the old stream has a past handed on
                     // to keep out; a new stream's earlier packets, held
@@ -1619,7 +1727,8 @@ impl Merger {
         if why == Hold::Timestamp && self.brings(leg) {
             return !self.another_delivers(leg, now);
         }
-        if self.run_followed(leg, h, now) {
+        let stranger = self.legs[leg].beside == Some(h.ssrc);
+        if !stranger && self.run_followed(leg, h, now) {
             return true;
         }
         let stream = (h.ssrc, base(h));
@@ -1774,6 +1883,7 @@ impl Merger {
 
     /// Held back, not kept: the leg no longer delivers the stream.
     fn hold(&mut self, leg: usize, now: i64, why: Hold) -> Offer {
+        let beside = why == Hold::Ssrc && self.another_delivers(leg, now);
         let l = &mut self.legs[leg];
         l.delivered = None;
         l.counts.held_back += 1;
@@ -1793,6 +1903,9 @@ impl Merger {
             // another sender). A sender restart on it is decided within
             // its run, long before.
             l.brought = None;
+        }
+        if l.told && beside {
+            l.beside = Some(l.guard.0);
         }
         Offer::HeldBack
     }
@@ -2752,14 +2865,18 @@ mod tests {
             assert_eq!((c.held_back, c.disagreements), (2000, 1), "{what}");
             assert_eq!(m.counts().restarts, 0, "{what}");
             // The primary first: its stream, then leg 1's (leg 1's packet
-            // i comes at i + 1 ms, the primary's last at 1999 ms). Leg 1
-            // never brought the stream, so under another SSRC or another
-            // base alike (stage 4 rulings), at the FOLLOW_AFTER-th packet
+            // i comes at i + 1 ms, the primary's last at 1999 ms). Under
+            // another SSRC, heard beside the stream for two seconds, never.
+            // Leg 1 never brought the stream, so under another
+            // base (stage 4 rulings) at the FOLLOW_AFTER-th packet
             // (50 ms of 1 ms packets, the time floor too) of a run that
             // starts over at each packet the primary hands on: its last
             // comes just before leg 1's 1998.
             let (m, results) = disagreeing(&other, &primary, 0);
-            let from = 1998 + FOLLOW_AFTER as usize - 1;
+            let from = match what {
+                "ssrc" => n,
+                _ => 1998 + FOLLOW_AFTER as usize - 1,
+            };
             let mut expected: Vec<_> = (0..2000).map(|i| (0, i)).collect();
             expected.extend((from..n).map(|i| (1, i)));
             assert_eq!(firsts(&results), expected, "{what}");
@@ -2776,7 +2893,7 @@ mod tests {
                 "{what}"
             );
             assert_eq!(c.disagreements, 1, "{what}");
-            assert_eq!(m.counts().restarts, 1, "{what}");
+            assert_eq!(m.counts().restarts, u64::from(from < n), "{what}");
         }
     }
 
@@ -4437,9 +4554,9 @@ mod tests {
 
     /// Stage 4, I4 (b): after a 7b degrade at 125 us packets (leg 0 cut,
     /// leg 1's other SSRC followed), leg 0 comes back with the old stream.
-    /// Repeated 10 ms pauses of leg 1, now the leg played, do not move
-    /// the stream back and forth: leg 0's run is started over by each of
-    /// leg 1's packets and never reaches 50 ms.
+    /// It is played again at the end of its 50 ms run, as the sender the
+    /// stream was left for by mistake, and repeated 10 ms pauses of leg 1
+    /// then do not move the stream back and forth.
     #[test]
     fn after_a_degrade_the_returning_leg_does_not_flap_on_short_pauses() {
         let frames = 6;
@@ -4455,12 +4572,15 @@ mod tests {
         let x = stream(0x20, 1, 0, frames, n);
         let mut m = Merger::new(config(ReceiverClass::A, false, frames));
         let mut followed_x = None;
+        // At the end of its 50 ms run, each.
+        let run = (FOLLOW_FLOOR_NS / p) as usize;
         for i in 0..n {
             let at = i as i64 * p;
             if i < cut || i >= back {
                 let o = m.offer(0, &s[i], at);
                 if i >= back {
-                    assert_eq!(o, Offer::HeldBack, "leg 0 back: {i}");
+                    let played = i + 1 >= back + run;
+                    assert_eq!(o == Offer::First, played, "leg 0 back: {i}");
                 }
             }
             if !pauses.iter().any(|&(a, b)| (a..b).contains(&i)) {
@@ -4470,10 +4590,9 @@ mod tests {
                 }
             }
         }
-        // Leg 1 followed once, at the end of its 50 ms run after the cut.
-        let run = (FOLLOW_FLOOR_NS / p) as usize;
+        // Leg 1 followed once, after the cut.
         assert_eq!(followed_x, Some(cut - 1 + run - 1));
-        assert_eq!(m.counts().restarts, 1);
+        assert_eq!(m.counts().restarts, 2);
     }
 
     /// One leg alone: the sender restarts with the same SSRC, then goes
@@ -5726,6 +5845,149 @@ mod books {
                 assert!(r.counts().misframed > 400, "{:?}", r.counts());
             }
         }
+    }
+
+    /// What a pair hands on, by SSRC, in each 100 ms: `legs(ms)` is the SSRC and place of what each
+    /// leg brings then. `choose` a leg at a time.
+    fn by_ssrc(
+        ms: i64,
+        packet_frames: i64,
+        choose: Option<(i64, usize)>,
+        legs: impl Fn(i64) -> [Option<(u32, i64)>; 2],
+    ) -> (Vec<Vec<u32>>, Merger) {
+        let mut m = Merger::new(config(2, packet_frames as u32));
+        let mut out = vec![Vec::new(); (ms / 100) as usize];
+        let per_ms = 48 / packet_frames;
+        for i in 0..ms * per_ms {
+            let now = i / per_ms;
+            if let Some((_, leg)) = choose.filter(|(at, _)| i == at * per_ms) {
+                m.choose(leg);
+            }
+            for (leg, brings) in legs(now).into_iter().enumerate() {
+                let Some((ssrc, place)) = brings else {
+                    continue;
+                };
+                let p = sized(ssrc, place * per_ms + i % per_ms, packet_frames);
+                let at = i * MS / per_ms + leg as i64;
+                let heard = &mut out[(now / 100) as usize];
+                if m.offer(leg, &p, at) == Offer::First && !heard.contains(&ssrc) {
+                    heard.push(ssrc);
+                }
+            }
+        }
+        (out, m)
+    }
+
+    /// The true sender (7) on one path, a stranger (9) on the other for longer than a second: 2 s
+    /// of silence do not let it in, and it is said. The true one is back at once; and so is one
+    /// that restarted meanwhile, under a new SSRC, as soon as ever.
+    #[test]
+    fn a_stranger_heard_beside_the_stream_is_not_let_in_by_a_silence() {
+        for packet_frames in [48, 6] {
+            for leg in [0, 1] {
+                let on = |leg: usize, a, b| if leg == 0 { [a, b] } else { [b, a] };
+                for back in [7, 8] {
+                    let (heard, m) = by_ssrc(6_000, packet_frames, None, |ms| {
+                        let true_one = match ms {
+                            0..2_000 => Some((7, ms)),
+                            2_000..4_000 => None,
+                            _ => Some((back, if back == 7 { ms } else { ms + 777 })),
+                        };
+                        on(leg, true_one, (ms >= 500).then_some((9, ms + 5_000)))
+                    });
+                    let what = format!("{packet_frames} frames, leg {leg}, back as {back}");
+                    assert!(heard[..20].iter().all(|h| *h == [7]), "{what}: {heard:?}");
+                    assert!(heard[20..40].iter().all(Vec::is_empty), "{what}: {heard:?}");
+                    let slack = usize::from(back == 8);
+                    assert!(
+                        heard[40 + slack..].iter().all(|h| *h == [back]),
+                        "{what}: {heard:?}"
+                    );
+                    assert!(!m.not_followed(1 - leg, 6_000 * MS));
+                }
+                let (_, m) = by_ssrc(3_000, packet_frames, None, |ms| {
+                    let stranger = (ms >= 500).then_some((9, ms + 5_000));
+                    on(leg, (ms < 2_000).then_some((7, ms)), stranger)
+                });
+                assert!(m.not_followed(1 - leg, 3_000 * MS));
+                assert!(!m.not_followed(leg, 3_000 * MS));
+            }
+        }
+    }
+
+    /// A stranger that came less than a second before may be the sender restarting, and is
+    /// followed; the true sender takes its place again within 100 ms, for good.
+    #[test]
+    fn a_true_sender_that_comes_back_takes_its_place_from_a_stranger() {
+        for true_leg in [0, 1] {
+            let (heard, _) = by_ssrc(8_000, 48, None, |ms| {
+                let gone = (2_000..4_000).contains(&ms) || (5_000..6_000).contains(&ms);
+                let legs = [
+                    (!gone).then_some((7, ms)),
+                    (ms >= 1_700).then_some((9, ms + 5_000)),
+                ];
+                if true_leg == 0 {
+                    legs
+                } else {
+                    [legs[1], legs[0]]
+                }
+            });
+            assert!(heard[21..40].iter().all(|h| *h == [9]), "{heard:?}");
+            assert_eq!(heard[40], [9, 7]);
+            assert!(heard[41..50].iter().all(|h| *h == [7]), "{heard:?}");
+            assert!(heard[50..60].iter().all(Vec::is_empty), "{heard:?}");
+            assert!(heard[60..].iter().all(|h| *h == [7]), "{heard:?}");
+        }
+    }
+
+    /// Restarts under a new SSRC: on both paths, on one with the other cut, and with a path so late
+    /// that it still brings the old stream for 1.5 s. Followed within 100 ms, and never back.
+    #[test]
+    fn a_true_restart_is_followed_as_fast_as_ever_and_for_good() {
+        let sent = |ms: i64| if ms < 3_000 { (7, ms) } else { (8, ms + 777) };
+        type Second = fn(i64) -> Option<i64>;
+        let seconds: [(&str, Second); 5] = [
+            ("both paths", Some),
+            ("one 10 ms later", |ms| (ms >= 10).then(|| ms - 10)),
+            ("one cut before", |ms| (ms < 2_500).then_some(ms)),
+            ("one cut for a while", |ms| {
+                (!(2_500..5_000).contains(&ms)).then_some(ms)
+            }),
+            ("one 1.5 s later", |ms| (ms >= 1_500).then(|| ms - 1_500)),
+        ];
+        for (what, second) in seconds {
+            for first in [0, 1] {
+                let (heard, _) = by_ssrc(7_000, 48, None, |ms| {
+                    let legs = [Some(sent(ms)), second(ms).map(sent)];
+                    if first == 0 {
+                        legs
+                    } else {
+                        [legs[1], legs[0]]
+                    }
+                });
+                assert!(heard[..30].iter().all(|h| *h == [7]), "{what}: {heard:?}");
+                assert!(heard[31..].iter().all(|h| *h == [8]), "{what}: {heard:?}");
+            }
+        }
+    }
+
+    /// Who knows better than the merger says which leg it is: at once, and it stays.
+    #[test]
+    fn the_leg_chosen_is_taken_and_kept() {
+        let legs = |ms: i64| [(ms < 2_000).then_some((7, ms)), Some((9, ms + 5_000))];
+        let (heard, _) = by_ssrc(4_000, 48, Some((3_000, 1)), legs);
+        assert!(heard[20..30].iter().all(Vec::is_empty), "{heard:?}");
+        assert!(heard[30..].iter().all(|h| *h == [9]), "{heard:?}");
+        // The stranger heard first is played; the other is chosen while both are there, and a
+        // silence of its does not bring the first back.
+        let (heard, _) = by_ssrc(6_000, 48, Some((2_000, 1)), |ms| {
+            let true_one = ms >= 100 && !(4_000..5_000).contains(&ms);
+            [Some((9, ms + 5_000)), true_one.then_some((7, ms))]
+        });
+        assert!(heard[..20].iter().all(|h| *h == [9]), "{heard:?}");
+        assert!(heard[21..40].iter().all(|h| *h == [7]), "{heard:?}");
+        assert!(heard[40..50].iter().all(Vec::is_empty), "{heard:?}");
+        assert!(heard[50..].iter().all(|h| *h == [7]), "{heard:?}");
     }
 
     /// The stream was found to be in another format; a new one comes, under

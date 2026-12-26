@@ -916,6 +916,8 @@ struct Legs {
     states: Box<[AtomicU8]>,
     /// Whether the stream was protected at the last look.
     protected: AtomicBool,
+    /// The leg asked for by [`ReceiveSession::follow_leg`], from 1; 0: none.
+    follow: AtomicU8,
 }
 
 /// No transit since last asked: a range whose low end is above its high.
@@ -1340,6 +1342,10 @@ impl Merging {
         source: Option<IpAddr>,
         reanchoring: Option<&mut Reanchoring>,
     ) -> Offer {
+        if self.shared.follow.load(Ordering::Relaxed) != 0 {
+            let asked = self.shared.follow.swap(0, Ordering::Relaxed);
+            self.merger.choose(usize::from(asked).wrapping_sub(1));
+        }
         let offer = self.merger.offer(leg, packet, arrival_ns);
         if matches!(offer, Offer::First | Offer::Copy) {
             if let (Some(now), Some(stamp)) = (now, packet.get(4..8)) {
@@ -2146,6 +2152,7 @@ impl ReceiveSession {
                     .collect(),
                 states: (0..legs.len()).map(|_| AtomicU8::new(0)).collect(),
                 protected: AtomicBool::new(false),
+                follow: AtomicU8::new(0),
             })
         });
         // Audio is read without this lock, and the counts can be; it
@@ -3196,6 +3203,25 @@ impl ReceiveSession {
         Some(byte_state(states.get(leg)?.load(Ordering::Relaxed)))
     }
 
+    /// Takes the stream leg `leg` brings for the one to play, from its next
+    /// packet on, although another leg brings another or it was not
+    /// followed ([`ReceiveEvent::LegNotFollowed`],
+    /// [`ReceiveEvent::LegsDisagree`]): for a program that knows from an
+    /// announcement or an address which sender is the right one. The other
+    /// legs' streams are then other senders', and a silence of this one does
+    /// not bring them back. False, and nothing asked, on one leg or for a leg
+    /// the session does not have.
+    pub fn follow_leg(&self, leg: usize) -> bool {
+        let Some(legs) = &self.legs else {
+            return false;
+        };
+        let has = leg < legs.states.len();
+        if has {
+            legs.follow.store(leg as u8 + 1, Ordering::Relaxed);
+        }
+        has
+    }
+
     /// Leg `leg`'s earliest and latest packets since last asked, in
     /// frames (as [`ReceiveSession::take_transit`] for the stream played,
     /// but over every copy that came on the leg, played or not): on two
@@ -3875,6 +3901,7 @@ pub(crate) mod tests {
                 transit: (0..legs).map(|_| AtomicU64::new(NO_TRANSIT)).collect(),
                 states: (0..legs).map(|_| AtomicU8::new(0)).collect(),
                 protected: AtomicBool::new(false),
+                follow: AtomicU8::new(0),
             }),
             foreign: [0; MAX_LEGS],
             senders: [None; MAX_LEGS],
@@ -4097,6 +4124,7 @@ pub(crate) mod tests {
                 transit: (0..2).map(|_| AtomicU64::new(NO_TRANSIT)).collect(),
                 states: (0..2).map(|_| AtomicU8::new(0)).collect(),
                 protected: AtomicBool::new(false),
+                follow: AtomicU8::new(0),
             }),
             foreign: [0; MAX_LEGS],
             senders: [None; MAX_LEGS],

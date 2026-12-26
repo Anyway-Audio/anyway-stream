@@ -811,6 +811,17 @@ pub enum ReceiveEvent {
         /// The allowance kept, in nanoseconds.
         allowance_ns: i64,
     },
+    /// The stream fell silent, and leg `leg` brings another sender's, under
+    /// another SSRC: heard beside the stream for a second or more, so not
+    /// that sender restarting, and not played. The stream is played again
+    /// when it is back, or a new one comes in its place. A program that
+    /// knows from the announcement that leg `leg` is the right one after all
+    /// says so with [`crate::receive_session::ReceiveSession::follow_leg`].
+    /// Said once each time.
+    LegNotFollowed {
+        /// The leg not followed, from 0.
+        leg: usize,
+    },
     /// Copies on leg `leg` carried other bytes than the copy played under
     /// the same SSRC, sequence number and timestamp (`copies` of them so
     /// far): the first copy to arrive is played. Said at most once a
@@ -1146,6 +1157,12 @@ impl fmt::Display for ReceiveEvent {
                  faster leg fails.",
                 *needed_ns as f64 / 1e6,
                 *allowance_ns as f64 / 1e6
+            ),
+            ReceiveEvent::LegNotFollowed { leg } => write!(
+                f,
+                "warning: the stream is silent. Leg {} carries another sender's (another SSRC), \
+                 which is not played.",
+                leg_name(*leg)
             ),
             ReceiveEvent::LegPayloadDiffers { leg, copies } => write!(
                 f,

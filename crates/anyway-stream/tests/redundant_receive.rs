@@ -438,6 +438,7 @@ impl Pair {
                         | ReceiveEvent::LegBack { .. }
                         | ReceiveEvent::LegTooLate { .. }
                         | ReceiveEvent::LegsDisagree { .. }
+                        | ReceiveEvent::LegNotFollowed { .. }
                         | ReceiveEvent::LegPayloadDiffers { .. }
                         | ReceiveEvent::LegInterfaceGone { .. }
                         | ReceiveEvent::LegInterfaceBack { .. }
@@ -1184,7 +1185,8 @@ fn a_pause_of_the_leg_played_does_not_move_the_stream_to_a_disagreeing_leg() {
 
 /// Design test 7, second half, the degrade ruled in the design (Q3):
 /// with the stream's own leg cut, the other leg's stream is taken, as a
-/// sender restart, after a gap.
+/// sender restart, after a gap, when it was heard beside it for less than a
+/// second: it may be one.
 #[test]
 fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
     judged(|| {
@@ -1197,7 +1199,7 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
         let n = 3000;
         let mut script = Script::new(n, 1);
         script.b_ssrc = SSRC + 1;
-        script.drop_a = (1500..n).collect();
+        script.drop_a = (800..n).collect();
         script.exact = false;
         let gaps = pair.send(&script);
         // Timed from its packets, the session tells a restart in its counts
@@ -1211,7 +1213,7 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
         // A gap from the cut until leg B's stream was taken, played as
         // silence, and nothing missing after it.
         assert!(!gaps.is_empty(), "a gap at the restart");
-        assert_eq!(gaps[0], 1500, "{gaps:?}");
+        assert_eq!(gaps[0], 800, "{gaps:?}");
         assert!(
             gaps.windows(2).all(|w| w[1] == w[0] + 1),
             "one gap: {gaps:?}"
@@ -1229,15 +1231,15 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
         // them not stored; every other packet was stored.
         let counts = pair.session.counts();
         println!("measured: {b:?} {counts:?}");
-        let held = b.ssrc_differs - 1500;
+        let held = b.ssrc_differs - 800;
         assert_eq!(b.ssrc_differs + b.first, n as u64, "{b:?}");
         assert_eq!(counts.other_senders, 50, "{counts:?}");
         assert_eq!(counts.packets, n as u64 - held - 49, "{counts:?}");
         // Bounded, as it depends on the order the two legs' packets are
         // read in: the merger follows leg B at the 50th of its packets in a
         // row with leg A not bringing the stream (the run starts over each
-        // time leg A does). Leg A's last packet, 1499, goes a tick before leg
-        // B's copy of it, so the run is leg B's 1498 to 1547 and 47 are held
+        // time leg A does). Leg A's last packet, 799, goes a tick before leg
+        // B's copy of it, so the run is leg B's 798 to 847 and 47 are held
         // after the cut (seen: 47). The gap the player saw may also take in a
         // packet stored late (at most the 5 `send` allows).
         assert!((45..=55).contains(&held), "{b:?}");
@@ -1247,6 +1249,40 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
             "gap {} for {gap} not stored: {b:?} {counts:?}",
             gaps.len()
         );
+    });
+}
+
+/// Heard beside the stream for longer, it is another sender's: not taken when
+/// the stream's own leg is cut, which is said, until the program asks for it.
+#[test]
+fn a_stranger_on_the_other_leg_is_not_played_unless_asked_for() {
+    judged(|| {
+        if !can_run(false) {
+            return;
+        }
+        let Some(mut pair) = Pair::groups([group(45), group(46)], [LO, LO]) else {
+            return;
+        };
+        let n = 3000;
+        let mut script = Script::new(n, 1);
+        script.b_ssrc = SSRC + 1;
+        script.drop_a = (1500..n).collect();
+        script.exact = false;
+        let gaps = pair.send(&script);
+        assert!((1500..n).all(|i| gaps.contains(&i)), "{gaps:?}");
+        let [_, b] = pair.legs();
+        assert_eq!((b.first, pair.session.counts().ssrc_changes), (0, 0));
+        let events = pair.leg_events();
+        let said = |e: &&ReceiveEvent| matches!(e, ReceiveEvent::LegNotFollowed { leg: 1 });
+        assert_eq!(events.iter().filter(said).count(), 1, "{events:?}");
+        // The program knows better.
+        assert!(!pair.session.follow_leg(2));
+        assert!(pair.session.follow_leg(1));
+        script.drop_a = (0..n).collect();
+        pair.send(&script);
+        let [_, b] = pair.legs();
+        assert!(b.first >= n as u64 - 5, "{b:?}");
+        assert_eq!(pair.session.counts().ssrc_changes, 1);
     });
 }
 
