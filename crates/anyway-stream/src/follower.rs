@@ -798,6 +798,16 @@ impl DelayFilter {
     }
 }
 
+/// See [`ByAddress::doubted`].
+#[derive(Debug)]
+struct Doubt {
+    /// Path delays (local time of the request, delay) measured since.
+    since: Vec<(i64, i64)>,
+    /// It began with a path delay shorter than the one held. Queueing only
+    /// ever adds, so another long one does not confirm the one held then.
+    shorter: bool,
+}
+
 /// What a follower by address ([`crate::ptp_unicast`]) goes by besides; its
 /// rules are in `docs/how-it-works.md`, "PTP by address". The way to its
 /// master leads through routers and may become another at any time, and the
@@ -808,9 +818,9 @@ struct ByAddress {
     /// to answer (log seconds); none is sent without.
     granted: Option<i8>,
     /// Set while the path delay held is in doubt: the lock was withdrawn
-    /// since it was measured, so the way, or the master's time, moved. It
-    /// holds what was measured since. No lock is claimed meanwhile.
-    doubted: Option<Vec<(i64, i64)>>,
+    /// since it was measured, so the way, or the master's time, moved. No
+    /// lock is claimed meanwhile.
+    doubted: Option<Doubt>,
     /// Path delays over [`MAX_PATH_DELAY_NS`] in a row.
     too_long: u32,
     /// The master waiting to take over is not to yet.
@@ -2886,7 +2896,7 @@ impl Follower {
                 self.agreed_at = None;
                 self.unlocked_samples = 0;
                 self.far_windows = 0;
-                self.doubt_delay();
+                self.doubt_delay(false);
                 // Measured from here on as when locking; this one too.
                 return false;
             }
@@ -3294,7 +3304,7 @@ impl Follower {
         let held = self.delay_reference;
         let bound = self.lock_bound_ns;
         let agrees = |delay: i64| held.is_some_and(|held| (delay - held).abs() <= bound);
-        let Some(since) = &mut by_address.doubted else {
+        let Some(doubt) = &mut by_address.doubted else {
             if usable {
                 let smallest = self.delays.push(tx_ns, delay.max(0));
                 if held.is_none() || agrees(smallest) {
@@ -3308,7 +3318,7 @@ impl Follower {
                     self.agreed_at = None;
                     self.unlocked_samples = 0;
                     self.far_windows = 0;
-                    self.doubt_delay();
+                    self.doubt_delay(held.is_some_and(|held| smallest < held));
                 }
             } else if too_long as usize >= DELAY_WINDOW {
                 // None of the last sixteen is one to use.
@@ -3316,17 +3326,17 @@ impl Follower {
             }
             return;
         };
-        if usable && agrees(delay.max(0)) {
+        if usable && !doubt.shorter && agrees(delay.max(0)) {
             // The way is as it was: the master's time moved, or it was noise.
             by_address.doubted = None;
             self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0)));
             return;
         }
-        since.push((tx_ns, delay));
-        if since.len() < DOUBTED_DELAYS {
+        doubt.since.push((tx_ns, delay));
+        if doubt.since.len() < DOUBTED_DELAYS {
             return;
         }
-        let since = std::mem::take(since);
+        let since = std::mem::take(&mut doubt.since);
         self.forget_delay();
         let mut smallest = None;
         for (at, delay) in since {
@@ -3353,11 +3363,14 @@ impl Follower {
     }
 
     /// By address, when the lock is withdrawn as the Syncs, or the path
-    /// delay, moved.
-    fn doubt_delay(&mut self) {
+    /// delay, moved; `shorter` as in [`Doubt`].
+    fn doubt_delay(&mut self, shorter: bool) {
         let held = self.delay_ns.is_some();
         if let Some(by_address) = self.by_address.as_mut().filter(|_| held) {
-            by_address.doubted = Some(Vec::new());
+            by_address.doubted = Some(Doubt {
+                since: Vec::new(),
+                shorter,
+            });
             self.pending_delay = None;
         }
     }

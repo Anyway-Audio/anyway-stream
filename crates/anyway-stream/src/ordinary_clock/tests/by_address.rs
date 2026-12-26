@@ -46,6 +46,8 @@ struct Server {
     /// Its clock against the simulated one: a rate, and what is added.
     drift: f64,
     offset_ns: i64,
+    /// It says that Delay_Reqs came up to this much later than they did.
+    late_ns: i64,
     /// Services it refuses.
     refuse: Vec<u8>,
     /// Requests heard: when, for what, for whom.
@@ -73,6 +75,7 @@ impl Server {
             back_ns: None,
             drift: 0.0,
             offset_ns: 0,
+            late_ns: 0,
             refuse: Vec::new(),
             requests: Vec::new(),
             cancels: Vec::new(),
@@ -132,7 +135,8 @@ impl Server {
                 ..self.header(ptp::DELAY_RESP, 0)
             };
             let message = Message::DelayResp {
-                receive_ns: self.time(at),
+                receive_ns: self.time(at)
+                    + i64::from(header.sequence_id.wrapping_mul(40_503)) * self.late_ns / 65_536,
                 requesting: header.source,
             };
             return vec![ptp::write(&reply, &message).unwrap()];

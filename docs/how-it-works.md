@@ -877,9 +877,10 @@ clocks followed by address only; by multicast nothing of this is changed.
    sixteen in a row were over 10 ms. It is in doubt when the Syncs, or a new
    measurement, move by more than the lock allows (1 ms; up to 10 ms on a noisy
    way): then the way or the clock's time has changed, and nobody can tell
-   which. One new
-   measurement that agrees with it settles that; three that do not replace it.
-   If those are over 10 ms, there is none.
+   which. One new measurement that agrees with it settles that, unless a much
+   shorter one had raised the doubt, as queueing only ever adds. Otherwise the
+   shortest of three new ones replaces it. If those are over 10 ms, there is
+   none.
 3. *It is locked* while a clock is followed, its Syncs come and agree, and it
    has a path delay that counts and is not in doubt. Otherwise not. One that
    falls silent altogether is called locked for 6 s more. A clock

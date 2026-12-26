@@ -325,10 +325,35 @@ fn a_second_clock_is_found_soon_while_the_first_gives_no_time() {
     assert!(worst < 10.0, "{worst}");
 }
 
+/// A server on a busy computer reads its Delay_Reqs up to 2.6 ms late, so
+/// the path delays spread by more than the lock's bound. The smallest is the
+/// right one: a large one that came first is not confirmed by the next large
+/// one. Before that was so: up to 1.1 ms off, now and then for good.
+#[test]
+fn path_delays_that_spread_settle_on_the_smallest() {
+    let (mut without, mut worst) = (0.0, 0);
+    for seed in 1..=20u64 {
+        let config = ClockConfig {
+            sequence_seed: seed,
+            ..config_for(&[IpAddr::V4(FIRST)])
+        };
+        let mut net = Routed::with(vec![Server::new(FIRST, 1, 128)], config);
+        net.servers[0].late_ns = 2_600_000;
+        net.wander_ns = 20_000;
+        net.locks_to(0, 20.0);
+        let at_first = net.see(20.0);
+        let later = net.see(300.0);
+        without += at_first.without_s + later.without_s;
+        worst = worst.max(later.worst_ns);
+    }
+    println!("20 starts: {without:.1} s without a time, then {worst} ns off at most");
+    assert!(without < 60.0, "{without}");
+    assert!(worst < 500_000, "{worst}");
+}
+
 /// Loss makes the gaps between Announces longer, and the time-out grew with
 /// them. Before: called locked for 8.7 s here, and over 15 s in a long random
-/// run, after the clock had
-/// stopped leading, on the rate it had.
+/// run, after the clock had stopped leading.
 #[test]
 fn a_clock_that_stops_is_not_called_locked_for_longer_after_loss() {
     for seed in 1..=10u64 {
