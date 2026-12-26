@@ -443,6 +443,9 @@ fn a_clock_sets_its_sending_interface_again_when_back_and_tries_again_until_it_w
         "never away"
     );
     assert_eq!(service.interface_resets(), 0, "nothing set while away");
+    // Away is said with the first port's group that sees it. Each looks once a second, and once
+    // more before it believes it: back sooner than that, the other never saw it go.
+    std::thread::sleep(2 * Duration::from_nanos((link::CHECK_NS + link::CONFIRM_NS) as u64));
     link::set_away_for_test(Ipv4Addr::LOCALHOST, false);
     let mut away_while_failing = true;
     let back = wait_for(

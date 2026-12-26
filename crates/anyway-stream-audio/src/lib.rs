@@ -23,6 +23,8 @@ use anyway_stream::ring::RingReader;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 
+mod card;
+mod input_priority;
 pub mod mixer;
 mod outputs;
 // Public for the allocation tests only: its tuning is not part of the API.
@@ -30,6 +32,8 @@ mod outputs;
 pub mod pace;
 
 use pace::{Direction, Pacer};
+
+pub use input_priority::InputPriority;
 
 pub use mixer::{
     feed_state, FeedConfig, FeedId, FeedSet, FeedState, Mixer, MixerCommand, MAX_FEEDS,
@@ -221,7 +225,31 @@ impl Display for ResyncDetail {
     }
 }
 
+/// Whether a feed has begun to sound ([`PlayerStats::start`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FeedStart {
+    /// It is not there yet: the feeds before it are still heard on its
+    /// outputs, and must stay with their channels. It may begin in any block,
+    /// also before this is acted on, or be in the middle of its fade.
+    #[default]
+    Waiting,
+    /// It has taken its outputs over: its fade in (5 ms) is done, and nothing
+    /// of the feeds before it is heard there any more. They and the channels
+    /// they read can go now, in the same moment. This stays so once the feed
+    /// is gone.
+    Began,
+    /// It was let go without having begun (taken back, refused, or gone with
+    /// the output, once that is dropped): the feeds before it kept their
+    /// outputs. An output whose card stands still says nothing until then.
+    Never,
+}
+
 /// What the playout loop is doing, readable from another thread.
+///
+/// A feed that waits ([`FeedStart::Waiting`]) is played all the same, unheard:
+/// all that is counted here (audio, silence, gaps, resyncs, raises) is then of
+/// audio nobody hears, and says nothing of the output.
 #[derive(Default)]
 pub struct PlayerStats {
     pub(crate) correction_ppb: AtomicI64,
@@ -239,6 +267,8 @@ pub struct PlayerStats {
     pub(crate) offset_us: AtomicI64,
     /// Times the offset had to be raised.
     pub(crate) offset_raises: AtomicU64,
+    /// [`FeedStart`], as a number.
+    pub(crate) start: AtomicU8,
     /// Runs of lost audio played, faded at their edges.
     pub(crate) gaps: AtomicU64,
     /// The worst lateness beyond what any delay covers, in microseconds,
@@ -263,6 +293,46 @@ pub struct PlayerStats {
 }
 
 impl PlayerStats {
+    /// Whether the feed has begun to sound. One load.
+    ///
+    /// How long that takes from [`Output::add`] is not fixed: on a card that
+    /// has run for 200 ms, a stream received already begins in the next
+    /// block, one that is new once its delay's worth has come. So don't take
+    /// a young feed for a silent one: to take back a feed nobody has heard,
+    /// use [`Output::remove_unheard`].
+    ///
+    /// Nor is there a longest: while another feed is heard on one of its
+    /// outputs, a feed waits until its stream is there. A stream of which
+    /// nothing comes in time to be heard never takes over; one that comes with holes does, after
+    /// 2 s at most of packets with no gap, and after 200 ms from a feed whose
+    /// own stream has brought nothing for 5 s (a feed whose stream has
+    /// brought no packet since it was added counts as gone at once, not
+    /// after 5 s). Alone on its outputs a feed
+    /// begins after 200 ms, silent or not.
+    pub fn start(&self) -> FeedStart {
+        match self.start.load(Ordering::Acquire) {
+            0 => FeedStart::Waiting,
+            1 => FeedStart::Began,
+            _ => FeedStart::Never,
+        }
+    }
+
+    /// Its feed is done with: [`FeedStart::Never`] unless it had begun.
+    pub(crate) fn never_began(&self) {
+        if self.start() == FeedStart::Waiting {
+            self.set_start(FeedStart::Never);
+        }
+    }
+
+    pub(crate) fn set_start(&self, start: FeedStart) {
+        let start = match start {
+            FeedStart::Waiting => 0,
+            FeedStart::Began => 1,
+            FeedStart::Never => 2,
+        };
+        self.start.store(start, Ordering::Release);
+    }
+
     /// (rate correction in ppm, distance from target in ms, resyncs)
     pub fn read(&self) -> (f64, f64, u64) {
         (
@@ -866,6 +936,16 @@ impl Control {
         self.collect();
     }
 
+    /// Whether it was sent.
+    fn remove_unheard(&mut self, id: FeedId) -> bool {
+        self.collect();
+        self.held.contains(&(id, false))
+            && self
+                .commands
+                .try_send(MixerCommand::RemoveUnheard(id))
+                .is_ok()
+    }
+
     /// Feeds sent and not yet retired.
     fn held(&self) -> usize {
         self.held.len()
@@ -1059,6 +1139,11 @@ impl Output {
     /// Starts playing a feed. Refused when the output already holds
     /// [`MAX_FEEDS`], or is too busy to take it. Feeds the output has let
     /// go of are dropped here.
+    ///
+    /// Once the output has run for 200 ms it knows its card, and a feed
+    /// begins as soon as its delay's worth of the stream is there: in the next
+    /// block, if that was received already. Before, or when the card has just
+    /// changed, the feed listens to the card first, for up to 200 ms.
     pub fn add(
         &mut self,
         config: FeedConfig,
@@ -1089,6 +1174,17 @@ impl Output {
     /// this now, it is sent on the next call to this or `add`.
     pub fn remove(&mut self, id: FeedId) {
         self.control.remove(id);
+    }
+
+    /// Takes a feed back if nothing of it has been heard yet; one that has
+    /// begun to sound plays on, as if this had not been called. Which it was,
+    /// its [`PlayerStats::start`] says later, once the output has played its
+    /// next block or, if it was just fading in, 5 ms and a block:
+    /// [`FeedStart::Never`] or [`FeedStart::Began`]. Until it does, keep the
+    /// feeds before it, and the channels of both. False if it was not asked,
+    /// the output being too busy (try again) or the feed gone or removed.
+    pub fn remove_unheard(&mut self, id: FeedId) -> bool {
+        self.control.remove_unheard(id)
     }
 }
 
@@ -1259,6 +1355,8 @@ fn start(
 /// A running input stream. Capture stops when this is dropped.
 pub struct Recorder {
     _stream: cpal::Stream,
+    _watchdog: input_priority::Watchdog,
+    priority: input_priority::Shared,
     /// Where the captured audio is read from, at `device_rate`.
     pub buffer: CaptureReader,
     /// The device's sample rate, in frames per second.
@@ -1266,6 +1364,13 @@ pub struct Recorder {
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
     pub description: String,
+}
+
+impl Recorder {
+    /// The priority of the thread that takes the audio, as [`Input::priority`].
+    pub fn priority(&self) -> InputPriority {
+        self.priority.get()
+    }
 }
 
 /// Starts capturing an input device into a buffer of `stream_channels`
@@ -1294,12 +1399,17 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         capture::buffer(stream_channels, device_rate, device_rate as usize * 2);
     let mut scratch: Vec<f32> = Vec::with_capacity(RESERVED_FRAMES * stream_channels);
     let mut pacer = Pacer::new(device_rate, Direction::Input);
+    let (priority, mut watch, watchdog) = input_priority::start();
+    let failing = priority.clone();
 
     let stream = input_stream(
         &device,
         config,
         format,
-        report,
+        move |error| {
+            failing.error();
+            report(error);
+        },
         move |data: &[f32], info: &InputCallbackInfo| {
             // A device with no clock is held to its rate first (see `pace`). A paced block is
             // stamped with its first frame's time: the device cannot say it.
@@ -1312,11 +1422,14 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
                 }
             }
             writer.write(&scratch, captured_at);
+            watch.block(local_now_ns(), pacer.paced());
         },
     )?;
     stream.play()?;
     Ok(Recorder {
         _stream: stream,
+        _watchdog: watchdog,
+        priority,
         buffer,
         device_rate,
         description,
@@ -1434,6 +1547,8 @@ pub struct Input {
     reader: CaptureReader,
     failure: DeviceFailure,
     paced: Arc<AtomicBool>,
+    _watchdog: input_priority::Watchdog,
+    priority: input_priority::Shared,
     /// The device and its format, as a line to show: name, sample rate,
     /// channels and sample format.
     pub description: String,
@@ -1591,17 +1706,24 @@ impl Input {
         let paced = Arc::new(AtomicBool::new(false));
         let marked = paced.clone();
         let mut pacer = Pacer::new(rate, Direction::Input);
+        let (priority, mut watch, watchdog) = input_priority::start();
+        let failing = priority.clone();
+        let mut reported = reporting(recorded, report);
         let stream = input_stream(
             &device,
             config,
             format,
-            reporting(recorded, report),
+            move |error| {
+                failing.error();
+                reported(error);
+            },
             move |data: &[f32], info: &InputCallbackInfo| {
                 // A device with no clock is held to its rate first (see `pace`). A paced block
                 // is stamped with its first frame's time: the device cannot say it.
                 let at = pace_callback(&mut pacer, Some(&marked), data.len() / channels)
                     .unwrap_or_else(|| captured_at(info));
-                writer.write(data, at)
+                writer.write(data, at);
+                watch.block(local_now_ns(), pacer.paced());
             },
         )?;
         stream.play()?;
@@ -1610,6 +1732,8 @@ impl Input {
             reader,
             failure,
             paced,
+            _watchdog: watchdog,
+            priority,
             description,
             channels,
             rate,
@@ -1626,6 +1750,14 @@ impl Input {
     /// for two seconds.
     pub fn paced(&self) -> bool {
         self.paced.load(Ordering::Relaxed)
+    }
+
+    /// The priority of the thread that takes the device's audio. On Linux it is made real-time
+    /// some three seconds after the input is opened, under the threads that send, play and keep
+    /// the clock, if the system allows it, there is more than one processor and the thread is seen
+    /// to wait for the device; nothing else changes when it is not. It can change later.
+    pub fn priority(&self) -> InputPriority {
+        self.priority.get()
     }
 
     /// Whether the device is known to be a sound card's own hardware,

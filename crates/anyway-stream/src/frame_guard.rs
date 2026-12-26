@@ -57,6 +57,8 @@ pub(crate) struct FrameGuard {
     suspect: Option<(Heard, u32)>,
     /// The stream is in another format; the frames of its packets.
     wrong: Option<u32>,
+    /// The latest step from one packet to the next was as described.
+    fitted: bool,
 }
 
 impl FrameGuard {
@@ -85,11 +87,13 @@ impl FrameGuard {
         };
         if fits {
             self.wrong = None;
+            self.fitted = true;
             return Verdict::Fits;
         }
         if packets != 1 {
             return self.as_before();
         }
+        self.fitted = false;
         let Some(bits) = frame_bits(last.bytes, moved) else {
             return self.as_before();
         };
@@ -117,6 +121,16 @@ impl FrameGuard {
             Verdict::Fits => now.frames,
             Verdict::Found(_, sent) | Verdict::Wrong(sent) => sent,
         }
+    }
+
+    /// Whether the stream is found to be in another format than described.
+    pub(crate) fn is_wrong(&self) -> bool {
+        self.wrong.is_some()
+    }
+
+    /// Whether the latest packets say that it is in the format described.
+    pub(crate) fn is_right(&self) -> bool {
+        self.fitted
     }
 
     fn as_before(&self) -> Verdict {
@@ -446,7 +460,7 @@ mod tests {
     fn a_right_stream_is_never_silenced() {
         let rounds: u64 = std::env::var("FRAME_GUARD_ROUNDS").map_or(400, |n| n.parse().unwrap());
         let (mut stored, mut jumps) = (0u64, 0);
-        for seed in 1..=rounds {
+        for seed in crate::seeds::seeds(1, rounds) {
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let format = Format::any(&mut rng);
             let sent = right_stream(&mut rng, 400);

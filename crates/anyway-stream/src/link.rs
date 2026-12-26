@@ -23,6 +23,15 @@
 //! makes the leave do the work) and the owner told. A join that fails is
 //! tried again at the next check.
 //!
+//! An address found on another interface than before without having been
+//! missed (a card put in a bridge, an adapter plugged in again between two
+//! looks) is no change to tell of, but the group is left on the old
+//! interface and joined on the new one: a socket hears a group only on the
+//! interface it joined it on. A socket held to the old one is held to the
+//! new. What sends by the interface asks [`Membership::moves`]. Where
+//! several interfaces hold the address, the one looked at is the one the
+//! system joined the group on.
+//!
 //! A link that returns with the address kept is another matter. The system
 //! keeps the groups and tells nobody, but a switch that forwards multicast
 //! only where it is asked for (IGMP snooping) forgot, when the link went,
@@ -271,14 +280,45 @@ static AWAY_FOR_TEST: AtomicU32 = AtomicU32::new(0);
 /// interface's, though only 127.0.0.1 is listed). Reads the system's list
 /// of addresses: not for a real-time thread.
 pub fn interface_present(interface: Ipv4Addr) -> bool {
+    !away_for_test(interface)
+        && (interface.is_unspecified() || holders(interface).is_none_or(|(held, _)| held))
+}
+
+/// The system's index of the interface that holds `interface`: `known`
+/// while that one does, else the one the system takes for the address
+/// ([`crate::net::interface_taken`]). `None` for no interface in particular
+/// (0.0.0.0) and for an address no interface holds.
+pub(crate) fn interface_index(interface: Ipv4Addr, known: Option<u32>) -> Option<u32> {
+    look_for(interface, known).1
+}
+
+/// As [`interface_present`], with [`interface_index`]; `known` too when it
+/// cannot be told.
+fn look_for(interface: Ipv4Addr, known: Option<u32>) -> (bool, Option<u32>) {
     if away_for_test(interface) {
-        return false;
+        return (false, None);
     }
     if interface.is_unspecified() {
-        return true;
+        return (true, None);
     }
-    match if_addrs::get_if_addrs() {
-        Ok(all) => all.iter().any(|i| match &i.addr {
+    let Some((present, holders)) = holders(interface) else {
+        // Cannot be told: taken to be there, as before this was watched.
+        return (true, known);
+    };
+    if known.is_some_and(|known| holders.contains(&known)) {
+        return (present, known);
+    }
+    (present, crate::net::interface_taken(interface, &holders))
+}
+
+/// Whether an interface holds the address `interface`, and the indexes of
+/// those that do. `None` when the system's list cannot be read.
+fn holders(interface: Ipv4Addr) -> Option<(bool, Vec<u32>)> {
+    let all = if_addrs::get_if_addrs().ok()?;
+    let mut present = false;
+    let mut indexes = Vec::new();
+    for i in &all {
+        let holds = match &i.addr {
             if_addrs::IfAddr::V4(v4) => {
                 // On Linux (and Android) the whole loopback network is the loopback
                 // interface's (127.0.0.2 answers with no alias); macOS
@@ -289,9 +329,85 @@ pub fn interface_present(interface: Ipv4Addr) -> bool {
                         && on_loopback(v4, interface))
             }
             _ => false,
-        }),
-        // Cannot be told: taken to be there, as before this was watched.
-        Err(_) => true,
+        };
+        if holds {
+            present = true;
+            indexes.extend(i.index.filter(|index| !indexes.contains(index)));
+        }
+    }
+    Some((present, indexes))
+}
+
+/// After a packet that came in on an interface not known to hold the
+/// address, the least time to the next look for such a packet: 100 ms, so
+/// that a flood from another network costs ten looks a second.
+const LOOK_AGAIN_NS: i64 = 100_000_000;
+
+/// The interfaces that hold an address, for a stream sent to it that is
+/// taken only as it comes in on one of them.
+#[derive(Debug)]
+pub(crate) struct Holders {
+    address: Ipv4Addr,
+    /// The system's indexes of those that held it at the last look that
+    /// found any. None: not known yet.
+    indexes: Vec<u32>,
+    next_check_ns: i64,
+    next_again_ns: i64,
+    look: fn(Ipv4Addr) -> Option<(bool, Vec<u32>)>,
+}
+
+impl Holders {
+    /// Those of `address`, looked for now.
+    pub(crate) fn of(address: Ipv4Addr) -> Self {
+        Self::found_by(address, holders)
+    }
+
+    fn found_by(address: Ipv4Addr, look: fn(Ipv4Addr) -> Option<(bool, Vec<u32>)>) -> Self {
+        let mut holders = Holders {
+            address,
+            indexes: Vec::new(),
+            next_check_ns: i64::MIN,
+            next_again_ns: i64::MIN,
+            look,
+        };
+        holders.look_now();
+        holders
+    }
+
+    fn look_now(&mut self) {
+        // While none holds it, those that did are remembered: what comes
+        // in on another is another network's still.
+        if let Some((_, indexes)) = (self.look)(self.address).filter(|(_, i)| !i.is_empty()) {
+            self.indexes = indexes;
+        }
+    }
+
+    /// Looks again, at most once every [`CHECK_NS`].
+    pub(crate) fn poll(&mut self, now_ns: i64) {
+        if now_ns >= self.next_check_ns {
+            self.next_check_ns = now_ns.saturating_add(CHECK_NS);
+            self.look_now();
+        }
+    }
+
+    /// Whether a packet read at `now_ns` that came in on the interface with
+    /// index `on` came in on one that holds the address, or from this
+    /// computer itself. For one that did not, it looks again first, at most
+    /// once every [`LOOK_AGAIN_NS`]: the interface may have been made anew.
+    /// Where either is not known it is taken to have: a stream is not to
+    /// fall silent for it.
+    pub(crate) fn take(&mut self, on: Option<u32>, now_ns: i64) -> bool {
+        // Loopback is the first interface of a system, by its index.
+        const LOOPBACK: u32 = 1;
+        let Some(on) = on.filter(|&on| on != LOOPBACK) else {
+            return true;
+        };
+        let known = |h: &Self| h.indexes.is_empty() || h.indexes.contains(&on);
+        if !known(self) && now_ns >= self.next_again_ns {
+            self.next_again_ns = now_ns.saturating_add(LOOK_AGAIN_NS);
+            self.look_now();
+        }
+        known(self)
     }
 }
 
@@ -578,6 +694,12 @@ pub struct LinkWatch {
     /// Readings in a row that missed it while it was present.
     misses: u8,
     next_check_ns: Option<i64>,
+    /// The system's index of the interface that held it at the last look
+    /// that found it, where the system says.
+    index: Option<u32>,
+    /// That of the interface that held it before, when it was found on
+    /// another, until [`LinkWatch::take_moved_from`].
+    moved_from: Option<u32>,
 }
 
 impl LinkWatch {
@@ -588,7 +710,15 @@ impl LinkWatch {
             present: true,
             misses: 0,
             next_check_ns: None,
+            index: None,
+            moved_from: None,
         }
+    }
+
+    /// The interface that held the address before, if it has moved to
+    /// another (or its own was made again) since this was last asked.
+    fn take_moved_from(&mut self) -> Option<u32> {
+        self.moved_from.take()
     }
 
     /// The address watched.
@@ -645,7 +775,14 @@ impl LinkWatch {
         if self.next_check_ns.is_some_and(|due| now_ns < due) {
             return None;
         }
-        let change = self.observe(interface_present(self.interface));
+        // Joined by its address when it is back: the system says where.
+        let known = self.index.filter(|_| self.present);
+        let (present, index) = look_for(self.interface, known);
+        let change = self.observe(present);
+        if present && index.is_some() && index != self.index {
+            self.moved_from = self.index.or(self.moved_from);
+            self.index = index;
+        }
         let wait = if self.doubting() {
             CONFIRM_NS
         } else {
@@ -671,6 +808,8 @@ pub struct Membership {
     watch: LinkWatch,
     /// Times it was joined again after the interface came back.
     rejoins: u64,
+    /// See [`Membership::moves`].
+    moves: u64,
     /// Why the last join again failed, while it has not succeeded since:
     /// the error's kind and the system's code.
     join_error: Option<(io::ErrorKind, Option<i32>)>,
@@ -774,6 +913,7 @@ impl Membership {
             group,
             watch: LinkWatch::new(interface),
             rejoins: 0,
+            moves: 0,
             join_error: None,
             sources: [Ipv4Addr::UNSPECIFIED; crate::net::MAX_SSM_SOURCES],
             source_count: 0,
@@ -858,17 +998,9 @@ impl Membership {
                 warning: None,
             });
         }
-        let handle = socket2::SockRef::from(socket);
-        let interface = self.watch.interface();
         // The old memberships are left whether the interface is there or
         // not (the system may have kept them while it was away).
-        let _ = crate::net::leave_group(
-            &handle,
-            &self.group,
-            &interface,
-            self.source_list(),
-            self.source_specific,
-        );
+        self.leave(socket);
         self.source_specific = false;
         self.renewal.left_ns = None;
         self.set_sources(sources);
@@ -878,15 +1010,48 @@ impl Membership {
                 warning: None,
             });
         }
+        self.join(socket)
+    }
+
+    /// Leaves the group, however and wherever it was joined.
+    fn leave(&self, socket: &UdpSocket) {
+        let handle = socket2::SockRef::from(socket);
+        let _ = crate::net::leave_group(
+            &handle,
+            &self.group,
+            &self.watch.interface(),
+            self.source_list(),
+            self.source_specific,
+        );
+        // By address, the system looks only on the interface it would take
+        // for it now, which may be another.
+        if let Some(index) = self.watch.index {
+            leave_on(socket, self.group, index);
+        }
+    }
+
+    /// Joins the group on the interface that holds the address, and goes
+    /// by that one from now on, the socket held to it if it was to one.
+    /// Refused, it is tried again as when the interface comes back.
+    fn join(&mut self, socket: &UdpSocket) -> io::Result<crate::net::GroupJoin> {
+        let handle = socket2::SockRef::from(socket);
+        let interface = self.watch.interface();
         match crate::net::join_group(&handle, &self.group, &interface, self.source_list()) {
             Ok(how) => {
+                self.join_error = None;
                 self.source_specific = how.source_specific;
                 self.source_refused = how.warning.is_some();
+                let index = interface_index(interface, None);
+                if index.is_some() && index != self.watch.index {
+                    self.watch.index = index;
+                    self.moves += 1;
+                }
+                if let (Some(_), Some(index)) = (crate::net::held_to_interface(&handle), index) {
+                    crate::net::hold_to_interface(&handle, index);
+                }
                 Ok(how)
             }
             Err(error) => {
-                // Joined for nothing now: tried again as if the interface
-                // had come back.
                 self.source_specific = false;
                 self.join_error = Some((error.kind(), error.raw_os_error()));
                 self.watch.fall_back();
@@ -903,6 +1068,14 @@ impl Membership {
     /// Times the group was joined again.
     pub fn rejoins(&self) -> u64 {
         self.rejoins
+    }
+
+    /// Times the interface joined on was found to be another than before,
+    /// also when it was away between. [`Membership::poll`] says nothing of
+    /// one that was not: what else was set up for the interface (what a
+    /// socket sends by) is to be set up again when this has grown.
+    pub fn moves(&self) -> u64 {
+        self.moves
     }
 
     /// Whether the last try at joining the group again failed (no
@@ -927,9 +1100,34 @@ impl Membership {
         if !self.group.is_multicast() {
             return None;
         }
+        let first = self.watch.index.is_none();
         let change = self.watch.poll(now_ns);
+        let old = self.watch.take_moved_from();
+        self.moves += u64::from(old.is_some());
         let change = self.follow(socket, change);
-        if change.is_none() && self.watch.present() {
+        // Whether it was joined on another interface than the one it is
+        // watched on, before the first look.
+        let elsewhere = first
+            && change.is_none()
+            && self.watch.index.is_some_and(|index| {
+                !crate::net::joined_on(&socket2::SockRef::from(socket), &self.group, index)
+            });
+        if let Some(old) = old {
+            // By index: the address is another interface's now. Refused
+            // when the system left the group with the old interface.
+            leave_on(socket, self.group, old);
+        } else if elsewhere {
+            for i in if_addrs::get_if_addrs().unwrap_or_default() {
+                if let Some(index) = i.index {
+                    leave_on(socket, self.group, index);
+                }
+            }
+            self.moves += 1;
+        }
+        if change.is_none() && (old.is_some() || elsewhere) {
+            self.renewal.left_ns = None;
+            self.follow(socket, Some(LinkChange::Back));
+        } else if change.is_none() && self.watch.present() {
             self.renew(socket, now_ns, read_link);
         } else {
             // Joined afresh, or to be.
@@ -975,34 +1173,15 @@ impl Membership {
             return;
         }
         r.left_ns = Some(now_ns);
-        let _ = crate::net::leave_group(
-            &socket2::SockRef::from(socket),
-            &self.group,
-            &interface,
-            self.source_list(),
-            self.source_specific,
-        );
+        self.leave(socket);
     }
 
     /// Joins the group it has left. Refused, it is tried again as when the
     /// interface comes back. Whether it was joined.
     fn join_again(&mut self, socket: &UdpSocket) -> bool {
-        let handle = socket2::SockRef::from(socket);
-        let interface = self.watch.interface();
-        match crate::net::join_group(&handle, &self.group, &interface, self.source_list()) {
-            Ok(how) => {
-                self.rejoins += 1;
-                self.join_error = None;
-                self.source_specific = how.source_specific;
-                self.source_refused = how.warning.is_some();
-                true
-            }
-            Err(error) => {
-                self.join_error = Some((error.kind(), error.raw_os_error()));
-                self.watch.fall_back();
-                false
-            }
-        }
+        let joined = self.join(socket).is_ok();
+        self.rejoins += u64::from(joined);
+        joined
     }
 
     /// As [`Membership::poll`], with a reading given (tests).
@@ -1013,7 +1192,6 @@ impl Membership {
     }
 
     fn follow(&mut self, socket: &UdpSocket, change: Option<LinkChange>) -> Option<LinkChange> {
-        let interface = self.watch.interface();
         match change {
             // Nothing left: if the interface really went, the system
             // left its groups with it; if a reading was wrong, the stream
@@ -1022,20 +1200,20 @@ impl Membership {
             Some(LinkChange::Back) => {
                 // Left first: a membership the system kept would make the
                 // join fail with "address in use".
-                let handle = socket2::SockRef::from(socket);
-                let _ = crate::net::leave_group(
-                    &handle,
-                    &self.group,
-                    &interface,
-                    self.source_list(),
-                    self.source_specific,
-                );
+                self.leave(socket);
                 // Refused: still gone, looked at again next time.
                 self.join_again(socket).then_some(LinkChange::Back)
             }
             None => None,
         }
     }
+}
+
+/// Leaves `group` on the interface with the system's index `index`, for
+/// whatever sources it was joined.
+fn leave_on(socket: &UdpSocket, group: Ipv4Addr, index: u32) {
+    let on = socket2::InterfaceIndexOrAddress::Index(index);
+    let _ = socket2::SockRef::from(socket).leave_multicast_v4_n(&group, &on);
 }
 
 /// What a failed join of `group` again says, from the error's `kind` and
@@ -1086,6 +1264,88 @@ mod tests {
         let gone = Ipv4Addr::new(192, 0, 2, 1);
         assert_eq!(link_up(gone), Some(false));
         assert_eq!(link_up_on(&name, gone), Some(false));
+    }
+
+    /// The interface that holds the address is kept in mind while it does,
+    /// and said once when another does.
+    #[test]
+    fn an_address_on_another_interface_is_noticed_once() {
+        let mut watch = LinkWatch::new(Ipv4Addr::LOCALHOST);
+        assert_eq!(watch.poll(0), None);
+        let lo = crate::net::interface_index(Ipv4Addr::LOCALHOST);
+        assert!(lo.is_some());
+        assert_eq!((watch.index, watch.take_moved_from()), (lo, None));
+        watch.index = Some(4_000);
+        assert_eq!(watch.poll(CHECK_NS), None);
+        assert_eq!((watch.index, watch.take_moved_from()), (lo, Some(4_000)));
+        assert_eq!(watch.take_moved_from(), None);
+    }
+
+    /// Joined somewhere else than on the interface it is watched on, before
+    /// the first look: joined there then, once, and told as a move.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_group_joined_elsewhere_before_the_first_look_is_joined_here() {
+        let group = Ipv4Addr::new(239, 255, 83, 226);
+        let Some(pair) = loopback_pair(group) else {
+            return;
+        };
+        let mut membership = Membership::joined(group, Ipv4Addr::LOCALHOST);
+        let options = socket2::SockRef::from(&pair.0);
+        options
+            .leave_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+            .unwrap();
+        assert!(!heard(&pair, group, 2));
+        assert_eq!(membership.poll(&pair.0, 0), None);
+        assert!(heard(&pair, group, 3));
+        assert_eq!((membership.moves(), membership.rejoins()), (1, 1));
+        for now in 1..5 {
+            assert_eq!(membership.poll(&pair.0, now * CHECK_NS), None);
+        }
+        assert_eq!((membership.moves(), membership.rejoins()), (1, 1));
+    }
+
+    /// Every interface that holds the address counts, one made anew from its
+    /// first packet on; another network's is left out, at ten looks a second
+    /// at most, and also while no interface holds the address.
+    #[test]
+    fn packets_are_taken_by_the_interfaces_that_hold_the_address() {
+        use std::sync::atomic::AtomicUsize;
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static HELD_BY: Mutex<Option<Vec<u32>>> = Mutex::new(None);
+        let looks = || LOOKS.load(Ordering::SeqCst);
+        let held_by = |indexes: Option<&[u32]>| {
+            *HELD_BY.lock().unwrap() = indexes.map(<[u32]>::to_vec);
+        };
+        let look = |_| {
+            LOOKS.fetch_add(1, Ordering::SeqCst);
+            let indexes = HELD_BY.lock().unwrap().clone();
+            indexes.map(|indexes| (!indexes.is_empty(), indexes))
+        };
+        // The system's list cannot be read: all is taken.
+        let mut holders = Holders::found_by(Ipv4Addr::LOCALHOST, look);
+        assert!(holders.take(Some(9), 0));
+        held_by(Some(&[7, 8]));
+        holders.poll(0);
+        for (on, taken) in [(Some(7), true), (Some(8), true), (Some(9), false)] {
+            assert_eq!(holders.take(on, 0), taken, "{on:?}");
+        }
+        assert!(holders.take(Some(1), 0), "from this computer");
+        assert!(holders.take(None, 0));
+        // A flood from another network: ten looks a second.
+        let before = looks();
+        for ms in 0..1_000 {
+            assert!(!holders.take(Some(9), 1_000_000 * ms));
+        }
+        assert_eq!(looks() - before, 9);
+        // Away: the other network's is none of ours.
+        held_by(Some(&[]));
+        holders.poll(CHECK_NS);
+        assert!(!holders.take(Some(9), 2 * CHECK_NS));
+        // Made anew: at its first packet, not at the next look.
+        held_by(Some(&[12]));
+        assert!(holders.take(Some(12), 2 * CHECK_NS + LOOK_AGAIN_NS));
+        assert!(!holders.take(Some(7), 2 * CHECK_NS + LOOK_AGAIN_NS));
     }
 
     /// Not a check: prints what [`link_up`] says of every interface and

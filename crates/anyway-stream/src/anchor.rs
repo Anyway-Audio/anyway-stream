@@ -811,6 +811,44 @@ pub enum ReceiveEvent {
         /// The allowance kept, in nanoseconds.
         allowance_ns: i64,
     },
+    /// Packets that are not the stream's come on leg `leg`, from an address
+    /// that never brought it and is not named for it: another sender's, not
+    /// played, however long the stream is silent. Said once, until
+    /// [`ReceiveEvent::StrangerGone`]. A program that knows the address to be
+    /// the stream's says so with
+    /// [`crate::receive_session::ReceiveSession::follow_sender`].
+    StrangerRefused {
+        /// The leg, from 0.
+        leg: usize,
+        /// The address its packets come from.
+        address: Ipv4Addr,
+        /// The SSRC they carried last.
+        ssrc: u32,
+    },
+    /// The sender told of by [`ReceiveEvent::StrangerRefused`] was not heard
+    /// for ten seconds, or its address has become the stream's.
+    StrangerGone {
+        /// The leg, from 0.
+        leg: usize,
+        /// The address.
+        address: Ipv4Addr,
+    },
+    /// The stream has been silent for a second, and all that comes is from an
+    /// address that is not known to be its sender's (`address`, on leg
+    /// `leg`, sends most there; others may send too): not played. It may be a
+    /// stranger, or the right device, back with another address, or another path's
+    /// SSRC. Said once in a silence. Starting the session again is no sure
+    /// cure: it plays whoever is heard first, unless the description's origin or
+    /// a source filter names who it is.
+    OnlyStrangers {
+        /// The leg, from 0.
+        leg: usize,
+        /// The address.
+        address: Ipv4Addr,
+        /// More than one address sends there. At most four are told apart, so
+        /// the right device may be none of those named to the program.
+        several: bool,
+    },
     /// Copies on leg `leg` carried other bytes than the copy played under
     /// the same SSRC, sequence number and timestamp (`copies` of them so
     /// far): the first copy to arrive is played. Said at most once a
@@ -1146,6 +1184,35 @@ impl fmt::Display for ReceiveEvent {
                  faster leg fails.",
                 *needed_ns as f64 / 1e6,
                 *allowance_ns as f64 / 1e6
+            ),
+            ReceiveEvent::StrangerRefused { leg, address, .. } => write!(
+                f,
+                "warning: another sender, {address}, uses the address of path {}: it is not played.",
+                leg_name(*leg)
+            ),
+            ReceiveEvent::StrangerGone { leg, address } => write!(
+                f,
+                "The other sender on path {}, {address}, is no longer heard as one.",
+                leg_name(*leg)
+            ),
+            ReceiveEvent::OnlyStrangers {
+                leg,
+                address,
+                several: true,
+            } => write!(
+                f,
+                "warning: the stream is silent. Several devices send on path {}, {address} the \
+                 most: none of their addresses is named for this stream, and none is played. If \
+                 the right device is among them, pick the stream again while no other device \
+                 sends there.",
+                leg_name(*leg)
+            ),
+            ReceiveEvent::OnlyStrangers { leg, address, .. } => write!(
+                f,
+                "warning: the stream is silent. What comes on path {} is from another address, \
+                 {address}, that is not named for this stream: it is not played. If that is the \
+                 right device, pick the stream again while no other device sends there.",
+                leg_name(*leg)
             ),
             ReceiveEvent::LegPayloadDiffers { leg, copies } => write!(
                 f,

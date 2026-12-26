@@ -58,8 +58,8 @@ struct Leg {
     /// Since when its lag has been beyond the bound, before it is said.
     late_since: Option<i64>,
     /// Its counts of packets held back (another SSRC, other timestamps, a
-    /// jump) at the last look, to tell what it disagrees in.
-    held: [u64; 3],
+    /// jump, another format, another sender) at the last look, to tell what it disagrees in.
+    held: [u64; 5],
     /// Copies with other bytes when last said, and when.
     payload_said: u64,
     payload_said_at: Option<i64>,
@@ -73,7 +73,7 @@ impl Leg {
         silent_said: None,
         too_late: false,
         late_since: None,
-        held: [0; 3],
+        held: [0; 5],
         payload_said: 0,
         payload_said_at: None,
         heard_since: None,
@@ -202,6 +202,8 @@ impl LegWatch {
                             counts.ssrc_differs,
                             counts.timestamp_differs,
                             counts.jumps_held,
+                            counts.format_differs,
+                            counts.strangers,
                         ];
                         let what = disagreement(l.held, held);
                         let playing = merger.playing_leg(leg);
@@ -220,6 +222,8 @@ impl LegWatch {
                 counts.ssrc_differs,
                 counts.timestamp_differs,
                 counts.jumps_held,
+                counts.format_differs,
+                counts.strangers,
             ];
             let beyond = seen == Seen::Heard && counts.lag_ns > self.bound_ns;
             if !beyond {
@@ -304,19 +308,21 @@ impl LegWatch {
 
 /// What a leg held back disagrees in: the count that grew most since
 /// `before`, or, if none grew, the largest.
-fn disagreement(before: [u64; 3], now: [u64; 3]) -> LegDisagreement {
-    const WHAT: [LegDisagreement; 3] = [
+fn disagreement(before: [u64; 5], now: [u64; 5]) -> LegDisagreement {
+    const WHAT: [LegDisagreement; 5] = [
         LegDisagreement::Ssrc,
         LegDisagreement::Timestamps,
         LegDisagreement::Jump,
+        LegDisagreement::Format,
+        LegDisagreement::Sender,
     ];
-    let grew = [0, 1, 2].map(|i| now[i].saturating_sub(before[i]));
+    let grew = [0, 1, 2, 3, 4].map(|i| now[i].saturating_sub(before[i]));
     let by = if grew.iter().any(|&g| g > 0) {
         grew
     } else {
         now
     };
-    let most = (0..3).max_by_key(|&i| (by[i], 3 - i)).unwrap_or(0);
+    let most = (0..5).max_by_key(|&i| (by[i], 5 - i)).unwrap_or(0);
     WHAT[most]
 }
 
@@ -533,11 +539,24 @@ mod tests {
     #[test]
     fn what_a_leg_disagrees_in_is_what_grew_most() {
         assert_eq!(
-            disagreement([0, 0, 0], [3, 5, 0]),
+            disagreement([0, 0, 0, 0, 0], [3, 5, 0, 0, 0]),
             LegDisagreement::Timestamps
         );
-        assert_eq!(disagreement([3, 0, 0], [4, 0, 0]), LegDisagreement::Ssrc);
-        assert_eq!(disagreement([0, 5, 2], [0, 5, 9]), LegDisagreement::Jump);
-        assert_eq!(disagreement([1, 1, 1], [1, 1, 1]), LegDisagreement::Ssrc);
+        assert_eq!(
+            disagreement([3, 0, 0, 0, 0], [4, 0, 0, 0, 0]),
+            LegDisagreement::Ssrc
+        );
+        assert_eq!(
+            disagreement([0, 5, 2, 0, 0], [0, 5, 9, 0, 0]),
+            LegDisagreement::Jump
+        );
+        assert_eq!(
+            disagreement([0, 5, 2, 1, 0], [0, 5, 2, 9, 0]),
+            LegDisagreement::Format
+        );
+        assert_eq!(
+            disagreement([1, 1, 1, 0, 0], [1, 1, 1, 0, 0]),
+            LegDisagreement::Ssrc
+        );
     }
 }

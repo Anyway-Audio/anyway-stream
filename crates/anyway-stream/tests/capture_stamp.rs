@@ -22,11 +22,19 @@ mod judged;
 
 const RATE: u32 = 48_000;
 
-/// How far behind the media clock each of 200 packets' timestamps is when the
-/// packet arrives, in ms, the least first. The tests take the tenth least. A busy machine wakes a thread
-/// late, never early, so those that came least late say what the stamp is;
-/// the median moves with the machine's load.
-fn behind(stamp: CaptureStamp, group: Ipv4Addr) -> Option<Vec<f64>> {
+/// How far behind the media clock the timestamps of 200 packets are, in ms,
+/// the least first.
+struct Behind {
+    /// When the packet arrives: the stamp, and how late the machine is. On a
+    /// busy one all 200 may come late, so this is said and not judged.
+    arrived: Vec<f64>,
+    /// The same without the time by which the sender was woken late for that
+    /// packet, as [`Sent::late_ns`](anyway_stream::send_session::Sent) says:
+    /// what is left is the stamp, on a machine that wakes 15 ms late as well.
+    due: Vec<f64>,
+}
+
+fn behind(stamp: CaptureStamp, group: Ipv4Addr) -> Option<Behind> {
     let interface = Ipv4Addr::LOCALHOST;
     let port = 5261;
     let socket = net::open_receiver(group, port, interface, true).ok()?;
@@ -67,8 +75,11 @@ fn behind(stamp: CaptureStamp, group: Ipv4Addr) -> Option<Vec<f64>> {
         sample_rate: RATE,
         offset: 0,
     };
-    let mut all = Vec::new();
-    while all.len() < 200 {
+    let mut all = Behind {
+        arrived: Vec::new(),
+        due: Vec::new(),
+    };
+    while all.due.len() < 200 {
         let sent = session.send_next(&mut source);
         if sent.resynced || sent.failed {
             continue;
@@ -88,37 +99,43 @@ fn behind(stamp: CaptureStamp, group: Ipv4Addr) -> Option<Vec<f64>> {
             .unwrap()
             .header
             .timestamp;
-        all.push(f64::from(now.wrapping_sub(stamped) as i32) / 48.0);
+        let arrived = f64::from(now.wrapping_sub(stamped) as i32) / 48.0;
+        all.arrived.push(arrived);
+        all.due.push(arrived - sent.late_ns as f64 / 1e6);
     }
     stop.store(true, Ordering::Relaxed);
     card.join().unwrap();
-    all.sort_by(f64::total_cmp);
+    all.arrived.sort_by(f64::total_cmp);
+    all.due.sort_by(f64::total_cmp);
     Some(all)
 }
 
 /// [`behind`], and the longest wait of a thread for a processor meanwhile.
-fn watched(stamp: CaptureStamp, group: Ipv4Addr) -> Option<(Vec<f64>, Duration)> {
+fn watched(stamp: CaptureStamp, group: Ipv4Addr) -> Option<(Behind, Duration)> {
     let (all, wait) = judged::longest_wait(|| behind(stamp, group));
     Some((all?, wait))
 }
 
-/// The tenth least of `all` is within `range`. If not, says what is needed
-/// to tell a wrong stamp from a machine that was busy.
-fn assert_tenth_least(
-    what: &str,
-    (all, wait): &(Vec<f64>, Duration),
-    range: std::ops::RangeInclusive<f64>,
-) {
-    let tenth = all[all.len() / 20];
-    let waited = format!("a thread waited {wait:?} for a processor at most");
-    eprintln!("{what}: {tenth:.2} ms behind the media clock on arrival; {waited}");
+/// Each packet is stamped `ms` before it is due: the least and the median of
+/// the 200 are that, and at most a millisecond more, the way to the receiver.
+/// If not, says what is needed to tell a wrong stamp from a machine that was
+/// busy.
+fn assert_stamped(what: &str, (all, wait): &(Behind, Duration), ms: f64) {
+    // The clock is read in whole frames, so up to one (0.02 ms) less.
+    let range = ms - 0.05..=ms + 1.0;
+    let (least, median) = (all.due[0], all.due[all.due.len() / 2]);
+    let said = format!(
+        "{what}: {least:.2} ms behind the media clock when due, the median {median:.2}; \
+         {:.2} on arrival, the median {:.2}, the latest {:.2}; \
+         a thread waited {wait:?} for a processor at most",
+        all.arrived[0],
+        all.arrived[all.arrived.len() / 2],
+        all.arrived[all.arrived.len() - 1],
+    );
+    eprintln!("{said}");
     assert!(
-        range.contains(&tenth),
-        "{what}: {tenth:.2} ms, not {range:?}; {waited}; the 20 that came least late: \
-         {:.2?} ms, the median {:.2}, the latest {:.2}",
-        &all[..20],
-        all[all.len() / 2],
-        all[all.len() - 1],
+        range.contains(&least) && range.contains(&median),
+        "not {range:?}: {said}"
     );
 }
 
@@ -128,6 +145,8 @@ fn a_captured_packet_is_stamped_with_its_capture_or_when_it_is_sent() {
         return;
     };
     let sent = watched(CaptureStamp::Sent, Ipv4Addr::new(239, 69, 250, 202)).unwrap();
-    assert_tenth_least("captured", &captured, 25.0..=27.0);
-    assert_tenth_least("sent", &sent, 1.0..=2.0);
+    // A packet is due when its last frame is: its own millisecond after its
+    // first, and the capture delay after that where that is the stamp.
+    assert_stamped("captured", &captured, DEFAULT_CAPTURE_DELAY_MS + 1.0);
+    assert_stamped("sent", &sent, 1.0);
 }

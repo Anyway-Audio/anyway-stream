@@ -21,6 +21,7 @@
 //! it is, and only [`StreamClock::lateness_ns`] shows the step.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::clock::{ClockModel, ClockSource};
 use crate::ring::Snapshot;
@@ -120,6 +121,8 @@ pub struct StreamClock {
     window_packets: u32,
     window_lates: u32,
     reanchors: u32,
+    /// When the first packet came since it was made or last began again.
+    began: Option<i64>,
 }
 
 impl StreamClock {
@@ -151,6 +154,7 @@ impl StreamClock {
             window_packets: 0,
             window_lates: 0,
             reanchors: 0,
+            began: None,
         }
     }
 
@@ -186,6 +190,7 @@ impl StreamClock {
         self.window_packets = 0;
         self.window_lates = 0;
         self.reanchors = 0;
+        self.began = None;
     }
 
     /// Local time to stream time: the unwrapped RTP timestamp in
@@ -206,6 +211,13 @@ impl StreamClock {
     /// that turned out to be a step in the stream is left out.
     pub fn lateness_ns(&self) -> i64 {
         self.late.iter().copied().max().unwrap_or(0)
+    }
+
+    /// The local time of the first packet the clock has followed since it
+    /// was made, was [`StreamClock::reset`], or last took the stream to have
+    /// started again.
+    pub fn began_ns(&self) -> Option<i64> {
+        self.began
     }
 
     /// How often the stream was taken to have started again.
@@ -286,6 +298,7 @@ impl StreamClock {
         let offset = arrival_local_ns - media_ns;
 
         if first {
+            self.began = Some(arrival_local_ns);
             self.window_start = media_ns;
             self.window_min = Some((offset, media_ns));
             self.phase = offset as f64;
@@ -439,10 +452,15 @@ impl StreamClock {
     }
 }
 
+/// In [`SharedStreamClock::began`]: not said.
+const NOT_SAID: i64 = i64::MIN;
+
 /// A [`StreamClock`]'s model, for the threads that play the stream: read
 /// without waiting, written by the one thread that receives packets.
 pub struct SharedStreamClock {
     model: Snapshot<4>,
+    /// [`StreamClock::began_ns`], or `NOT_SAID`.
+    began: AtomicI64,
 }
 
 impl SharedStreamClock {
@@ -451,12 +469,25 @@ impl SharedStreamClock {
     pub fn new() -> Self {
         SharedStreamClock {
             model: Snapshot::new(ClockModel::to_words(None)),
+            began: AtomicI64::new(NOT_SAID),
         }
     }
 
-    /// Call from one thread only.
+    /// Call from one thread only. A model alone does not say since when the
+    /// clock has followed its stream ([`ClockSource::began_ns`]): use
+    /// [`SharedStreamClock::publish_from`] for a [`StreamClock`]'s.
     pub fn publish(&self, model: Option<ClockModel>) {
+        self.began.store(NOT_SAID, Ordering::SeqCst);
         self.model.write(ClockModel::to_words(model));
+    }
+
+    /// Publishes `clock`'s model, and since when it has followed its stream.
+    /// Call from the thread that calls [`SharedStreamClock::publish`].
+    pub fn publish_from(&self, clock: &StreamClock) {
+        let began = clock.began_ns().unwrap_or(NOT_SAID);
+        // Before the model, so that a new one is never taken for an old one.
+        self.began.store(began, Ordering::SeqCst);
+        self.model.write(ClockModel::to_words(clock.model()));
     }
 }
 
@@ -473,6 +504,11 @@ impl ClockSource for SharedStreamClock {
 
     fn try_clock(&self) -> Option<Option<ClockModel>> {
         self.model.try_read().map(ClockModel::from_words)
+    }
+
+    fn began_ns(&self) -> Option<i64> {
+        let began = self.began.load(Ordering::SeqCst);
+        (began != NOT_SAID).then_some(began)
     }
 }
 
@@ -959,6 +995,27 @@ mod tests {
         let drift = clock.model().unwrap().drift * 1e6;
         assert!((8.0..25.0).contains(&drift), "{drift} ppm");
         assert_eq!(before.restarts(), 2, "as it was up to 0.1.0-beta.7");
+    }
+
+    #[test]
+    fn a_clock_says_since_when_it_follows_its_stream() {
+        let shared = SharedStreamClock::new();
+        let mut clock = StreamClock::new(RATE, false);
+        assert_eq!((clock.began_ns(), shared.began_ns()), (None, None));
+        for n in 0..500 {
+            clock.packet(7_000 + n * 1_000_000, n as u32 * 48);
+        }
+        shared.publish_from(&clock);
+        assert_eq!(shared.began_ns(), Some(7_000));
+        assert_eq!(shared.clock(), clock.model());
+        // Three seconds of silence, and it begins again.
+        clock.packet(3_500_000_000, 500 * 48);
+        shared.publish_from(&clock);
+        assert_eq!(shared.began_ns(), Some(3_500_000_000));
+        shared.publish(clock.model());
+        assert_eq!(shared.began_ns(), None, "a model does not say");
+        clock.reset();
+        assert_eq!(clock.began_ns(), None);
     }
 
     #[test]
