@@ -607,10 +607,6 @@ fn stream_config(supported: cpal::SupportedStreamConfig) -> cpal::StreamConfig {
     config
 }
 
-fn report(error: cpal::Error) {
-    eprintln!("audio device: {error}");
-}
-
 /// Whether an error a device reports means it has stopped playing for
 /// good: it is gone, its host is, or its stream must be built again.
 /// Everything else (a buffer underrun, a route that changed and was
@@ -1406,10 +1402,9 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         &device,
         config,
         format,
-        move |error| {
-            failing.error();
-            report(error);
-        },
+        // The error is counted, not printed: this runs on the device's thread, and a
+        // terminal that is full or paused would hold that thread up.
+        move |_error| failing.error(),
         move |data: &[f32], info: &InputCallbackInfo| {
             // A device with no clock is held to its rate first (see `pace`). A paced block is
             // stamped with its first frame's time: the device cannot say it.
