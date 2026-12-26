@@ -1195,6 +1195,29 @@ impl Merger {
         self.legs[leg].heard
     }
 
+    /// Leg `leg`'s [`LegCounts::payload_differs`].
+    pub(crate) fn payload_differs(&self, leg: usize) -> u64 {
+        self.legs[leg].counts.payload_differs
+    }
+
+    /// The SSRC of `packet`, and whether it carries on the stream as it is:
+    /// under its SSRC, with numbers that continue it at about their place in
+    /// real time (within the ring). True of any packet while there is no
+    /// stream. `None` for one the receiver could not use.
+    pub(crate) fn carries_on(&self, packet: &[u8], now_ns: i64) -> Option<(u32, bool)> {
+        let (h, _) = self.usable(packet)?;
+        let carries_on = match self.merged.relate(h) {
+            Rel::Start => true,
+            Rel::Ahead(_) => !self.jumps(h, now_ns),
+            Rel::Behind(_) => {
+                let newest = self.merged.newest.unwrap_or(h);
+                behind(newest, h) <= self.window_frames
+            }
+            Rel::Old(_) | Rel::Disc => false,
+        };
+        Some((h.ssrc, carries_on))
+    }
+
     /// The leg-silent time: [`LEG_SILENT_NS`], or 20 packet times if
     /// longer.
     pub(crate) fn silent_ns(&self) -> i64 {

@@ -811,6 +811,38 @@ pub enum ReceiveEvent {
         /// The allowance kept, in nanoseconds.
         allowance_ns: i64,
     },
+    /// Packets that are not the stream's come on leg `leg`, from an address
+    /// that never brought it and is not named for it: another sender's, not
+    /// played, however long the stream is silent. Said once, until
+    /// [`ReceiveEvent::StrangerGone`]. A program that knows the address to be
+    /// the stream's says so with
+    /// [`crate::receive_session::ReceiveSession::follow_sender`].
+    StrangerRefused {
+        /// The leg, from 0.
+        leg: usize,
+        /// The address its packets come from.
+        address: Ipv4Addr,
+        /// The SSRC they carried last.
+        ssrc: u32,
+    },
+    /// The sender told of by [`ReceiveEvent::StrangerRefused`] was not heard
+    /// for ten seconds, or its address has become the stream's.
+    StrangerGone {
+        /// The leg, from 0.
+        leg: usize,
+        /// The address.
+        address: Ipv4Addr,
+    },
+    /// The stream has been silent for a second, and all that comes is from an
+    /// address that is not known to be its sender's (`address`, on leg
+    /// `leg`): not played. It may be a stranger, or the right device, back
+    /// with another address. Said once in a silence.
+    OnlyStrangers {
+        /// The leg, from 0.
+        leg: usize,
+        /// The address.
+        address: Ipv4Addr,
+    },
     /// Copies on leg `leg` carried other bytes than the copy played under
     /// the same SSRC, sequence number and timestamp (`copies` of them so
     /// far): the first copy to arrive is played. Said at most once a
@@ -1146,6 +1178,23 @@ impl fmt::Display for ReceiveEvent {
                  faster leg fails.",
                 *needed_ns as f64 / 1e6,
                 *allowance_ns as f64 / 1e6
+            ),
+            ReceiveEvent::StrangerRefused { leg, address, .. } => write!(
+                f,
+                "warning: another sender, {address}, uses the address of path {}: it is not played.",
+                leg_name(*leg)
+            ),
+            ReceiveEvent::StrangerGone { leg, address } => write!(
+                f,
+                "The other sender on path {}, {address}, is no longer heard as one.",
+                leg_name(*leg)
+            ),
+            ReceiveEvent::OnlyStrangers { leg, address } => write!(
+                f,
+                "warning: the stream is silent. Path {} brings audio from {address}, an address \
+                 that is not named for this stream: it is not played. If that is the right \
+                 device, pick the stream again.",
+                leg_name(*leg)
             ),
             ReceiveEvent::LegPayloadDiffers { leg, copies } => write!(
                 f,

@@ -1250,6 +1250,59 @@ fn with_its_leg_cut_a_leg_on_another_ssrc_is_taken_as_a_restart() {
     });
 }
 
+/// Another sender on the second path, from an address of its own: not played when the stream's
+/// own path is cut, and said; played when the program names it.
+#[test]
+fn a_stranger_on_the_second_path_is_played_only_when_named() {
+    judged(|| {
+        if !can_run(true) {
+            return;
+        }
+        let legs = [
+            Leg::new(LO, &stream("stranger", group(45))),
+            Leg::new(LO, &stream("stranger", group(46))),
+        ];
+        let Some(mut pair) = Pair::start(legs, [LO, LO2]) else {
+            return;
+        };
+        let n = 4000;
+        let mut script = Script::new(n, 1);
+        script.b_ssrc = SSRC + 1;
+        script.drop_a = (1500..n).collect();
+        script.exact = false;
+        let gaps = pair.send(&script);
+        assert!((1500..n).all(|i| gaps.contains(&i)), "{gaps:?}");
+        assert_eq!(pair.session.counts().ssrc_changes, 0);
+        let events = pair.take_events().to_vec();
+        let count = |wanted: ReceiveEvent| events.iter().filter(|e| **e == wanted).count();
+        let refused = ReceiveEvent::StrangerRefused {
+            leg: 1,
+            address: LO2,
+            ssrc: SSRC + 1,
+        };
+        let only = ReceiveEvent::OnlyStrangers {
+            leg: 1,
+            address: LO2,
+        };
+        assert_eq!((count(refused), count(only)), (1, 1), "{events:?}");
+        let [a, b] = [0, 1].map(|leg| pair.session.leg_senders(leg).unwrap());
+        assert_eq!((a.playing, a.refused), (Some(LO), None));
+        assert_eq!(b.playing, None);
+        assert_eq!(
+            b.refused.map(|r| (r.address, r.ssrc)),
+            Some((LO2, SSRC + 1))
+        );
+
+        assert!(!pair.session.follow_sender(2, LO2), "there is no such leg");
+        assert!(pair.session.follow_sender(1, LO2));
+        script.drop_a = (0..n).collect();
+        pair.send(&script);
+        let [_, b] = pair.legs();
+        assert!(b.first > 3_500, "{b:?}");
+        assert_eq!(pair.session.leg_senders(1).unwrap().playing, Some(LO2));
+    });
+}
+
 /// Design test 7b timed by "PTP" (this machine's clock), as design
 /// section 6 asks: one `SenderRestarted{NewSsrc}` when leg A, the stream
 /// played, is cut and leg B's other SSRC is taken, and the gap counted

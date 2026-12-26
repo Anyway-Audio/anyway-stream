@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! Whose packets a leg of a redundant stream brings, by the address they
+//! come from: in front of the [`Merger`], which knows a stream by its SSRC
+//! and numbers only, and would take a stranger on the second path for the
+//! sender restarted once the stream falls silent.
+//!
+//! An address is the stream's own when it is
+//!
+//! * *learned*: it brought [`LEARN_AFTER`] packets of the stream on a leg, in
+//!   step with the other leg's copies where there are any. The first to do
+//!   that opens the stream; until then every address is taken, as the
+//!   merger judges;
+//! * *named*: by the description (a leg's source filter, the origin) or by
+//!   the program ([`LegSenders::name`]).
+//!
+//! What is known on one leg holds on the others. From an own address the
+//! merger's rules decide, restarts included. A packet from any other goes
+//! to it only if it carries on the stream as it is (same SSRC, its numbers
+//! at their place in real time) while no own address brings the stream on that
+//! leg: a device whose address changed, or the second card of one with two.
+//! Everything else is a stranger's, however long the stream is silent.
+//!
+//! A named address that never sends changes nothing: many streams are
+//! announced for others. One that brings another stream than the one played
+//! for [`LEARN_AFTER`] packets and [`WIN_AFTER_NS`] wins over an address that
+//! was only learned (the program's over the description's too): a stranger
+//! that was heard first gives way then.
+//!
+//! Limits: senders behind one gateway or address translator have one address,
+//! and are judged as if there were none. A sender that changes its address and
+//! its SSRC together, a spare with an address of its own, and a second card
+//! first heard after a restart, with no source filter, are strangers until the
+//! program names them. A forged source address is believed.
+//!
+//! Plain state: no I/O, no clock, no memory asked for.
+
+use std::net::Ipv4Addr;
+
+use crate::anchor::ReceiveEvent;
+use crate::merge::{Merger, Offer, MAX_LEGS};
+
+/// Packets of the stream in a row that make an address its own, and packets
+/// of a stranger before it is said (a stray is not).
+const LEARN_AFTER: u32 = 50;
+/// The least time a named address must bring another stream to win.
+const WIN_AFTER_NS: i64 = 50_000_000;
+/// A stranger not heard for this long is gone.
+const GONE_AFTER_NS: i64 = 10_000_000_000;
+/// The stream not played for this long is silent.
+const SILENT_AFTER_NS: i64 = 1_000_000_000;
+
+/// How well an address is known to be the stream's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Unknown,
+    Learned,
+    Described,
+    Program,
+}
+
+/// An address and its packets in a row, the first at `since_ns`.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    from: Ipv4Addr,
+    packets: u32,
+    since_ns: i64,
+}
+
+impl Run {
+    /// One more packet from `from`.
+    fn more(run: &mut Option<Run>, from: Ipv4Addr, now_ns: i64) -> Run {
+        let run = match run {
+            Some(run) if run.from == from => run,
+            _ => run.insert(Run {
+                from,
+                packets: 0,
+                since_ns: now_ns,
+            }),
+        };
+        run.packets = run.packets.saturating_add(1);
+        *run
+    }
+}
+
+/// A sender whose packets on a leg are refused.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stranger {
+    pub from: Ipv4Addr,
+    pub ssrc: u32,
+    /// When it was first heard, local time.
+    pub since_ns: i64,
+    last_ns: i64,
+    packets: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Leg {
+    /// Its source filter lets named sources through only.
+    filtered: bool,
+    program: Option<Ipv4Addr>,
+    learned: Option<Ipv4Addr>,
+    /// When an own address last brought the stream here.
+    own_ns: Option<i64>,
+    learning: Option<Run>,
+    /// A better named address that brings another stream.
+    winning: Option<Run>,
+    stranger: Option<Stranger>,
+}
+
+/// See the [module](self).
+#[derive(Clone, Debug)]
+pub(crate) struct LegSenders {
+    legs: [Leg; MAX_LEGS],
+    origin: Option<Ipv4Addr>,
+    /// What the address the stream is played from is known by.
+    settled: Rank,
+    /// When an address won: until its stream is played, the one before it is
+    /// still the merger's, and carrying that on says nothing for anybody.
+    won_ns: Option<i64>,
+    /// When a packet was last handed on.
+    played_ns: Option<i64>,
+    silence_said: bool,
+}
+
+impl LegSenders {
+    /// `origin`: the address the description names. `filtered`: by leg,
+    /// whether it takes packets from a list of sources only.
+    pub fn new(origin: Ipv4Addr, filtered: impl IntoIterator<Item = bool>) -> LegSenders {
+        let mut legs = [Leg::default(); MAX_LEGS];
+        for (leg, filtered) in legs.iter_mut().zip(filtered) {
+            leg.filtered = filtered;
+        }
+        LegSenders {
+            legs,
+            origin: (!origin.is_unspecified()).then_some(origin),
+            settled: Rank::Unknown,
+            won_ns: None,
+            played_ns: None,
+            silence_said: false,
+        }
+    }
+
+    /// The program says that `from` is the stream's sender on leg `leg`.
+    pub fn name(&mut self, leg: usize, from: Ipv4Addr) {
+        self.legs[leg].program = Some(from);
+    }
+
+    /// Leg `leg` is joined for other sources: what was learned there is over.
+    pub fn sources_followed(&mut self, leg: usize, filtered: bool) {
+        self.legs[leg].filtered = filtered;
+        let elsewhere = |(n, l): (usize, &Leg)| n != leg && l.learned.is_some();
+        if filtered || self.legs.iter().enumerate().any(elsewhere) {
+            self.legs[leg].learned = None;
+        }
+        self.legs[leg].learning = None;
+        self.settled = self.settled.min(Rank::Described);
+    }
+
+    /// The address leg `leg`'s packets of the stream come from.
+    pub fn playing(&self, leg: usize) -> Option<Ipv4Addr> {
+        self.legs[leg].learned
+    }
+
+    /// The stranger on leg `leg`, from when it is said until it is gone.
+    pub fn stranger(&self, leg: usize) -> Option<Stranger> {
+        self.legs[leg]
+            .stranger
+            .filter(|stranger| stranger.packets >= LEARN_AFTER)
+    }
+
+    fn rank(&self, leg: usize, from: Ipv4Addr) -> Rank {
+        if self.legs.iter().any(|l| l.program == Some(from)) {
+            Rank::Program
+        } else if self.legs[leg].filtered || self.origin == Some(from) {
+            Rank::Described
+        } else if self.legs.iter().any(|l| l.learned == Some(from)) {
+            Rank::Learned
+        } else {
+            Rank::Unknown
+        }
+    }
+
+    /// Whether `from` is one of the stream's own addresses: learned, or named
+    /// no worse than the one it is played from.
+    fn own(&self, leg: usize, from: Ipv4Addr) -> bool {
+        self.legs.iter().any(|l| l.learned == Some(from))
+            || self.rank(leg, from) >= self.settled.max(Rank::Described)
+    }
+
+    /// Offers `packet`, which came from `source` on leg `leg`, to `merger`,
+    /// or holds it back as a stranger's.
+    pub fn offer(
+        &mut self,
+        merger: &mut Merger,
+        leg: usize,
+        packet: &[u8],
+        source: Option<Ipv4Addr>,
+        now_ns: i64,
+    ) -> Offer {
+        if let Some(from) = source {
+            if !self.takes(merger, leg, packet, from, now_ns) {
+                return Offer::HeldBack;
+            }
+        }
+        let differing = merger.payload_differs(leg);
+        let offer = merger.offer(leg, packet, now_ns);
+        if matches!(offer, Offer::First | Offer::Copy) {
+            self.played_ns = Some(now_ns);
+            self.silence_said = false;
+            if let Some(from) = source {
+                self.brought(leg, from, merger.payload_differs(leg) == differing, now_ns);
+            }
+        }
+        offer
+    }
+
+    fn takes(
+        &mut self,
+        merger: &Merger,
+        leg: usize,
+        packet: &[u8],
+        from: Ipv4Addr,
+        now_ns: i64,
+    ) -> bool {
+        let own = self.own(leg, from);
+        let rank = self.rank(leg, from);
+        // Nothing opened the stream yet, or the usual case.
+        let open = self.settled == Rank::Unknown;
+        if open || (own && rank <= self.settled) {
+            return true;
+        }
+        // One the receiver cannot use is counted there, whoever sent it.
+        let Some((ssrc, carries_on)) = merger.carries_on(packet, now_ns) else {
+            return true;
+        };
+        if rank > self.settled {
+            if carries_on {
+                self.legs[leg].winning = None;
+                return true;
+            }
+            let run = Run::more(&mut self.legs[leg].winning, from, now_ns);
+            if run.packets >= LEARN_AFTER && now_ns.saturating_sub(run.since_ns) >= WIN_AFTER_NS {
+                self.wins(leg, from, rank, now_ns);
+            }
+            return own;
+        }
+        let near = merger.silent_ns();
+        let brought = self.legs[leg].own_ns;
+        self.won_ns
+            .take_if(|at| now_ns.saturating_sub(*at) > SILENT_AFTER_NS);
+        let carries_on = carries_on && self.won_ns.is_none();
+        if carries_on && brought.is_none_or(|at| now_ns.saturating_sub(at) > near) {
+            return true;
+        }
+        self.refuse(leg, from, ssrc, now_ns);
+        false
+    }
+
+    /// `from`, named better than the address played from, has brought
+    /// another stream: the stream is its, and the others' a stranger's (unless
+    /// it stops before it is played: they carry the stream on then).
+    fn wins(&mut self, leg: usize, from: Ipv4Addr, rank: Rank, now_ns: i64) {
+        for l in &mut self.legs {
+            (l.learned, l.learning, l.winning, l.own_ns) = (None, None, None, None);
+        }
+        self.legs[leg].learned = Some(from);
+        self.settled = rank;
+        self.won_ns = Some(now_ns);
+    }
+
+    /// `from` brought a packet of the stream on leg `leg`, `alike` the
+    /// other leg's copy if there was one before it.
+    fn brought(&mut self, leg: usize, from: Ipv4Addr, alike: bool, now_ns: i64) {
+        let own = self.settled != Rank::Unknown && self.own(leg, from);
+        if own {
+            self.legs[leg].own_ns = Some(now_ns);
+            self.won_ns = None;
+        }
+        if self.legs[leg].learned == Some(from) && self.settled >= self.rank(leg, from) {
+            return;
+        }
+        if !alike {
+            self.legs[leg].learning = None;
+            return;
+        }
+        let run = Run::more(&mut self.legs[leg].learning, from, now_ns);
+        if run.packets >= LEARN_AFTER {
+            let rank = self.rank(leg, from).max(Rank::Learned);
+            self.legs[leg].learned = Some(from);
+            self.legs[leg].learning = None;
+            self.legs[leg].own_ns = Some(now_ns);
+            self.settled = self.settled.max(rank);
+        }
+    }
+
+    fn refuse(&mut self, leg: usize, from: Ipv4Addr, ssrc: u32, now_ns: i64) {
+        let stranger = self.legs[leg].stranger.get_or_insert(Stranger {
+            from,
+            ssrc,
+            since_ns: now_ns,
+            last_ns: now_ns,
+            packets: 0,
+        });
+        // One at a time: another on the same leg is told when this is gone.
+        if stranger.from == from {
+            stranger.ssrc = ssrc;
+            stranger.last_ns = now_ns;
+            stranger.packets = stranger.packets.saturating_add(1);
+        }
+    }
+
+    /// Told every few milliseconds: says of each stranger that it is there,
+    /// once, and that it is gone; and once in a silence that only strangers
+    /// are heard. `said`: which leg's was said already.
+    pub fn look(
+        &mut self,
+        now_ns: i64,
+        said: &mut [Option<Ipv4Addr>; MAX_LEGS],
+        mut say: impl FnMut(ReceiveEvent),
+    ) {
+        for (leg, said) in said.iter_mut().enumerate() {
+            let own = self.legs[leg]
+                .stranger
+                .is_some_and(|s| self.own(leg, s.from));
+            let stranger = &mut self.legs[leg].stranger;
+            stranger.take_if(|s| own || now_ns.saturating_sub(s.last_ns) > GONE_AFTER_NS);
+            let heard = stranger.filter(|s| s.packets >= LEARN_AFTER);
+            if let Some(address) = said.take_if(|address| heard.is_none_or(|s| s.from != *address))
+            {
+                say(ReceiveEvent::StrangerGone { leg, address });
+            }
+            if let (Some(stranger), None) = (heard, &said) {
+                *said = Some(stranger.from);
+                say(ReceiveEvent::StrangerRefused {
+                    leg,
+                    address: stranger.from,
+                    ssrc: stranger.ssrc,
+                });
+            }
+        }
+        let silent = self
+            .played_ns
+            .is_some_and(|at| now_ns.saturating_sub(at) > SILENT_AFTER_NS);
+        if silent && !self.silence_said {
+            let heard = |s: &Stranger| now_ns.saturating_sub(s.last_ns) < SILENT_AFTER_NS;
+            let only = (0..MAX_LEGS).find_map(|leg| Some((leg, self.stranger(leg).filter(heard)?)));
+            if let Some((leg, stranger)) = only {
+                self.silence_said = true;
+                say(ReceiveEvent::OnlyStrangers {
+                    leg,
+                    address: stranger.from,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merge::{Disagreement, MergeConfig, ReceiverClass};
+    use crate::sender::Packetizer;
+    use anyway_stream_proto::pcm::Encoding;
+
+    const MS: i64 = 1_000_000;
+    const A: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+    const B: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 11);
+    const OTHER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 99);
+    const NOBODY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 200);
+
+    /// A leg's packet: from, SSRC, place in its sender's numbers.
+    type Brings = Option<(Ipv4Addr, u32, i64)>;
+
+    struct Pair {
+        merger: Merger,
+        senders: LegSenders,
+        said: Vec<(i64, ReceiveEvent)>,
+        on: [Option<Ipv4Addr>; MAX_LEGS],
+        /// Who was played, in each 100 ms.
+        heard: Vec<Vec<Ipv4Addr>>,
+    }
+
+    fn merger() -> Merger {
+        Merger::new(MergeConfig {
+            legs: 2,
+            class: ReceiverClass::A,
+            hbr: false,
+            sample_rate: 48_000,
+            payload_type: 97,
+            encoding: Encoding::L24,
+            channels: 1,
+            packet_frames: 48,
+            ring_frames: 32_768,
+            on_disagreement: Disagreement::FirstWins,
+        })
+    }
+
+    fn packet(ssrc: u32, place: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        Packetizer::new(97, Encoding::L24, 1, ssrc, place as u16).packet(
+            (place * 48) as u32,
+            &[0.25; 48],
+            &mut out,
+        );
+        out
+    }
+
+    impl Pair {
+        fn new(origin: Ipv4Addr) -> Pair {
+            Pair {
+                merger: merger(),
+                senders: LegSenders::new(origin, []),
+                said: Vec::new(),
+                on: [None; MAX_LEGS],
+                heard: Vec::new(),
+            }
+        }
+
+        /// From `from` to `to` ms.
+        fn run(&mut self, from: i64, to: i64, brings: impl Fn(i64) -> [Vec<Brings>; 2]) {
+            for ms in from..to {
+                self.heard.resize((ms / 100) as usize + 1, Vec::new());
+                for (leg, packets) in brings(ms).into_iter().enumerate() {
+                    for (source, ssrc, place) in packets.into_iter().flatten() {
+                        let at = ms * MS + leg as i64;
+                        let packet = packet(ssrc, place);
+                        let (senders, merger) = (&mut self.senders, &mut self.merger);
+                        let offer = senders.offer(merger, leg, &packet, Some(source), at);
+                        let heard = &mut self.heard[(ms / 100) as usize];
+                        if offer == Offer::First && !heard.contains(&source) {
+                            heard.push(source);
+                        }
+                    }
+                }
+                let said = &mut self.said;
+                self.senders
+                    .look(ms * MS + 5, &mut self.on, |event| said.push((ms, event)));
+            }
+        }
+
+        fn only(&self, hundreds: std::ops::Range<usize>, who: &[Ipv4Addr]) -> bool {
+            let mut heard = self.heard[hundreds].iter().flatten();
+            heard.all(|from| who.contains(from))
+        }
+
+        fn silent(&self, hundreds: std::ops::Range<usize>) -> bool {
+            self.heard[hundreds].iter().all(Vec::is_empty)
+        }
+
+        fn sounds(&self, hundreds: std::ops::Range<usize>) -> bool {
+            self.heard[hundreds].iter().all(|heard| !heard.is_empty())
+        }
+    }
+
+    /// The true sender, with a card on each path or on the first only, falls silent for 3 s beside a
+    /// stranger, on the second path or on both; and comes back as it was or restarted.
+    #[test]
+    fn no_silence_lets_a_stranger_in() {
+        for cards in [1, 2] {
+            for on_both in [false, true] {
+                for back in [7, 8] {
+                    let mut pair = Pair::new(NOBODY);
+                    pair.run(0, 9_000, |ms| {
+                        let place = if ms < 5_000 {
+                            ms
+                        } else {
+                            ms + i64::from(back - 7) * 999
+                        };
+                        let ssrc = if ms < 5_000 { 7 } else { back };
+                        let there = !(2_000..5_000).contains(&ms);
+                        let card =
+                            |n: i32, from| (there && n <= cards).then_some((from, ssrc, place));
+                        let other = |on: bool| (on && ms >= 200).then_some((OTHER, 9, ms + 5_000));
+                        [
+                            vec![card(1, A), other(on_both)],
+                            vec![card(2, B), other(true)],
+                        ]
+                    });
+                    let what = format!("{cards} cards, both {on_both}, back as {back}");
+                    assert!(pair.only(0..90, &[A, B]), "{what}");
+                    assert!(pair.sounds(0..20) && pair.silent(20..50), "{what}");
+                    assert!(pair.sounds(51..90), "{what}");
+                    let refused = |e: &&(i64, ReceiveEvent)| {
+                        matches!(e.1, ReceiveEvent::StrangerRefused { .. })
+                    };
+                    let count = pair.said.iter().filter(refused).count();
+                    assert_eq!(count, 1 + usize::from(on_both), "{what}: {:?}", pair.said);
+                    let only = |e: &&(i64, ReceiveEvent)| {
+                        matches!(e.1, ReceiveEvent::OnlyStrangers { address: OTHER, .. })
+                    };
+                    let said: Vec<_> = pair.said.iter().filter(only).collect();
+                    assert!(
+                        said.len() == 1 && (2_990..3_020).contains(&said[0].0),
+                        "{said:?}"
+                    );
+                    assert_eq!(pair.senders.playing(0), Some(A));
+                    let stranger = pair.senders.stranger(1).unwrap();
+                    assert_eq!((stranger.from, stranger.ssrc), (OTHER, 9));
+                }
+            }
+        }
+    }
+
+    /// One with the stream's own SSRC and its own numbers, on the stream's path too.
+    #[test]
+    fn a_stranger_with_the_streams_ssrc_is_refused() {
+        for leg in [0, 1] {
+            let mut pair = Pair::new(NOBODY);
+            pair.run(0, 6_000, |ms| {
+                let there = !(2_000..4_000).contains(&ms);
+                let mut legs = [vec![there.then_some((A, 7, ms))], vec![]];
+                legs[leg].push((ms >= 500).then_some((OTHER, 7, ms + 31_000)));
+                legs
+            });
+            assert!(pair.only(0..60, &[A]) && pair.silent(20..40) && pair.sounds(41..60));
+        }
+    }
+
+    /// Senders that share one address (a gateway, a translator) are judged to the packet as the
+    /// merger judges them alone, whatever comes; and so is one whose address is not known.
+    #[test]
+    fn behind_one_address_nothing_changes() {
+        for source in [Some(A), None] {
+            let mut seed = 11u64;
+            let mut random = |below: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % below) as i64
+            };
+            let (mut alone, mut behind) = (merger(), merger());
+            let mut senders = LegSenders::new(NOBODY, []);
+            let mut each = [(7u32, 0i64, true); 3];
+            let mut kinds = [0u32; 2];
+            for ms in 0..60_000i64 {
+                for (n, one) in each.iter_mut().enumerate() {
+                    match random(700) {
+                        0 => one.2 = !one.2,
+                        1 => *one = (7 + random(4) as u32, random(60_000), true),
+                        2 => *one = (7, 0, true),
+                        _ => {}
+                    }
+                    let (ssrc, base, there) = *one;
+                    if there && random(50) > 0 {
+                        let (packet, at) = (packet(ssrc, ms + base), ms * MS + n as i64);
+                        let offer = alone.offer(n % 2, &packet, at);
+                        let same = senders.offer(&mut behind, n % 2, &packet, source, at);
+                        assert_eq!(offer, same, "{ms}");
+                        kinds[usize::from(offer == Offer::First)] += 1;
+                    }
+                }
+            }
+            assert!(kinds.iter().all(|&count| count > 10_000), "{kinds:?}");
+        }
+    }
+
+    /// A stranger heard first plays until the origin's address brings its own stream; an origin
+    /// that never sends changes nothing.
+    #[test]
+    fn the_origin_wins_when_it_brings_the_stream_and_only_then() {
+        let brings = |ms: i64| {
+            let stranger = Some((OTHER, 9, ms + 5_000));
+            [vec![(ms >= 2_000).then_some((A, 7, ms))], vec![stranger]]
+        };
+        let mut pair = Pair::new(A);
+        pair.run(0, 5_000, brings);
+        assert!(pair.only(0..20, &[OTHER]) && pair.sounds(0..20));
+        assert!(pair.only(22..50, &[A]) && pair.sounds(22..50));
+        let mut pair = Pair::new(NOBODY);
+        pair.run(0, 5_000, brings);
+        assert!(pair.only(0..50, &[OTHER]) && pair.sounds(0..50));
+        // A gateway, that announces for the origin, with a card on each path.
+        let mut pair = Pair::new(NOBODY);
+        pair.run(0, 5_000, |ms| {
+            let ssrc = if ms < 3_000 { 7 } else { 8 };
+            let first = (ms < 2_000).then_some((A, ssrc, ms));
+            [
+                vec![first],
+                vec![Some((B, ssrc, ms + i64::from(ssrc - 7) * 99))],
+            ]
+        });
+        assert!(pair.sounds(1..50), "{:?}", pair.heard);
+        // The origin brings something else for a moment: played, or gone before that.
+        for brief in [60, 400] {
+            let mut pair = Pair::new(A);
+            pair.run(0, 6_000, |ms| {
+                let origin = (2_000..2_000 + brief).contains(&ms);
+                let first = origin.then_some((A, 7, ms));
+                [vec![first], vec![Some((OTHER, 9, ms + 5_000))]]
+            });
+            let after = if brief < 100 { &[OTHER][..] } else { &[] };
+            assert!(pair.only(32..60, after), "{brief}: {:?}", pair.heard);
+            assert_eq!(pair.sounds(32..60), brief < 100, "{brief}");
+        }
+        // A stray or two from the origin win nothing.
+        let mut pair = Pair::new(A);
+        pair.run(0, 5_000, |ms| {
+            let stray = (ms % 1_000 == 500).then_some((A, 7, ms));
+            [vec![stray], vec![Some((OTHER, 9, ms + 5_000))]]
+        });
+        assert!(pair.only(0..50, &[OTHER]) && pair.sounds(0..50));
+    }
+
+    /// A device gets another address while its numbers run on: played on, and its restart after
+    /// that is followed. Not when it restarts at the same time, until the program names it.
+    #[test]
+    fn a_device_whose_address_changes_plays_on() {
+        let mut pair = Pair::new(A);
+        pair.run(0, 8_000, |ms| {
+            let from = if ms < 2_000 { A } else { B };
+            let there = !(2_000..2_300).contains(&ms);
+            let (ssrc, place) = if ms < 4_000 { (7, ms) } else { (8, ms + 777) };
+            [vec![there.then_some((from, ssrc, place))], vec![]]
+        });
+        assert!(pair.sounds(0..20) && pair.sounds(23..40) && pair.sounds(41..80));
+        assert_eq!(pair.senders.playing(0), Some(B));
+
+        let restarted = |ms: i64| {
+            let first = (ms < 2_000).then_some((A, 7, ms));
+            [vec![first], vec![(ms >= 2_000).then_some((B, 8, ms + 777))]]
+        };
+        let mut pair = Pair::new(A);
+        pair.run(0, 6_000, restarted);
+        assert!(pair.silent(20..60));
+        assert!(matches!(
+            pair.said.last(),
+            Some((
+                2_990..3_020,
+                ReceiveEvent::OnlyStrangers { leg: 1, address: B }
+            ))
+        ));
+        pair.senders.name(1, B);
+        pair.run(6_000, 8_000, restarted);
+        assert!(pair.sounds(61..80) && pair.only(61..80, &[B]));
+        assert!(matches!(
+            pair.said.last(),
+            Some((_, ReceiveEvent::StrangerGone { leg: 1, address: B }))
+        ));
+    }
+
+    /// A second card heard beside the first carries a restart alone, also seconds after the first
+    /// path did; one never heard before does not.
+    #[test]
+    fn the_second_card_is_known_once_it_brought_the_stream() {
+        for apart in [0, 100, 3_000] {
+            let mut pair = Pair::new(NOBODY);
+            pair.run(0, 10_000, |ms| {
+                let sent = |at| if ms < at { (7, ms) } else { (8, ms + 777) };
+                let (first, second) = (sent(4_000 + apart), sent(4_000));
+                let first = (ms < 4_500).then_some((A, first.0, first.1));
+                [vec![first], vec![Some((B, second.0, second.1))]]
+            });
+            assert!(pair.sounds(0..45) && pair.sounds(46..100), "{apart}");
+        }
+    }
+
+    /// What the program names is taken whoever plays, and nobody else is let in by it.
+    #[test]
+    fn the_program_names_an_address_and_not_a_path() {
+        let mut pair = Pair::new(A);
+        pair.senders.name(1, B);
+        pair.run(0, 9_000, |ms| {
+            let second = match ms {
+                0..2_000 => None,
+                2_000..4_000 => Some((OTHER, 9, ms + 5_000)),
+                4_000..6_000 => None,
+                _ => Some((B, 8, ms + 777)),
+            };
+            [vec![Some((A, 7, ms))], vec![second]]
+        });
+        assert!(pair.only(0..60, &[A]) && pair.sounds(0..60));
+        assert!(pair.only(62..90, &[B]) && pair.sounds(62..90));
+        // The one it was played from is a stranger's now.
+        assert_eq!(pair.senders.stranger(0).map(|s| s.from), Some(A));
+    }
+
+    /// Once, however it stutters; again after it was gone for ten seconds.
+    #[test]
+    fn a_stranger_is_said_once_until_it_is_gone() {
+        let mut pair = Pair::new(A);
+        pair.run(0, 60_000, |ms| {
+            let there = match ms {
+                1_000..20_000 => ms % 1_000 < 300,
+                20_000..30_000 => ms % 150 == 0,
+                _ => ms > 50_000,
+            };
+            let first = Some((A, 7, ms));
+            [vec![first], vec![there.then_some((OTHER, 9, ms + 5_000))]]
+        });
+        let said: Vec<_> = pair.said.iter().map(|(at, e)| (at / 1_000, e)).collect();
+        let refused = ReceiveEvent::StrangerRefused {
+            leg: 1,
+            address: OTHER,
+            ssrc: 9,
+        };
+        let gone = ReceiveEvent::StrangerGone {
+            leg: 1,
+            address: OTHER,
+        };
+        assert_eq!(said, [(1, &refused), (39, &gone), (50, &refused)]);
+    }
+}

@@ -18,6 +18,7 @@ use crate::anchor::{
     Action, AnchorWriter, MediaAnchor, Reanchoring, ReceiveEvent, RestartKind, Retime, SourceKind,
 };
 use crate::clock::{ClockModel, ClockSource, MediaClock};
+use crate::leg_senders::LegSenders;
 use crate::leg_times::LegTimes;
 use crate::leg_watch::LegWatch;
 use crate::link::{LinkChange, Membership};
@@ -916,6 +917,82 @@ struct Legs {
     states: Box<[AtomicU8]>,
     /// Whether the stream was protected at the last look.
     protected: AtomicBool,
+    /// Whose packets each leg brings, for [`ReceiveSession::leg_senders`].
+    senders: Box<[Snapshot<LEG_SENDER_WORDS>]>,
+    /// The address asked for by [`ReceiveSession::follow_sender`] for each
+    /// leg, with [`ASKED`]; 0: none.
+    follow: Box<[AtomicU64]>,
+    /// The legs that take packets from a list of sources only.
+    filtered: Box<[bool]>,
+}
+
+/// Words in a [`LegSender`] as published: whether an address is played and
+/// which, whether one is refused and which, its SSRC and since when.
+const LEG_SENDER_WORDS: usize = 4;
+/// Above an IPv4 address in one word: there is one.
+const ASKED: u64 = 1 << 32;
+
+/// Whose packets come on a leg of a stream on two or more (see
+/// [`ReceiveSession::leg_senders`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LegSender {
+    /// The address the stream comes from on this leg; `None` until it has
+    /// brought it for 50 packets.
+    pub playing: Option<Ipv4Addr>,
+    /// Another sender there, not played.
+    pub refused: Option<RefusedSender>,
+}
+
+/// A sender whose packets on a leg are not played: see
+/// [`ReceiveEvent::StrangerRefused`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusedSender {
+    /// The address its packets come from.
+    pub address: Ipv4Addr,
+    /// The SSRC they carried last.
+    pub ssrc: u32,
+    /// When it was first heard, in the local time of
+    /// [`crate::net::local_now_ns`].
+    pub since_ns: i64,
+}
+
+impl LegSender {
+    fn of(senders: &LegSenders, leg: usize) -> LegSender {
+        LegSender {
+            playing: senders.playing(leg),
+            refused: senders.stranger(leg).map(|stranger| RefusedSender {
+                address: stranger.from,
+                ssrc: stranger.ssrc,
+                since_ns: stranger.since_ns,
+            }),
+        }
+    }
+
+    fn words(self) -> [u64; LEG_SENDER_WORDS] {
+        let word =
+            |address: Option<Ipv4Addr>| address.map_or(0, |a| ASKED | u64::from(a.to_bits()));
+        let refused = self.refused;
+        [
+            word(self.playing),
+            word(refused.map(|r| r.address)),
+            refused.map_or(0, |r| r.ssrc.into()),
+            refused.map_or(0, |r| r.since_ns as u64),
+        ]
+    }
+
+    fn from_words(words: [u64; LEG_SENDER_WORDS]) -> LegSender {
+        let address = |word: u64| (word & ASKED != 0).then(|| Ipv4Addr::from_bits(word as u32));
+        LegSender {
+            playing: address(words[0]),
+            refused: address(words[1]).map(|address| RefusedSender {
+                address,
+                ssrc: words[2] as u32,
+                since_ns: words[3] as i64,
+            }),
+        }
+    }
 }
 
 /// No transit since last asked: a range whose low end is above its high.
@@ -1132,6 +1209,9 @@ struct Merging {
     merger: Merger,
     watch: LegWatch,
     shared: Arc<Legs>,
+    /// Whose packets each leg brings, and which strangers were said.
+    whose: LegSenders,
+    strangers_said: [Option<Ipv4Addr>; MAX_LEGS],
     /// Each leg's packets left out for their source.
     foreign: [u64; MAX_LEGS],
     /// Where each leg's copies of the stream come from, as the anchor is
@@ -1315,7 +1395,17 @@ impl Merging {
         if let Some(event) = self.allowance.judge(now_ns) {
             recover(events).push(event);
         }
+        for (leg, asked) in self.shared.follow.iter().enumerate() {
+            if asked.load(Ordering::Relaxed) != 0 {
+                let address = asked.swap(0, Ordering::Relaxed) as u32;
+                self.whose.name(leg, Ipv4Addr::from_bits(address));
+            }
+        }
+        self.whose.look(now_ns, &mut self.strangers_said, |event| {
+            recover(events).push(event)
+        });
         for (leg, state) in self.shared.states.iter().enumerate() {
+            self.shared.senders[leg].write(LegSender::of(&self.whose, leg).words());
             state.store(
                 state_byte(self.merger.leg_state(leg, now_ns)),
                 Ordering::Relaxed,
@@ -1340,7 +1430,11 @@ impl Merging {
         source: Option<IpAddr>,
         reanchoring: Option<&mut Reanchoring>,
     ) -> Offer {
-        let offer = self.merger.offer(leg, packet, arrival_ns);
+        let from = source.and_then(|source| match source {
+            IpAddr::V4(from) => Some(from),
+            IpAddr::V6(_) => None,
+        });
+        let offer = (self.whose).offer(&mut self.merger, leg, packet, from, arrival_ns);
         if matches!(offer, Offer::First | Offer::Copy) {
             if let (Some(now), Some(stamp)) = (now, packet.get(4..8)) {
                 let timestamp = u32::from_be_bytes([stamp[0], stamp[1], stamp[2], stamp[3]]);
@@ -2146,6 +2240,11 @@ impl ReceiveSession {
                     .collect(),
                 states: (0..legs.len()).map(|_| AtomicU8::new(0)).collect(),
                 protected: AtomicBool::new(false),
+                senders: (0..MAX_LEGS)
+                    .map(|_| Snapshot::new([0; LEG_SENDER_WORDS]))
+                    .collect(),
+                follow: (0..MAX_LEGS).map(|_| AtomicU64::new(0)).collect(),
+                filtered: legs.iter().map(|l| !l.check.allowed.is_empty()).collect(),
             })
         });
         // Audio is read without this lock, and the counts can be; it
@@ -2259,6 +2358,8 @@ impl ReceiveSession {
             let refused_sources = refused_sources.clone();
             let foreign = foreign.clone();
             let source_warnings = source_warnings.clone();
+            let origin = stream.origin;
+            let filtered: Vec<bool> = legs.iter().map(|l| !l.check.allowed.is_empty()).collect();
             let mut merging = merging.map(|(merger, watch, allowance, times)| Merging {
                 merger,
                 watch,
@@ -2266,6 +2367,8 @@ impl ReceiveSession {
                 times,
                 playing_ssrc: None,
                 shared: shared_legs.clone().expect("made with the merger"),
+                whose: LegSenders::new(origin, filtered.iter().copied()),
+                strangers_said: [None; MAX_LEGS],
                 foreign: [0; MAX_LEGS],
                 senders: [None; MAX_LEGS],
                 next: 0,
@@ -2495,6 +2598,8 @@ impl ReceiveSession {
                                 if joined {
                                     if let Some(merging) = &mut merging {
                                         merging.merger.note_rejoined(n);
+                                        let filtered = !leg.allowed.is_empty();
+                                        merging.whose.sources_followed(n, filtered);
                                     }
                                 }
                             }
@@ -3196,6 +3301,38 @@ impl ReceiveSession {
         Some(byte_state(states.get(leg)?.load(Ordering::Relaxed)))
     }
 
+    /// Whose packets come on leg `leg` of a stream on two or more legs, at
+    /// the last look (every 5 ms): the address the stream comes from, and
+    /// another sender's that is refused, if there is one. `None` on one leg.
+    pub fn leg_senders(&self, leg: usize) -> Option<LegSender> {
+        let legs = self.legs.as_ref()?;
+        (leg < legs.states.len()).then(|| LegSender::from_words(legs.senders[leg].read()))
+    }
+
+    /// Names `address` as one the stream comes from, on two or more legs: for
+    /// a program that knows from an announcement which device is the right
+    /// one ([`ReceiveEvent::StrangerRefused`],
+    /// [`ReceiveEvent::OnlyStrangers`]). What it brings is taken like any
+    /// restart of the stream; and if it brings another stream than the one
+    /// played for 50 packets, it is played instead, and the one before is a
+    /// stranger's. Nobody else is let in by it, and it may be named before it
+    /// is heard. One address for a leg: the last one named.
+    ///
+    /// False, and nothing changed, on one leg, for a leg the session does not
+    /// have, and for a leg that takes packets from a list of sources only
+    /// ([`Leg::sources`]): start a session with other sources then.
+    pub fn follow_sender(&self, leg: usize, address: Ipv4Addr) -> bool {
+        let Some(legs) = &self.legs else {
+            return false;
+        };
+        if leg >= legs.states.len() || legs.filtered[leg] {
+            return false;
+        }
+        let asked = ASKED | u64::from(address.to_bits());
+        legs.follow[leg].store(asked, Ordering::Relaxed);
+        true
+    }
+
     /// Leg `leg`'s earliest and latest packets since last asked, in
     /// frames (as [`ReceiveSession::take_transit`] for the stream played,
     /// but over every copy that came on the leg, played or not): on two
@@ -3875,7 +4012,14 @@ pub(crate) mod tests {
                 transit: (0..legs).map(|_| AtomicU64::new(NO_TRANSIT)).collect(),
                 states: (0..legs).map(|_| AtomicU8::new(0)).collect(),
                 protected: AtomicBool::new(false),
+                senders: (0..MAX_LEGS)
+                    .map(|_| Snapshot::new([0; LEG_SENDER_WORDS]))
+                    .collect(),
+                follow: (0..MAX_LEGS).map(|_| AtomicU64::new(0)).collect(),
+                filtered: [false; MAX_LEGS].into(),
             }),
+            whose: LegSenders::new(Ipv4Addr::UNSPECIFIED, []),
+            strangers_said: [None; MAX_LEGS],
             foreign: [0; MAX_LEGS],
             senders: [None; MAX_LEGS],
             next: 0,
@@ -4097,7 +4241,14 @@ pub(crate) mod tests {
                 transit: (0..2).map(|_| AtomicU64::new(NO_TRANSIT)).collect(),
                 states: (0..2).map(|_| AtomicU8::new(0)).collect(),
                 protected: AtomicBool::new(false),
+                senders: (0..MAX_LEGS)
+                    .map(|_| Snapshot::new([0; LEG_SENDER_WORDS]))
+                    .collect(),
+                follow: (0..MAX_LEGS).map(|_| AtomicU64::new(0)).collect(),
+                filtered: [false; MAX_LEGS].into(),
             }),
+            whose: LegSenders::new(Ipv4Addr::UNSPECIFIED, []),
+            strangers_said: [None; MAX_LEGS],
             foreign: [0; MAX_LEGS],
             senders: [None; MAX_LEGS],
             next: 0,

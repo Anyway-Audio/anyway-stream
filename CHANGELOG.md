@@ -39,6 +39,21 @@ under them and stay as written.
   SSRC is not taken, as nothing tells it from another sender.
 - **Added** (`anyway-stream`) `LegCounts::format_differs` and `LegDisagreement::Format`.
 
+### Fixed: a stranger on a path of a redundant pair was let in by a silence
+
+- When another sender used the address of a pair's second path, or of both, a short silence of the true
+  sender let it in, and it stayed after the true one was back (beta.14 and 15 too). A pair now goes by the
+  address the packets come from: only one that has brought the stream, or that is named for it (source filter,
+  origin, the program), can restart it. Another sender's packets are not played, however long the silence.
+- The true sender plays at once when it is back, also under a new SSRC. When a stranger was heard first, it
+  gives way as soon as the origin's address brings the stream.
+- **Changed:** a device that comes back on a pair with another address *and* another SSRC, or a spare with an
+  address of its own, is no longer taken by itself: the session is silent and says to pick the stream again.
+  Single paths are as before. So are senders behind one gateway, which have one address.
+- **Added** (`anyway-stream`) `ReceiveSession::leg_senders()` with `LegSender` and `RefusedSender`,
+  `ReceiveSession::follow_sender()` to name an address, and the events `StrangerRefused`, `StrangerGone` and
+  `OnlyStrangers`.
+
 ### Fixed: one sender could keep every new device off the list (SAP)
 
 - The list has 1,024 places (4 MiB), and they went to the first who came: one host with that many
