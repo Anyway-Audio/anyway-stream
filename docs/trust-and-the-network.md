@@ -107,6 +107,26 @@ Linux and macOS only; on Windows it is off: a multicast leg is bound to
 a host on one network can feed what is counted as the other leg (a unicast
 leg is bound to its own address and is not open to this).
 
+A unicast stream that watches its receiver (`anyway send --dest`, see
+[COMMAND.md](COMMAND.md#is-the-receiver-still-there-unicast---dest)) goes by
+signs that nobody signs. What a stranger can do with it:
+
+- **Who cannot read the traffic** can write no report that counts, so can
+  neither hold a stream nor end it with reports. But he can end one whose receiver
+  sends no reports, with forged "port unreachable" from the receiver's
+  address: he has to go through the sender's ports, and it lasts as long as he
+  goes on and up to a minute after. One who knows the port needs only a packet
+  or two a minute. Packets forged to the receiver's port for reports (the stream's
+  plus one) can slow its first report down. A flood of some 100,000 packets a
+  second to that port, or to the sender's, can drown the reports; pings then
+  carry the stream, and where they do not pass it stops for some seconds.
+- **Who can read the traffic**, or answer ARP or pings in the receiver's place, can
+  do all of it: end a stream, or hold one that nobody receives.
+- **As a reflector** neither end is of use: the sender sends to the receiver's
+  address only. The receiver reports to the stream's source; when its
+  description names no source and nothing came yet, it answers whoever sends it
+  a report, a datagram no longer for each, one a second at most.
+
 What it does not stop: a forged Announce of a better master will be
 followed, and forged audio sent to a stream's address will be played. Do
 not run it on an untrusted or public network. The readers, the limits and
