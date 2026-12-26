@@ -159,12 +159,15 @@ mDNS browser displaces only instances that hold nothing but their PTR.
 What cannot be avoided on a network where the origin of a packet is not
 known:
 
-- A host can fill the SAP directory (1024 sessions or 4 MiB) for 300 s,
+- A host can fill the SAP directory (1024 sessions or 4 MiB),
   but not from one address: a quarter more is kept for senders with few
   sessions, of which one sender takes at most half of what is left. It takes
   about ten sender addresses, forged or real, to fill that too, or sixteen
-  with a sixteenth of the list each, and then a new device is not listed.
-  What is listed already stays. The count of dropped sessions shows it. It can
+  with a sixteenth of the list each, and then a new device is not listed for
+  as long as they go on, and for 5 minutes to an hour after (ten of their
+  own intervals). A device away for over 5 minutes counts as new.
+  What is listed already stays, but for a new version of its own of over
+  2 KiB that finds no room. The count of dropped sessions shows it. It can
   not replace or delete a session another address announced, unless it
   forges the address it sends from too: see "Who sent an announcement" in
   [how-it-works.md](how-it-works.md).

@@ -21,8 +21,8 @@ under them and stay as written.
   with one processor, everything is as before.
 - Only a thread that is seen to wait for its device is promoted. One that goes round without waiting
   (ALSA's `null` device) would keep a processor for itself: it never is, and a promoted one that begins to
-  is put back within a second, for good, also when the device gives neither audio nor an error. After three
-  errors in a row it is put back too, and tried again after ten quiet seconds.
+  is put back within a second, also when the device gives neither audio nor an error (for good then). After
+  three errors in a row, or a lump of audio after a stall, it is tried again after ten good seconds.
 - **Added** (`anyway-stream-audio`) `Input::priority()` and `Recorder::priority()` with `InputPriority`;
   (`anyway-stream`) `realtime::current_thread_use()` with `ThreadUse`,
   `realtime::promote_current_thread_below()` and `realtime::demote_current_thread()`.
@@ -45,14 +45,18 @@ under them and stay as written.
   announcements kept every new device out. Now there is a quarter more for senders with few sessions, while
   another has many. Nothing that is listed gives way.
 - One sender takes at most half of what is left of that quarter, so it takes about ten addresses to fill it.
-- `MAX_SESSIONS` and `DirectoryLimits` are passed by up to that quarter then.
+- A new version of a listed session, of up to 2 KiB, is always taken; it was refused, and the old one
+  dropped, when the 4 MiB were full.
+- So more is held than `MAX_SESSIONS` and `DirectoryLimits` say: **added** `MOST_SESSIONS` (1,280),
+  `DirectoryLimits::most_sessions()` and `most_bytes()`. A program that keeps a list of its own of what is
+  announced needs room for that many: what it leaves out is not told again.
 
 ### Added: two sends of one program to the same multicast group are said
 
 - The default group is 16 bits of a hash of the sender's address and the stream's name, so two streams get
   the same one now and then (of 64 streams, in 3 of 100 programs). When another stream of the program is
-  sent from the same address to the same group and port, `SendSession::warnings()` names it, for a person to
-  give one of them another group. No address changes by itself.
+  sent from the same address to the same group and port, `SendSession::warnings()` names it (for programs
+  that embed the library), for a person to give one of them another group. No address changes by itself.
 - Not looked at: the streams of other programs and devices. Anyway's receivers take only the packets of the
   sender that the stream's description names.
 
