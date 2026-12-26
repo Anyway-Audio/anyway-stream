@@ -91,8 +91,13 @@ struct Sender {
     next: i64,
     /// Each packet comes up to this much late.
     late_ns: i64,
-    /// Of a hundred packets, how many never come.
+    /// Of a hundred packets, how many never come; and one of so many, always
+    /// (0 for none).
     loss: i64,
+    every: i64,
+    /// The frames of a packet, and how late each one comes at the least.
+    packet: i64,
+    delay_ns: i64,
     /// Its own clock, if it is timed by its packets.
     recovered: Option<(StreamClock, Arc<Own>)>,
 }
@@ -174,12 +179,26 @@ impl Sim {
             next: self.frame_at(self.play_ns()),
             late_ns: MS / 2,
             loss: 0,
+            every: 0,
+            packet: i64::from(self.rate) / 1000,
+            delay_ns: 0,
             recovered: packets.then(|| (StreamClock::new(self.rate, false), Arc::default())),
         });
         reader
     }
 
     fn feed(&self, reader: &RingReader, sender: usize, channel: u16) -> Box<FeedState> {
+        self.feed_at(reader, sender, channel, None)
+    }
+
+    /// The same with an offset of its own.
+    fn feed_at(
+        &self,
+        reader: &RingReader,
+        sender: usize,
+        channel: u16,
+        chosen: Option<LinkOffset>,
+    ) -> Box<FeedState> {
         let sender = &self.senders[sender];
         let frames = |ms: u32| ms * self.rate / 1000;
         let (clock, offset): (Arc<dyn ClockSource>, _) = match &sender.recovered {
@@ -189,6 +208,7 @@ impl Sim {
                 LinkOffset::automatic(self.rate, frames(10)),
             ),
         };
+        let offset = chosen.unwrap_or(offset);
         let map = vec![Some(channel)];
         let config = FeedConfig::new(
             reader.clone(),
@@ -235,17 +255,18 @@ impl Sim {
 
     /// Everything sent and arrived by `now` goes into the rings.
     fn receive(&mut self, now_ns: i64) {
-        let packet = i64::from(self.rate) / 1000;
         for sender in &mut self.senders {
+            let packet = sender.packet;
             loop {
                 let sent = i128::from(sender.next + packet) * 1_000_000_000;
                 let sent = (sent / i128::from(self.rate)) as i64 - PTP;
                 // The same packet is as late whenever it is looked at.
-                let late = Rng::new(sender.next as u64).next(sender.late_ns);
+                let late = sender.delay_ns + Rng::new(sender.next as u64).next(sender.late_ns);
                 if sent + late > now_ns {
                     break;
                 }
-                if Rng::new(!sender.next as u64).next(100) < sender.loss {
+                let regular = sender.every > 0 && sender.next / packet % sender.every == 0;
+                if regular || Rng::new(!sender.next as u64).next(100) < sender.loss {
                     sender.next += packet;
                     continue;
                 }

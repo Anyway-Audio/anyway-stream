@@ -98,7 +98,11 @@ pub trait ClockSource: Send + Sync {
     /// recovered from since it last began afresh. In its first moments it
     /// still moves to the earliest packets, so what plays by it may want to
     /// listen for a while. `None` (the default) for any other clock, and when
-    /// it does not say. Never waits: for a real-time thread.
+    /// it does not say. A clock that passes another's time on has to pass
+    /// this on too, as well as [`ClockSource::stream_timed`]: a stream's own
+    /// clock that does not say is listened to for 200 ms by every feed, and
+    /// two feeds of one stream may then play apart. Never waits: for a
+    /// real-time thread.
     fn began_ns(&self) -> Option<i64> {
         None
     }

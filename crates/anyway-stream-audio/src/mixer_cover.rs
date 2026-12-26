@@ -411,3 +411,154 @@ fn feeds_added_together_are_at_one_delay() {
         assert_eq!(sim.delay_ms(0), sim.delay_ms(1), "seed {seed}");
     }
 }
+
+/// ms until the feed `stats` is of has begun, if it does within `most_ms`.
+fn begins_in(sim: &mut Sim, stats: &PlayerStats, most_ms: usize) -> Option<f64> {
+    let mut waited = 0;
+    while stats.start() != FeedStart::Began {
+        if waited > most_ms * 48 {
+            return None;
+        }
+        sim.run(1);
+        waited += sim.block;
+    }
+    Some(sim.ms(waited))
+}
+
+/// What a poor stream is like.
+#[derive(Clone, Copy, Debug)]
+enum Poor {
+    /// One packet of so many never comes; the frames of a packet.
+    Every(i64, i64),
+    /// So many of a hundred, by chance; the frames of a packet.
+    Chance(i64, i64),
+    /// A pair, whose allowance is fixed, that comes so much later than that.
+    LatePair(i64),
+}
+
+impl Poor {
+    fn feed(self, sim: &mut Sim, reader: &RingReader) -> Box<FeedState> {
+        let sender = &mut sim.senders[1];
+        let mut offset = None;
+        match self {
+            Poor::Every(every, packet) => (sender.every, sender.packet) = (every, packet),
+            Poor::Chance(loss, packet) => (sender.loss, sender.packet) = (loss, packet),
+            Poor::LatePair(late) => {
+                sender.delay_ns = 20 * MS + late;
+                sender.late_ns = MS / 10;
+                offset = Some(LinkOffset::redundant(48_000, 960, 12_000));
+            }
+        }
+        sim.run_ms(500);
+        sim.feed_at(reader, 1, 0, offset)
+    }
+}
+
+/// B is there, but poor: it is never whole, and never will be. What plays goes
+/// on for 2 s of B's packets, and then B has the output, holes and all. Where
+/// A's stream has died there is nothing to wait for.
+#[test]
+fn a_poor_stream_takes_its_output_after_two_seconds() {
+    let poor = [
+        Poor::Every(2, 48),
+        Poor::Every(3, 48),
+        Poor::Every(5, 48),
+        Poor::Every(10, 48),
+        Poor::Every(5, 6),
+        Poor::Chance(30, 6),
+        Poor::LatePair(MS),
+    ];
+    for kind in poor {
+        for packets in [false, true] {
+            if packets && matches!(kind, Poor::LatePair(_)) {
+                continue;
+            }
+            for block in [32usize, 480, 1_024] {
+                for dead in [false, true] {
+                    let (mut sim, b) = a_plays(block, packets, 4);
+                    let feed = kind.feed(&mut sim, &b);
+                    if dead {
+                        sim.senders[0].next += 3_600 * 48_000;
+                        sim.run_ms(6_000);
+                    }
+                    let from = sim.out.len();
+                    let stats = sim.add(2, feed);
+                    let what =
+                        format!("{kind:?}, packets {packets}, blocks of {block}, A dead {dead}");
+                    let most = if dead { 300 } else { 2_300 };
+                    let took = begins_in(&mut sim, &stats, most);
+                    assert!(took.is_some(), "{what}: never");
+                    println!("{what}: {:.0} ms", took.unwrap());
+                    if !dead {
+                        // A as it was, up to the 5 ms and a block of the change.
+                        let change = sim.out.len() - from - 2 * block - 240;
+                        assert!(sim.out[from..][..change]
+                            .iter()
+                            .all(|s| (s - 0.5).abs() < 1e-5));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The 2 s are of packets that come: a gap begins them anew, and at the end of
+/// one nobody begins.
+#[test]
+fn the_two_seconds_are_counted_anew_after_a_gap() {
+    for packets in [false, true] {
+        let (mut sim, b) = a_plays(480, packets, 5);
+        let feed = Poor::Every(3, 48).feed(&mut sim, &b);
+        let stats = sim.add(2, feed);
+        let from = sim.out.len();
+        for _ in 0..4 {
+            sim.run_ms(1_500);
+            sim.senders[1].next += 600 * 48;
+            sim.run_ms(600);
+        }
+        assert_eq!(stats.start(), FeedStart::Waiting);
+        assert!(sim.out[from..].iter().all(|s| (s - 0.5).abs() < 1e-5));
+        let took = begins_in(&mut sim, &stats, 2_300).unwrap();
+        assert!(took >= 1_900.0, "packets {packets}: {took}");
+    }
+}
+
+/// A stream of which nothing comes takes no output, not even from one that has
+/// died: that one is heard again if it comes back.
+#[test]
+fn a_stream_without_packets_takes_nothing_from_a_dead_one() {
+    for packets in [false, true] {
+        let (mut sim, b) = a_plays(480, packets, 6);
+        for sender in &mut sim.senders {
+            sender.next += 20_000 * 48;
+        }
+        sim.run_ms(8_000);
+        let feed = sim.feed(&b, 1, 0);
+        let stats = sim.add(2, feed);
+        sim.run_ms(5_000);
+        assert_eq!(stats.start(), FeedStart::Waiting);
+        sim.senders[1].next += 3_600 * 48_000;
+        sim.run_ms(8_000);
+        assert_eq!(stats.start(), FeedStart::Waiting);
+        assert!((sim.out.last().unwrap() - 0.5).abs() < 1e-5, "A is back");
+    }
+}
+
+/// The output closed, a feed that waited in it says that it never began, taken
+/// in by the mixer or not; one that had begun says that.
+#[test]
+fn a_feed_whose_output_is_closed_never_began() {
+    let (mut sim, b) = a_plays(480, false, 7);
+    sim.senders[1].next += 3_600 * 48_000;
+    let feed = sim.feed(&b, 1, 0);
+    let begun = sim.mixer.feeds[0].stats();
+    let waits = sim.add(2, feed);
+    sim.run_ms(300);
+    let feed = sim.feed(&b, 1, 0);
+    let queued = sim.add(3, feed);
+    assert_eq!(waits.start(), FeedStart::Waiting);
+    drop(sim);
+    assert_eq!(begun.start(), FeedStart::Began);
+    assert_eq!(waits.start(), FeedStart::Never);
+    assert_eq!(queued.start(), FeedStart::Never);
+}

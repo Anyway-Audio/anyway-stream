@@ -239,12 +239,17 @@ pub enum FeedStart {
     /// they read can go now, in the same moment. This stays so once the feed
     /// is gone.
     Began,
-    /// It was let go (or refused) without having begun: the feeds before it
-    /// kept their outputs.
+    /// It was let go without having begun (taken back, refused, or gone with
+    /// the output, once that is dropped): the feeds before it kept their
+    /// outputs. An output whose card stands still says nothing until then.
     Never,
 }
 
 /// What the playout loop is doing, readable from another thread.
+///
+/// A feed that waits ([`FeedStart::Waiting`]) is played all the same, unheard:
+/// all that is counted here (audio, silence, gaps, resyncs, raises) is then of
+/// audio nobody hears, and says nothing of the output.
 #[derive(Default)]
 pub struct PlayerStats {
     pub(crate) correction_ppb: AtomicI64,
@@ -297,14 +302,23 @@ impl PlayerStats {
     /// use [`Output::remove_unheard`].
     ///
     /// Nor is there a longest: while another feed is heard on one of its
-    /// outputs, a feed waits until its stream is there, and a stream that has
-    /// stopped never takes over. Alone on its outputs it begins after 200 ms,
-    /// silent or not.
+    /// outputs, a feed waits until its stream is there. A stream of which
+    /// nothing comes in time to be heard never takes over; one that comes with holes does, after
+    /// 2 s at most of packets with no gap, and after 200 ms from a feed whose
+    /// own stream has brought nothing for 5 s. Alone on its outputs a feed
+    /// begins after 200 ms, silent or not.
     pub fn start(&self) -> FeedStart {
         match self.start.load(Ordering::Acquire) {
             0 => FeedStart::Waiting,
             1 => FeedStart::Began,
             _ => FeedStart::Never,
+        }
+    }
+
+    /// Its feed is done with: [`FeedStart::Never`] unless it had begun.
+    pub(crate) fn never_began(&self) {
+        if self.start() == FeedStart::Waiting {
+            self.set_start(FeedStart::Never);
         }
     }
 

@@ -56,6 +56,29 @@ const RECENT_MS: u32 = 5;
 /// How far ahead of its first block a feed looks for a hole, at most.
 const LOOK_MS: u32 = 60;
 
+/// No packet for so long is a gap: longer than the bunches a wireless network
+/// brings them in (100 ms and a little).
+const GAP_MS: u32 = 250;
+/// How long the packets of a feed that is never whole have to come, with no
+/// gap, until it takes its outputs as it is.
+const POOR_MS: u32 = 2_000;
+/// No packet for so long, and nobody waits for what a feed plays any more: the
+/// receiver takes the stream for stopped by then
+/// ([`anyway_stream::receiver::STOPPED_AFTER_NS`]), and a network that came
+/// back would have brought it.
+const DEAD_MS: u32 = (anyway_stream::receiver::STOPPED_AFTER_NS / 1_000_000) as u32;
+
+/// What another feed is on an output that a new one is to take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Cover {
+    /// There is none.
+    Nobody,
+    /// One whose stream has stopped ([`DEAD_MS`]).
+    Dead,
+    /// One that is heard.
+    Heard,
+}
+
 /// The gains of a feed fading in, a frame at a time: a raised cosine, each
 /// frame at its middle, so that it runs the same both ways and what is left
 /// to the feed before (1 less the gain) is the same curve down. The two add
@@ -233,6 +256,13 @@ pub struct FeedState {
     started: bool,
     /// Stream frames of blocks played for it with a clock, until it starts.
     waited: u32,
+    /// Stream frames since its last packet came (the most there is before it
+    /// has seen one come), and, until it starts, those for which its packets
+    /// have come with no gap ([`GAP_MS`]).
+    no_packet: u32,
+    comes: u32,
+    /// The newest frame received, as of the block before.
+    last_head: Option<u32>,
     /// Whether this block's play gave the feed its first audio: earlier
     /// feeds on its outputs start fading out now.
     just_started: bool,
@@ -301,15 +331,15 @@ impl FeedState {
     /// Runs one block of the feed's playout into its scratch space: the
     /// per-block logic of [`crate::start_playback`]'s callback, unchanged.
     /// Returns false when there is nothing to play yet (no clock, or the
-    /// card still being learned). `covered` is whether another feed is heard
-    /// on an output this one is to take.
+    /// card still being learned). `cover` is what the feeds before it are on
+    /// the outputs this one is to take.
     fn play(
         &mut self,
         frames: usize,
         play_local: i64,
         ahead: i64,
         known: &mut Known,
-        covered: bool,
+        cover: Cover,
     ) -> bool {
         let as_before = known.card.as_before();
         // How far the callback's time moved beyond the frames played
@@ -438,8 +468,20 @@ impl FeedState {
             let rate = media.sample_rate;
             known.card.tell(&mut self.link_offset, rate, reach_ahead);
         }
+        let newest = self.reader.head();
+        // Seen to move: what is there at the first look may be old.
+        let came = matches!((self.last_head, newest), (Some(was), Some(now)) if was != now);
+        self.no_packet = match came {
+            true => 0,
+            false => self.no_packet.saturating_add(block),
+        };
+        self.last_head = newest;
         if !self.started {
             self.waited = self.waited.saturating_add(block);
+            self.comes = match self.no_packet < media.sample_rate / 1000 * GAP_MS {
+                true => self.comes.saturating_add(block),
+                false => 0,
+            };
         }
         self.link_offset
             .glide_left(self.playout.stats().glide_frames);
@@ -544,7 +586,7 @@ impl FeedState {
         }
         shared.resyncs.store(s.resyncs, Ordering::Relaxed);
         shared.gaps.store(s.gaps, Ordering::Relaxed);
-        if !self.started && self.begins(card, block, head, covered, as_before) {
+        if !self.started && self.begins(card, block, head, cover, as_before) {
             self.started = true;
             self.just_started = true;
         }
@@ -567,16 +609,23 @@ impl FeedState {
     /// never so new. After 200 ms it is enough that the fade is whole, half
     /// of the block and of what is ahead is there, and packets still come.
     ///
-    /// And where no other feed is heard that would be cut off (not `covered`),
+    /// Nor does every stream ever have that: with regular loss, or a hair later
+    /// than an allowance that is fixed (a pair's), no block is whole. Once its
+    /// packets have come for 2 s with no gap, it is as good as it will be, and
+    /// begins with any block that has some audio. Not at the end of a gap: the
+    /// 2 s begin anew there.
+    ///
+    /// And where no other feed is heard that would be cut off (`cover`),
     /// 200 ms are enough by themselves once frames from before the feed are
     /// past: a stream that has stopped is then heard from its first packet on.
-    /// Where one is, it goes on for as long as this takes.
+    /// Where one is, it goes on for as long as this takes. One whose own
+    /// stream has died gives way after 200 ms too, but only to packets.
     fn begins(
         &self,
         card: u32,
         block: u32,
         head: Option<u32>,
-        covered: bool,
+        cover: Cover,
         as_before: bool,
     ) -> bool {
         let Some((next, _)) = self.playout.position() else {
@@ -592,7 +641,12 @@ impl FeedState {
         }
         let ms = self.media.sample_rate / 1000;
         let waited = self.waited >= ms * LinkOffset::SETTLES_MS;
-        if waited && !covered && by_time {
+        let free = match cover {
+            Cover::Nobody => true,
+            Cover::Dead => self.no_packet < ms * GAP_MS,
+            Cover::Heard => false,
+        };
+        if waited && free && by_time {
             return true;
         }
         let (Some(head), Some(first)) = (head, self.reader.held_from()) else {
@@ -602,7 +656,14 @@ impl FeedState {
         let from = block_start.wrapping_sub(reach);
         let needs = block + 2 * reach;
         let ahead = head.wrapping_sub(from.wrapping_add(needs)) as i32;
-        if ahead < 0 || !after(first) {
+        if !after(first) {
+            return false;
+        }
+        let there = head.wrapping_sub(block_start) as i32;
+        if self.comes >= ms * POOR_MS && there > 0 {
+            return self.reader.arrivals(block_start, block.min(there as u32)).0 > 0;
+        }
+        if ahead < 0 {
             return false;
         }
         let ahead = ahead as u32;
@@ -695,19 +756,27 @@ impl FeedState {
         }
     }
 
-    /// Whether one of its outputs is `heard` already.
-    fn is_covered(&self, heard: &[bool]) -> bool {
-        let mut outputs = self.map.iter().zip(heard);
-        outputs.any(|(source, heard)| source.is_some() && *heard)
+    /// The most that `covers` says of the outputs it is to take.
+    fn covered_by(&self, covers: &[Cover]) -> Cover {
+        let outputs = self.map.iter().zip(covers);
+        let taken = outputs.filter(|(source, _)| source.is_some());
+        taken
+            .map(|(_, cover)| *cover)
+            .max()
+            .unwrap_or(Cover::Nobody)
     }
 
-    /// Says on which outputs it is `heard`.
-    fn covers(&self, heard: &mut [bool]) {
+    /// Says in `covers` what it is to the feeds after it.
+    fn cover(&self, covers: &mut [Cover]) {
         if !self.started || !self.sounding || self.removing {
             return;
         }
-        for (output, heard) in heard.iter_mut().enumerate() {
-            *heard |= self.map[output].is_some() && !self.lost[output];
+        let dead = self.no_packet >= self.media.sample_rate / 1000 * DEAD_MS;
+        let own = if dead { Cover::Dead } else { Cover::Heard };
+        for (output, cover) in covers.iter_mut().enumerate() {
+            if self.map[output].is_some() && !self.lost[output] {
+                *cover = own.max(*cover);
+            }
         }
     }
 
@@ -720,6 +789,13 @@ impl FeedState {
     /// is taken.
     fn finished(&self) -> bool {
         self.removing && self.level == 0 && !self.taking
+    }
+}
+
+/// Gone with the output it waited in, or refused: it never begins.
+impl Drop for FeedState {
+    fn drop(&mut self) {
+        self.stats.never_began();
     }
 }
 
@@ -809,6 +885,9 @@ pub fn feed_state(
         card_told: false,
         started: false,
         waited: 0,
+        no_packet: u32::MAX,
+        comes: 0,
+        last_head: None,
         just_started: false,
         sounding: false,
         removing: false,
@@ -873,9 +952,8 @@ pub struct Mixer {
     #[allow(clippy::vec_box)]
     retiring: Vec<Box<FeedState>>,
     known: Known,
-    /// For each output, whether a feed is heard there: for the feeds after it,
-    /// while a block is played.
-    heard: Vec<bool>,
+    /// What the feeds before one are on each output, while a block is played.
+    covers: Vec<Cover>,
 }
 
 impl Mixer {
@@ -918,7 +996,7 @@ impl Mixer {
                 card: CardMemory::new(device_rate),
                 clocks: Vec::with_capacity(MAX_FEEDS),
             },
-            heard: vec![false; device_channels],
+            covers: vec![Cover::Nobody; device_channels],
         }
     }
 
@@ -982,13 +1060,16 @@ impl Mixer {
             .card
             .before_block(play_local_ns, ahead_ns, frames, sleeps);
         self.known.clocks.clear();
-        self.heard.fill(false);
+        self.covers.fill(Cover::Nobody);
         let any_waits = self.feeds.iter().any(|feed| !feed.started);
         for feed in &mut self.feeds {
-            let covered = !feed.started && feed.is_covered(&self.heard);
-            feed.sounding = feed.play(frames, play_local_ns, ahead_ns, &mut self.known, covered);
+            let cover = match feed.started {
+                true => Cover::Nobody,
+                false => feed.covered_by(&self.covers),
+            };
+            feed.sounding = feed.play(frames, play_local_ns, ahead_ns, &mut self.known, cover);
             if any_waits {
-                feed.covers(&mut self.heard);
+                feed.cover(&mut self.covers);
             }
         }
         self.known.card.after_block(play_local_ns, ahead_ns, frames);
@@ -1105,9 +1186,7 @@ impl Mixer {
     /// Sends a feed out, or keeps it to send on a later block, behind any
     /// already waiting. The caller makes sure there is room to keep it.
     fn retire(&mut self, feed: Box<FeedState>) {
-        if feed.stats.start() == FeedStart::Waiting {
-            feed.stats.set_start(FeedStart::Never);
-        }
+        feed.stats.never_began();
         if !self.retiring.is_empty() {
             self.retiring.push(feed);
             return;
