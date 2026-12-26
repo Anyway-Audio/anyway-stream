@@ -4310,6 +4310,7 @@ impl OrdinaryClock {
 
 #[cfg(test)]
 mod tests {
+    mod multicast_unchanged;
     mod standards;
 
     use super::*;
