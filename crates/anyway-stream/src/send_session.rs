@@ -273,51 +273,52 @@ impl ResumeGate {
 /// range Dante devices accept (239.69.x.x), and settled by the sender's
 /// address and the stream's name, so that it is the same every run and two
 /// streams from one machine do not share an address: hardly ever, as it is
-/// 16 bits of a hash. Of two streams of one program that do, the one opened
-/// second is sent to another group ([`SendSession::open`]).
+/// 16 bits of a hash. When two streams of one program do,
+/// [`SendSession::warnings`] of the second says so.
 pub fn default_group(interface: Ipv4Addr, name: &str) -> Ipv4Addr {
-    group_of(stream_hash(interface, name))
-}
-
-fn group_of(hash: u64) -> Ipv4Addr {
+    let hash = stream_hash(interface, name);
     let folded = (hash ^ (hash >> 16) ^ (hash >> 32) ^ (hash >> 48)) as u16;
     Ipv4Addr::new(239, 69, (folded >> 8) as u8, folded as u8)
 }
 
-/// The groups this process's open sends are sent to, each with a hash of
-/// whose it is ([`stream_hash`]).
-static GROUPS: Mutex<Vec<(Ipv4Addr, u64)>> = Mutex::new(Vec::new());
+/// Where this process's open streams are sent, for [`InUse::take`].
+static IN_USE: Mutex<Vec<Goes>> = Mutex::new(Vec::new());
 
-/// A group in use, for as long as this lives.
-struct GroupInUse(Ipv4Addr, u64);
+/// A stream and where one of its legs goes: from, to and the port.
+#[derive(Clone, PartialEq)]
+struct Goes(Ipv4Addr, Ipv4Addr, u16, String);
 
-impl GroupInUse {
-    /// The group for the stream `name` sent from `interface`: `asked`, or
-    /// its default one, or, when another stream has that, the next of its
-    /// own that none has (the same ones, in the same order, every run).
+/// A leg's place among [`IN_USE`], for as long as this lives.
+struct InUse(Goes);
+
+impl InUse {
+    /// Notes that stream `name` is sent `from` an interface `to` an address and port, with
+    /// what to say if another stream of this process is already: a receiver of either gets the
+    /// packets of both. No address is changed for it, as receivers may be set to it by hand.
     /// Another program's streams are not known here.
-    fn take(asked: Option<Ipv4Addr>, interface: Ipv4Addr, name: &str) -> GroupInUse {
-        let own = stream_hash(interface, name);
-        let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
-        let free = |group: &Ipv4Addr| !groups.iter().any(|(g, of)| g == group && *of != own);
-        let group = asked.unwrap_or_else(|| {
-            let next = |hash: &u64| Some(fnv(*hash, b"+"));
-            std::iter::successors(Some(own), next)
-                .take(1_000)
-                .map(group_of)
-                .find(free)
-                .unwrap_or_else(|| group_of(own))
+    fn take(from: Ipv4Addr, to: Ipv4Addr, port: u16, name: &str) -> (InUse, Option<String>) {
+        let sent = Goes(from, to, port, name.to_string());
+        let mut all = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        let other = all
+            .iter()
+            .find(|o| (o.0, o.1, o.2) == (from, to, port) && o.3 != name);
+        let said = other.map(|other| {
+            format!(
+                "\"{}\" is sent there too, to {to}:{port}: a receiver of one gets the packets of \
+                 both. Give one of them another group",
+                anyway_stream_proto::text::shown(&other.3)
+            )
         });
-        groups.push((group, own));
-        GroupInUse(group, own)
+        all.push(sent.clone());
+        (InUse(sent), said)
     }
 }
 
-impl Drop for GroupInUse {
+impl Drop for InUse {
     fn drop(&mut self) {
-        let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = groups.iter().position(|held| *held == (self.0, self.1)) {
-            groups.swap_remove(index);
+        let mut all = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = all.iter().position(|sent| *sent == self.0) {
+            all.swap_remove(index);
         }
     }
 }
@@ -333,16 +334,11 @@ pub fn session_id(interface: Ipv4Addr, name: &str) -> u64 {
 /// A hash (FNV-1a) of what tells one sent stream from another: the address
 /// it is sent from and its name.
 fn stream_hash(interface: Ipv4Addr, name: &str) -> u64 {
-    fnv(
-        fnv(0xcbf2_9ce4_8422_2325, &interface.octets()),
-        name.as_bytes(),
-    )
-}
-
-fn fnv(hash: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(hash, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in interface.octets().iter().chain(name.as_bytes()) {
+        hash = (hash ^ *byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Where a stream's audio comes from.
@@ -1878,8 +1874,8 @@ pub struct SendSession {
     /// multicast group. A stream to a unicast address is not (its
     /// description is [`SendSession::description`]).
     announce: bool,
-    /// Its groups, kept from this process's other streams.
-    _groups: (GroupInUse, Option<GroupInUse>),
+    /// Where it is sent, for this process's other streams to know.
+    _in_use: Vec<InUse>,
     /// The legs it is sent on: one, or two (SMPTE ST 2022-7), the first
     /// the primary.
     legs: Vec<LegOut>,
@@ -2118,15 +2114,16 @@ impl SendSession {
             None => RefClock::Local,
         };
         let name = config.name;
-        let group = GroupInUse::take(config.destination, interface, &name);
-        let mut second_group = None;
-        let destination = group.0;
+        let destination = config
+            .destination
+            .unwrap_or_else(|| default_group(interface, &name));
         check_destination(destination, interface)?;
         // The second leg's address, group and port.
         let secondary = match &config.secondary {
             Some(leg) => {
-                let to = GroupInUse::take(leg.destination, leg.interface, &name);
-                let to = second_group.insert(to).0;
+                let to = leg
+                    .destination
+                    .unwrap_or_else(|| default_group(leg.interface, &name));
                 check_destination(to, leg.interface)?;
                 if to.is_multicast() != destination.is_multicast() {
                     return Err(SendError::MixedLegs);
@@ -2220,6 +2217,15 @@ impl SendSession {
                 warnings.extend(same_route_warning(destination, to));
             }
         }
+        let mut in_use = Vec::with_capacity(MAX_LEGS);
+        for (from, to, port) in [Some((interface, destination, config.port)), secondary]
+            .into_iter()
+            .flatten()
+        {
+            let (leg, said) = InUse::take(from, to, port, &stream.name);
+            in_use.push(leg);
+            warnings.extend(said);
+        }
         let seed = local_now_ns() as u64 ^ stream.session_version;
         let mut packetizer = Packetizer::new(
             stream.payload_type,
@@ -2257,7 +2263,7 @@ impl SendSession {
             announced_version,
             sap_to: SocketAddrV4::new(sap::MULTICAST, sap::PORT),
             announce,
-            _groups: (group, second_group),
+            _in_use: in_use,
             legs: legs_out,
             ttl,
             packetizer,
@@ -2469,8 +2475,9 @@ impl SendSession {
 
     /// What a host should show once about how the stream was opened,
     /// sending going on regardless: a leg's unicast datagrams that could
-    /// not be held to its interface, or two unicast legs whose
-    /// destinations the system routes by one interface. Empty for most
+    /// not be held to its interface, two unicast legs whose
+    /// destinations the system routes by one interface, or another stream
+    /// of this program sent to the same address and port. Empty for most
     /// streams. The DSCP marking has its own,
     /// [`SendSession::dscp_warning`].
     pub fn warnings(&self) -> &[String] {
@@ -5159,41 +5166,45 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two names whose default groups are one, as 16 bits of a hash meet now and then: the
-    /// second stream open in a program gets another group, and each keeps its own for as long as
-    /// it is open.
+    /// Two names whose default groups are one, as 16 bits of a hash meet now and then: each keeps
+    /// its address, whatever is open and in whichever order, and the second is told of the first,
+    /// unless a receiver tells them apart by the port or they leave from different addresses.
     #[test]
-    fn two_streams_open_at_once_never_get_one_group_by_default() {
-        let here = Ipv4Addr::LOCALHOST;
+    fn a_second_stream_on_one_group_and_port_is_said_and_no_address_changes() {
+        let (here, there) = (Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2));
         let first = "Groups that meet";
         let group = default_group(here, first);
-        let second = (0..)
-            .map(|n| format!("Groups that meet {n}"))
-            .find(|name| default_group(here, name) == group)
-            .unwrap();
-        let open = |name: &str, to: Option<Ipv4Addr>| {
-            let mut config = SendConfig::new(name, 2);
-            config.destination = to;
-            SendSession::open(here, config, None, ClockModel::fixed(0, 0)).unwrap()
+        let meets = |from| {
+            (0..)
+                .map(|n| format!("Groups that meet {n}"))
+                .find(|name| default_group(from, name) == group)
+                .unwrap()
         };
-        let a = open(first, None);
-        let b = open(&second, None);
-        assert_eq!(a.stream().destination, group);
-        let moved = b.stream().destination;
-        assert_ne!(moved, group);
-        assert_eq!(moved.octets()[..2], [239, 69]);
-        assert!(b.stream().session_id != a.stream().session_id);
-        // The same stream opened again before it is closed: the same group, and the same one
-        // again the next time.
-        assert_eq!(open(first, None).stream().destination, group);
-        assert_eq!(open(&second, None).stream().destination, moved);
-        // A group that is asked for is what is given.
-        assert_eq!(open("Asked", Some(group)).stream().destination, group);
-        drop((a, b));
-        assert_eq!(open(&second, None).stream().destination, group);
-        // One asked for by a stream is in use too.
-        let _asked = open("Asked", Some(group));
-        assert_ne!(open(first, None).stream().destination, group);
+        let (second, elsewhere) = (meets(here), meets(there));
+        let open = |from, name: &str, port, to: Option<Ipv4Addr>| {
+            let mut config = SendConfig::new(name, 2);
+            (config.port, config.destination) = (port, to);
+            let session = SendSession::open(from, config, None, ClockModel::fixed(0, 0)).unwrap();
+            assert_eq!(session.stream().destination, group, "{name}");
+            let said = session.warnings().join("\n");
+            assert_eq!(said.contains("is sent there too"), !said.is_empty());
+            (session, said)
+        };
+        for (one, two) in [(first, second.as_str()), (&second, first)] {
+            let a = open(here, one, 5004, None);
+            assert_eq!(a.1, "");
+            let b = open(here, two, 5004, None);
+            assert!(b.1.contains(&format!("\"{one}\"")), "{}", b.1);
+            assert!(open(here, "Asked", 5004, Some(group)).1.contains(one));
+            // The same stream opened again before it is closed.
+            drop(b);
+            assert_eq!(open(here, one, 5004, None).1, "");
+            assert_eq!(open(here, two, 5006, None).1, "");
+        }
+        let _a = open(here, first, 5004, None);
+        if cfg!(target_os = "linux") {
+            assert_eq!(open(there, &elsewhere, 5004, None).1, "");
+        }
     }
 
     #[test]
