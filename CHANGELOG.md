@@ -50,6 +50,7 @@ under them and stay as written.
 - So more is held than `MAX_SESSIONS` and `DirectoryLimits` say: **added** `MOST_SESSIONS` (1,280),
   `DirectoryLimits::most_sessions()` and `most_bytes()`. A program that keeps a list of its own of what is
   announced needs room for that many: what it leaves out is not told again.
+  With `usize::MAX` for "no limit" in `DirectoryLimits`, both add up with saturation (they overflowed).
 
 ### Added: two sends of one program to the same multicast group are said
 
