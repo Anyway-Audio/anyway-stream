@@ -519,7 +519,7 @@ jobs:
           FUZZ_TOOLCHAIN: nightly-2026-12-01
         run: |
           failed=0
-          for target in ptp_management ptp_peer_delay describe_request am824_reader receiver nmea; do
+          for target in ptp_management ptp_peer_delay ptp_unicast describe_request am824_reader receiver nmea; do
             scripts/fuzz-quiet.sh "$target" "$SECONDS_EACH" "$RUNNER_TEMP/corpus/$target" || failed=1
           done
           exit "$failed"
