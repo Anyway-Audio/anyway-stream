@@ -396,6 +396,50 @@ fn a_path_60_ms_longer_and_back_is_not_heard_at_normal() {
     assert!((230..=291).contains(&delay), "{delay} ms");
 }
 
+/// Until the round trip is known, a copy that comes soon may not be taken for
+/// a packet out of order: what is lost later would be asked for late, for as
+/// long as that is remembered, and a copy lost too would not be asked for
+/// again in time.
+#[test]
+fn copies_before_the_round_trip_is_known_do_not_make_it_ask_late() {
+    // The first copy this long after the packet was missed, and a second.
+    for (first, second) in [(24, None), (60, None), (40, Some(62)), (126, Some(62))] {
+        let mut lab = Lab::preset(Way::new(20 * MS), Way::new(20 * MS), Preset::Normal);
+        let asked_after = |lab: &mut Lab, lost: u32, from: u32, to: u32, trip, copies: &[u32]| {
+            let mut asked = None;
+            for n in from..to {
+                let now = lab.now + n as i64 * MS;
+                if n != lost {
+                    let bytes = lab.packet(n);
+                    lab.inbound.packet(&bytes, now, trip);
+                }
+                if copies.contains(&n) {
+                    let bytes = lab.packet(lost);
+                    lab.inbound.packet(&bytes, now, trip);
+                }
+                let around = Around {
+                    round_trip: trip,
+                    ours: None,
+                    far_traceable: false,
+                    far_sending: true,
+                };
+                let mut wanted = [0; 256];
+                if lab.inbound.tick(now, &around, &mut wanted) > 0 && asked.is_none() {
+                    asked = Some(n - lost);
+                }
+            }
+            asked
+        };
+        let mut copies = vec![11 + first];
+        copies.extend(second.map(|second| 11 + first + second));
+        let at_first = asked_after(&mut lab, 10, 0, 300, None, &copies);
+        assert_eq!(at_first, Some(4), "{first} {second:?}");
+        // Known now, and another is lost.
+        let later = asked_after(&mut lab, 400, 300, 700, Some((45 * MS, 5 * MS)), &[]);
+        assert_eq!(later, Some(4), "{first} {second:?}");
+    }
+}
+
 #[test]
 fn a_path_longer_than_the_spare_makes_one_gap() {
     let mut lab = Lab::preset(Way::new(20 * MS), Way::new(20 * MS), Preset::Short);
