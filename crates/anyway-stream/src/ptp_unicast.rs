@@ -34,6 +34,11 @@ use anyway_stream_proto::ptp::{self, Header, PortIdentity};
 
 use crate::follower::{self, IntervalRanges, PtpProfile};
 
+pub mod serve;
+
+pub(crate) use serve::{Due, Grantor};
+pub use serve::{UnicastClients, UnicastServing, MAX_CLIENTS, MAX_LISTED};
+
 /// The most clock addresses a [`UnicastTable`] holds.
 pub const MAX_MASTERS: usize = 8;
 
@@ -107,7 +112,7 @@ impl std::fmt::Display for UnicastAddressError {
                 write!(f, "{ip} is not the address of one machine")
             }
             UnicastAddressError::TooMany { given, most } => {
-                write!(f, "{given} clock addresses, and at most {most} are taken")
+                write!(f, "{given} addresses, and at most {most} are taken")
             }
             UnicastAddressError::Twice(ip) => write!(f, "{ip} is given twice"),
         }
@@ -151,6 +156,14 @@ impl Destination {
         }
     }
 
+    /// The address of a machine on this link, given by nobody but itself.
+    pub(crate) fn neighbour(address: UnicastAddress) -> Self {
+        Destination {
+            address,
+            routed: false,
+        }
+    }
+
     /// Its address.
     pub fn ip(&self) -> IpAddr {
         self.address.0
@@ -178,20 +191,8 @@ impl UnicastTable {
     /// These clocks. Their order means nothing: the best clock is followed,
     /// as by multicast.
     pub fn new(addresses: &[IpAddr]) -> Result<Self, UnicastAddressError> {
-        if addresses.len() > MAX_MASTERS {
-            return Err(UnicastAddressError::TooMany {
-                given: addresses.len(),
-                most: MAX_MASTERS,
-            });
-        }
         let mut table = UnicastTable::default();
-        for (n, &ip) in addresses.iter().enumerate() {
-            let address = UnicastAddress::new(ip)?;
-            if table.contains(ip) {
-                return Err(UnicastAddressError::Twice(ip));
-            }
-            table.0[n] = Some(address);
-        }
+        fill(&mut table.0, addresses)?;
         Ok(table)
     }
 
@@ -209,6 +210,27 @@ impl UnicastTable {
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.iter().any(|address| address.0 == ip)
     }
+}
+
+/// Puts `addresses` into the empty places of a table, each checked.
+fn fill(
+    places: &mut [Option<UnicastAddress>],
+    addresses: &[IpAddr],
+) -> Result<(), UnicastAddressError> {
+    if addresses.len() > places.len() {
+        return Err(UnicastAddressError::TooMany {
+            given: addresses.len(),
+            most: places.len(),
+        });
+    }
+    for (n, &ip) in addresses.iter().enumerate() {
+        let address = UnicastAddress::new(ip)?;
+        if places.contains(&Some(address)) {
+            return Err(UnicastAddressError::Twice(ip));
+        }
+        places[n] = Some(address);
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for UnicastTable {
@@ -231,6 +253,14 @@ pub struct UnicastConfig {
     /// For how many seconds messages are asked for at a time
     /// ([`DURATION_RANGE_S`]); asked again at half of it.
     pub duration_s: u32,
+    /// Serve by address too: while this clock leads, machines that ask for
+    /// its messages get them ([`serve`]). Its multicast messages go on
+    /// beside them, unchanged. Not together with
+    /// [`UnicastConfig::masters`].
+    pub serve: bool,
+    /// Machines beyond the interface's own subnets that are served too.
+    /// Others there get no answer.
+    pub clients: UnicastClients,
 }
 
 impl Default for UnicastConfig {
@@ -238,6 +268,8 @@ impl Default for UnicastConfig {
         UnicastConfig {
             masters: UnicastTable::default(),
             duration_s: DEFAULT_DURATION_S,
+            serve: false,
+            clients: UnicastClients::default(),
         }
     }
 }
@@ -613,18 +645,6 @@ impl Asker {
         (speaker != n && self.entries[speaker].announces()).then_some(speaker)
     }
 
-    /// The interval asked for `service`, unless its range says otherwise.
-    fn allows(&self, service: Service, log: i8) -> bool {
-        let Some(ranges) = &self.ranges else {
-            return true;
-        };
-        match service {
-            Service::Announce => ranges.log_announce_interval.contains(&log),
-            Service::Sync => ranges.log_sync_interval.contains(&log),
-            Service::DelayResp => ranges.log_min_delay_req_interval.contains(&log),
-        }
-    }
-
     /// How long `service`, granted at `log`, may be silent.
     fn silence_ns(&self, service: Service, log: i8) -> i64 {
         match service {
@@ -792,7 +812,7 @@ impl Asker {
             self.counts.not_granted += 1;
             return;
         }
-        let allowed = self.allows(service, log);
+        let allowed = allowed(&self.ranges, service, log);
         let entry = &mut self.entries[n];
         if entry.identity != Some(source) {
             // Another clock at this address: what the last one granted went
@@ -988,7 +1008,7 @@ impl Asker {
             // Most often it was started again, and knows of no grant.
             for contract in &mut self.entries[n].contracts {
                 if let Some(grant) = contract.grant.as_mut() {
-                    grant.renewals = grant.renewals.max(1);
+                    grant.renewals = 0;
                     contract.ask_at = Some(now_ns);
                 }
             }
@@ -998,8 +1018,9 @@ impl Asker {
     /// The services due to be asked for, in one message.
     fn requests(&mut self, n: usize, now_ns: i64, following: bool) -> Option<Vec<u8>> {
         let mut tlvs = Vec::new();
-        // A request without a grant, or a renewal that went unanswered, is
-        // for whichever clock is at the address now.
+        // By name to the clock whose Announces come. Otherwise a request that
+        // went unanswered once is for whichever clock is at the address now.
+        let current = self.entries[n].announces();
         let mut named = true;
         for service in SERVICES {
             let contract = self.entries[n].contracts[service as usize];
@@ -1035,7 +1056,7 @@ impl Asker {
                     .max(now_ns + S)
                 }
                 None => {
-                    named = false;
+                    named &= contract.unanswered == 0;
                     contract.unanswered = contract.unanswered.saturating_add(1);
                     contract.unanswered_since.get_or_insert(now_ns);
                     now_ns + wait
@@ -1048,7 +1069,7 @@ impl Asker {
         self.counts.requests += 1;
         let target = self.entries[n]
             .identity
-            .filter(|_| named)
+            .filter(|_| named || current)
             .unwrap_or(PortIdentity::ALL);
         self.signal(n, target, &tlvs)
     }
@@ -1210,6 +1231,18 @@ impl Asker {
             };
         }
         UnicastState::NoAnswer { for_s: 0 }
+    }
+}
+
+/// Whether the profile allows `service` at an interval of 2^`log` s.
+fn allowed(ranges: &Option<IntervalRanges>, service: Service, log: i8) -> bool {
+    let Some(ranges) = ranges else {
+        return true;
+    };
+    match service {
+        Service::Announce => ranges.log_announce_interval.contains(&log),
+        Service::Sync => ranges.log_sync_interval.contains(&log),
+        Service::DelayResp => ranges.log_min_delay_req_interval.contains(&log),
     }
 }
 

@@ -2911,7 +2911,7 @@ impl Drop for PtpService {
         self.stop.store(true, Ordering::Relaxed);
         // What other clocks granted is given back; no answer is waited for.
         if let Some(sockets) = &self.by_address {
-            let last = self.clock.with(|clock| clock.leave());
+            let last = self.clock.with(|clock| clock.leave(local_now_ns()));
             sockets.send(&self.clock, last, None);
         }
     }

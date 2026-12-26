@@ -509,7 +509,7 @@ fn a_server_started_again_is_asked_again_as_soon_as_it_falls_silent() {
         "{}",
         asked.0 - restarted
     );
-    assert_eq!(asked.2, PortIdentity::ALL);
+    assert_eq!(asked.2, net.servers[0].identity);
     assert!(net.follows(0));
     // It never lost its clock.
     net.run(30.0);
@@ -522,6 +522,12 @@ fn a_server_started_again_is_asked_again_as_soon_as_it_falls_silent() {
     let before = net.sent.len();
     net.run(20.0);
     assert!(!net.client.status().locked());
+    // By now for whichever clock may be there.
+    let last = net.sent.iter().rfind(|(_, t)| t.report.is_none()).unwrap();
+    assert_eq!(
+        signaling::parse(&last.1.bytes).unwrap().target,
+        PortIdentity::ALL
+    );
     assert!(matches!(
         net.state(0),
         UnicastState::NoAnswer { for_s: 10.. }
@@ -814,13 +820,13 @@ fn leaving_gives_everything_back_once() {
     let mut net = one();
     net.servers[0].acknowledges = false;
     net.locks_to(0, 6.0);
-    let last = net.client.leave();
+    let last = net.client.leave(net.now);
     assert_eq!(last.len(), 1);
     let bytes = &last[0].bytes;
     assert_eq!(signaling::parse(bytes).unwrap().tlvs().count(), 3);
     assert_eq!(net.servers[0].hear(bytes, net.now).len(), 0);
     assert_eq!(net.servers[0].contracts, [None; 3]);
-    assert!(net.client.leave().is_empty());
+    assert!(net.client.leave(net.now).is_empty());
 
     // A service no longer wanted is cancelled three times at most.
     let mut net = two();
