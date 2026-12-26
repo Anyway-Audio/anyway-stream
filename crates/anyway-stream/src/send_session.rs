@@ -284,9 +284,10 @@ pub fn default_group(interface: Ipv4Addr, name: &str) -> Ipv4Addr {
 /// Where this process's open streams are sent, for [`InUse::take`].
 static IN_USE: Mutex<Vec<Goes>> = Mutex::new(Vec::new());
 
-/// A stream and where one of its legs goes: from, to and the port.
+/// Where one leg of a stream goes (from, to and the port), its session id and
+/// its name.
 #[derive(Clone, PartialEq)]
-struct Goes(Ipv4Addr, Ipv4Addr, u16, String);
+struct Goes((Ipv4Addr, Ipv4Addr, u16), u64, String);
 
 /// A leg's place among [`IN_USE`], for as long as this lives.
 struct InUse(Goes);
@@ -296,17 +297,24 @@ impl InUse {
     /// what to say if another stream of this process is already: a receiver of either gets the
     /// packets of both. No address is changed for it, as receivers may be set to it by hand.
     /// Another program's streams are not known here.
-    fn take(from: Ipv4Addr, to: Ipv4Addr, port: u16, name: &str) -> (InUse, Option<String>) {
-        let sent = Goes(from, to, port, name.to_string());
+    /// One of the same session id is the same stream, opened again before it
+    /// is closed, whatever its name is now.
+    fn take(
+        from: Ipv4Addr,
+        to: Ipv4Addr,
+        port: u16,
+        stream: &StreamInfo,
+    ) -> (InUse, Option<String>) {
+        let sent = Goes((from, to, port), stream.session_id, stream.name.clone());
         let mut all = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
         let other = all
             .iter()
-            .find(|o| (o.0, o.1, o.2) == (from, to, port) && o.3 != name);
+            .find(|other| other.0 == sent.0 && other.1 != sent.1);
         let said = other.map(|other| {
             format!(
                 "\"{}\" is sent there too, to {to}:{port}: a receiver of one gets the packets of \
                  both. Give one of them another group",
-                anyway_stream_proto::text::shown(&other.3)
+                anyway_stream_proto::text::shown(&other.2)
             )
         });
         all.push(sent.clone());
@@ -2222,7 +2230,7 @@ impl SendSession {
             .into_iter()
             .flatten()
         {
-            let (leg, said) = InUse::take(from, to, port, &stream.name);
+            let (leg, said) = InUse::take(from, to, port, &stream);
             in_use.push(leg);
             warnings.extend(said);
         }
@@ -5202,6 +5210,16 @@ pub(crate) mod tests {
             assert_eq!(open(here, two, 5006, None).1, "");
         }
         let _a = open(here, first, 5004, None);
+        // Opened again under a new name; and another stream of the same name.
+        for (name, id, said) in [
+            ("Renamed", session_id(here, first), false),
+            (first, 77, true),
+        ] {
+            let mut config = SendConfig::new(name, 2);
+            (config.destination, config.session_id) = (Some(group), Some(id));
+            let again = SendSession::open(here, config, None, ClockModel::fixed(0, 0)).unwrap();
+            assert_eq!(!again.warnings().is_empty(), said, "{name}");
+        }
         if cfg!(target_os = "linux") {
             assert_eq!(open(there, &elsewhere, 5004, None).1, "");
         }
