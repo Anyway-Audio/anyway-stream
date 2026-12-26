@@ -112,6 +112,27 @@ impl Sending {
     }
 }
 
+/// Each stream to a machine is counted there while it lasts: how long two
+/// refusals belong together goes by it.
+#[test]
+fn a_machine_knows_how_many_streams_are_sent_to_it() {
+    // An address no other test sends to.
+    let (here, there) = (Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 77, 0, 1));
+    let machine = machine_at(here, there);
+    let count = || locked(&machine).streams();
+    let start = |port| {
+        let to = SocketAddrV4::new(there, port);
+        Watcher::start(here, to, KeepAlive::Stop, false, 48_000, 1_000_000).unwrap()
+    };
+    assert_eq!(count(), 0);
+    let (one, two) = (start(5004), start(5006));
+    assert_eq!(count(), 2);
+    drop(one);
+    assert_eq!(count(), 1);
+    drop(two);
+    assert_eq!(count(), 0);
+}
+
 /// Two free ports in a row, on loopback.
 pub(crate) fn two_ports() -> u16 {
     // Each pair once, and none that a system gives by itself: another test

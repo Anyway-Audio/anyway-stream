@@ -278,8 +278,9 @@ pub(super) fn share_port(socket: &UdpSocket) {
 /// next packet, which is then lost.
 ///
 /// Not on Windows (measured there): it gives the port to no second socket,
-/// and the error to the one that sent. But it gives it on a read only, never
-/// in place of a packet, and nothing else reads that socket.
+/// and the error to the one that sent. There it gave it on a read only, never in
+/// place of a packet (Microsoft's documentation allows a send to have it: that
+/// one is made again), and nothing else reads that socket.
 #[cfg(not(windows))]
 pub(super) struct Refusals {
     interface: Ipv4Addr,

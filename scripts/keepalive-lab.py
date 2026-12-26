@@ -545,6 +545,31 @@ def sixteen_cable(lab):
     return many(lab, 16)
 
 
+def one_of_sixteen_restarts(lab, every=35):
+    """Sixteen streams, no reports: one receiver is started again now and
+    then, and no stream stops for it."""
+    lab.on(lab.b, "sysctl -qw net.ipv4.icmp_ratelimit=1000")
+    send = Program(
+        lab.a, os.path.join(os.path.dirname(ANYWAY), "examples", "unicast_sends"),
+        SENDER, lab.to, "16", lab.dir,
+    )
+    lab.programs.append(send)
+    sinks = [lab.sink(5004 + 2 * n) for n in range(16)]
+    time.sleep(20)
+    for _ in range(10):
+        sinks[0].end(signal.SIGKILL)
+        time.sleep(2)
+        sinks[0] = lab.sink()
+        time.sleep(every - 2)
+    stops = [line for _, line in send.lines if "stopped" in line]
+    assert not stops, stops
+    return f"started again 10 times, every {every} s: never stopped"
+
+
+def one_of_sixteen_restarts_slower(lab):
+    return one_of_sixteen_restarts(lab, 60)
+
+
 def closed_then_off_routed(lab):
     return closed_then_off(lab)
 
@@ -857,7 +882,7 @@ ALL = [
     closed_then_off_routed_no_ping, gone_routed, overlap, to_old, to_other, to_other_late,
     crash_to_old, port_beside, static_arp, forged_rtp, forged_rtp_always, reflected, frozen,
     closed_then_off_silent, noping_late, noping_target, off_late, off_restart, off_cable,
-    sixteen_cable,
+    sixteen_cable, one_of_sixteen_restarts, one_of_sixteen_restarts_slower,
 ]
 
 

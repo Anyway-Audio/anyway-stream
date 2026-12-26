@@ -1779,10 +1779,23 @@ impl LegOut {
         Ok((leg, warning, held))
     }
 
-    /// Hands `packet` to the network: one `sendto`, or a failure a test
+    /// Hands `packet` to the network. Windows may give a send the refusal
+    /// of an earlier packet (WSAECONNRESET: its documentation has it; none
+    /// did when tried): this one did not leave then, and is sent again, once.
+    /// No other system gives a socket that is not connected such an error.
+    fn send(&mut self, packet: &[u8], fail: bool, stale: bool) -> io::Result<usize> {
+        match self.send_once(packet, fail, stale) {
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                self.send_once(packet, fail, stale)
+            }
+            result => result,
+        }
+    }
+
+    /// One `sendto`, or a failure a test
     /// asked for (`fail`, or this leg's own, or its address taken away;
     /// `stale`: sockets opened before an away stay broken).
-    fn send(&mut self, packet: &[u8], fail: bool, stale: bool) -> io::Result<usize> {
+    fn send_once(&mut self, packet: &[u8], fail: bool, stale: bool) -> io::Result<usize> {
         let fail_here = self.fail_sends_for_test > 0;
         self.fail_sends_for_test = self.fail_sends_for_test.saturating_sub(1);
         let drop_here = !fail_here && self.drop_sends_for_test > 0;
@@ -3563,6 +3576,37 @@ pub(crate) mod tests {
         } else {
             to_unheard.expect("a send to an unheard group on loopback");
         }
+    }
+
+    /// A send that is given the refusal of an earlier packet (Microsoft's
+    /// documentation has WSAECONNRESET there) costs no packet: it is made
+    /// again, once. Any other error is not.
+    #[test]
+    fn a_send_given_an_earlier_refusal_is_made_again_once() {
+        let to = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = to.local_addr().unwrap().port();
+        let mut config = SendConfig::new("refused", 2);
+        config.destination = Some(Ipv4Addr::LOCALHOST);
+        config.port = port;
+        config.keep_alive = KeepAlive::Off;
+        let model = ClockModel::fixed(local_now_ns(), 1_797_000_000_000_000_000);
+        let mut session = SendSession::open(Ipv4Addr::LOCALHOST, config, None, model).unwrap();
+        let leg = &mut session.legs[0];
+        #[cfg(windows)]
+        let refused = windows_sys::Win32::Networking::WinSock::WSAECONNRESET;
+        #[cfg(unix)]
+        let refused = libc::ECONNRESET;
+        for (error, fail, sent) in [
+            (refused, 1, true),
+            (refused, 2, false),
+            (NETWORK_DOWN, 1, false),
+        ] {
+            (leg.fail_error_for_test, leg.fail_sends_for_test) = (error, fail);
+            assert_eq!(leg.send(&[0; 300], false, false).is_ok(), sent, "{error}");
+            leg.fail_sends_for_test = 0;
+        }
+        to.set_nonblocking(true).unwrap();
+        assert!(to.recv(&mut [0; 300]).is_ok() && to.recv(&mut [0; 300]).is_err());
     }
 
     /// The record of sleeps of the test below, and whether its next wait

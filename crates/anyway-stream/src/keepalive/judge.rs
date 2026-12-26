@@ -54,9 +54,9 @@ const REFUSED_NS: i64 = 30 * S;
 /// a receiver that is started again a minute later is refused for a moment
 /// each time, and that is no closed port.
 const REFUSAL_GAP_NS: i64 = 30 * S;
-/// And for each of many: a machine sends one refusal a second for all its
-/// ports, so each of `n` streams has one every `n` seconds, by chance. In 50
-/// waits, one is longer than four times that.
+/// And for each of many that are refused: a machine sends one refusal a
+/// second for all its ports, so each of `n` closed ones has one every `n`
+/// seconds, by chance. In 50 waits, one is longer than four times that.
 const REFUSAL_GAP_EACH_NS: i64 = 4 * S;
 /// A refusal this young says that the port is closed now.
 const JUST_REFUSED_NS: i64 = 5 * S / 2;
@@ -92,6 +92,8 @@ pub(super) struct Machine {
     waiting: Vec<(u64, Option<i64>)>,
     /// The streams of this process to it.
     streams: i64,
+    /// Those of them that it refused lately, and when last.
+    refused: Vec<(u64, i64)>,
 }
 
 impl Machine {
@@ -99,13 +101,35 @@ impl Machine {
         self.streams += 1;
     }
 
-    pub(super) fn left(&mut self) {
+    /// The stream `id` has ended.
+    pub(super) fn left(&mut self, id: u64) {
         self.streams -= 1;
+        self.refused.retain(|(other, _)| *other != id);
     }
 
-    /// Two refusals no further apart belong to one closed port.
+    #[cfg(test)]
+    pub(super) fn streams(&self) -> i64 {
+        self.streams
+    }
+
+    /// Two refusals no further apart belong to one closed port. It goes by
+    /// the streams refused, not by all: of many, one whose receiver is
+    /// started again now and then is refused as rarely as if it were alone.
     fn refusal_gap(&self) -> i64 {
-        REFUSAL_GAP_NS.max(self.streams * REFUSAL_GAP_EACH_NS)
+        Self::gap_of(self.refused.len() as i64)
+    }
+
+    fn gap_of(streams: i64) -> i64 {
+        REFUSAL_GAP_NS.max(streams * REFUSAL_GAP_EACH_NS)
+    }
+
+    /// The stream `id` was refused at `now`.
+    fn refused(&mut self, id: u64, now: i64) {
+        // As long as the gap can be: all of them may be closed.
+        let most = Self::gap_of(self.streams);
+        self.refused
+            .retain(|(other, at)| *other != id && now - at <= most);
+        self.refused.push((id, now));
     }
 
     pub(super) fn answered(&mut self, asked: i64) {
@@ -256,7 +280,8 @@ impl Judge {
     }
 
     /// Its machine said at `now` that nothing listens on the port.
-    pub(super) fn refused(&mut self, machine: &Machine, now: i64) {
+    pub(super) fn refused(&mut self, machine: &mut Machine, now: i64) {
+        machine.refused(self.id, now);
         self.refused = match self.refused {
             Some((first, last)) if now - last <= machine.refusal_gap() => Some((first, now)),
             _ => Some((now, now)),

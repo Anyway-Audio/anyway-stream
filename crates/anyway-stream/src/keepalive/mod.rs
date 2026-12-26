@@ -461,8 +461,9 @@ impl Watcher {
     /// The media socket: the refusals of what it sends are heard on a
     /// socket beside it, on the same port (see [`Refusals`]). It is never
     /// connected itself, and its own errors never touched: a refusal
-    /// reported there would take the place of a packet. On Windows it would
-    /// not, and they are heard on a second handle of the socket itself.
+    /// reported there would take the place of a packet. On Windows it was
+    /// not when tried, and they are heard on a second handle of the socket
+    /// itself; should a send be given one, it is made again.
     pub(crate) fn sends_from(&self, socket: &UdpSocket) {
         #[cfg(not(windows))]
         {
@@ -648,7 +649,7 @@ impl Watch {
             let mut machine = locked(&self.machine);
             self.ping.read(|asked| machine.answered(asked));
             if refused {
-                self.judge.refused(&machine, now);
+                self.judge.refused(&mut machine, now);
             }
             machine.looked_at(now)
         };
@@ -821,7 +822,7 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        locked(&self.machine).left();
+        locked(&self.machine).left(self.id);
     }
 }
 

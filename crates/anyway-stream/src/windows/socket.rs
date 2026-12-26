@@ -15,6 +15,7 @@
 use std::io;
 use std::net::UdpSocket;
 use std::os::windows::io::AsRawSocket;
+use std::time::Duration;
 
 use windows_sys::Win32::Networking::WinSock::{
     setsockopt, WSAGetLastError, WSAIoctl, WSAPoll, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE,
@@ -53,7 +54,8 @@ pub(crate) fn ignore_port_unreachable(socket: &impl AsRawSocket) -> io::Result<(
 }
 
 /// Whether an ICMP port-unreachable answering a send of `socket` is
-/// reported, as WSAECONNRESET, on a later read. Never on a send. Holds for
+/// reported, as WSAECONNRESET, on a later read. On a send none was when
+/// tried, on one Windows 11 machine; the documentation allows it. Holds for
 /// this socket and its clones, and for no other.
 fn report_port_unreachable(socket: &impl AsRawSocket, on: bool) -> io::Result<()> {
     let on = u32::from(on);
@@ -90,6 +92,11 @@ fn report_port_unreachable(socket: &impl AsRawSocket, on: bool) -> io::Result<()
 /// sockets in a hundred that had five datagrams queued, which a read then
 /// gave.
 fn queued(socket: &UdpSocket) -> bool {
+    polled(socket) & (POLLRDNORM | POLLERR) != 0
+}
+
+/// What `WSAPoll` says of `socket` now; 0 for nothing, or if the call fails.
+fn polled(socket: &UdpSocket) -> i16 {
     let mut look = WSAPOLLFD {
         fd: socket.as_raw_socket() as SOCKET,
         events: POLLRDNORM,
@@ -98,13 +105,24 @@ fn queued(socket: &UdpSocket) -> bool {
     // SAFETY: the socket is open for as long as `socket` is borrowed; one
     // entry is given, which outlives the call.
     let ready = unsafe { WSAPoll(&mut look, 1, 0) };
-    ready > 0 && look.revents & (POLLRDNORM | POLLERR) != 0
+    if ready > 0 {
+        look.revents
+    } else {
+        0
+    }
 }
+
+/// No read of [`refused`] takes longer. None is made that could wait: this
+/// is for what the documentation does not foresee, as a thread that waits
+/// there for ever would hold up the end of the stream.
+const READ_MOST: Duration = Duration::from_millis(1);
 
 /// A second handle on `sender`, a socket that only sends, on which
 /// [`refused`] finds the ports that refused what it sent.
 pub(crate) fn hear_refusals(sender: &UdpSocket) -> io::Result<UdpSocket> {
     let beside = sender.try_clone()?;
+    // Of reads only, and no other handle reads.
+    beside.set_read_timeout(Some(READ_MOST))?;
     report_port_unreachable(&beside, true)?;
     Ok(beside)
 }
@@ -115,11 +133,17 @@ pub(crate) fn hear_refusals(sender: &UdpSocket) -> io::Result<UdpSocket> {
 pub(crate) fn refused(socket: &UdpSocket, limit: usize) -> bool {
     let mut refused = false;
     for _ in 0..limit {
-        if !queued(socket) {
+        // Only this flag promises that a read does not wait; an error alone
+        // does not. A refusal sets it.
+        if polled(socket) & POLLRDNORM == 0 {
             break;
         }
-        if let Err(error) = socket.recv_from(&mut [0u8; 16]) {
-            refused |= datagram_error(&error) == Some(DatagramError::PortUnreachable);
+        match socket.recv_from(&mut [0u8; 16]) {
+            Err(error) if crate::net::is_timeout(&error) => break,
+            Err(error) => {
+                refused |= datagram_error(&error) == Some(DatagramError::PortUnreachable);
+            }
+            Ok(_) => {}
         }
     }
     refused
@@ -288,7 +312,18 @@ mod tests {
         let receiver = crate::net::open_receiver(here, 0, here, false).unwrap();
         let heard = hear_refusals(&sender).unwrap();
         let closed = closed_port();
+        // Nothing there: a read made all the same ends by itself.
+        let began = std::time::Instant::now();
+        let nothing = heard.recv_from(&mut [0; 16]).unwrap_err();
+        assert!(crate::net::is_timeout(&nothing), "{nothing}");
+        assert!(began.elapsed() < Duration::from_secs(2));
         assert!(!refused(&heard, 10));
+        // A refusal shows as something to read, not as an error alone. (One
+        // packet, before the many: Windows refuses only so many a second.)
+        assert_eq!(sender.send_to(b"one", closed).unwrap(), 3);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_ne!(polled(&heard) & POLLRDNORM, 0);
+        assert!(refused(&heard, 10));
         for _ in 0..500 {
             assert_eq!(sender.send_to(b"to nobody", closed).unwrap(), 9);
         }

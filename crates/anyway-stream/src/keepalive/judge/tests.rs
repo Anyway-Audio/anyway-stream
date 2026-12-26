@@ -132,7 +132,7 @@ impl World {
             self.tokens -= 1.0;
             let pick = self.chance() as usize * 1009 % at_closed.len();
             if let Some(n) = at_closed.swap_remove(pick) {
-                streams[n].judge.refused(&machines[of(n)], now);
+                streams[n].judge.refused(&mut machines[of(n)], now);
             }
         }
         for (n, s) in streams.iter_mut().enumerate() {
@@ -433,6 +433,26 @@ fn restarts_a_minute_apart_stop_nothing() {
     }
 }
 
+/// Nor is it with many streams to that machine: the others are not refused,
+/// so its few refusals are not many streams' by chance.
+#[test]
+fn one_of_many_restarts_and_is_not_stopped() {
+    for n in [1, 8, 16, 32, 64] {
+        for every in [35, 60, 90] {
+            let mut run = Run::many(n, KeepAlive::Stop, Port::Open);
+            run.seconds(100);
+            for _ in 0..50 {
+                run.streams[0].port = Port::Closed;
+                run.seconds(2);
+                run.streams[0].port = Port::Open;
+                run.seconds(every - 2);
+            }
+            let stops: u64 = run.streams.iter().map(|s| s.judge.stops()).sum();
+            assert_eq!(stops, 0, "one of {n}, every {every} s");
+        }
+    }
+}
+
 /// A receiver opened long after the send, on a machine that answers no ping
 /// but refuses a closed port: ARP shows it.
 #[test]
@@ -612,7 +632,7 @@ fn loss_and_forged_refusals_stop_no_receiver() {
     for _ in 0..10 * HOUR {
         run.step();
         let now = run.world.now;
-        run.streams[0].judge.refused(&run.machines[0], now);
+        run.streams[0].judge.refused(&mut run.machines[0], now);
         assert!(!run.state().is_stopped());
     }
 }

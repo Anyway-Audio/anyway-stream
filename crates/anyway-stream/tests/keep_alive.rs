@@ -163,14 +163,15 @@ fn a_closed_port_ends_the_stream_after_half_a_minute() {
 }
 
 /// The refusals of a closed port are heard on the media socket itself on
-/// Windows: no packet fails for it, and none leaves later.
+/// Windows: no packet fails for it, and none leaves later. That they are
+/// heard meanwhile is shown at the end, when they stop the stream.
 #[test]
 fn refusals_neither_end_nor_slow_the_sends() {
     let mut worst = [Duration::ZERO; 2];
     for (n, open_port) in [true, false].into_iter().enumerate() {
         let port = two_ports();
         let _there = open_port.then(|| UdpSocket::bind((HERE, port)).unwrap());
-        let mut session = open(port, |c| c.keep_alive = KeepAlive::Watch);
+        let mut session = open(port, |_| {});
         let mut tone = tone();
         let mut took = Vec::with_capacity(5_000);
         let mut last = Instant::now();
@@ -183,6 +184,11 @@ fn refusals_neither_end_nor_slow_the_sends() {
         assert_eq!(session.sent(), 5_000);
         took.sort();
         worst[n] = took[took.len() * 9 / 10];
+        if !open_port {
+            let refused = KeepAliveState::Stopped(StopReason::Refused);
+            let most = Duration::from_secs(40);
+            until(&mut session, &mut tone, most, |state| state == refused).expect("heard");
+        }
     }
     println!("9 of 10 packets within {worst:?} of the last: port open, closed");
     assert!(worst[1] < worst[0] + Duration::from_millis(10), "{worst:?}");
