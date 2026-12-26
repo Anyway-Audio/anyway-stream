@@ -13,6 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a change of a relay's taps had a gap of a packet or two
+
+- **Fixed** (`anyway-stream`): `RelayControl::set` took a source that runs for one that had stopped, until its next
+  packet: the channel fell to silence for about 2 ms, up to 7 ms with packets of 4 ms. A tap taken less than a
+  second before it is set, whose source has brought something since, is now heard at once. So take the new
+  tap the shift and a packet before you set it. One set later than that, or whose source brought nothing, is
+  silent until something new comes, as before.
+
 ### Changed: a stream switched to sounds at once, and what plays goes on until it is there
 
 - **Changed** (`anyway-stream-audio`): a feed added to an output that has run for 200 ms no longer listens to

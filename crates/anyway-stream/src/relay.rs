@@ -27,6 +27,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use crate::anchor::{Anchor, MediaAnchor};
 use crate::clock::{ClockModel, MediaClock};
@@ -48,6 +49,10 @@ pub const SHIFT_FRAMES: std::ops::RangeInclusive<u32> = 48..=24_000;
 /// timestamps come round, it would hold the right ones again, with the
 /// audio of the day before.
 const STOPPED_AFTER: i64 = 4_800;
+/// How long after a tap was taken its source counts as one that runs, if it
+/// has brought something since. Far less than a day, which is when the
+/// timestamps in its ring come round.
+const RUNS_WITHIN: Duration = Duration::from_secs(1);
 /// The ramps at the edges of audio that is not there: 1 ms.
 const RAMP: u32 = 48;
 /// Frames read at a time, into room on the stack.
@@ -76,6 +81,11 @@ pub struct Tap {
     /// tap was set.
     head: Option<u32>,
     head_moved: Option<i64>,
+    /// The same when the tap was taken, and when that was; and whether that
+    /// had moved on when the tap was set, so that its source runs.
+    taken: Option<u32>,
+    taken_at: Instant,
+    runs: bool,
     /// The first relay frame it was asked for, and whether it has given
     /// audio since it was set.
     since: Option<i64>,
@@ -145,6 +155,9 @@ impl Tap {
     ) -> Tap {
         Tap {
             last: anchor.read(),
+            taken: ring.head(),
+            taken_at: Instant::now(),
+            runs: false,
             ring,
             _claim: claim.map(Arc::new),
             anchor,
@@ -204,6 +217,9 @@ impl Tap {
             self.last = now;
         }
         self.since.get_or_insert(frame);
+        if std::mem::take(&mut self.runs) {
+            self.head_moved = Some(frame);
+        }
         let head = self.ring.head();
         if head != self.head {
             (self.head, self.head_moved) = (head, Some(frame));
@@ -460,7 +476,10 @@ impl RelayControl {
     /// The taps replaced are freed here (at the next call, those just
     /// replaced), never on the send thread.
     ///
-    /// A tap not in the set before is silent until its source brings
+    /// **For a change with no gap,** take the new tap the shift and a packet
+    /// of its source before it is set, and set it within a second: its
+    /// source has then brought something since, and is heard at once. A tap
+    /// set right after it was taken is silent until its source brings
     /// something new, a packet time at most while it runs; and one of a
     /// channel its stream did not keep before the tap was taken, for the
     /// whole shift after that (see [`ReceiveSession::tap`]): the old one
@@ -475,9 +494,11 @@ impl RelayControl {
             });
         }
         // What each source has now is what "something new" is measured
-        // against: what its ring holds may be from the day before.
+        // against: what its ring holds may be from the day before. One that
+        // has brought something since its tap was taken, a moment ago, runs.
         for tap in taps.iter_mut().flatten() {
             (tap.head, tap.head_moved) = (tap.ring.head(), None);
+            tap.runs = tap.head != tap.taken && tap.taken_at.elapsed() < RUNS_WITHIN;
             (tap.since, tap.begun) = (None, false);
         }
         let freed = {
@@ -633,6 +654,7 @@ impl PacketSource for RelaySource {
                     if let (true, Some(old)) = (stays, &old) {
                         (new.head, new.head_moved, new.edge) = (old.head, old.head_moved, old.edge);
                         (new.since, new.begun) = (old.since, old.begun);
+                        new.runs = old.runs;
                     }
                     // Before it is read: its first audio may begin in here.
                     let due = new.is_due(frame, self.shift);
@@ -1284,7 +1306,8 @@ mod tests {
         }
         // Taken while it ran, or a day later: set where the ring's audio has
         // the right timestamps again.
-        let early = source.tap(0);
+        let mut early = source.tap(0);
+        early.taken_at -= RUNS_WITHIN;
         source.arrives(48_000);
         let round: i64 = 1 << 32;
         for tap in [early, source.tap(0)] {
@@ -1303,6 +1326,49 @@ mod tests {
         fill(&mut relay, 48_096, 1);
         source.arrives(48_096);
         assert_eq!(fill(&mut relay, 48_144, 1)[7], sample(48_103, 0));
+    }
+
+    /// A change between two sources that run, both at one level, is not heard: the new tap was taken
+    /// the shift and a packet before it is set, so all it is to give is there. For source packets of
+    /// 0.125, 1 and 4 ms, wherever between two of them the change comes.
+    #[test]
+    fn a_change_to_a_source_that_runs_has_no_dip() {
+        const SHIFT: i64 = 384;
+        for length in [6i64, 48, 192] {
+            for phase in (0..192).step_by(6) {
+                let mut sources = [Source::new(1, 7), Source::new(1, 70_000)];
+                let (mut relay, control) = relay(1, SHIFT as u32).unwrap();
+                control.set(vec![Some(sources[0].tap(0))]).unwrap();
+                let mut arrived = 0;
+                let mut go_on = |sources: &mut [Source; 2], until: i64| {
+                    while arrived + length <= until {
+                        for s in sources.iter_mut() {
+                            let at = (arrived as u32).wrapping_add(s.offset);
+                            s.writer.put(at, &vec![0.5; length as usize]);
+                        }
+                        arrived += length;
+                    }
+                };
+                let mut taken = None;
+                for n in 1..200 {
+                    let frame = n * PACKET as i64;
+                    go_on(&mut sources, frame + phase);
+                    match n {
+                        80 => taken = Some(sources[1].tap(0)),
+                        100 => control.set(vec![taken.take()]).unwrap(),
+                        _ => {}
+                    }
+                    let out = fill(&mut relay, frame, 1);
+                    if n > 20 {
+                        let least = out.iter().copied().fold(1.0, f32::min);
+                        assert!(
+                            least > 0.499,
+                            "packets of {length}, {phase} frames on, packet {n}: {least}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// One buffer goes back and forth between two channels while the writer
