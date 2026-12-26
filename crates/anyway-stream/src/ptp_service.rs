@@ -760,8 +760,8 @@ struct Shared {
     announces: AtomicU64,
     accepted: AtomicU64,
     /// Requests by address dropped before the clock saw them
-    /// ([`by_address::Sieve`]).
-    sieved: AtomicU64,
+    /// ([`by_address::Sieve`]): too many, and from addresses not listed.
+    sieved: [AtomicU64; 2],
     stale_read: AtomicU64,
     own_announces: AtomicU64,
     syncs: AtomicU64,
@@ -1146,7 +1146,7 @@ impl Shared {
             not_for_us: AtomicU64::new(0),
             announces: AtomicU64::new(0),
             accepted: AtomicU64::new(0),
-            sieved: AtomicU64::new(0),
+            sieved: Default::default(),
             stale_read: AtomicU64::new(0),
             own_announces: AtomicU64::new(0),
             syncs: AtomicU64::new(0),
@@ -2079,13 +2079,11 @@ impl Outgoing {
         matches!(self, Outgoing::Clients(..))
     }
 
-    /// Whether the clock serves by address.
-    fn serves(&self) -> bool {
+    /// Whom the clock serves by address, if it does.
+    fn reach(&self) -> Option<&by_address::Reach> {
         match self {
-            Outgoing::Groups(sockets) | Outgoing::Clients(sockets, _) => {
-                sockets.by_address.is_some()
-            }
-            Outgoing::Address(_) => false,
+            Outgoing::Groups(sockets) => sockets.by_address.as_ref()?.reach(),
+            Outgoing::Clients(_, own) | Outgoing::Address(own) => own.reach(),
         }
     }
 
@@ -2356,11 +2354,14 @@ impl PtpService {
         let by_address = plan
             .clock
             .unicast_serve
-            .then(|| ByAddress::beside(interface, network, marking_lost.clone()))
+            .then(|| {
+                let who = (config.domain, &plan.clock.unicast_clients);
+                ByAddress::beside(interface, network, who, marking_lost.clone())
+            })
             .transpose()?
             .map(Arc::new);
-        if by_address.is_some() {
-            clock.with(|clock| by_address::tell_now(clock, interface));
+        if let Some(by_address) = &by_address {
+            by_address::tell_now(by_address, &clock);
         }
         let sockets = Arc::new(Sockets {
             by_address: by_address.clone(),
@@ -2527,7 +2528,9 @@ impl PtpService {
     /// `None` when it was not asked to, or may not serve at all.
     pub fn unicast_serving(&self) -> Option<UnicastServing> {
         let mut serving = recover(&self.clock.clock).unicast_serving(local_now_ns())?;
-        serving.ignored_too_many += self.clock.sieved.load(Ordering::Relaxed);
+        let [too_many, not_listed] = &self.clock.sieved;
+        serving.ignored_too_many += too_many.load(Ordering::Relaxed);
+        serving.ignored_not_listed += not_listed.load(Ordering::Relaxed);
         Some(serving)
     }
 
@@ -2889,6 +2892,9 @@ impl PtpService {
     #[doc(hidden)]
     pub fn withhold_departure_stamps_for_test(&self) {
         self.clock.departures.withhold_stamps(true);
+        if let Some(own) = &self.by_address {
+            own.withhold_stamps();
+        }
     }
 
     /// Why the card's hardware timestamps are not used, when they are
@@ -3046,6 +3052,13 @@ fn spawn_receiver(
                     link_backs = backs;
                     arrivals.link_back();
                 }
+                // The Follow_Ups of Syncs to clients go from here, as their
+                // stamps are read off this socket.
+                if let (Outgoing::Clients(_, own), Port::Event) = (&sockets, port) {
+                    if !own.wait(&clock) {
+                        continue;
+                    }
+                }
                 let heard = match net::recv_addressed_on(&socket, &mut buf) {
                     Ok((received, addressing, on)) => {
                         clock.received.fetch_add(1, Ordering::Relaxed);
@@ -3103,7 +3116,7 @@ fn spawn_receiver(
                         };
                         // A request for messages is for one clock: sent to a
                         // group, it would be granted by all.
-                        if sockets.serves()
+                        if sockets.reach().is_some()
                             && message.first().map(|b| b & 0x0f) == Some(ptp::SIGNALING)
                             && addressing.destination.is_none_or(|to| to.is_multicast())
                         {
@@ -3112,13 +3125,21 @@ fn spawn_receiver(
                         }
                         // Before the clock is held: a flood would keep it from
                         // the thread that sends on time.
-                        if sockets.serves()
-                            && message.first().map(|b| b & 0x0f) == Some(ptp::SIGNALING)
-                            && !sieve.passes(addressing.source, local_now_ns())
-                        {
-                            clock.classify(message);
-                            clock.sieved.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                        let reach = sockets
+                            .reach()
+                            .filter(|_| message.first().map(|b| b & 0x0f) == Some(ptp::SIGNALING));
+                        if let Some(reach) = reach {
+                            let now = local_now_ns();
+                            if let Err(why) = sieve.passes(message, addressing.source, reach, now) {
+                                clock.classify(message);
+                                let [too_many, not_listed] = &clock.sieved;
+                                let count = match why {
+                                    by_address::Sieved::NotListed => not_listed,
+                                    _ => too_many,
+                                };
+                                count.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                         }
                         match clock.with_message(place, |clock| {
                             let replies =

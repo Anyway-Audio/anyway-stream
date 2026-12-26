@@ -22,6 +22,14 @@
 //! no forged request makes this machine send beyond its link.
 
 use super::*;
+use crate::ordinary_clock::Bucket;
+use crate::ptp_unicast::{on_subnets, UnicastClients, MAX_LISTED};
+
+// Elsewhere no stamp is ever read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod to_clients;
+
+use to_clients::ToClients;
 
 /// How often the interface's address is looked at.
 const LOOK_NS: i64 = 1_000_000_000;
@@ -127,63 +135,19 @@ fn unreachable_from(
 /// The two sockets at one address.
 struct Pair {
     address: Ipv4Addr,
+    /// The index of the interface they are held to; 0 for none.
+    index: AtomicU32,
     event: UdpSocket,
     general: UdpSocket,
-    /// When event messages left, by the kernel's numbering of this socket.
+    /// When event messages left, by the kernel's numbering of this socket:
+    /// of a clock that follows. One that serves has `to_clients` for that.
     departures: Departures,
     /// Whether the kernel stamps what arrives.
     stamps: bool,
     /// Held over each send on the general socket, whose marking and time to
     /// live are set for that send.
     general_sending: Mutex<()>,
-    /// Clients whose Syncs do not leave.
-    gone: Mutex<Gone>,
-}
-
-/// How long the stamp of a client's Sync is waited for. It is most often
-/// there when the call returns; an address looked up first (ARP) answers in
-/// less.
-const CLIENT_STAMP_WAIT: Duration = Duration::from_millis(1);
-/// How long a client whose Sync did not leave is sent none: twice as long
-/// each time, from the first to the last of these.
-const GONE_NS: (i64, i64) = (250_000_000, 2_000_000_000);
-
-/// Clients that seem gone: a Sync to an address nobody answers for waits in
-/// the system and never leaves. Going on at the full rate for as long as
-/// was granted would hold up the Syncs of all others, by the wait for a
-/// stamp that never comes and by the room the waiting ones take.
-#[derive(Default)]
-struct Gone(Vec<(Ipv4Addr, i64, i64)>);
-
-impl Gone {
-    /// Whether a Sync to `ip` is held back at `now_ns`.
-    fn holds(&self, ip: Ipv4Addr, now_ns: i64) -> bool {
-        self.0
-            .iter()
-            .any(|&(at, until, _)| at == ip && now_ns < until)
-    }
-
-    /// Notes whether a Sync to `ip` left.
-    fn sent(&mut self, ip: Ipv4Addr, left: bool, now_ns: i64) {
-        let known = self.0.iter().position(|&(at, ..)| at == ip);
-        match (known, left) {
-            (Some(n), true) => {
-                self.0.swap_remove(n);
-            }
-            (Some(n), false) => {
-                let (_, until, wait) = &mut self.0[n];
-                *wait = (*wait * 2).min(GONE_NS.1);
-                *until = now_ns + *wait;
-            }
-            (None, true) => {}
-            (None, false) => {
-                // No client is served that long without being heard.
-                self.0
-                    .retain(|&(_, until, _)| now_ns - until < 600_000_000_000);
-                self.0.push((ip, now_ns + GONE_NS.0, GONE_NS.0));
-            }
-        }
-    }
+    to_clients: ToClients,
 }
 
 /// The sockets of a clock that follows by address, and what is needed to
@@ -201,6 +165,8 @@ pub(super) struct ByAddress {
     /// Whether it has the ports to itself; otherwise the groups' sockets
     /// of the same clock hold them too.
     alone: bool,
+    /// Whom a clock that serves by address answers.
+    reach: Option<Reach>,
 }
 
 /// Opens both ports at `address`, for this program alone.
@@ -226,7 +192,7 @@ fn open_pair(
     };
     let event = open(network.event_port)?;
     let general = open(network.general_port)?;
-    let (mut warning, mut stamps) = (None, true);
+    let (mut warning, mut stamps, mut held) = (None, true, 0);
     for socket in [&event, &general] {
         // The multicast interface is set although nothing is sent to a
         // group: the marking comes with it.
@@ -239,19 +205,28 @@ fn open_pair(
         if !address.is_loopback() {
             if let Some(index) = net::interface_index(address) {
                 let _ = net::hold_unicast_to_interface(socket, index);
+                held = index;
             }
         }
     }
-    let departures = Departures::default();
-    departures.ask(&event);
+    let (departures, to_clients) = (Departures::default(), ToClients::default());
+    if alone {
+        departures.ask(&event);
+    } else {
+        to_clients.ask(&event);
+        // As much as the system allows: what waits for clients that are
+        // gone takes of it.
+        let _ = SockRef::from(&event).set_send_buffer_size(1 << 20);
+    }
     let pair = Pair {
         address,
+        index: AtomicU32::new(held),
         event,
         general,
         departures,
         stamps,
         general_sending: Mutex::new(()),
-        gone: Mutex::default(),
+        to_clients,
     };
     Ok((pair, warning))
 }
@@ -270,41 +245,109 @@ fn name_of(interface: Ipv4Addr) -> Option<String> {
         .map(|(name, _)| name)
 }
 
-/// Holds back a flood of requests before they reach the clock, by the
-/// address they come from: 8 a second and 8 at once for each of 256 lots of
-/// addresses, twice what the clock answers one. So at most 2048 a second
-/// are looked at, and a client is held back only by a flood from its own
-/// lot. It keeps nothing of anybody.
-pub(super) struct Sieve(Vec<crate::ordinary_clock::Bucket>);
+/// Who may be served by address: as the clock has it ([`crate::ptp_unicast
+/// ::serve`]), for the threads that hear.
+pub(super) struct Reach {
+    domain: u8,
+    listed: Vec<Ipv4Addr>,
+    subnets: Mutex<Vec<(Ipv4Addr, Ipv4Addr)>>,
+}
+
+impl Reach {
+    fn new(domain: u8, clients: &UnicastClients) -> Self {
+        let ip = |address: crate::ptp_unicast::UnicastAddress| match address.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        };
+        Reach {
+            domain,
+            listed: clients.iter().filter_map(ip).collect(),
+            subnets: Mutex::default(),
+        }
+    }
+
+    fn subnets_are(&self, subnets: &[(Ipv4Addr, Ipv4Addr)]) {
+        *recover(&self.subnets) = subnets.to_vec();
+    }
+}
+
+/// Why a request was dropped before the clock saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sieved {
+    /// Not a Signaling message of this domain.
+    Unreadable,
+    /// Its sender is neither a neighbour nor listed.
+    NotListed,
+    /// More came from there than are looked at.
+    TooMany,
+}
+
+/// Lots the neighbours are shared out to.
+const LOTS: usize = 256;
+
+/// Holds back a flood of requests before they reach the clock. What is no
+/// request to this clock, and what comes from an address that is neither a
+/// neighbour's nor listed, goes no further and takes from nobody. Of the
+/// rest, 8 a second and 8 at once pass, twice what the clock answers one
+/// address: for each listed address by itself, and for each of 256 lots of
+/// neighbours. Which lot is whose is drawn at each start, so that nobody
+/// knows an address that shares another's. So at most 2304 a second are
+/// looked at. To hold back a listed client one must forge its address.
+pub(super) struct Sieve {
+    listed: [Bucket; MAX_LISTED],
+    lots: Vec<Bucket>,
+    drawn: RandomState,
+}
 
 impl Default for Sieve {
     fn default() -> Self {
-        Sieve(vec![crate::ordinary_clock::Bucket::full(8, 0); 256])
+        Sieve {
+            listed: [Bucket::full(8, 0); MAX_LISTED],
+            lots: vec![Bucket::full(8, 0); LOTS],
+            drawn: RandomState::new(),
+        }
     }
 }
 
 impl Sieve {
-    pub(super) fn passes(&mut self, from: Option<SocketAddrV4>, now_ns: i64) -> bool {
-        let Some(from) = from else {
-            return false;
-        };
-        let lot = from
-            .ip()
-            .octets()
-            .into_iter()
-            .fold(0, |lot, octet| lot ^ octet);
-        let bucket = &mut self.0[usize::from(lot)];
-        let passes = bucket.ready(8, 8, now_ns);
-        if passes {
-            bucket.take();
+    pub(super) fn passes(
+        &mut self,
+        message: &[u8],
+        from: Option<SocketAddrV4>,
+        reach: &Reach,
+        now_ns: i64,
+    ) -> Result<(), Sieved> {
+        let from = *from.ok_or(Sieved::Unreadable)?.ip();
+        let listed = reach.listed.iter().position(|ip| *ip == from);
+        if listed.is_none() && !on_subnets(&recover(&reach.subnets), from) {
+            return Err(Sieved::NotListed);
         }
-        passes
+        let ours = ptp::signaling::parse(message)
+            .is_ok_and(|message| message.header.domain == reach.domain);
+        if !ours {
+            return Err(Sieved::Unreadable);
+        }
+        let bucket = match listed {
+            Some(n) => &mut self.listed[n % MAX_LISTED],
+            None => &mut self.lots[self.drawn.hash_one(from) as usize % LOTS],
+        };
+        if !bucket.ready(8, 8, now_ns) {
+            return Err(Sieved::TooMany);
+        }
+        bucket.take();
+        Ok(())
     }
 }
 
-/// Tells the clock the subnets around `interface`.
-pub(super) fn tell_now(clock: &mut OrdinaryClock, interface: Ipv4Addr) {
-    clock.set_subnets(surroundings(interface).1);
+/// Tells the clock and those that hear for it the subnets around the
+/// sockets' address.
+pub(super) fn tell_now(sockets: &ByAddress, clock: &Shared) {
+    // Asked of the system before the clock is held.
+    let (_, subnets) = surroundings(sockets.pair().address);
+    if let Some(reach) = &sockets.reach {
+        reach.subnets_are(&subnets);
+    }
+    clock.with(|clock| clock.set_subnets(subnets));
 }
 
 /// When the interface was last looked at, for a clock that serves by
@@ -331,8 +374,7 @@ impl Looks {
         self.looked = local_now_ns();
         let (there, _) = sockets.look(self.away);
         self.away = !there;
-        let (_, subnets) = surroundings(sockets.pair().address);
-        clock.with(|clock| clock.set_subnets(subnets));
+        tell_now(sockets, clock);
     }
 }
 
@@ -355,6 +397,7 @@ impl ByAddress {
     pub(super) fn beside(
         interface: Ipv4Addr,
         network: Network,
+        (domain, clients): (u8, &UnicastClients),
         marking_lost: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let (pair, _) = open_pair(interface, network, false)?;
@@ -366,6 +409,7 @@ impl ByAddress {
             marking_lost,
             unaddressed: AtomicU64::new(0),
             alone: false,
+            reach: Some(Reach::new(domain, clients)),
         })
     }
 
@@ -386,6 +430,39 @@ impl ByAddress {
             spawn_receiver(name, port, socket, arrivals.clone(), clock, outgoing, stop)?;
         }
         Ok(())
+    }
+
+    /// Whom it answers, for a clock that serves by address.
+    pub(super) fn reach(&self) -> Option<&Reach> {
+        self.reach.as_ref()
+    }
+
+    /// For the thread that hears the event port of a clock that serves by
+    /// address: waits up to 50 ms for a message, and sends the Follow_Ups of
+    /// the Syncs whose departure the system says meanwhile. Whether there is
+    /// something to read.
+    pub(super) fn wait(&self, clock: &Shared) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let pair = self.pair();
+            let (stamps, readable) = to_clients::wait(&pair.event, &pair.to_clients);
+            for (report, departure) in stamps {
+                for follow_up in follow_up(clock, report, departure) {
+                    self.send_one(&pair, clock, follow_up, None);
+                }
+            }
+            readable
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = clock;
+            true
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn withhold_stamps(&self) {
+        self.pair().to_clients.withhold_stamps();
     }
 
     /// Sends one message that has an address, and gives what follows it.
@@ -484,41 +561,29 @@ impl ByAddress {
             SockRef::from(&pair.event).set_ttl_v4(ttl)?;
             send_now(&pair.event, &bytes, to)
         };
-        let sent = if matches!(transmit.report, Some(Sent::UnicastSync { .. })) {
-            let now = local_now_ns();
-            if recover(&pair.gone).holds(*to.ip(), now) {
-                return Vec::new();
-            }
+        if let Some(report @ Sent::UnicastSync { sequence, .. }) = transmit.report {
+            // The multicast Syncs leave by the same driver.
+            let stamps_here = clock.departures.stamping();
             let sent = pair
-                .departures
-                .send_to_client(&pair.event, CLIENT_STAMP_WAIT, send);
-            let left = matches!(sent, Ok(Departure::Kernel(_) | Departure::Between(..)));
-            recover(&pair.gone).sent(*to.ip(), left, now);
-            sent
-        } else {
-            pair.departures.send(&pair.event, send)
-        };
-        match (sent, transmit.report) {
-            // Counted, but kept out of what the clock says of itself to all:
-            // these sockets are timed by other means than the groups' may be.
-            (Ok(departure), Some(report @ Sent::UnicastSync { .. })) => {
-                clock.departures.note(departure);
-                let left = match departure {
-                    Departure::Kernel(at) => at,
-                    Departure::Between(before, after) | Departure::Missed(before, after) => {
-                        before + (after - before) / 2
-                    }
-                };
-                clock.with(|clock| clock.sent(report, left))
-            }
+                .to_clients
+                .send((*to.ip(), sequence), report, stamps_here, send);
+            return match sent {
+                Ok(Some(departure)) => follow_up(clock, report, departure),
+                // Its stamp is read later, or it was not sent.
+                Ok(None) | Err(_) => Vec::new(),
+            };
+        }
+        match (pair.departures.send(&pair.event, send), transmit.report) {
             (Ok(departure), Some(report)) => clock.left(report, departure),
             _ => Vec::new(),
         }
     }
 
     /// Looks whether the interface still has the sockets' address. When it
-    /// has another, or has it again, they are opened anew. Gives whether
-    /// there is one now, and whether they are new.
+    /// has another, or has it again, they are opened anew; when the address
+    /// is on another interface, or on one made again (a card put in a
+    /// bridge, an adapter plugged in again within a second), they are held
+    /// to that. Gives whether there is one now, and whether they are new.
     fn look(&self, was_away: bool) -> (bool, bool) {
         let address = self.pair().address;
         if address.is_loopback() {
@@ -527,7 +592,11 @@ impl ByAddress {
         let all = net::interfaces();
         let there = all.iter().any(|(_, ip)| *ip == address);
         if there && !was_away {
-            return (true, false);
+            let index = net::interface_index(address);
+            let held = self.pair().index.load(Ordering::Relaxed);
+            if index.is_none_or(|index| index == held) {
+                return (true, false);
+            }
         }
         let now = if there {
             Some(address)
@@ -566,9 +635,14 @@ impl ByAddress {
         let mut held = true;
         for socket in [&pair.event, &pair.general] {
             held &= configure_socket(socket, address, self.network).is_ok();
-            // It may be back under another index.
-            if let Some(index) = net::interface_index(address) {
-                let _ = net::hold_unicast_to_interface(socket, index);
+        }
+        // It may be back under another index.
+        if let Some(index) = net::interface_index(address).filter(|_| held) {
+            for socket in [&pair.event, &pair.general] {
+                held &= net::hold_unicast_to_interface(socket, index).is_ok();
+            }
+            if held && pair.index.swap(index, Ordering::Relaxed) != index {
+                pair.to_clients.forget();
             }
         }
         if held {
@@ -576,6 +650,20 @@ impl ByAddress {
         }
         (held, held)
     }
+}
+
+/// The Follow_Up of a Sync to a client that left as `departure` says.
+/// Counted, but kept out of what the clock says of itself to all: these
+/// sockets are timed by other means than the groups' may be.
+fn follow_up(clock: &Shared, report: Sent, departure: Departure) -> Vec<Transmit> {
+    clock.departures.note(departure);
+    let left = match departure {
+        Departure::Kernel(at) => at,
+        Departure::Between(before, after) | Departure::Missed(before, after) => {
+            before + (after - before) / 2
+        }
+    };
+    clock.with(|clock| clock.sent(report, left))
 }
 
 /// What the clock is told of the address it runs at: its hardware address,
@@ -642,6 +730,7 @@ pub(super) fn launch_follower(
         marking_lost: marking_lost.clone(),
         unaddressed: AtomicU64::new(0),
         alone: true,
+        reach: None,
     });
     let stop = Arc::new(AtomicBool::new(false));
     for (name, port, socket) in [
@@ -718,44 +807,93 @@ pub(super) fn launch_follower(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_client_whose_syncs_do_not_leave_is_sent_fewer_until_one_does() {
-        let mut gone = Gone::default();
-        let (dead, live) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
-        let mut sent = 0;
-        // 8 a second for 60 s.
-        for n in 0..480i64 {
-            let now = n * 125_000_000;
-            if !gone.holds(dead, now) {
-                sent += 1;
-                gone.sent(dead, false, now);
-            }
-            assert!(!gone.holds(live, now));
-            gone.sent(live, true, now);
-        }
-        assert!((30..=36).contains(&sent), "{sent}");
-        gone.sent(dead, true, 60_000_000_000);
-        assert!(!gone.holds(dead, 60_000_000_000));
-        assert!(gone.0.is_empty());
+    fn asks(domain: u8) -> Vec<u8> {
+        let name = |last| anyway_stream_proto::ptp::PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, last]),
+            port: 1,
+        };
+        let header = ptp::Header {
+            message_type: ptp::SIGNALING,
+            domain,
+            flags: ptp::FLAG_UNICAST,
+            correction: 0,
+            source: name(9),
+            sequence_id: 1,
+            log_interval: 0x7f,
+        };
+        let tlv = ptp::signaling::Tlv::Request {
+            message_type: ptp::SYNC,
+            log_interval: -3,
+            duration_s: 300,
+        };
+        ptp::signaling::write(&header, name(1), &[tlv]).unwrap()
+    }
+
+    fn reach(listed: &[Ipv4Addr]) -> Reach {
+        let listed: Vec<_> = listed.iter().copied().map(std::net::IpAddr::V4).collect();
+        let reach = Reach::new(110, &UnicastClients::new(&listed).unwrap());
+        reach.subnets_are(&[(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(255, 255, 255, 0))]);
+        reach
+    }
+
+    fn at(ip: Ipv4Addr) -> Option<SocketAddrV4> {
+        Some(SocketAddrV4::new(ip, 320))
     }
 
     #[test]
-    fn a_flood_is_held_back_by_where_it_comes_from() {
-        let mut sieve = Sieve::default();
-        let from = |last| Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 320));
-        // 100,000 a second from 200 addresses for a second, and one client
-        // of another that asks twice.
-        let mut passed = 0;
-        let mut client = 0;
+    fn a_flood_of_neighbours_is_held_back_and_a_listed_client_is_not() {
+        let listed = Ipv4Addr::new(198, 51, 100, 9);
+        let (mut sieve, reach, asks) = (Sieve::default(), reach(&[listed]), asks(110));
+        // 100,000 a second from 200 addresses for a second, and one listed
+        // client that asks eight times.
+        let (mut passed, mut client) = (0, 0);
         for n in 0..100_000i64 {
             let now = 1_000_000_000 + n * 10_000;
-            passed += u32::from(sieve.passes(from((n % 200) as u8), now));
-            if n % 50_000 == 49_999 {
-                client += u32::from(sieve.passes(from(250), now));
+            let neighbour = at(Ipv4Addr::new(192, 0, 2, 10 + (n % 200) as u8));
+            passed += u32::from(sieve.passes(&asks, neighbour, &reach, now).is_ok());
+            if n % 12_500 == 0 {
+                client += u32::from(sieve.passes(&asks, at(listed), &reach, now).is_ok());
             }
         }
-        assert!((1_600..=3_400).contains(&passed), "{passed}");
-        assert_eq!(client, 2);
-        assert!(!sieve.passes(None, 0));
+        assert!((1_000..=3_400).contains(&passed), "{passed}");
+        assert_eq!(client, 8);
+        assert_eq!(
+            sieve.passes(&asks, None, &reach, 0),
+            Err(Sieved::Unreadable)
+        );
+    }
+
+    /// Before, on 2026-12-26: 100 datagrams of one octet a second, from an
+    /// address beyond the router chosen to share the client's lot, took its
+    /// time from a listed client.
+    #[test]
+    fn a_stranger_takes_from_nobody() {
+        let client = Ipv4Addr::new(192, 0, 2, 1);
+        let (mut sieve, reach, asks) = (Sieve::default(), reach(&[client]), asks(110));
+        for n in 0..100_000i64 {
+            let now = 1_000_000_000 + n * 1_000_000;
+            for (stranger, why) in [
+                // One lot with the client, as lots were.
+                (Ipv4Addr::new(203, 0, 113, 121), Sieved::NotListed),
+                (
+                    Ipv4Addr::new(198, 51, 100, (n % 250) as u8),
+                    Sieved::NotListed,
+                ),
+            ] {
+                for message in [&asks[..], &[0x0c]] {
+                    assert_eq!(sieve.passes(message, at(stranger), &reach, now), Err(why));
+                }
+            }
+            // Nor does what is no request, whoever sends it.
+            for message in [&[0x0c][..], &asks[..40], &self::asks(0)] {
+                assert_eq!(
+                    sieve.passes(message, at(client), &reach, now),
+                    Err(Sieved::Unreadable)
+                );
+            }
+            if n % 125 == 0 {
+                assert_eq!(sieve.passes(&asks, at(client), &reach, now), Ok(()), "{n}");
+            }
+        }
     }
 }
