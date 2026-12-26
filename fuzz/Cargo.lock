@@ -4,15 +4,13 @@ version = 4
 
 [[package]]
 name = "anyway-conformance"
-version = "0.1.0-beta.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e810bb3698daf3dd2a7129c964f81030ce838eb0384f166393e1951fb2718d"
+version = "0.1.0-beta.15"
+source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=18ca2a7b13287746b7156c8b6116c8fa511b6aa2#18ca2a7b13287746b7156c8b6116c8fa511b6aa2"
 
 [[package]]
 name = "anyway-dns"
 version = "0.1.0-beta.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0bbd18f426c4b1aff37f49ef99d52875fa9f66fc3a6141c5cd11a3161cdd5ec"
+source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=18ca2a7b13287746b7156c8b6116c8fa511b6aa2#18ca2a7b13287746b7156c8b6116c8fa511b6aa2"
 dependencies = [
  "if-addrs",
  "libc",
@@ -22,15 +20,13 @@ dependencies = [
 
 [[package]]
 name = "anyway-link-core"
-version = "0.1.0-beta.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce242f962415a949a35acb2a02427c3831b3bf5fe1c3cf5a49eab75cd123618e"
+version = "0.1.0-beta.15"
+source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=18ca2a7b13287746b7156c8b6116c8fa511b6aa2#18ca2a7b13287746b7156c8b6116c8fa511b6aa2"
 
 [[package]]
 name = "anyway-ptp-servo"
-version = "0.1.0-beta.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f34a96a0ec1b775f90e9f8de1fdf22dca8b1a897c54255a998fb09afdd791568"
+version = "0.1.0-beta.15"
+source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=18ca2a7b13287746b7156c8b6116c8fa511b6aa2#18ca2a7b13287746b7156c8b6116c8fa511b6aa2"
 
 [[package]]
 name = "anyway-stream"
@@ -60,8 +56,7 @@ dependencies = [
 [[package]]
 name = "anyway-stream-proto"
 version = "0.1.0-beta.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3da3ef84fe71b55d63bea0915729aebd7b674569a26c96dfca20b4d6b6c1ea36"
+source = "git+https://github.com/Anyway-Audio/anyway-base.git?rev=18ca2a7b13287746b7156c8b6116c8fa511b6aa2#18ca2a7b13287746b7156c8b6116c8fa511b6aa2"
 dependencies = [
  "anyway-dns",
 ]

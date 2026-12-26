@@ -14,3 +14,13 @@ repository = "https://github.com/Anyway-Audio/anyway-stream"
 homepage = "https://anyway.audio"
 keywords = ["aes67", "audio", "aoip", "ptp", "rtp"]
 categories = ["multimedia::audio", "network-programming"]
+
+# UNTIL BASE IS RELEASED: anyway-base's feat/rtcp (the module rtcp, and the
+# narrowed row aes67.unicast-keepalive). To be dropped for a requirement of
+# the release that has it.
+[patch.crates-io]
+anyway-stream-proto = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "18ca2a7b13287746b7156c8b6116c8fa511b6aa2" }
+anyway-dns = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "18ca2a7b13287746b7156c8b6116c8fa511b6aa2" }
+anyway-ptp-servo = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "18ca2a7b13287746b7156c8b6116c8fa511b6aa2" }
+anyway-conformance = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "18ca2a7b13287746b7156c8b6116c8fa511b6aa2" }
+anyway-link-core = { git = "https://github.com/Anyway-Audio/anyway-base.git", rev = "18ca2a7b13287746b7156c8b6116c8fa511b6aa2" }
