@@ -192,10 +192,13 @@ impl StampLine {
         let line_ns = if let Some(by_ns) = step {
             self.counts.steps += u64::from(!begins);
             if by_ns < 0 {
-                self.never_soon |= self
-                    .soon
-                    .take()
-                    .is_some_and(|(soon_ns, _)| soon_ns.saturating_add(by_ns).abs() <= DOUBT_NS);
+                // Late stamps take it back in parts.
+                if let Some((left_ns, _)) = &mut self.soon {
+                    *left_ns = left_ns.saturating_add(by_ns);
+                    if *left_ns <= DOUBT_NS {
+                        (self.soon, self.never_soon) = (None, true);
+                    }
+                }
             }
             (self.off, self.early, self.after) = (None, None, None);
             self.calm_ns = 0;
