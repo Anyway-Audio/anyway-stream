@@ -78,9 +78,11 @@ const FAILED_NS: i64 = 60 * S;
 /// failed.
 const UNANSWERED_REQUESTS: u32 = 3;
 /// The longest from a Delay_Req to its Delay_Resp of a clock whose time can
-/// be taken: the longest path delay taken, both ways, and 2 ms for the
-/// clock itself.
-const LONGEST_ROUND_NS: i64 = 22_000_000;
+/// be taken: the longest path delay taken, both ways.
+const LONGEST_ROUND_NS: i64 = 20_000_000;
+/// The same of one that was given up as too far: with a margin, so that one
+/// at the limit does not come and go.
+const NEARER_ROUND_NS: i64 = 18_000_000;
 /// Longer rounds in a row that say the way is too long.
 const LONG_ROUNDS: u32 = 3;
 /// How long a message with a known clock's identity from another address is
@@ -595,15 +597,20 @@ impl Entry {
             return;
         };
         self.trial.sent = None;
-        if now_ns.saturating_sub(at) > LONGEST_ROUND_NS {
+        let was_too_far = self
+            .failure
+            .is_some_and(|(_, state, _)| state == UnicastState::TooFar);
+        let most_ns = if was_too_far {
+            NEARER_ROUND_NS
+        } else {
+            LONGEST_ROUND_NS
+        };
+        if now_ns.saturating_sub(at) > most_ns {
             self.trial.long_rounds += 1;
             return;
         }
         self.trial.passed = true;
-        if self
-            .failure
-            .is_some_and(|(_, state, _)| state == UnicastState::TooFar)
-        {
+        if was_too_far {
             self.failure = None;
             self.failed = false;
         }
