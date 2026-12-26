@@ -10,8 +10,10 @@
 #
 # Usage: scripts/unicast-ptp-lab.sh TARGET-DIR [CASE...]
 #
-# TARGET-DIR holds `anyway`, such as target/release. Needs linuxptp,
-# iproute with `tc`, nft, tcpdump and unshare. The logs go to a new
+# TARGET-DIR holds `anyway`, such as target/release, and, for the cases that
+# serve, `examples/unicast_server` (`cargo build -p anyway-stream --features
+# test-hooks --example unicast_server`). Needs linuxptp, python3, iproute
+# with `tc`, nft, tcpdump and unshare. The logs go to a new
 # directory under ${UNICAST_LAB_DIR:-$HOME/.cache/anyway-unicast-lab},
 # which is kept when a case fails.
 #
@@ -22,10 +24,10 @@
 
 set -euo pipefail
 
-all=(follow restart longgrant two moves detour held firewall)
+all=(follow restart longgrant two moves detour held firewall serve neighbour ours standby stranger flood)
 
 if [ "${1:-}" != --inside ]; then
-  [ $# -ge 1 ] || { sed -n '6,24s/^# \{0,1\}//p' "$0"; exit 2; }
+  [ $# -ge 1 ] || { sed -n '6,25s/^# \{0,1\}//p' "$0"; exit 2; }
   target=$(realpath "$1")
   [ -x "$target/anyway" ] || { echo "unicast-ptp-lab: no anyway in $1" >&2; exit 2; }
   shift
@@ -45,7 +47,8 @@ if [ "${1:-}" != --inside ]; then
   exit $failed
 fi
 
-name=$2 anyway=$3/anyway
+name=$2 anyway=$3/anyway server=$3/examples/unicast_server
+export ANYWAY_STREAM_PTP_TEST_ALLOW_NETWORK=1
 mount -t tmpfs none /run
 mkdir -p /run/netns
 for ns in c n s t r; do
@@ -120,6 +123,9 @@ until_true() {
 }
 # Seconds of the last run without a time, from its lines (one a second).
 unlocked_since() { awk -v from="$1" '/^measure/ { n++; if (n > from && / locked=false /) bad++ } END { print bad + 0 }' c.log; }
+# Whether c.log has TEXT since `mark`.
+mark() { marked=$(($(wc -l <c.log) + 1)); }
+new_line() { tail -n +"$marked" c.log | grep -q "$1"; }
 lines() { grep -c '^measure' c.log || true; }
 # How far the time followed is from the servers', which give the system's
 # UTC as PTP time: the median and the largest, in us, of the last N lines.
@@ -130,6 +136,35 @@ truth() {
     awk '{ v[NR] = $1 } END { printf "off by %.1f us (median), %.1f us (most), of %d", v[int((NR + 1) / 2)], v[NR], NR }'
 }
 capture() { in_ns "$1" tcpdump -Z root -i eth0 -w "$1.pcap" -U udp portrange 319-320 or igmp 2>/dev/null & pid[dump]=$!; sleep 0.5; }
+
+# Our own server on a namespace: NAMESPACE ADDRESS PRIORITY1 [CLIENT...]
+ours() {
+  local ns=$1
+  shift
+  [ -x "$server" ] || fail "no examples/unicast_server"
+  echo starting >>"$ns.log"
+  in_ns "$ns" "$server" "$@" >>"$ns.log" 2>&1 &
+  pid[$ns]=$!
+}
+# A ptp4l that asks by address: NAMESPACE SERVER...
+ask() {
+  local ns=$1
+  shift
+  {
+    printf '[global]\ndomainNumber 110\nclientOnly 1\nfree_running 1\ntime_stamping software\n'
+    printf 'summary_interval 0\nunicast_req_duration 60\n'
+    printf 'uds_address /run/ptp4l-%s\nuds_ro_address /run/ptp4lro-%s\n' "$ns" "$ns"
+    printf '[unicast_master_table]\ntable_id 1\nlogQueryInterval 2\n'
+    printf 'UDPv4 %s\n' "$@"
+    printf '[eth0]\nunicast_master_table 1\n'
+  } >"$ns.conf"
+  start_server "$ns"
+}
+leads() { tail -n 1 "$1.log" 2>/dev/null | grep -q '^Master'; }
+# ptp4l's own account of its last N seconds: offset and path delay.
+ptp4l_says() { grep 'master offset\|rms' "$1.log" | tail -n 1; }
+measures() { [ "$(grep -c 'master offset\|rms' "$1.log")" -ge "$2" ]; }
+octets() { in_ns "$1" cat "/sys/class/net/eth0/statistics/$2_bytes"; }
 
 case $name in
   follow)
@@ -191,8 +226,9 @@ case $name in
     until_true "the other known" 25 grep -q 'clock 198.51.100.3: answers, second choice' c.log
     sleep 10
     before=$(lines)
+    mark
     stop s KILL
-    until_true "the second followed" 20 grep -q 'clock 198.51.100.3: followed' c.log
+    until_true "the second followed" 20 new_line 'clock 198.51.100.3: followed'
     until_true "locked to it" 10 locked
     sleep 5
     say "$(unlocked_since "$before") s without a time; $(truth 4)"
@@ -286,6 +322,146 @@ case $name in
     locked && fail "a lock without Syncs"
     in_ns r nft flush ruleset
     until_true "locked once it is open" 30 locked
+    ;;
+  serve)
+    # ptp4l asks ours, listed, from beyond the router.
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads" 15 leads s
+    capture s
+    ask c 198.51.100.2
+    until_true "ptp4l measures" 30 measures c 1
+    sleep 100
+    say "$(ptp4l_says c)"
+    say "$(tail -n 1 s.log)"
+    if grep -i 'timed out\|fault' c.log; then fail "ptp4l lost ours"; fi
+    stop c
+    sleep 2.5
+    tail -n 1 s.log | grep -q 'serves 0 clients ' || fail "ptp4l's cancel was not taken"
+    stop dump
+    near=$(tcpdump -Z root -vnr s.pcap 'src host 198.51.100.2 and dst host 192.0.2.1' 2>/dev/null |
+      paste - - | grep 'ttl 1,' | grep -vc 'delay resp msg' || true)
+    # (A Delay_Req sent before its answers are granted, as ptp4l does, is
+    # answered as every hybrid one is: with 1.)
+    [ "$near" = 0 ] || fail "$near messages to the listed with a time to live of 1"
+    ;;
+  neighbour)
+    # ptp4l asks ours, not listed, on one link. Without the bridge: through
+    # it, ptp4l gets two transmit stamps for a message and calls it a fault,
+    # with a ptp4l at the other end too (linuxptp 4.4).
+    for ns in s t; do ip -n $ns link del eth0; done
+    ip link add eth0 netns s type veth peer name eth0 netns t
+    ip -n s addr add 198.51.100.2/24 dev eth0
+    ip -n t addr add 198.51.100.3/24 dev eth0
+    ip -n s link set eth0 up
+    ip -n t link set eth0 up
+    ours s 198.51.100.2 100
+    until_true "ours leads" 15 leads s
+    capture s
+    ask t 198.51.100.2
+    until_true "ptp4l measures" 30 measures t 1
+    sleep 60
+    say "$(ptp4l_says t)"
+    say "$(tail -n 1 s.log)"
+    if grep -i 'timed out\|fault' t.log; then fail "ptp4l lost ours"; fi
+    stop dump
+    far=$(tcpdump -Z root -vnr s.pcap 'src host 198.51.100.2 and dst host 198.51.100.3' 2>/dev/null | grep -c 'ttl 64' || true)
+    [ "$far" = 0 ] || fail "$far messages to a neighbour that could leave the link"
+    ;;
+  ours)
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads" 15 leads s
+    follow 198.51.100.2
+    until_true "locked" 10 locked
+    sleep 60
+    say "follower: $(grep '^measure' c.log | tail -n 1 | grep -o 'minus_system_tai_ns=[-0-9]*'), server: $(tail -n 1 s.log | grep -o 'minus_system_tai_ns=[^;]*')"
+    before=$(lines)
+    stop s KILL
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads again" 15 leads s
+    until_true "locked again" 15 locked
+    say "$(unlocked_since "$before") s without a time, 6 of which ours listens before it leads"
+    [ "$(unlocked_since "$before")" -le 15 ] || fail "too long without a time"
+    ;;
+  standby)
+    ours s 198.51.100.2 100 192.0.2.1
+    ours t 198.51.100.3 110 192.0.2.1
+    until_true "one leads" 15 leads s
+    follow 198.51.100.2 198.51.100.3
+    until_true "locked" 10 locked
+    sleep 20
+    grep -q 'clock 198.51.100.3: refuses' c.log || fail "the standby did not refuse"
+    before=$(lines)
+    mark
+    stop s KILL
+    until_true "the standby followed" 60 new_line 'clock 198.51.100.3: followed'
+    until_true "locked to it" 10 locked
+    say "$(unlocked_since "$before") s without a time"
+    ;;
+  stranger)
+    # Beyond the router and not listed: not one octet.
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads" 15 leads s
+    capture s
+    ask n 198.51.100.2
+    sleep 30
+    stop dump
+    asked=$(tcpdump -Z root -nr s.pcap 'src host 192.0.2.7' 2>/dev/null | wc -l)
+    out=$(tcpdump -Z root -nr s.pcap 'src host 198.51.100.2 and dst host 192.0.2.7' 2>/dev/null | wc -l)
+    say "asked $asked times, answered $out times"
+    [ "$asked" -gt 0 ] && [ "$out" = 0 ] || fail "a stranger was answered"
+    ;;
+  flood)
+    # Forged requests from every address of the link, RATE (5000) a second,
+    # while a listed clock follows.
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads" 15 leads s
+    follow 198.51.100.2
+    until_true "locked" 10 locked
+    sleep 12
+    before=$(lines)
+    in0=$(octets s rx) out0=$(octets s tx)
+    in_ns t python3 -I - 30 "${RATE:-5000}" <<'PY'
+import os, random, socket, struct, sys, time
+def total(b):
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xffff)
+    return ~(s + (s >> 16)) & 0xffff
+raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+raw.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+to = socket.inet_aton("198.51.100.2")
+# The worst: a forger on the link, who hears the server's name by multicast.
+hears = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+hears.bind(("", 320))
+hears.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                 socket.inet_aton("224.0.1.129") + socket.inet_aton("198.51.100.3"))
+hears.settimeout(10)
+name = hears.recv(1500)[20:30]
+hears.close()
+tlvs = b"".join(struct.pack("!HHBbI", 4, 6, kind << 4, log, 300)
+                for kind, log in ((0xb, 0), (0, -3), (9, 0)))
+start, seconds, rate, n = time.time(), int(sys.argv[1]), int(sys.argv[2]), 0
+while time.time() < start + seconds:
+    if n >= (time.time() - start) * rate:
+        time.sleep(0.001)
+        continue
+    source = b"\xc6\x33\x64" + bytes([random.randrange(10, 250)])
+    ptp = (struct.pack("!BBHBBH8x4x", 0x0c, 2, 44 + len(tlvs), 110, 0, 0x0400)
+           + os.urandom(8) + b"\0\1" + struct.pack("!HBB", n & 0xffff, 5, 0x7f)
+           + name + tlvs)
+    udp = struct.pack("!HHHH", 320, 320, 8 + len(ptp), 0) + ptp
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0, source, to)
+    head = head[:10] + struct.pack("!H", total(head)) + head[12:]
+    raw.sendto(head + udp, ("198.51.100.2", 0))
+    n += 1
+print("  %d forged requests in %s s" % (n, sys.argv[1]))
+PY
+    in1=$(octets s rx) out1=$(octets s tx)
+    say "octets at the server: $((in1 - in0)) in, $((out1 - out0)) out"
+    say "$(tail -n 1 s.log)"
+    lost=$(unlocked_since "$before")
+    say "the listed clock: $lost s without a time"
+    [ "$lost" = 0 ] || fail "the flood cost a client its time"
+    [ $((out1 - out0)) -lt $(((in1 - in0) / 2)) ] || fail "more went out than half of what came in"
     ;;
   *) echo "unicast-ptp-lab: no case $name" >&2; exit 2 ;;
 esac
