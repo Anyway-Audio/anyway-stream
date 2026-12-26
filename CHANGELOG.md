@@ -21,6 +21,14 @@ under them and stay as written.
   tap the shift and a packet before you set it. One set later than that, or whose source brought nothing, is
   silent until something new comes, as before.
 
+### Fixed: a link that had just begun could ask late for what was lost
+
+- **Fixed** (`anyway-stream`): in the first moments of a link its round trip is not known yet, and 100 ms was
+  taken for it. On a line that is quicker than that, a copy of a lost packet could be taken for a packet out of
+  order. The link then waited up to 160 ms before it asked for a lost packet, for the next 10 to 20 s, and a
+  copy that was lost too was not asked for in time: a break of a millisecond or more in the audio. It asks
+  after 3 to 4 ms now, as it does later.
+
 ## Anyway Stream 0.1.0-beta.16 (2026-12-26)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

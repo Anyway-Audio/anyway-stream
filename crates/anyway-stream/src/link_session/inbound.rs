@@ -357,7 +357,12 @@ impl Inbound {
                 0
             }
         };
-        let came = self.repair.came(number, arrival_ns, round_trip_ns);
+        // Not the round trip assumed: a copy that is here before that would
+        // be taken for a packet out of order, and packets lost later asked
+        // for late, for ten to twenty seconds. While it is unknown, whatever
+        // comes after it was asked for is a copy.
+        let copy_after_ns = round_trip.map_or(0, |(trip, _)| trip);
+        let came = self.repair.came(number, arrival_ns, copy_after_ns);
         if matches!(came, Came::Duplicate | Came::TooOld) {
             return None;
         }
