@@ -28,6 +28,12 @@ changes on the wire. Needs `anyway-stream-proto`'s `ptp::signaling`.
   leads, it gives its time to machines on its own subnet that ask by address,
   and to those listed with `--ptp-unicast-client ADDR` beyond it. Multicast
   goes on beside it, message for message as before.
+- A clock that stops answering Delay_Reqs, one over 10 ms away, and one the way
+  to which changes, do not keep the lock on a path delay that no longer holds,
+  and are left for another that is there. The rules are in `docs/how-it-works.md`.
+- Clients get the time at which a Sync left, also when it waited in the queue of
+  a busy link (Linux, where the driver stamps). What somebody can make the clock
+  send by forging an address is in `docs/trust-and-the-network.md`, with figures.
 - In the library `PtpConfig::unicast`, `PtpService::unicast_status()` and
   `unicast_serving()`; new module `ptp_unicast`; `Transmit::to`;
   `Sent::UnicastSync`; `timestamping::Refusal::ByAddress`.

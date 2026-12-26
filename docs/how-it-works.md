@@ -845,14 +845,18 @@ and another takes over when it goes.
 - **What it costs.** The machine only follows: it gives no time to other
   devices, and neither hears nor sends PTP multicast. Devices that took
   their time from it need another clock. It needs UDP ports 319 and 320 to
-  itself, and does not start beside another Anyway program or ptp4l.
+  itself, and does not start beside another Anyway program or ptp4l (on
+  Linux; not tried on Windows or macOS). It looks only as it starts: one of
+  those started later gets none of the messages sent to this machine's
+  address, and nobody says so.
 - **Which clocks can be asked.** One that serves by address: another Anyway
   machine with `--ptp-unicast-serve` (below), linuxptp's
   `ptp4l` with `unicast_listen 1` (tried, version 4.4), or a grandmaster
   whose papers name unicast PTPv2 with negotiation (none tried).
 - **What the network must pass.** UDP 319 and 320, both ways, between the
   two addresses. With 319 closed, `anyway ptp` says `granted, but no Sync
-  comes`.
+  comes`. No address translation (NAT) in between: the Syncs do not find
+  their way back through it, unless both ports are forwarded to this machine.
 - **How right it is.** Worse than on one switch. Each router may delay the
   two directions differently, and the clock is off by half the difference;
   nothing in PTP shows it. The timestamps are software's. A way of over 10 ms
@@ -861,7 +865,39 @@ and another takes over when it goes.
   router or a transparent clock that puts its own address into the messages
   makes them unheard; `anyway ptp` names the address they come from.
 - **When a clock goes silent.** It is asked again at once, then after 1, 2, 4,
-  8 and every 16 s; every 4 s while there is no other clock.
+  8 and every 16 s; every 4 s while no time is given.
+
+**When its time is taken, and when the lock goes.** These rules are for
+clocks followed by address only; by multicast nothing of this is changed.
+
+1. *A path delay belongs to one way*: from one address of the clock to one
+   address of this machine. With another address at either end, or after a
+   sleep, everything is measured afresh (about 1 s without a time).
+2. *A path delay counts* until its newest measurement is 128 s old, or until
+   sixteen in a row were over 10 ms. It is in doubt when the Syncs, or a new
+   measurement, move by more than the lock allows (1 ms; up to 10 ms on a noisy
+   way): then the way or the clock's time has changed, and nobody can tell
+   which. One new
+   measurement that agrees with it settles that; three that do not replace it.
+   If those are over 10 ms, there is none.
+3. *It is locked* while a clock is followed, its Syncs come and agree, and it
+   has a path delay that counts and is not in doubt. Otherwise not. A clock
+   that no longer answers Delay_Reqs keeps the lock for those 128 s at most,
+   and `anyway ptp` says so meanwhile.
+4. *A clock is given up for another* when no time can be taken from it: its
+   Announces stop; its Syncs do not come; or it has no path delay that counts,
+   and refuses or does not answer Delay_Reqs (five in a row), or is over 10 ms
+   away. This only if there is another. It is then not heard for 10 s, and up
+   to 60 s when that happens again. While there is a time, a better clock takes
+   over only once its Syncs come and it has answered a Delay_Req within 22 ms.
+5. *Of two addresses of one clock*, the one in use stays in use until
+   something asked of it fails; then the other is used, and the first is not
+   gone back to while that one works.
+
+So a change of the way costs some 3 s without a time. A change too small for
+that is followed within sixteen path delays (some 16 s), and is in the time
+until then. Of a change in one direction alone half stays in it for good:
+nothing in PTP shows that.
 
 The other end is `--ptp-unicast-serve`: while this machine's clock leads, it
 gives its time to those that ask. Its multicast goes on as it was, for the
@@ -872,12 +908,20 @@ devices on its own subnet.
   of address: somebody who forges another machine's address in a request
   makes the clock send to that machine. So nothing goes beyond the link but to
   an address you listed. A neighbour that is not listed gets 10 s at first,
-  and Syncs only when it asks this clock by its name, which it learns from the
-  first answer.
+  then 60 s at a time, and Syncs only when it asks this clock by its name,
+  which it learns from the first answer. A listed one gets up to 300 s.
 - **How many.** 64 machines, with a place kept for each listed one; 2 at one
   address. A machine that is served is not put out for another.
 - **What it sends each.** About 1.3 kB a second at the usual rates (8 Syncs
-  and an Announce a second), and an answer a second.
+  and an Announce a second), and an answer a second; at most 16 Syncs a second.
+- **On a busy link.** A Sync is timed as it leaves, not as it is sent, however
+  long it waited in the queue: the Follow_Up goes when the system has said the
+  time (Linux). Without that there is no Follow_Up, so no guessed time. Only
+  where the driver never says it, or the system keeps it from programs without
+  privilege (`net.core.tstamp_allow_data` 0), and on macOS and Windows, is the
+  time of the send call given, which is off by as long as the Sync waited. A
+  machine of which three Syncs in a row did not leave within 1 s is taken to
+  be gone, and is sent one every 2 s until one leaves.
 - **When the clock does not lead.** It refuses, and withdraws what it gave
   when it stops leading. A follower given both addresses goes to the other.
 - **Software timestamps** for these machines, also where the network card

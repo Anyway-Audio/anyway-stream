@@ -235,7 +235,8 @@ prints a line for each address when its state changes:
 | `granted, but Delay_Reqs get no answer` | UDP port 319 towards the clock |
 | `granted, but no Announce comes` | the clock: it may be starting and not lead yet |
 | `answers, second choice` | nothing: a better clock is followed |
-| `followed; the way to it takes over 10 ms, ...` | a clock nearer by |
+| `followed; the way to it takes over 10 ms, ...`, or the same without `followed` | a clock nearer by |
+| `followed ...; Delay_Reqs get no answer, its path delay is 40 s old ...` | UDP port 319 towards the clock: after 128 s its time is no longer used |
 | `messages in its name come from ... and are not heard` | a transparent clock or a router that puts its own address in |
 
 `another program on this machine holds PTP port 319` at the start means that

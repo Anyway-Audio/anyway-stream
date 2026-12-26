@@ -24,7 +24,8 @@
 
 set -euo pipefail
 
-all=(follow restart longgrant two moves detour held firewall serve neighbour ours standby stranger flood)
+all=(follow restart longgrant two moves detour held firewall serve neighbour ours standby stranger flood
+  longer nodelay remade bridged bridgedserver address nat busy late forged)
 
 if [ "${1:-}" != --inside ]; then
   [ $# -ge 1 ] || { sed -n '6,25s/^# \{0,1\}//p' "$0"; exit 2; }
@@ -76,7 +77,7 @@ ip netns exec r sh -c 'echo 1 >/proc/sys/net/ipv4/ip_forward'
 in_ns() { local ns=$1; shift; ip netns exec "$ns" "$@"; }
 
 say() { echo "  $*"; }
-fail() { say "FAIL: $*"; tail -n 5 ./*.log >&2; exit 1; }
+fail() { say "FAIL: $*"; tail -n 5 ./*.log | cut -c1-300 >&2; exit 1; }
 now() { date +%s.%N; }
 since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
 
@@ -128,12 +129,55 @@ mark() { marked=$(($(wc -l <c.log) + 1)); }
 new_line() { tail -n +"$marked" c.log | grep -q "$1"; }
 lines() { grep -c '^measure' c.log || true; }
 # How far the time followed is from the servers', which give the system's
-# UTC as PTP time: the median and the largest, in us, of the last N lines.
+# time, ptp4l its UTC and ours its TAI: the median and the largest, in us, of
+# the last N lines.
 truth() {
   grep '^measure.* locked=true ' c.log | tail -n "$1" |
     sed -n 's/.* minus_system_tai_ns=\(-\{0,1\}[0-9]*\).*/\1/p' |
-    awk '{ x = $1 + 37e9; print (x < 0 ? -x : x) / 1000 }' | sort -g |
+    awk '{ x = $1 < -18e9 ? $1 + 37e9 : $1; print (x < 0 ? -x : x) / 1000 }' | sort -g |
     awk '{ v[NR] = $1 } END { printf "off by %.1f us (median), %.1f us (most), of %d", v[int((NR + 1) / 2)], v[NR], NR }'
+}
+median() { truth "$1" | sed 's/off by \([0-9.]*\).*/\1/'; }
+under() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
+last_said() { grep '  clock' c.log | tail -n 1; }
+followed_well() { locked && last_said | grep followed | grep -vq 'no answer'; }
+# An address moves from a namespace's card to a bridge the card is put in.
+to_bridge() { # NAMESPACE ADDRESS
+  ip -n "$1" link add br0 type bridge
+  ip -n "$1" link set eth0 master br0
+  ip -n "$1" link set br0 up
+  ip -n "$1" addr del "$2/24" dev eth0
+  ip -n "$1" addr add "$2/24" dev br0
+  ip -n "$1" route replace default via "${2%.*}.254"
+}
+# A follower by multicast beside the server, for comparison: t. Ours leads by
+# a time of its own, which leaves the system's by some us a second.
+beside() {
+  in_ns t "$anyway" --interface 198.51.100.3 --domain 110 --no-serve ptp --measure >t.log 2>t.err &
+  pid[t]=$!
+}
+# How far c and t are from one another: the median and the most, in us, of
+# the last N lines, which come within some ms of each other.
+apart() {
+  local log
+  for log in c t; do
+    grep '^measure.* locked=true ' $log.log | tail -n "$1" |
+      sed -n 's/.* minus_system_tai_ns=\(-\{0,1\}[0-9]*\).*/\1/p' >$log.times
+  done
+  paste c.times t.times | awk 'NF == 2 { x = $1 - $2; print (x < 0 ? -x : x) / 1000 }' | sort -g |
+    awk '{ v[NR] = $1 } END { printf "%.1f us (median), %.1f us (most), of %d", v[int((NR + 1) / 2)], v[NR], NR }'
+}
+together() { under "$(apart "$1" | sed 's/ us.*//')" 60 || fail "the client has another time than by multicast"; }
+# After what was done to the server's link: whether the client
+# got its Syncs, kept its time, and has it right.
+compare() {
+  local before=$1 to_client to_group
+  to_client=$(tcpdump -Z root -nr s.pcap 'src host 198.51.100.2 and dst host 192.0.2.1 and udp port 319' 2>/dev/null | wc -l)
+  to_group=$(tcpdump -Z root -nr s.pcap 'src host 198.51.100.2 and dst host 224.0.1.129 and udp port 319' 2>/dev/null | wc -l)
+  say "Syncs: $to_client to the client, $to_group to the group; $(unlocked_since "$before") s without a time; off from a multicast follower by $(apart 40)"
+  [ "$(unlocked_since "$before")" = 0 ] || fail "the client lost its time"
+  [ "$to_client" -gt $((to_group * 9 / 10)) ] || fail "the client was left without Syncs"
+  together 40
 }
 capture() { in_ns "$1" tcpdump -Z root -i eth0 -w "$1.pcap" -U udp portrange 319-320 or igmp 2>/dev/null & pid[dump]=$!; sleep 0.5; }
 
@@ -462,6 +506,214 @@ PY
     say "the listed clock: $lost s without a time"
     [ "$lost" = 0 ] || fail "the flood cost a client its time"
     [ $((out1 - out0)) -lt $(((in1 - in0) / 2)) ] || fail "more went out than half of what came in"
+    ;;
+  longer)
+    # The way gets 13 ms longer each way after the lock, as after a change of
+    # route: no time is taken over it, and it is said. Then 5 ms: followed.
+    serve s 100
+    follow 198.51.100.2
+    until_true "locked" 25 locked
+    sleep 20
+    say "before: $(truth 10)"
+    before=$(lines)
+    for dev in br1 br2; do in_ns r tc qdisc replace dev $dev root netem delay 13ms; done
+    sleep 40
+    say "13 ms longer: $(unlocked_since "$before") s without of $(($(lines) - before)); $(last_said)"
+    [ "$(unlocked_since "$before")" -ge 34 ] || fail "locked over a way that is too long"
+    last_said | grep -q 'over 10 ms' || fail "it is not said"
+    for dev in br1 br2; do in_ns r tc qdisc replace dev $dev root netem delay 5ms; done
+    until_true "5 ms longer: locked" 15 locked
+    sleep 12
+    say "$(truth 8)"
+    under "$(median 8)" 300 || fail "the wrong time"
+    ;;
+  nodelay)
+    # A firewall before the better clock passes what it says and not the
+    # Delay_Reqs sent to it; a second clock is there.
+    in_ns s nft add table ip f
+    in_ns s nft 'add chain ip f in { type filter hook input priority 0; }'
+    in_ns s nft add rule ip f in udp dport 319 drop
+    serve s 100
+    serve t 110
+    follow 198.51.100.2 198.51.100.3
+    until_true "locked to the second" 25 locked
+    before=$(lines)
+    sleep 75
+    say "$(unlocked_since "$before") s without a time after; $(grep '  clock 198.51.100.2' c.log | tail -n 1)"
+    [ "$(unlocked_since "$before")" = 0 ] || fail "the time went"
+    in_ns s nft flush ruleset
+    until_true "open: the better one followed" 90 sh -c 'grep "  clock 198.51.100.2" c.log | tail -n 1 | grep -q followed'
+    [ "$(unlocked_since "$before")" -le 2 ] || fail "the change cost $(unlocked_since "$before") s"
+    ;;
+  remade | bridged)
+    # The interface is made again under another index at once, or its address
+    # moves to a bridge.
+    serve s 100
+    follow 198.51.100.2
+    until_true "locked" 25 locked
+    sleep 5
+    before=$(lines)
+    if [ "$name" = remade ]; then
+      ip -n c link del eth0
+      attach c 192.0.2.1 br1
+    else
+      to_bridge c 192.0.2.1
+    fi
+    sleep 45
+    say "$(unlocked_since "$before") s without a time; $(last_said); $(truth 10)"
+    followed_well || fail "not followed"
+    [ "$(unlocked_since "$before")" -le 12 ] || fail "too long without a time"
+    ;;
+  bridgedserver)
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads" 15 leads s
+    follow 198.51.100.2
+    until_true "locked" 20 locked
+    sleep 10
+    before=$(lines)
+    to_bridge s 198.51.100.2
+    sleep 45
+    say "$(unlocked_since "$before") s without a time; $(last_said)"
+    locked || fail "not followed"
+    [ "$(unlocked_since "$before")" -le 8 ] || fail "too long without a time"
+    ;;
+  address)
+    # A stranger beyond the router, by its own address, sends RATE (100)
+    # datagrams of one octet a second, from an address that once shared the
+    # listed client's lot. The client starts under it, and asks again.
+    ip -n n addr add 203.0.113.121/32 dev eth0
+    ip -n r route add 203.0.113.121/32 dev br1
+    in_ns r sh -c 'for f in /proc/sys/net/ipv4/conf/*/rp_filter; do echo 0 >$f; done'
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads" 15 leads s
+    in_ns n python3 -I - 230 "${RATE:-100}" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("203.0.113.121", 4000))
+start, n = time.time(), 0
+while time.time() < start + int(sys.argv[1]):
+    if n < (time.time() - start) * int(sys.argv[2]):
+        s.sendto(b"\x0c", ("198.51.100.2", 320))
+        n += 1
+    else:
+        time.sleep(0.0005)
+PY
+    sleep 5
+    follow 198.51.100.2
+    until_true "locked" 10 locked
+    before=$(lines)
+    sleep 200
+    say "$(unlocked_since "$before") s without a time of $(($(lines) - before)); $(tail -n 1 s.log | sed 's/.*; serves/serves/')"
+    [ "$(unlocked_since "$before")" = 0 ] || fail "a stranger took the client's time"
+    tail -n 1 s.log | grep -q 'from another subnet and not listed' || fail "the stranger was not heard at all"
+    ;;
+  nat)
+    # Through address translation nothing finds its way back to port 319: as
+    # the documentation says.
+    in_ns r nft add table ip x
+    in_ns r nft 'add chain ip x p { type nat hook postrouting priority 100; }'
+    in_ns r nft add rule ip x p oifname br2 masquerade
+    ours s 198.51.100.2 100 192.0.2.1 198.51.100.254
+    until_true "ours leads" 15 leads s
+    follow 198.51.100.2
+    until_true "said" 40 grep -q 'granted, but no Sync comes' c.log
+    if locked; then fail "a lock without Syncs"; fi
+    ;;
+  busy | late)
+    # The server's own link is busy: a bulk transfer fills 100 Mbit/s behind
+    # each of the usual queues; or everything it sends waits 10 ms.
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads" 15 leads s
+    follow 198.51.100.2
+    until_true "locked" 20 locked
+    beside
+    sleep 15
+    for queue in $([ "$name" = busy ] && echo pfifo_fast fq_codel || echo 3 10); do
+      before=$(lines)
+      capture s
+      if [ "$name" = busy ]; then
+        in_ns s tc qdisc add dev eth0 root handle 1: htb default 1 r2q 1000
+        in_ns s tc class add dev eth0 parent 1: classid 1:1 htb rate 100mbit
+        in_ns s tc qdisc add dev eth0 parent 1:1 "$queue"
+        in_ns n timeout 50 python3 -I -c 'import socket
+listener = socket.create_server(("192.0.2.7", 5001))
+to, _ = listener.accept()
+while to.recv(1 << 20): pass' &
+        sleep 0.5
+        in_ns s timeout 45 python3 -I -c 'import socket
+to = socket.create_connection(("192.0.2.7", 5001))
+while 1: to.sendall(bytes(1 << 16))' &
+      else
+        in_ns s tc qdisc add dev eth0 root netem delay "${queue}ms"
+      fi
+      sleep 45
+      stop dump
+      say "$queue:"
+      compare "$before"
+      in_ns s tc qdisc del dev eth0 root
+      sleep 6
+    done
+    ;;
+  forged)
+    # The places for neighbours are all taken in the names of machines that
+    # are not there, each asking again as a real one would: the listed client
+    # loses nothing, and when it ends the places are free within a minute.
+    ours s 198.51.100.2 100 192.0.2.1
+    until_true "ours leads" 15 leads s
+    follow 198.51.100.2
+    until_true "locked" 10 locked
+    beside
+    sleep 12
+    before=$(lines)
+    in0=$(octets s rx) out0=$(octets s tx)
+    in_ns t python3 -I - <<'PY'
+import socket, struct, time
+def total(b):
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    s = (s >> 16) + (s & 0xffff)
+    return ~(s + (s >> 16)) & 0xffff
+raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+raw.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+hears = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+hears.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+hears.bind(("", 320))
+hears.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                 socket.inet_aton("224.0.1.129") + socket.inet_aton("198.51.100.3"))
+hears.settimeout(10)
+name = hears.recv(1500)[20:30]
+tlvs = b"".join(struct.pack("!HHBbI", 4, 6, kind << 4, log, 300)
+                for kind, log in ((0xb, 0), (0, -4), (9, 0)))
+def ask(host):
+    ptp = (struct.pack("!BBHBBH8x4x", 0x0c, 2, 44 + len(tlvs), 110, 0, 0x0400)
+           + bytes([2, 0, 0, 0xff, 0xfe, 0, 0, host]) + b"\0\1"
+           + struct.pack("!HBB", 1, 5, 0x7f) + name + tlvs)
+    udp = struct.pack("!HHHH", 320, 320, 8 + len(ptp), 0) + ptp
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0,
+                       socket.inet_aton("198.51.100.%d" % host), socket.inet_aton("198.51.100.2"))
+    head = head[:10] + struct.pack("!H", total(head)) + head[12:]
+    raw.sendto(head + udp, ("198.51.100.2", 0))
+hosts, sent = range(10, 73), 0
+for some in range(0, 63, 16):
+    for again in range(2):
+        for host in hosts[some:some + 16]:
+            ask(host)
+            sent += 1
+            time.sleep(0.02)
+        time.sleep(3.2)
+end = time.time() + 45
+while time.time() < end:
+    for host in hosts:
+        ask(host)
+        sent += 1
+        time.sleep(0.2)
+print("  %d forged requests" % sent)
+PY
+    say "octets at the server: $(($(octets s rx) - in0)) in, $(($(octets s tx) - out0)) out; $(tail -n 1 s.log | sed 's/.*; serves/serves/')"
+    say "the listed client: $(unlocked_since "$before") s without a time, off from a multicast follower by $(apart 30)"
+    [ "$(unlocked_since "$before")" = 0 ] || fail "the listed client lost its time"
+    together 30
+    sleep 62
+    tail -n 1 s.log | grep -q 'serves 1 client ' || fail "still served: $(tail -n 1 s.log)"
     ;;
   *) echo "unicast-ptp-lab: no case $name" >&2; exit 2 ;;
 esac

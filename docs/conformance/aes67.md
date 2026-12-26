@@ -11,7 +11,7 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 - **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 23 in force below, and 4 open requirements.
 - **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 9 in force below, and 2 open requirements.
 - **Not claimed:** the media profile of Annex A. Statement 4.1-1 is not answered yes.
-- **Answers, as delivered:** 163 in all: 17 No, 2 Not verified, 5 Partial, 96 Yes, 10 information only, 33 n/a.
+- **Answers, as delivered:** 163 in all: 17 No, 2 Not verified, 4 Partial, 97 Yes, 10 information only, 33 n/a.
 - **Evidence, as delivered:** 58 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
 - **Checked for:** 0.1.0-beta.15
 - **PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.
@@ -402,7 +402,7 @@ These bind only where 4.1-1 is answered yes: as delivered they do not bind, unde
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| A.2.3-1 | Options of IEEE 1588-2008 clause 17 | may | Partial | Partial | test `the_better_of_two_is_followed_and_the_other_takes_over` | **unicast discovery (17.5; 17.4 in the 2019 edition): `--ptp-unicast-master`**. For a network that passes no multicast |
+| A.2.3-1 | Options of IEEE 1588-2008 clause 17 | may | Yes | Yes | test `the_better_of_two_is_followed_and_the_other_takes_over` | **unicast discovery (17.5; 17.4 in the 2019 edition): `--ptp-unicast-master`**. For a network that passes no multicast |
 | A.2.3-2 | Unicast negotiation (16.1) | may | Yes | Yes | test `a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over`; test `a_clock_beyond_the_router_follows_when_it_is_listed` | Both ways, tried against linuxptp 4.4. A machine that is not listed is served on the own subnet only |
 | A.2.3-3 | Those options are off until asked for | shall | Yes | Yes | test `a_clock_on_the_groups_sends_and_decides_as_before`; code `crates/anyway-stream/src/ptp_unicast.rs` | Without `--ptp-unicast-master` or `--ptp-unicast-serve` nothing changes on the wire |
 | A.2.3-4 | Management messages | shall | Yes | Yes | test `pmc_reads_a_serving_clock` (CI step "PTP management, against linuxptp's pmc"); test `null_management_set_and_command_are_answered_not_refused`; test `a_manager_on_any_port_gets_its_answer_on_that_port`; CI step "PTP management, against linuxptp's pmc" | `ptp.management-off`, `ptp.sys-no-management`. Data sets are read; nothing can be set but by a NULL_MANAGEMENT, which changes nothing. manufacturerIdentity is 00-00-00 (`ptp.manufacturer-identity`) |

@@ -344,7 +344,7 @@ id = "6.10.1-c"
 level = "may"
 feature = "A follower takes the mixed mode"
 answer = "no"
-note = "Not built: its Delay_Req always goes to the group"
+note = "Not built: by multicast its Delay_Req always goes to the group"
 
 [[section.statement]]
 id = "6.10.1-d"

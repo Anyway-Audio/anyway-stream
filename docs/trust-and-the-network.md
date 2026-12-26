@@ -39,11 +39,23 @@ What Anyway Stream bounds:
   the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
 - A clock that serves by address (`--ptp-unicast-serve`, off by default)
-  sends beyond its own link only to addresses you listed. On the link,
-  somebody can forge a neighbour's address and have the clock send to it:
-  at most 16 such machines at a time, for 10 s each, and nothing leaves the
-  link. Somebody beyond the link, who doesn't see the answer, can have it send
-  ten Announces to a neighbour for one request.
+  sends beyond its own link only to addresses you listed. PTP has no proof
+  of address, so somebody can ask in another machine's name:
+  - *On the link, in a neighbour's name.* One message of 102 octets brings
+    that neighbour 10 s of messages (some 13 kB, or 24 kB at the fastest rate
+    given); a second one 3 s later up to 60 s more (80 or 150 kB in all). By
+    asking again it goes on, for every place not kept for a listed machine: 64
+    in all, together up to 160 kB a second. New neighbours are refused
+    meanwhile; machines that are served keep their time. None of it leaves the
+    link.
+  - *From beyond the link, in a neighbour's name,* without seeing the answer:
+    ten Announces.
+  - *In the name of an address you listed,* where the network lets forged
+    sources through: one message brings it up to 300 s of messages, some
+    375 kB, or 720 kB at the fastest rate, across the routers. And eight a
+    second hold back that machine's own requests. List only what you need.
+  - In their own names, strangers beyond the link get no answer and take
+    nothing from anybody.
 - A clock that may serve takes the role from the master it follows,
   when that master announces worse, only at its second worse Announce in
   a row: one stray or forged worse Announce changes nothing (SMPTE ER 1009
