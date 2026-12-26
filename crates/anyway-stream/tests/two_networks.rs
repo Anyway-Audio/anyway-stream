@@ -546,6 +546,18 @@ fn a_unicast_stream_and_this_computers_own_are_heard() {
     }
 }
 
+/// A session on a stream sent to [`HERE_A`], taken only by the interface
+/// that holds that address.
+fn held_session() -> ReceiveSession {
+    ReceiveSession::start_with(
+        ReceiveTarget::one(HERE_A, &stream(HERE_A)).by_its_interface_only(),
+        ReceiveClock::Ptp(None),
+        ReceiveOptions::default(),
+        StreamDescription::of(&stream(HERE_A)),
+    )
+    .expect("a session")
+}
+
 /// A session held to its interface, on a stream sent to that one's own
 /// address: a device of the second network reaches that address too,
 /// through the second interface, and is left out; the first network's and
@@ -959,6 +971,71 @@ fn z_a_stream_goes_on_by_the_other_interface_that_holds_its_address() {
         ));
     }
     assert_eq!(heard, [(true, true); 2]);
+}
+
+/// Held to its interface, a session on a stream sent to its own address
+/// hears it by either of two interfaces that hold the address, and at once
+/// again when the interface is made anew; and never a device of the other
+/// network.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn z_a_held_stream_goes_on_by_any_interface_that_holds_its_address() {
+    let Some(n) = networks() else { return };
+    let card = &n.interface_a;
+    let far = |lines: &str| inside(n.a, || ip(lines));
+    let make = |name: &str| {
+        format!(
+            "link add {name} link {card} type macvlan mode bridge\nlink set {name} up\n\
+             addr add {HERE_A}/24 dev {name}\n"
+        )
+    };
+    let frames_to = |name: &str| {
+        let path = format!("/sys/class/net/{name}/address");
+        let card = std::fs::read_to_string(path).unwrap();
+        far(&format!(
+            "neigh replace {HERE_A} lladdr {} dev far nud permanent\n",
+            card.trim()
+        ));
+    };
+    ip(&make("one"));
+    let mut taken = Vec::new();
+    for name in [card.as_str(), "one"] {
+        frames_to(name);
+        let heard = held_session();
+        let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+        play(&mut [&mut right], HERE_A, 1500);
+        taken.push(heard.counts().packets);
+    }
+    println!("measured: two hold the address: {taken:?} of 1500 by each");
+
+    // Only on `one`, which is made anew as `two` while it plays, a device
+    // of the other network sending to the address all the time.
+    ip(&format!("addr del {HERE_A}/24 dev {card}\n"));
+    inside(n.b, || {
+        ip("route add 198.51.100.2/32 dev far src 203.0.113.1\n")
+    });
+    let heard = held_session();
+    let mut right = Device::at(n.a, SENDER_A, 0xA, RIGHT);
+    let mut wrong = Device::at(n.b, SENDER_B, 0xB, WRONG);
+    play(&mut [&mut right, &mut wrong], HERE_A, 1500);
+    let before = heard.counts().packets;
+    ip(&format!("link del one\n{}", make("two")));
+    frames_to("two");
+    play(&mut [&mut right, &mut wrong], HERE_A, 3000);
+    let after = heard.counts();
+    println!(
+        "measured: {before} of 1500, then made anew: {} of 3000, {} left out, {} other senders",
+        after.packets - before,
+        heard.foreign_packets(),
+        after.other_senders
+    );
+    drop(heard);
+    inside(n.b, || ip("route del 198.51.100.2/32 dev far\n"));
+    far(&format!("neigh del {HERE_A} dev far\n"));
+    ip(&format!("link del two\naddr add {HERE_A}/24 dev {card}\n"));
+    assert!(taken.iter().all(|&taken| taken > 1490), "{taken:?}");
+    assert!(before > 1490 && after.packets - before > 2850);
+    assert_eq!((after.other_senders, after.ssrc_changes), (0, 0));
 }
 
 /// The address moves to another interface while the stream plays (a card

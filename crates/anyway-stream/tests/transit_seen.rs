@@ -37,6 +37,22 @@ impl ClockSource for Ours {
 
 /// What a session says of a sender whose clock is `off_ns` ahead of ours.
 fn seen_of(group: Ipv4Addr, off_ns: i64, stream_clock: bool) -> Option<TransitSeen> {
+    session_told(group, &[(1_500, off_ns)], stream_clock).0
+}
+
+/// All that a session tells of a sender that starts anew, as another
+/// source, for each of `runs`: so many packets of 1 ms, its clock so far
+/// ahead of ours.
+fn told_of(group: Ipv4Addr, runs: &[(u64, i64)]) -> Vec<TransitSeen> {
+    session_told(group, runs, false).1
+}
+
+/// The last thing told, and every different one.
+fn session_told(
+    group: Ipv4Addr,
+    runs: &[(u64, i64)],
+    stream_clock: bool,
+) -> (Option<TransitSeen>, Vec<TransitSeen>) {
     let stream = StreamInfo {
         name: "programme".to_string(),
         origin: LO,
@@ -70,20 +86,25 @@ fn seen_of(group: Ipv4Addr, off_ns: i64, stream_clock: bool) -> Option<TransitSe
         offset: 0,
     };
     let sender = net::open_sender(LO, 0, 0).unwrap();
-    let mut packetizer = Packetizer::new(97, Encoding::L24, 1, 7, 0);
-    let start = Instant::now();
-    let mut timestamp = media.timestamp_at(clock.ptp_ns(local_now_ns()) + off_ns);
-    for k in 1..=1_500 {
-        let mut packet = Vec::new();
-        packetizer.packet(timestamp, &[0.1; 48], &mut packet);
-        timestamp = timestamp.wrapping_add(48);
-        let due = start + Duration::from_millis(k);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        // Not there on some systems while nobody has joined: no failure.
-        let _ = sender.send_to(&packet, (group, 5004));
+    let mut told: Vec<TransitSeen> = Vec::new();
+    for (ssrc, &(packets, off_ns)) in (7..).zip(runs) {
+        let mut packetizer = Packetizer::new(97, Encoding::L24, 1, ssrc, 0);
+        let start = Instant::now();
+        let mut timestamp = media.timestamp_at(clock.ptp_ns(local_now_ns()) + off_ns);
+        for k in 1..=packets {
+            let mut packet = Vec::new();
+            packetizer.packet(timestamp, &[0.1; 48], &mut packet);
+            timestamp = timestamp.wrapping_add(48);
+            let due = start + Duration::from_millis(k);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            // Not there on some systems while nobody has joined: no failure.
+            let _ = sender.send_to(&packet, (group, 5004));
+            let seen = session.transit_seen();
+            told.extend(seen.filter(|seen| told.last() != Some(seen)));
+        }
     }
     std::thread::sleep(Duration::from_millis(50));
-    session.transit_seen()
+    (session.transit_seen(), told)
 }
 
 #[test]
@@ -107,4 +128,30 @@ fn a_traceable_sender_on_another_clock_is_told_by_its_packets_transit() {
 
     // Timed from its own packets it says nothing of clocks.
     assert_eq!(seen_of(group(105), 0, true), None);
+}
+
+/// A sender that starts again 400 ms behind within a second: no second is
+/// told that mixes what was before with what comes after.
+#[test]
+fn a_restart_within_a_second_is_not_told_as_a_spread() {
+    let told = told_of(
+        Ipv4Addr::new(239, 69, 250, 106),
+        &[(1_500, 0), (2_600, -400 * MS)],
+    );
+    println!("measured, over a restart: {told:?}");
+    for seen in &told {
+        assert!(seen.most_ns - seen.least_ns < 200 * MS, "{seen:?}");
+    }
+    assert!(told.first().unwrap().least_ns < 200 * MS);
+    assert!(told.last().unwrap().least_ns >= 400 * MS);
+}
+
+/// A sender so far off that nothing is played of it goes on being told of,
+/// every second: that is when it is asked.
+#[test]
+fn a_sender_that_is_not_played_goes_on_being_told_of() {
+    let told = told_of(Ipv4Addr::new(239, 69, 250, 107), &[(4_500, 3_000 * MS)]);
+    println!("measured, 3 s ahead: {told:?}");
+    assert!(told.len() >= 3);
+    assert!(told.iter().all(|seen| seen.most_ns < -2_000 * MS));
 }

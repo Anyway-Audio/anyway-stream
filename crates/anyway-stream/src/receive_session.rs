@@ -4160,6 +4160,26 @@ pub(crate) mod tests {
         assert!(came_in_on(Some(7), None));
     }
 
+    /// With no interface named there is none to hold a stream to: refused,
+    /// a group as well as an address.
+    #[test]
+    fn a_stream_is_not_held_to_no_interface_in_particular() {
+        for to in [Ipv4Addr::new(239, 255, 83, 90), Ipv4Addr::LOCALHOST] {
+            let mut stream = wide_stream(2);
+            stream.destination = to;
+            let refused = ReceiveSession::start_with(
+                ReceiveTarget::one(Ipv4Addr::UNSPECIFIED, &stream).by_its_interface_only(),
+                ReceiveClock::Ptp(None),
+                ReceiveOptions::default(),
+                StreamDescription::of(&stream),
+            )
+            .err()
+            .expect("refused");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+            assert!(refused.to_string().contains("0.0.0.0"), "{refused}");
+        }
+    }
+
     /// Legs are read in turn, and a leg resting after a failed read is
     /// not waited on while the others are read.
     #[test]
