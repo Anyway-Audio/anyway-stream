@@ -8,6 +8,7 @@
 //! networks: `scripts/keepalive-lab.py`.
 
 use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use anyway_stream::clock::ClockModel;
@@ -26,13 +27,16 @@ static ALLOCATOR: common::Counting = common::Counting;
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-/// Two free ports in a row, on every address.
+/// Two free ports in a row.
 fn two_ports() -> u16 {
+    // Each pair once, and none that a system gives by itself: another test
+    // that runs beside this one would have the second port.
+    static NEXT: AtomicU16 = AtomicU16::new(23000);
     (0..100)
         .find_map(|_| {
-            let one = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-            let port = one.local_addr().ok()?.port();
-            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port.checked_add(1)?)).ok()?;
+            let port = NEXT.fetch_add(2, Ordering::Relaxed);
+            UdpSocket::bind((HERE, port)).ok()?;
+            UdpSocket::bind((HERE, port + 1)).ok()?;
             Some(port)
         })
         .expect("two free ports")
@@ -153,12 +157,35 @@ fn a_closed_port_ends_the_stream_after_half_a_minute() {
         Duration::from_secs(60),
         |state| state == KeepAliveState::Stopped(StopReason::Refused),
     );
-    // Where the system tells of a refused port at all: Linux does.
-    if cfg!(target_os = "linux") {
-        let stopped = stopped.expect("stopped");
-        assert!(stopped >= Duration::from_secs(29), "{stopped:?}");
-        assert!(stopped <= Duration::from_secs(40), "{stopped:?}");
+    let stopped = stopped.expect("stopped");
+    assert!(stopped >= Duration::from_secs(29), "{stopped:?}");
+    assert!(stopped <= Duration::from_secs(40), "{stopped:?}");
+}
+
+/// The refusals of a closed port are heard on the media socket itself on
+/// Windows: no packet fails for it, and none leaves later.
+#[test]
+fn refusals_neither_end_nor_slow_the_sends() {
+    let mut worst = [Duration::ZERO; 2];
+    for (n, open_port) in [true, false].into_iter().enumerate() {
+        let port = two_ports();
+        let _there = open_port.then(|| UdpSocket::bind((HERE, port)).unwrap());
+        let mut session = open(port, |c| c.keep_alive = KeepAlive::Watch);
+        let mut tone = tone();
+        let mut took = Vec::with_capacity(5_000);
+        let mut last = Instant::now();
+        for _ in 0..5_000 {
+            let sent = session.send_next(&mut tone);
+            assert!(!sent.failed && !sent.stopped);
+            took.push(last.elapsed());
+            last = Instant::now();
+        }
+        assert_eq!(session.sent(), 5_000);
+        took.sort();
+        worst[n] = took[took.len() * 9 / 10];
     }
+    println!("9 of 10 packets within {worst:?} of the last: port open, closed");
+    assert!(worst[1] < worst[0] + Duration::from_millis(10), "{worst:?}");
 }
 
 /// Unless a program asks for it, nothing stops.

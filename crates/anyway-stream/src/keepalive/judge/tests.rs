@@ -132,7 +132,7 @@ impl World {
             self.tokens -= 1.0;
             let pick = self.chance() as usize * 1009 % at_closed.len();
             if let Some(n) = at_closed.swap_remove(pick) {
-                streams[n].judge.refused(now);
+                streams[n].judge.refused(&machines[of(n)], now);
             }
         }
         for (n, s) in streams.iter_mut().enumerate() {
@@ -164,6 +164,14 @@ fn stream(id: u64, policy: KeepAlive, port: Port) -> Stream {
     }
 }
 
+/// What a process with `streams` streams to one machine knows at first.
+fn machine(streams: i64) -> Machine {
+    Machine {
+        streams,
+        ..Machine::default()
+    }
+}
+
 /// One stream and its world.
 struct Run {
     world: World,
@@ -177,7 +185,7 @@ impl Run {
         Run {
             world: World::new(),
             streams: (0..n).map(|id| stream(id, policy, port)).collect(),
-            machines: vec![Machine::default()],
+            machines: vec![machine(n as i64)],
         }
     }
 
@@ -187,7 +195,7 @@ impl Run {
 
     /// Each stream in a process of its own.
     fn apart(mut self) -> Run {
-        self.machines = self.streams.iter().map(|_| Machine::default()).collect();
+        self.machines = self.streams.iter().map(|_| machine(1)).collect();
         self
     }
 
@@ -393,6 +401,38 @@ fn eight_streams_to_one_closed_machine_stay_stopped() {
     }
 }
 
+/// Many receivers without reports end at once: each stream has a refusal
+/// only now and then, and all of them stop all the same.
+#[test]
+fn many_streams_to_one_closed_machine_all_stop() {
+    for (n, most) in [(16, 120), (32, 240), (64, 480)] {
+        let mut run = Run::many(n, KeepAlive::Stop, Port::Open);
+        run.seconds(30);
+        run.ports(Port::Closed);
+        run.seconds(most);
+        let on = run.streams.iter().filter(|s| !s.state.is_stopped()).count();
+        assert_eq!(on, 0, "of {n} after {most} s");
+        // And each comes back.
+        run.ports(Port::Open);
+        run.seconds(8 * n as i64 + 60);
+        assert!(run.streams.iter().all(|s| !s.state.is_stopped()), "{n}");
+    }
+}
+
+/// One receiver that is started again now and then is refused for a moment
+/// each time: that is no closed port.
+#[test]
+fn restarts_a_minute_apart_stop_nothing() {
+    let mut run = Run::new(KeepAlive::Stop, Port::Open);
+    run.seconds(100);
+    for _ in 0..50 {
+        run.ports(Port::Closed);
+        run.seconds(2);
+        run.ports(Port::Open);
+        assert_eq!(run.until(true, 58), None);
+    }
+}
+
 /// A receiver opened long after the send, on a machine that answers no ping
 /// but refuses a closed port: ARP shows it.
 #[test]
@@ -572,7 +612,7 @@ fn loss_and_forged_refusals_stop_no_receiver() {
     for _ in 0..10 * HOUR {
         run.step();
         let now = run.world.now;
-        run.streams[0].judge.refused(now);
+        run.streams[0].judge.refused(&run.machines[0], now);
         assert!(!run.state().is_stopped());
     }
 }

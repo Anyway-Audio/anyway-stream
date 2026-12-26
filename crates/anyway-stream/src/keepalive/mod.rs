@@ -39,7 +39,9 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
+#[cfg(not(windows))]
+use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -273,7 +275,11 @@ struct Shared {
     /// What is done with the packets now, a [`Sending`]: read for each.
     sending: AtomicU8,
     /// The port the stream is sent from, 0 until known.
+    #[cfg(not(windows))]
     from_port: AtomicU16,
+    /// A new handle on the socket it is sent from, for [`Refusals`].
+    #[cfg(windows)]
+    from: Mutex<Option<UdpSocket>>,
     media: Snapshot<MEDIA_WORDS>,
     status: Snapshot<STATUS_WORDS>,
 }
@@ -418,7 +424,10 @@ impl Watcher {
             to,
             interface,
             sending: AtomicU8::new(0),
+            #[cfg(not(windows))]
             from_port: AtomicU16::new(0),
+            #[cfg(windows)]
+            from: Mutex::new(None),
             media: Snapshot::new([0; MEDIA_WORDS]),
             status: Snapshot::new([0, i64::MIN as u64, 0, i64::MIN as u64]),
         });
@@ -452,11 +461,19 @@ impl Watcher {
     /// The media socket: the refusals of what it sends are heard on a
     /// socket beside it, on the same port (see [`Refusals`]). It is never
     /// connected itself, and its own errors never touched: a refusal
-    /// reported there would take the place of a packet.
+    /// reported there would take the place of a packet. On Windows it would
+    /// not, and they are heard on a second handle of the socket itself.
     pub(crate) fn sends_from(&self, socket: &UdpSocket) {
-        signs::share_port(socket);
-        let port = socket.local_addr().map_or(0, |a| a.port());
-        self.shared.from_port.store(port, Ordering::Relaxed);
+        #[cfg(not(windows))]
+        {
+            signs::share_port(socket);
+            let port = socket.local_addr().map_or(0, |a| a.port());
+            self.shared.from_port.store(port, Ordering::Relaxed);
+        }
+        #[cfg(windows)]
+        {
+            *locked(&self.shared.from) = crate::windows::socket::hear_refusals(socket).ok();
+        }
     }
 
     /// Whether the stream is stopped. One atomic load.
@@ -540,10 +557,12 @@ impl Watch {
     fn new(shared: Arc<Shared>, policy: KeepAlive, reports: bool, rate: u32) -> Watch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (now, id) = (local_now_ns(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let machine = machine_at(shared.interface, *shared.to.ip());
+        locked(&machine).joined();
         Watch {
             judge: Judge::new(id, policy, now),
             id,
-            machine: machine_at(shared.interface, *shared.to.ip()),
+            machine,
             rate,
             rtcp: None,
             reports,
@@ -554,7 +573,10 @@ impl Watch {
             ping: Ping::new(shared.interface, *shared.to.ip()),
             next_ping: now,
             last_ping: now,
+            #[cfg(not(windows))]
             refusals: Refusals::new(shared.interface, shared.to),
+            #[cfg(windows)]
+            refusals: Refusals(None),
             neighbours: Neighbours::new(shared.interface, *shared.to.ip()),
             next_slow: now,
             link_down: false,
@@ -609,16 +631,24 @@ impl Watch {
     fn look(&mut self, now: i64, slow: bool) {
         // Read first: an answer is judged by what was asked before it.
         self.read_reports(now);
-        let (port, ssrc) = (
-            self.shared.from_port.load(Ordering::Relaxed),
-            (self.shared.media.read()[0] >> 32) as u32,
-        );
-        let refused = self.refusals.read(port, ssrc);
+        #[cfg(not(windows))]
+        let refused = {
+            let port = self.shared.from_port.load(Ordering::Relaxed);
+            let ssrc = (self.shared.media.read()[0] >> 32) as u32;
+            self.refusals.read(port, ssrc)
+        };
+        #[cfg(windows)]
+        let refused = {
+            if let Some(socket) = locked(&self.shared.from).take() {
+                self.refusals.0 = Some(socket);
+            }
+            self.refusals.read()
+        };
         let hush = {
             let mut machine = locked(&self.machine);
             self.ping.read(|asked| machine.answered(asked));
             if refused {
-                self.judge.refused(now);
+                self.judge.refused(&machine, now);
             }
             machine.looked_at(now)
         };
@@ -789,5 +819,11 @@ impl Watch {
     }
 }
 
+impl Drop for Watch {
+    fn drop(&mut self) {
+        locked(&self.machine).left();
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

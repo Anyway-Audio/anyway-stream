@@ -50,9 +50,14 @@ const NEVER_HEARD_NS: i64 = 55 * S;
 /// Nothing heard for this long from the start: it is said.
 const UNHEARD_NS: i64 = 15 * S;
 const REFUSED_NS: i64 = 30 * S;
-/// Two refusals no further apart belong to one closed port: eight streams
-/// to one machine get one every 8 s each, by chance.
+/// Two refusals no further apart belong to one closed port. For one stream:
+/// a receiver that is started again a minute later is refused for a moment
+/// each time, and that is no closed port.
 const REFUSAL_GAP_NS: i64 = 30 * S;
+/// And for each of many: a machine sends one refusal a second for all its
+/// ports, so each of `n` streams has one every `n` seconds, by chance. In 50
+/// waits, one is longer than four times that.
+const REFUSAL_GAP_EACH_NS: i64 = 4 * S;
 /// A refusal this young says that the port is closed now.
 const JUST_REFUSED_NS: i64 = 5 * S / 2;
 const GOODBYE_NS: i64 = 5 * S;
@@ -85,9 +90,24 @@ pub(super) struct Machine {
     rested: Option<i64>,
     /// The streams that want to look, and when each last did.
     waiting: Vec<(u64, Option<i64>)>,
+    /// The streams of this process to it.
+    streams: i64,
 }
 
 impl Machine {
+    pub(super) fn joined(&mut self) {
+        self.streams += 1;
+    }
+
+    pub(super) fn left(&mut self) {
+        self.streams -= 1;
+    }
+
+    /// Two refusals no further apart belong to one closed port.
+    fn refusal_gap(&self) -> i64 {
+        REFUSAL_GAP_NS.max(self.streams * REFUSAL_GAP_EACH_NS)
+    }
+
     pub(super) fn answered(&mut self, asked: i64) {
         self.pinged = self.pinged.max(Some(asked));
     }
@@ -236,9 +256,9 @@ impl Judge {
     }
 
     /// Its machine said at `now` that nothing listens on the port.
-    pub(super) fn refused(&mut self, now: i64) {
+    pub(super) fn refused(&mut self, machine: &Machine, now: i64) {
         self.refused = match self.refused {
-            Some((first, last)) if now - last <= REFUSAL_GAP_NS => Some((first, now)),
+            Some((first, last)) if now - last <= machine.refusal_gap() => Some((first, now)),
             _ => Some((now, now)),
         };
     }
@@ -359,7 +379,7 @@ impl Judge {
             }
         }
         if let Some((first, last)) = self.refused {
-            if last - first >= REFUSED_NS && now - last <= REFUSAL_GAP_NS {
+            if last - first >= REFUSED_NS && now - last <= machine.refusal_gap() {
                 return Some(StopReason::Refused);
             }
         }

@@ -817,20 +817,15 @@ mod tests {
 
     /// Two ports in a row, free.
     fn two_ports() -> SocketAddrV4 {
-        let here = Ipv4Addr::LOCALHOST;
-        (0..50)
-            .find_map(|_| {
-                let probe = UdpSocket::bind((here, 0)).ok()?;
-                let port = probe.local_addr().ok()?.port();
-                UdpSocket::bind((here, port.checked_add(1)?)).ok()?;
-                Some(SocketAddrV4::new(here, port))
-            })
-            .expect("two free ports")
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, crate::keepalive::tests::two_ports())
     }
 
     /// The port after the stream's belongs to a stream that is sent there,
-    /// and is ours again when that ends, or never was.
+    /// and is ours again when that ends, or never was. Not on Windows: a
+    /// port that somebody has is given to nobody else there, unless its first
+    /// owner asked for that before he had it; and then anybody could take it.
     #[test]
+    #[cfg_attr(windows, ignore = "Windows gives a taken port to nobody else")]
     fn a_stream_sent_to_the_next_port_gets_it() {
         let (here, to) = (Ipv4Addr::LOCALHOST, two_ports());
         let next = SocketAddrV4::new(here, to.port() + 1);

@@ -6,7 +6,8 @@
 //! there, and a read made only then cannot wait.
 //! The socket's blocking mode, shared with every thread that uses it, is
 //! left alone. And the two read errors that are one datagram's, not the
-//! socket's (WSAEMSGSIZE, WSAECONNRESET), and turning the second off.
+//! socket's (WSAEMSGSIZE, WSAECONNRESET), and turning the second off, or
+//! on for a sender whose refused ports are asked for.
 //!
 //! Its tests pass on one real Windows 11 machine (2026-12-16), on
 //! loopback; never run on a real network.
@@ -48,17 +49,24 @@ pub(crate) fn datagram_error(error: &io::Error) -> Option<DatagramError> {
 /// answering one of its sends is then no longer reported as WSAECONNRESET
 /// on a later read, which would otherwise look like a broken socket.
 pub(crate) fn ignore_port_unreachable(socket: &impl AsRawSocket) -> io::Result<()> {
-    let off: u32 = 0;
+    report_port_unreachable(socket, false)
+}
+
+/// Whether an ICMP port-unreachable answering a send of `socket` is
+/// reported, as WSAECONNRESET, on a later read. Never on a send. Holds for
+/// this socket and its clones, and for no other.
+fn report_port_unreachable(socket: &impl AsRawSocket, on: bool) -> io::Result<()> {
+    let on = u32::from(on);
     let mut returned = 0u32;
     // SAFETY: the socket is open for as long as it is borrowed; the input
-    // buffer is `off`, a BOOL-sized value that outlives the call, and no
+    // buffer is `on`, a BOOL-sized value that outlives the call, and no
     // output buffer is given; the call is synchronous (no OVERLAPPED).
     let result = unsafe {
         WSAIoctl(
             socket.as_raw_socket() as SOCKET,
             SIO_UDP_CONNRESET,
-            &off as *const u32 as *const core::ffi::c_void,
-            core::mem::size_of_val(&off) as u32,
+            &on as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of_val(&on) as u32,
             core::ptr::null_mut(),
             0,
             &mut returned,
@@ -91,6 +99,30 @@ fn queued(socket: &UdpSocket) -> bool {
     // entry is given, which outlives the call.
     let ready = unsafe { WSAPoll(&mut look, 1, 0) };
     ready > 0 && look.revents & (POLLRDNORM | POLLERR) != 0
+}
+
+/// A second handle on `sender`, a socket that only sends, on which
+/// [`refused`] finds the ports that refused what it sent.
+pub(crate) fn hear_refusals(sender: &UdpSocket) -> io::Result<UdpSocket> {
+    let beside = sender.try_clone()?;
+    report_port_unreachable(&beside, true)?;
+    Ok(beside)
+}
+
+/// Whether a port refused what was sent, since the last look. Reads what
+/// is queued, `limit` at most, and never waits, whatever the socket's
+/// blocking mode. For one from [`hear_refusals`], and one thread.
+pub(crate) fn refused(socket: &UdpSocket, limit: usize) -> bool {
+    let mut refused = false;
+    for _ in 0..limit {
+        if !queued(socket) {
+            break;
+        }
+        if let Err(error) = socket.recv_from(&mut [0u8; 16]) {
+            refused |= datagram_error(&error) == Some(DatagramError::PortUnreachable);
+        }
+    }
+    refused
 }
 
 /// Discards what is queued on `socket` without waiting, up to `limit`
@@ -150,10 +182,10 @@ mod tests {
         socket
     }
 
-    /// A loopback address and port that nothing holds.
+    /// A loopback address and port that nothing holds, nor is given.
     fn closed_port() -> std::net::SocketAddr {
-        let closed = UdpSocket::bind("127.0.0.1:0").unwrap();
-        closed.local_addr().unwrap()
+        let port = crate::keepalive::tests::two_ports();
+        (std::net::Ipv4Addr::LOCALHOST, port).into()
     }
 
     #[test]
@@ -244,6 +276,38 @@ mod tests {
             let error = socket.recv_from(&mut buf).unwrap_err();
             assert!(crate::net::is_timeout(&error), "{error:?}");
         }
+    }
+
+    /// The one socket asked for them is told of refusals, its sends go on,
+    /// and no other socket of the program hears of any.
+    #[test]
+    fn refusals_are_heard_on_the_socket_that_asked_and_on_no_other() {
+        let here = std::net::Ipv4Addr::LOCALHOST;
+        let sender = crate::net::open_sender(here, 1, 0).unwrap();
+        let other = crate::net::open_sender(here, 1, 0).unwrap();
+        let receiver = crate::net::open_receiver(here, 0, here, false).unwrap();
+        let heard = hear_refusals(&sender).unwrap();
+        let closed = closed_port();
+        assert!(!refused(&heard, 10));
+        for _ in 0..500 {
+            assert_eq!(sender.send_to(b"to nobody", closed).unwrap(), 9);
+        }
+        for socket in [&other, &receiver] {
+            socket.send_to(b"to nobody", closed).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(refused(&heard, 4096));
+        assert!(!refused(&heard, 4096), "read once");
+        for socket in [&other, &receiver] {
+            assert!(!queued(socket));
+        }
+        // What somebody sends to its port, short or long, is no refusal.
+        let to = sender.local_addr().unwrap();
+        other.send_to(b"hello", to).unwrap();
+        other.send_to(&[0; 1000], to).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(queued(&heard));
+        assert!(!refused(&heard, 10) && !queued(&heard));
     }
 
     /// On loopback a receiver is bound to 127.0.0.1, not 0.0.0.0, so that

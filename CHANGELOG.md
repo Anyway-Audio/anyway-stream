@@ -31,8 +31,9 @@ under them and stay as written.
   unicast `SendSession` now has a thread of its own for each leg. In the
   library nothing stops unless asked: `KeepAlive::Watch` is the default,
   `KeepAlive::Stop` is what the command uses.
-- Tried on Linux, between Anyway Stream programs. On macOS and Windows, pings
-  and refused ports are built and not tried.
+- Tried on Linux, between Anyway Stream programs. On one real Windows 11 machine,
+  pings and refused ports within the machine itself. On macOS they are built and
+  not tried.
 
 ### Changed: a stream switched to sounds at once, and what plays goes on until it is there
 

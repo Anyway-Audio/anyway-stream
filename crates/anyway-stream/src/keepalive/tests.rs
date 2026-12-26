@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
+use std::sync::atomic::AtomicU16;
+
 use super::*;
 
 #[test]
@@ -111,12 +113,15 @@ impl Sending {
 }
 
 /// Two free ports in a row, on loopback.
-fn two_ports() -> u16 {
+pub(crate) fn two_ports() -> u16 {
+    // Each pair once, and none that a system gives by itself: another test
+    // that runs beside this one would have the second port.
+    static NEXT: AtomicU16 = AtomicU16::new(21000);
     (0..100)
         .find_map(|_| {
-            let one = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
-            let port = one.local_addr().ok()?.port();
-            UdpSocket::bind((Ipv4Addr::LOCALHOST, port.checked_add(1)?)).ok()?;
+            let port = NEXT.fetch_add(2, Ordering::Relaxed);
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, port + 1)).ok()?;
             Some(port)
         })
         .expect("two free ports")

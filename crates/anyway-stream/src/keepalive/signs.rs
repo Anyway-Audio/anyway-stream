@@ -7,15 +7,19 @@
 //! | | Linux | macOS | Windows |
 //! |---|---|---|---|
 //! | Ping | ICMP datagram socket, where `net.ipv4.ping_group_range` allows it | ICMP datagram socket | `IcmpSendEcho2Ex` |
-//! | Refused port | the error queue of a socket beside the stream's | an error on such a socket | the same |
+//! | Refused port | the error queue of a socket beside the stream's | an error on such a socket | an error on a read of the stream's own |
 //! | Address resolved | `/proc/net/arp` | a refused ping send says no | a ping's status says no |
 //!
-//! Only Linux has been tried. The other two are written from the systems'
-//! documentation.
+//! Tried on Linux, and on one real Windows 11 machine on loopback (pings
+//! and refused ports). macOS is written from its documentation.
 
+#[cfg(not(windows))]
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+#[cfg(not(windows))]
+use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, UdpSocket};
 
+#[cfg(not(windows))]
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
 
 use super::MOST_READ;
@@ -253,9 +257,13 @@ impl Ping {
     }
 }
 
-/// Lets a second socket have the port of `socket`, bound already.
+/// Lets a second socket have the port of `socket`, bound already. Not on
+/// Windows, which wants that said before the first is bound.
+#[cfg_attr(windows, allow(unused_variables))]
 pub(super) fn share_port(socket: &UdpSocket) {
+    #[cfg(not(windows))]
     let socket = SockRef::from(socket);
+    #[cfg(not(windows))]
     let _ = socket.set_reuse_address(true);
     // macOS asks for this one, of both; on Linux it would join the two
     // into a group that shares what comes in.
@@ -268,12 +276,33 @@ pub(super) fn share_port(socket: &UdpSocket) {
 /// go, so that the system gives it their ICMP errors. It sends nothing. On
 /// the sending socket itself such an error would be given in place of the
 /// next packet, which is then lost.
+///
+/// Not on Windows (measured there): it gives the port to no second socket,
+/// and the error to the one that sent. But it gives it on a read only, never
+/// in place of a packet, and nothing else reads that socket.
+#[cfg(not(windows))]
 pub(super) struct Refusals {
     interface: Ipv4Addr,
     to: SocketAddrV4,
     socket: Option<(u16, UdpSocket)>,
 }
 
+/// Hears "port unreachable" for the stream's packets, on a second handle of
+/// the socket that sends them.
+#[cfg(windows)]
+pub(super) struct Refusals(pub(super) Option<UdpSocket>);
+
+#[cfg(windows)]
+impl Refusals {
+    /// Whether a refusal came since the last look. Windows does not say
+    /// for which packet; the socket sends only this stream.
+    pub(super) fn read(&mut self) -> bool {
+        let socket = self.0.as_ref();
+        socket.is_some_and(|socket| crate::windows::socket::refused(socket, MOST_READ))
+    }
+}
+
+#[cfg(not(windows))]
 impl Refusals {
     pub(super) fn new(interface: Ipv4Addr, to: SocketAddrV4) -> Refusals {
         Refusals {
@@ -592,14 +621,11 @@ broken
     /// On loopback a closed port refuses, at once; an open one does not,
     /// and the socket that sends is never given the error.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(not(windows))]
     fn a_closed_port_is_heard_beside_the_sending_socket() {
         let here = Ipv4Addr::LOCALHOST;
         let open = UdpSocket::bind((here, 0)).unwrap();
-        let closed = {
-            let taken = UdpSocket::bind((here, 0)).unwrap();
-            taken.local_addr().unwrap().port()
-        };
+        let closed = crate::keepalive::tests::two_ports();
         let media = UdpSocket::bind((here, 0)).unwrap();
         share_port(&media);
         let port = media.local_addr().unwrap().port();
@@ -608,8 +634,12 @@ broken
         for (to, ssrc, want) in [
             (closed, 7, true),
             (open.local_addr().unwrap().port(), 7, false),
-            // The packet refused is not of this stream.
-            (closed, 8, false),
+            // The packet refused is not of this stream: only Linux quotes it.
+            (
+                closed,
+                8,
+                !cfg!(any(target_os = "linux", target_os = "android")),
+            ),
         ] {
             let mut refusals = Refusals::new(here, SocketAddrV4::new(here, to));
             assert!(!refusals.read(port, ssrc));

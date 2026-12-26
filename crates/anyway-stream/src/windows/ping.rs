@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! A ping without a privilege, through `IcmpSendEcho2Ex`. UNTESTED ON A
-//! REAL MACHINE.
+//! A ping without a privilege, through `IcmpSendEcho2Ex`. Tried on one real
+//! Windows 11 machine, to its own loopback address only: an address that
+//! nobody has was not tried.
 
 use std::net::Ipv4Addr;
 

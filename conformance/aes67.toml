@@ -519,15 +519,16 @@ evidence = [
   "test:one_never_heard_goes_on_with_a_warning_and_stops_under_strict",
   "test:a_refused_port_stops_after_30_s_and_stays_stopped",
   "test:eight_streams_to_one_closed_machine_stay_stopped",
+  "test:many_streams_to_one_closed_machine_all_stop",
 ]
 departures = ["aes67.unicast-keepalive"]
-note = "`anyway send`; a program that uses the library asks for it. A receiver whose machine is gone, or says that the port is closed. A machine that is there but never says so (many firewalls) is sent to on and on, also under strict. Eight streams to one machine without reports share its refusals, and the last may take some 75 s. A receiver never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux"
+note = "`anyway send`; a program that uses the library asks for it. A receiver whose machine is gone, or says that the port is closed. A machine that is there but never says so (many firewalls) is sent to on and on, also under strict. Many streams to one machine without reports share its refusals: the last of 8 may take some 75 s, of 64 about 4 minutes. A receiver never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux"
 
 [[section.statement]]
 id = "6.3-14"
 level = "information"
 feature = "How a receiver without RTCP is watched"
-value = "ICMP echo every 5 s; \"port unreachable\" from its machine; on Linux the system's ARP table too. Tried on Linux only"
+value = "ICMP echo every 5 s; \"port unreachable\" from its machine; on Linux the system's ARP table too. Tried on Linux, and on Windows within one machine"
 
 [[section]]
 clause = "G.3.5"

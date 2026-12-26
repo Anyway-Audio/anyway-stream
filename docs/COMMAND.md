@@ -434,7 +434,7 @@ is heard. Each change is said in one line.
 | The receiver reports (`anyway receive`, or any receiver with RTCP) | Sends |
 | No reports, but its machine answers pings (most other makers' devices) | Sends |
 | The receiver says goodbye, or its reports end | Sends on if its machine is there and has not just refused the port: another receiver may have it. If the port is refused in the minute after, it stops |
-| Its machine says that nothing receives on the port | Stops after 30 s of it, unless reports come. A machine says so about once a second for all its ports: with eight streams to it, the last may take some 75 s |
+| Its machine says that nothing receives on the port | Stops after 30 s of it, unless reports come. A machine says so about once a second for all its ports together, so many streams whose receivers all end at once take longer: the last of 8 some 75 s, of 16 up to 90 s, of 32 about 2½ minutes, of 64 about 4 (measured for 16, 32 and 64 streams of one program on Linux) |
 | Nothing any more, neither reports nor pings | Stops 45 s after the last answer. On the own network (Linux) a machine that still answers ARP counts as there |
 | Nobody on the own network has the address (Linux) | Stops after 7 s of it: nothing arrives there anyway |
 | Nothing at all, from the start | **Sends on**, with the warning "Nothing heard from the receiver": a firewall looks the same as a missing device. With `--conformance aes67=strict` it stops after 55 s |
@@ -442,6 +442,11 @@ is heard. Each change is said in one line.
 **What is never stopped.** A machine that is there but never says that a port
 is closed (many firewalls, Windows' among them) is sent to on and on after its receiver
 has ended, also with `--conformance aes67=strict`.
+
+**A closed port behind a cable that comes and goes.** If the machine answers no pings,
+only the ARP table shows it, and that is late to forget it. So each time the machine
+goes away the stream may be sent to it for some seconds by mistake: with a cable out
+and in every 20 to 60 s, about a tenth to a sixth of the stream in all.
 
 **Going on.** A receiver that reports has the stream back in about 2 s. One that
 does not has it as soon as its machine answers, if only the machine was
@@ -458,8 +463,13 @@ was refused or a firewall drops everything. On macOS and Windows the same on the
 refusal. `--keep-alive watch` sends all the same.
 
 Pings need no privilege. Where Linux forbids them (`net.ipv4.ping_group_range`),
-`send` says so. Tried on Linux only: on macOS and Windows the parts other than
-reports are written from the systems' documentation.
+`send` says so. Tried on Linux, and on one real Windows 11 machine within the machine
+itself (a closed port stops the stream there after 30 s); on macOS the parts other
+than reports are written from the system's documentation.
+
+On Windows `anyway receive` holds the port after a unicast stream's for its reports
+as long as it runs: another program cannot open that port meanwhile. On Linux it can. `--rtcp off`
+leaves the port alone.
 
 The receiver's firewall has to let in the port after the stream's (5005 for
 5004) for reports. Without it the sender goes by pings.
