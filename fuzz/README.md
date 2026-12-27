@@ -5,7 +5,7 @@ for what interprets network input statefully: the AM824 reader, the
 receiver, the ordinary clock's management and peer delay handling, and
 the description server. A workspace of its own, not published; it uses
 only the public API of `anyway-stream` (and the message types of
-`anyway-stream-proto`).
+`anyway-stream-proto`), but for `ptp_path`.
 
 The targets for the parsers themselves (`rtp`, `sdp`, `sap`, `ptp`,
 `rtsp`, `pcm_decode`, `dns_wire`, `dns_message`), their seeds and their
@@ -39,6 +39,7 @@ the two values must be equal.
 | `ptp_management` | `ptp::management::parse` and the data-field readers, then `OrdinaryClock::handle_message`, whose answers must be RESPONSE or ACKNOWLEDGE management messages to the request's sequenceId and source | `management::write`, written twice the same |
 | `ptp_peer_delay` | `OrdinaryClock` on a P2P port: `handle_message` of any messages at any times (Pdelay_Req, Pdelay_Resp and Pdelay_Resp_Follow_Up from any ports, in any order), `poll`, and `sent` for each departure it reports | none; what it sends parses, never a Delay_Req, at most one Pdelay_Resp a message; the link delay is 0 to 10 ms and the neighbor rate ratio within 0.1 % of 1 |
 | `ptp_unicast` | `OrdinaryClock` following two clocks by address, and one serving two: any messages from any addresses at any times, `poll`, `sent` and `leave` | none; what they send parses and goes only to the addresses given; at most one answer to a Signaling message |
+| `ptp_path` | The list of clocks an Announce has come through (IEEE 1588-2019 16.2), read by the port of `--lead-on`: private code, shown by `anyway-stream`'s feature `test-hooks`. Compared with a second reader written from the layout | a list written into an Announce is read back the same |
 | `describe_request` | `anyway_stream::describe_server::protocol::parse_head`, then `answer` or `refusal`, up to 16 requests in a row | none; a head never takes more than `MAX_HEAD` bytes or `MAX_HEADERS` lines, answers stay small |
 | `am824_reader` | `anyway_stream::am824::Am824Reader::read`, with resets, at any timestamps | none; counters never go down, samples are finite PCM, nothing allocates |
 | `receiver` | `anyway_stream::receiver::Receiver::push` of AM824 and F32 packets, any sequence numbers, timestamps and SSRCs, with a `StatusReader` read between them | none; the ring holds finite samples (F32 never subnormal, AM824 in -1.0..1.0), the packet count never goes down |

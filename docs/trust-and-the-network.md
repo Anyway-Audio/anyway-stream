@@ -62,6 +62,26 @@ What Anyway Stream bounds:
     second hold back that machine's own requests. List only what you need.
   - In their own names, strangers beyond the link get no answer and take
     nothing from anybody.
+- A clock that gives its time to a second network (`--lead-on`, off by
+  default) hears nothing there that could change the time here. Anybody
+  *there* can stop it, as PTP proves no name. Quiet for as long as it goes on:
+  a forged better clock with Syncs, or another time in the name of the clock
+  here. Off, and back by itself some seconds after the last: a copy of the
+  Announces and Syncs of the clock here ("both ports are in one network"), and
+  Announces of another PTP domain alone while it looks at the network (at the
+  start, after its cable or a sleep). Stopped until a person answers: two
+  forged Announces in its own name. The outcome is silence or a question there,
+  never a wrong time from this computer. Better Announces without Syncs are said
+  and not obeyed. A burst of made-up names does not make it forget the devices
+  by which it knows the network, nor does a crowd of worse clocks hide a better
+  one; whoever goes on for over a minute with more names than it keeps (32) can
+  take the places of devices that have been silent for as long, and with as many
+  *better* clocks (16) can hide one. With `--lead-ask`, a forged clock there
+  that leads while this port is silent can make a jump look small, so that it is
+  not asked about. Senders beyond a router are heard, as here, unless
+  `--ptp-on-link-only` is given. Its Delay_Resps are limited as a serving
+  clock's are, on a count of its own. The computer itself then stands in both
+  networks: what else on it listens on every interface can be reached from both.
 - A clock that may serve takes the role from the master it follows,
   when that master announces worse, only at its second worse Announce in
   a row: one stray or forged worse Announce changes nothing (SMPTE ER 1009

@@ -137,8 +137,10 @@ pub use crate::timestamping::DepartureStamps;
 pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
 
 mod by_address;
+mod leading;
 
 use by_address::ByAddress;
+pub use leading::{LeadingPort, Side};
 
 /// How often the sending thread looks for work at least: time-outs, a new
 /// role, a sleep, the interface. What it sends on time it wakes for
@@ -1314,6 +1316,8 @@ pub struct PtpService {
     stop: Arc<AtomicBool>,
     kernel_timestamps: bool,
     domain: u8,
+    /// See [`PtpConfig::on_link_only`]: a [`LeadingPort`] keeps to it too.
+    on_link_only: bool,
     /// See [`Plan::refused`].
     refused: Option<NotServing>,
     link: LinkKind,
@@ -2585,6 +2589,7 @@ impl PtpService {
             stop,
             kernel_timestamps,
             domain: config.domain,
+            on_link_only: plan.on_link_only,
             refused: plan.refused,
             link: plan.link,
             away,
@@ -3073,6 +3078,7 @@ impl PtpService {
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            on_link_only: false,
             domain,
             refused: None,
             link: LinkKind::Unknown,
@@ -3689,6 +3695,7 @@ mod tests {
             clock: shared,
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            on_link_only: false,
             domain: 0,
             refused: None,
             link: LinkKind::Unknown,
@@ -4463,6 +4470,7 @@ mod tests {
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            on_link_only: false,
             domain: plan.clock.domain,
             refused: plan.refused,
             link: plan.link,

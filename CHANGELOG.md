@@ -13,6 +13,41 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: one clock for two networks
+
+For a computer that stands in two networks (`anyway-stream`, `anyway-cli`).
+Linux so far: elsewhere it is refused, and says so. Off unless asked for;
+without it nothing changes on the wire.
+
+- `anyway ptp --interface A --lead-on B` gives the time of A's network to B's.
+  It names A's grandmaster only while it gives that clock's time. When that is
+  lost it goes on with the time it had, in its own name; when it jumps, B
+  follows after 16 s, or after a yes with `--lead-ask`. It is quiet for a better
+  clock at B, never follows there, and says no better than "within 1 ms". A yes
+  is for the one jump that was shown: when it is another one, it is asked again.
+- It sends nothing before it has listened for 6 s and the clock at A has been
+  locked for 16 s.
+- In the library `PtpService::lead_on`, `LeadingPort`, and the module
+  `leading_port`. The rules, and where they depart from IEEE 1588-2019, are in
+  `docs/how-it-works.md`.
+- Tried among linuxptp 4.4 clocks in network namespaces on one computer. Not
+  tried: real cards and switches, other makers' devices.
+
+### Added: a look at the clocks of two networks
+
+For a computer that stands in two networks (`anyway-stream`, `anyway-cli`).
+Linux so far: elsewhere it is refused, and says so.
+
+- `anyway ptp-look --interface A --lead-on B` listens in both and says who
+  leads in each, how far their times are apart, and which clock the second
+  network would follow if it were given the first's time. What it compares is
+  what would be sent: one step more, and no better than within 1 ms. It sends
+  no PTP message.
+- In the library: `foot::Foot`, an interface with sockets held to it, so that
+  two networks with the same addresses are not mixed up; `ptp_look::PtpLook`,
+  `LeaderSeen` and `Winner`; `ravenna::describe_url_through`, which fetches a
+  description through one interface.
+
 ## Anyway Stream 0.1.0-beta.17 (2026-12-26)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

@@ -788,6 +788,7 @@ pub(super) fn launch_follower(
         stop,
         kernel_timestamps,
         domain: config.domain,
+        on_link_only: false,
         refused: plan.refused,
         link: plan.link,
         away,
