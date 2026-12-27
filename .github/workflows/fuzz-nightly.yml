@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [ptp_management, ptp_peer_delay, describe_request, am824_reader, receiver, nmea]
+        target: [ptp_management, ptp_peer_delay, ptp_unicast, describe_request, am824_reader, receiver, nmea]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

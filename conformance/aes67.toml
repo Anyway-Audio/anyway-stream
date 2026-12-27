@@ -31,7 +31,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.16: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.17: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -336,15 +336,17 @@ note = "Not built"
 id = "6.2-9"
 level = "should"
 feature = "A sender's RTCP is marked as its stream"
-answer = "n/a"
-note = "No RTCP"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/keepalive/mod.rs"]
+note = "On unicast streams, the only ones it is sent on"
 
 [[section.statement]]
 id = "6.2-10"
 level = "should"
 feature = "A receiver's RTCP is marked as a stream"
-answer = "n/a"
-note = "No RTCP"
+answer = "yes"
+evidence = ["code:crates/anyway-stream/src/keepalive/reporter.rs"]
+note = "On unicast streams, the only ones it is sent on"
 
 [[section.statement]]
 id = "6.2-11"
@@ -399,15 +401,17 @@ evidence = [
 id = "6.3-4a"
 level = "shall"
 feature = "RTCP on port 5005"
-answer = "n/a"
-note = "No RTCP"
+answer = "yes"
+evidence = ["test:the_two_ends_find_each_other_and_a_goodbye_ends_it"]
+note = "The port after the stream's. On unicast streams only"
 
 [[section.statement]]
 id = "6.3-4b"
 level = "should"
 feature = "RTCP on port 5005 unless another is set"
-answer = "n/a"
-note = "No RTCP"
+answer = "yes"
+evidence = ["test:a_sender_without_reports_is_told_on_the_next_port_until_it_is_gone"]
+note = "The port after the stream's, so 5005 for 5004. A receiver that finds it taken reports from another"
 
 [[section.statement]]
 id = "6.3-5a"
@@ -487,28 +491,44 @@ note = "None is ever added"
 id = "6.3-11"
 level = "should"
 feature = "RTCP from senders and receivers"
-answer = "no"
+answer = "partial"
+evidence = [
+  "test:the_two_ends_find_each_other_and_a_goodbye_ends_it",
+  "test:the_figures_are_rfc_3550s_across_the_wrap",
+]
 departures = ["aes67.rtcp"]
+note = "On unicast streams; none on multicast ones"
 
 [[section.statement]]
 id = "6.3-12"
 level = "should"
 feature = "RTCP's share of the bandwidth"
-answer = "no"
+answer = "partial"
+evidence = ["test:reports_leave_as_far_apart_as_rfc_3550_has_it"]
 departures = ["aes67.rtcp"]
+note = "On unicast streams: about 5 s between reports, by chance from 2 to 6; every 2 s while a sender looks for a receiver that is gone"
 
 [[section.statement]]
 id = "6.3-13"
 level = "should"
 feature = "A unicast sender stops within 60 s of its receiver going"
-answer = "no"
+answer = "partial"
+strict = "partial"
+evidence = [
+  "test:one_that_was_heard_and_falls_silent_is_stopped_within_60_s",
+  "test:one_never_heard_goes_on_with_a_warning_and_stops_under_strict",
+  "test:a_refused_port_stops_after_30_s_and_stays_stopped",
+  "test:eight_streams_to_one_closed_machine_stay_stopped",
+  "test:many_streams_to_one_closed_machine_all_stop",
+]
 departures = ["aes67.unicast-keepalive"]
+note = "`anyway send`; a program that uses the library asks for it. A receiver whose machine is gone, or says that the port is closed. A machine that is there but never says so (many firewalls) is sent to on and on, also under strict. Many streams to one machine without reports share its refusals: the last of 8 may take some 75 s, of 64 about 4 minutes. A receiver never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux"
 
 [[section.statement]]
 id = "6.3-14"
 level = "information"
 feature = "How a receiver without RTCP is watched"
-value = "it is not"
+value = "ICMP echo every 5 s; \"port unreachable\" from its machine; on Linux the system's ARP table too. Tried on Linux, and on Windows within one machine"
 
 [[section]]
 clause = "G.3.5"
@@ -1491,23 +1511,32 @@ applies_if = "4.1-1"
 id = "A.2.3-1"
 level = "may"
 feature = "Options of IEEE 1588-2008 clause 17"
-answer = "no"
-note = "None is built"
+answer = "yes"
+value = "unicast discovery (17.5; 17.4 in the 2019 edition): `--ptp-unicast-master`"
+evidence = ["test:the_better_of_two_is_followed_and_the_other_takes_over"]
+note = "For a network that passes no multicast"
 
 [[section.statement]]
 id = "A.2.3-2"
 level = "may"
 feature = "Unicast negotiation (16.1)"
-answer = "no"
-note = "Not built"
+answer = "yes"
+evidence = [
+  "test:a_clock_is_asked_followed_and_asked_again_before_its_grant_is_over",
+  "test:a_clock_beyond_the_router_follows_when_it_is_listed",
+]
+note = "Both ways, tried against linuxptp 4.4. A machine that is not listed is served on the own subnet only"
 
 [[section.statement]]
 id = "A.2.3-3"
 level = "shall"
 feature = "Those options are off until asked for"
 answer = "yes"
-evidence = ["code:crates/anyway-stream/src/ordinary_clock.rs"]
-note = "None is built"
+evidence = [
+  "test:a_clock_on_the_groups_sends_and_decides_as_before",
+  "code:crates/anyway-stream/src/ptp_unicast.rs",
+]
+note = "Without `--ptp-unicast-master` or `--ptp-unicast-serve` nothing changes on the wire"
 
 [[section.statement]]
 id = "A.2.3-4"

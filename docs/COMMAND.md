@@ -6,7 +6,7 @@ Copyright (C) 2026 Chase Fiore
 # The `anyway` command
 
 A reference for every subcommand, flag, default and exit code of the
-`anyway` command (crate `anyway-cli`), version 0.1.0-beta.16.
+`anyway` command (crate `anyway-cli`), version 0.1.0-beta.17.
 
 **The flags are not frozen during beta.** By the owner's ruling of
 2026-12-16 they may change in any beta, each time with a note in the
@@ -96,7 +96,10 @@ takes the domain from the description, and does not stop when the 15 s
 wait ends (`receive` in `main.rs`).
 * Other traffic: `send` sends the stream's RTP to its group (UDP, `--port`)
   and announces it over SAP to 239.255.255.255 port 9875 (not for a
-  unicast `--dest`). `discover` and `receive` by name send multicast DNS
+  unicast `--dest`). To a unicast `--dest` it also sends RTCP to the port
+  after `--port` and a ping, each about every 5 s; `receive` sends the sender
+  of a unicast stream an RTCP report as often (`--rtcp off` and `--keep-alive
+  off` end each). `discover` and `receive` by name send multicast DNS
   queries to 224.0.0.251 port 5353, or, with `--dns-domain`, unicast DNS
   and RTSP to the addresses the DNS server gives.
   `doctor` joins the test group 239.255.65.68 and sends it one small UDP
@@ -241,6 +244,9 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 | `--aes67-defaults` | off | **Deprecated**: `--conformance anyway,aes67.priority1=off,aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off`, said as a warning. **PTP.** AES67 Annex A's exact default values, for `ptp`, `receive` and `send` (`card` and `--ptp-profile st2059-2` refuse it): priority1 128 (also when serving by quality), Announces every 2 s, a master dropped 3 of its stated Announce intervals after its last plus a random part of up to one (no 6 s floor), domain 0. Without it: priority1 250, Announces every second, a master dropped 4 intervals (at least 6 s) after its last plus the random part. See [how-it-works.md](how-it-works.md#ptp-where-the-defaults-depart-from-aes67-and-ieee-1588). |
 | `--ptp-management <on\|off>` | `on` | **PTP.** Answer PTP management messages, for `ptp`, `receive` and `send` (`card` refuses `off`). Read-only: data sets and the clock description are given, everything else (every SET and COMMAND but NULL_MANAGEMENT's, which changes nothing) is refused; answers go by unicast to the asker's address and port and are rate-limited. `off` for a network that blocks PTP management. See [how-it-works.md](how-it-works.md#ptp-management). |
 | `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a master routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
+| `--ptp-unicast-master <ADDR>` | none | **PTP, by address.** For `ptp`, `receive` and `send`: follow the clock at this address, on a network that passes no multicast. Up to 8 times, for a choice of clocks. This machine then gives no time to others, and no other PTP program may run beside it. See [how-it-works.md](how-it-works.md#ptp-by-address). |
+| `--ptp-unicast-serve` | off | **PTP, by address.** For `ptp`, `receive` and `send`: while this machine's clock leads, give its time to machines that ask for it by address: those on its own subnet (up to 64), and those listed. Its multicast goes on beside it. No other PTP program may run on this machine. See [how-it-works.md](how-it-works.md#ptp-by-address). |
+| `--ptp-unicast-client <ADDR>` | none | **PTP, by address.** With `--ptp-unicast-serve`: serve the machine at this address too, beyond this machine's own subnet. Up to 32 times. |
 | `--ptp-max-step <MS>` | off | **PTP, step guard.** For `ptp`, `receive` and `send`: while the grandmaster followed stays the same, a jump in its time of more than this many milliseconds (1 to 3 600 000) is not followed. The time held runs on at the master's rate, and the command says `PTP: grandmaster <id>'s time jumped by ...; held, not followed`. The step is followed again if the master's time comes back within the limit, or when the grandmaster changes; to follow it otherwise, restart the command. Off by default, because a real grandmaster's step must be followed. A guard against a delay or replay attack (SMPTE ER 1009 5.12); see [trust-and-the-network.md](trust-and-the-network.md). |
 | `--ptp-hardware-timestamps <auto\|off\|required>` | `auto` | **PTP, timestamps.** For every command that runs PTP, on Linux: use the network card's own stamps of PTP event messages where it has a PTP hardware clock (`ethtool -T` shows one: the Raspberry Pi 5, CM4 and CM5 built-in ports, Intel i210 and i226). The card must be set up to stamp, which needs `cap_net_admin` unless it is set up already (by ptp4l, or `hwstamp_ctl -i IFACE -t 1 -r 12`), and its clock `/dev/ptpN` must be readable. `auto` falls back to software stamps and says why as it starts (`PTP: software timestamps: ...`); `required` does not start without them; `off` never uses them. On macOS, Windows and other systems, software stamps always. |
 | `--ptp-steer-card-clock` | off | **PTP, timestamps.** With hardware stamps, steer the card's clock to the time followed (a PI servo) and take the media clock from it once it is held there. Needs write access to `/dev/ptpN`. Not while ptp4l or phc2sys steers the same clock. |
@@ -287,7 +293,7 @@ allowed to (see `--grandmaster`, `--no-serve`).
 | Flag | Default | Meaning |
 |---|---|---|
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
-| `--measure` | off | Also print one line a second of `key=value` measurements for a script: `stamping` (`hardware`, `kernel` or `software`), `offset_ns` (the last Sync from the time followed), `delay_ns`, `jitter_ns`, `drift_ppm`, `last_delay_ns` (as measured, below zero too) and `negative_delays`, how departures were stamped (`tx_card`, `tx_kernel`, `tx_middle`, `tx_dropped`, and `tx_uncertainty_ns` for those taken at the middle), and with hardware stamps the card's (`card_offset_ns`, `card_freq_ppb`, `tx_missed`, `rx_unstamped`, `cross_window_ns`, ...). `-` where there is no value. |
+| `--measure` | off | Also print one line a second of `key=value` measurements for a script: `stamping` (`hardware`, `kernel` or `software`), `offset_ns` (the last Sync from the time followed), `delay_ns`, `jitter_ns`, `drift_ppm`, `last_delay_ns` (as measured, below zero too) and `negative_delays`, how departures were stamped (`tx_card`, `tx_kernel`, `tx_middle`, `tx_dropped`, and `tx_uncertainty_ns` for those taken at the middle), `minus_system_tai_ns` (the time given less the system's own), and with hardware stamps the card's (`card_offset_ns`, `card_freq_ppb`, `tx_missed`, `rx_unstamped`, `cross_window_ns`, ...). `-` where there is no value. |
 
 ## `anyway ptp query [WHAT]...`
 
@@ -368,6 +374,7 @@ command stops with an error.
 | `--card [NAME]` | off; `Anyway in` if given with no name | Make a PipeWire sound card that programs can record the stream from, clocked by the stream. Linux, in builds with the `pipewire` feature. Conflicts with `--play` and `--device`. The card asks for the stream's rate; when PipeWire's graph runs at another rate PipeWire resamples, and the status line says so. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle. 1 to 20. |
 | `--secondary-interface <ADDR>` | `--interface` | For a stream sent twice (SMPTE ST 2022-7: an `a=group:DUP` in its description): the interface its second leg, and any later leg, comes in on. Without it every leg is received on `--interface` (two groups on one network). Each packet plays from whichever leg brings it first; see [st2022-7.md](st2022-7.md). Said unused for a stream sent once. |
+| `--rtcp <on\|off>` | on | Tell the sender of a unicast stream about every 5 s that it is received (RTCP), so that it stops when this ends. Never for a multicast stream. It takes the port after the stream's; `off` leaves that to a program that does not share it. |
 | `--primary-only` | off | For a stream sent twice: receive its first leg alone, as before. Conflicts with `--secondary-interface`. |
 | `--redundancy-class <a\|b\|d>` | a | For a stream sent twice: the receiver class (ST 2022-7 clause 7), the largest difference between the legs' delays ridden through: `a` 10 ms, `b` 50 ms; `d` (150 µs) is taken as `a`, which meets it. The network is allowed the class's bound plus 10 ms (20 or 60 ms), fixed at the start: a leg failing never raises the delay. Class C is not received yet. |
 | `--card-headroom` | off | Let samples beyond full scale through to a float sound card (`--play`, `--device`, `--card`) unclamped. Refused for a card of integer samples, which is always clamped to its full scale, and refused without `--play`, `--device` or `--card`. By default every card output is clamped to full scale, and samples that are not numbers are made silence; the status line says `N samples clamped, M non-finite` when either happened. |
@@ -399,6 +406,8 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--secondary-interface <ADDR>` | none | Send every packet a second time, on a second leg from this interface address (SMPTE ST 2022-7), announced as one duplicated stream. PTP runs on `--interface` only. Tested on loopback, Anyway Stream to Anyway Stream only. |
 | `--secondary-dest <GROUP>` | `239.69.x.y` from the second leg's address | The second leg's destination: a multicast group, or a unicast address when `--dest` is one too (one leg multicast and the other unicast is refused). Without `--secondary-interface` the second leg is sent from `--interface` and needs a destination of its own: another port is not enough (ST 2110-10 clause 8.5). |
 | `--secondary-port <N>` | the value of `--port` | The second leg's UDP port. |
+| `--keep-alive <stop\|watch\|off>` | stop | With a unicast `--dest`: what is done when the receiver is gone: see "Is the receiver still there?" below. `watch` only says it, and never stops; `off` asks the receiver nothing. |
+| `--rtcp <on\|off>` | on | With a unicast `--dest`: send short RTCP reports to the port after `--port`, about every 5 s. An Anyway Stream receiver answers them. `off` for a receiver that uses that port for another stream. |
 | `--sdp-out <FILE>` | none | Write the stream's SDP description to this file, or to standard output for `-`, when the stream starts and again at each new version (a new grandmaster, or its time becoming or ceasing to be traceable). A file is replaced whole (written beside it, then renamed over it). With `-`, standard output carries the description only and the status lines go to standard error. |
 | `--channel-order <ORDER>` | none | Declare how the channels group, in an `a=fmtp` line (SMPTE ST 2110-30 clause 6.2.2, the `SMPTE2110` convention): Table 1's symbols separated by commas, first channel first, covering every channel (`M`, `DM`, `ST`, `LtRt`, `51`, `71`, `222`, `SGRP`, or `U01` to `U64` for channels of no defined group; and `AES3`, an AES3 signal of any kind in two channels, with AM824 only: SMPTE ST 2110-31 clause 6.2). For example `ST`, or `51,ST` for 8 channels. Without it, receivers take every channel as undefined. |
 | `--timestamp-mode` | off | Say in an `a=fmtp` line that the timestamps are made anew when sent (`TSMODE=NEW`) and the transmission delay in µs (`TSDELAY`): the packet time, and with `--input` the `--capture-delay-ms` too, as a captured packet is stamped with its capture instant (SMPTE ST 2110-10 clauses 7.8, 8.7). Refused with `--card`, where the delay from a program's playing is not known. Without it, receivers presume `NEW`. |
@@ -413,6 +422,60 @@ serves, as the best clock heard, and carries on. It waits up to 15 s for a
 time and stops with an error that names `--grandmaster` and `--free-run` only
 when it cannot serve: with `--no-serve`, `--ptp-profile st2059-2`, or on a
 wifi or unknown link.
+
+### Is the receiver still there? (unicast `--dest`)
+
+A stream sent to one device is no use when that device is gone, and it can
+flood the network. So `send` watches the receiver, as AES67-2023 clause 6.3
+asks, and stops the stream within 60 s when it can tell that the receiver is
+gone (its machine is, or says that the port is closed). It asks for
+it every 2 s from then on (a report and a ping) and goes on by itself when it
+is heard. Each change is said in one line.
+
+| What is heard | What `send` does |
+|---|---|
+| The receiver reports (`anyway receive`, or any receiver with RTCP) | Sends |
+| No reports, but its machine answers pings (most other makers' devices) | Sends |
+| The receiver says goodbye, or its reports end | Sends on if its machine is there and has not just refused the port: another receiver may have it. If the port is refused in the minute after, it stops |
+| Its machine says that nothing receives on the port | Stops after 30 s of it, unless reports come. A machine says so about once a second for all its ports together, so many streams whose receivers all end at once take longer: the last of 8 some 75 s, of 16 up to 90 s, of 32 about 2½ minutes, of 64 about 4 (measured for 16, 32 and 64 streams of one program on Linux). Streams split over several programs take longer, as each program knows only its own: 64 in two programs some 7 minutes, in four or more over 20 (simulated) |
+| Nothing any more, neither reports nor pings | Stops 45 s after the last answer. On the own network (Linux) a machine that still answers ARP counts as there |
+| Nobody on the own network has the address (Linux) | Stops after 7 s of it: nothing arrives there anyway |
+| Nothing at all, from the start | **Sends on**, with the warning "Nothing heard from the receiver": a firewall looks the same as a missing device. With `--conformance aes67=strict` it stops after 55 s |
+
+**What is never stopped.** A machine that is there but never says that a port
+is closed (many firewalls, Windows' among them) is sent to on and on after its receiver
+has ended, also with `--conformance aes67=strict`.
+
+**A closed port behind a cable that comes and goes.** If the machine answers no pings,
+only the ARP table shows it, and that is late to forget it. So each time the machine
+goes away the stream may be sent to it for some seconds by mistake: with a cable out
+and in every 20 to 60 s, about a tenth to a sixth of the stream in all.
+
+**Going on.** A receiver that reports has the stream back in about 2 s. One that
+does not has it as soon as its machine answers, if only the machine was
+missing (a cable, a switch). If its port was refused, `send` looks whether it is open: silent
+packets for 3.5 s while its machine answers, and it goes on if none is
+refused. That takes some 5 to 15 s; many streams to one machine take turns, about
+5 s each. After a wrong guess it waits longer each time, up to a minute, and says
+"looks again in N s". (In a pair whose other path plays, the packets of a look
+carry the programme, as both paths have to be equal.)
+
+**What stays stopped** until it is heard, though it may be there: behind a router,
+a receiver whose machine answers no pings and that sends no reports, once its port
+was refused or a firewall drops everything. On macOS and Windows the same on the own network, after a
+refusal. `--keep-alive watch` sends all the same.
+
+Pings need no privilege. Where Linux forbids them (`net.ipv4.ping_group_range`),
+`send` says so. Tried on Linux, and on one real Windows 11 machine within the machine
+itself (a closed port stops the stream there after 30 s); on macOS the parts other
+than reports are written from the system's documentation.
+
+On Windows `anyway receive` holds the port after a unicast stream's for its reports
+as long as it runs: another program cannot open that port meanwhile. On Linux it can. `--rtcp off`
+leaves the port alone.
+
+The receiver's firewall has to let in the port after the stream's (5005 for
+5004) for reports. Without it the sender goes by pings.
 
 ### Serving a stream's description (`--serve-sdp`)
 

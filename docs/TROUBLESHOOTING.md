@@ -235,6 +235,25 @@ away. If a master
 you expect is not heard with `--ptp-on-link-only`, it is on another
 subnet: leave the flag off.
 
+**A clock followed by address.** With `--ptp-unicast-master`, `anyway ptp`
+prints a line for each address when its state changes:
+
+| It says | Look at |
+|---|---|
+| `asked, no answer for 12 s` | the address, the PTP domain (a serving Anyway counts those of another), the way to it, and UDP port 320 in both directions |
+| `refuses; asked again` | the clock: it does not lead now, or serves no more clients |
+| `granted, but no Sync comes (a firewall on UDP port 319?)` | UDP port 319 towards this machine |
+| `granted, but Delay_Reqs get no answer` | UDP port 319 towards the clock |
+| `granted, but no Announce comes` | the clock: it may be starting and not lead yet |
+| `answers, second choice` | nothing: a better clock is followed |
+| `followed; the way to it takes over 10 ms, ...`, or the same without `followed` | a clock nearer by |
+| `followed ...; Delay_Reqs get no answer, its path delay is 40 s old ...` | UDP port 319 towards the clock: after 128 s its time is no longer used |
+| `messages in its name come from ... and are not heard` | a transparent clock or a router that puts its own address in |
+
+`another program on this machine holds PTP port 319` at the start means that
+another Anyway program or ptp4l runs here: stop it, as both cannot have the
+messages sent to this machine.
+
 **The stream names another clock.** At the start of a `receive`:
 
     warning: the stream is timed by grandmaster {grandmaster}, but this network's grandmaster is {other}
@@ -309,6 +328,7 @@ If nothing is heard:
        sudo firewall-cmd --add-port=319-320/udp     # PTP
        sudo firewall-cmd --add-port=9875/udp        # SAP
        sudo firewall-cmd --add-port=5004/udp        # the audio
+       sudo firewall-cmd --add-port=5005/udp        # RTCP, for unicast streams only
        sudo firewall-cmd --add-port=5353/udp        # multicast DNS (RAVENNA browsing)
        sudo firewall-cmd --add-protocol=igmp        # or a stream stops after about a minute
 

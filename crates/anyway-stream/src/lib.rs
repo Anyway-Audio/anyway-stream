@@ -63,6 +63,7 @@ mod identity_claim;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod judged;
+pub mod keepalive;
 mod leg_senders;
 mod leg_times;
 mod leg_watch;
@@ -81,6 +82,7 @@ pub mod playout;
 mod ptp_management;
 mod ptp_neighbour;
 pub mod ptp_service;
+pub mod ptp_unicast;
 pub mod ravenna;
 pub mod realtime;
 pub mod receive_session;

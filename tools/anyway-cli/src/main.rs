@@ -23,6 +23,7 @@ mod phc;
 mod ptp_query;
 mod ptp_sys;
 mod rate_match;
+mod receiver_watch;
 mod redundant;
 mod strangers;
 mod wav;
@@ -62,6 +63,7 @@ use anyway_stream::ptp_service::{
     HardwareTimestamps, IdentityKey, PeerDelayStatus, PortIntervals, PtpConfig, PtpOptions,
     PtpProfile, PtpService, Timestamping,
 };
+use anyway_stream::ptp_unicast::{UnicastClients, UnicastState, UnicastStatus, UnicastTable};
 use anyway_stream::receive_session::{
     Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
     ReceiverClass, RedundancyOptions, StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS,
@@ -140,6 +142,9 @@ static FRAGMENTS: AtomicBool = AtomicBool::new(true);
 fn fragments() -> bool {
     FRAGMENTS.load(Ordering::Relaxed)
 }
+/// Whether `send` and `receive` send RTCP reports on a unicast stream, set
+/// from `--rtcp` once.
+static RTCP: AtomicBool = AtomicBool::new(true);
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -152,6 +157,11 @@ enum OnOff {
 
 /// Set from `--ptp-on-link-only` once, before any PTP service starts.
 static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
+/// Set from `--ptp-unicast-master` once, before any PTP service starts.
+static PTP_UNICAST_MASTERS: std::sync::OnceLock<UnicastTable> = std::sync::OnceLock::new();
+/// Set from `--ptp-unicast-serve` and `--ptp-unicast-client` once.
+static PTP_UNICAST_CLIENTS: std::sync::OnceLock<Option<UnicastClients>> =
+    std::sync::OnceLock::new();
 /// Set from `--ptp-max-step` once, before any PTP service starts, in
 /// milliseconds; 0 when not given (the step guard off).
 static PTP_MAX_STEP_MS: AtomicU64 = AtomicU64::new(0);
@@ -346,6 +356,32 @@ struct Cli {
     /// that came in on another interface is never heard
     #[arg(long, global = true)]
     ptp_on_link_only: bool,
+    /// Follow the clock at this address, on a network that passes no
+    /// multicast (for `ptp`, `receive` and `send`): give it up to 8 times
+    /// to have a choice of clocks. The clock must serve by address (IEEE
+    /// 1588-2019 16.1, unicast negotiation), and UDP ports 319 and 320
+    /// must be open to and from it. This machine then neither hears nor
+    /// sends PTP multicast, gives no time to other devices, and needs both
+    /// PTP ports to itself: no other Anyway program or ptp4l beside it
+    #[arg(long, global = true, value_name = "ADDR")]
+    ptp_unicast_master: Vec<std::net::IpAddr>,
+    /// Give time to machines that ask for it by address, for a network
+    /// that passes no multicast (for `ptp`, `receive` and `send`): while
+    /// this machine's clock leads, those on its own subnet are served when
+    /// they ask (up to 64), others only when listed with
+    /// --ptp-unicast-client. The clock goes on by multicast beside it. No
+    /// other Anyway program or ptp4l may run on this machine
+    #[arg(long, global = true)]
+    ptp_unicast_serve: bool,
+    /// With --ptp-unicast-serve: serve the machine at this address too,
+    /// beyond this machine's own subnet. Up to 32 times
+    #[arg(
+        long,
+        global = true,
+        value_name = "ADDR",
+        requires = "ptp_unicast_serve"
+    )]
+    ptp_unicast_client: Vec<std::net::IpAddr>,
     /// Step guard (for `ptp`, `receive` and `send`): while the grandmaster
     /// stays the same, a jump in its time larger than this many
     /// milliseconds is not followed; the time held runs on and the jump is
@@ -553,6 +589,11 @@ enum Command {
         /// to its full scale
         #[arg(long)]
         card_headroom: bool,
+        /// Tell the sender of a unicast stream every 5 s or so that it is
+        /// received (RTCP receiver reports), so that it stops when this
+        /// ends. off: tell it nothing
+        #[arg(long, value_enum, default_value_t = OnOff::On)]
+        rtcp: OnOff,
         /// With --card: what the card does when PipeWire's graph runs at
         /// another rate. keep (the default): PipeWire converts. match: the
         /// card is made with node.force-rate at the stream's rate when nothing else
@@ -725,6 +766,17 @@ enum Command {
         /// as SMPTE ST 2110-10 clause 8.2 requires
         #[arg(long)]
         name_grandmaster: bool,
+        /// With a unicast --dest: what is done when its receiver is gone
+        /// (AES67-2023 clause 6.3). One never heard is sent to all the
+        /// same, with a warning, unless --conformance is strict
+        #[arg(long, value_enum, value_name = "WHAT", default_value_t)]
+        keep_alive: receiver_watch::KeepAliveArg,
+        /// With a unicast --dest: send RTCP reports to the port after
+        /// --port every 5 s or so, which a receiver of Anyway Stream
+        /// answers. off: for a receiver that uses that port for another
+        /// stream
+        #[arg(long, value_enum, default_value_t = OnOff::On)]
+        rtcp: OnOff,
         /// Serve the stream's description (SDP) on this machine's
         /// --interface address, at /sdp/SESSION-ID.sdp and
         /// /by-name/NAME, over HTTP (GET) and RTSP (DESCRIBE) alike,
@@ -856,7 +908,31 @@ enum PtpCommand {
     },
 }
 
+/// The stack the command runs on. Windows gives the main thread 1 MiB, and a
+/// debug build of the command line (a long `match` over every command, and
+/// the parser of every flag) needs more than that before it has read an
+/// argument: `anyway.exe --version` overflowed it. The other systems give
+/// 8 MiB. A release build was well under.
+const STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() {
+    // `exit` is called from the thread itself; a panic there ends the process
+    // as it would on the main thread (status 101, the message already said).
+    let ran = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(STACK_BYTES)
+        .spawn(command);
+    match ran.map(|thread| thread.join()) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => std::process::exit(101),
+        Err(error) => {
+            lines::last_words(format!("error: cannot start the command's thread: {error}"));
+            std::process::exit(1);
+        }
+    }
+}
+
+fn command() {
     let cli = Cli::parse();
     let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed));
     if let Err(error) = run(cli) {
@@ -893,10 +969,12 @@ fn conformance_flags(cli: &Cli) -> conformance::Flags {
         Command::Send {
             free_run,
             name_grandmaster,
+            keep_alive,
             ..
         } => {
             flags.no_ptp = *free_run;
             flags.name_grandmaster = *name_grandmaster;
+            flags.never_stops = *keep_alive != receiver_watch::KeepAliveArg::Stop;
         }
         Command::Ptp {
             query: Some(PtpCommand::Sys(args)),
@@ -1059,6 +1137,7 @@ fn run(mut cli: Cli) -> Result<()> {
     SYNC_FALLBACK.store(!choice.sync_failure_report, Ordering::Relaxed);
     LATE_BURST.store(choice.late_burst, Ordering::Relaxed);
     FRAGMENTS.store(choice.fragments, Ordering::Relaxed);
+    receiver_watch::set_unheard_goes_on(choice.unheard_goes_on);
     if let Command::Interfaces = cli.command {
         for (name, address) in net::interfaces() {
             println!(
@@ -1141,6 +1220,9 @@ fn run(mut cli: Cli) -> Result<()> {
     store_profile(profile);
     PTP_MANAGEMENT.store(cli.ptp_management == OnOff::On, Ordering::Relaxed);
     PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
+    let _ = PTP_UNICAST_MASTERS.set(UnicastTable::new(&cli.ptp_unicast_master)?);
+    let clients = UnicastClients::new(&cli.ptp_unicast_client)?;
+    let _ = PTP_UNICAST_CLIENTS.set(cli.ptp_unicast_serve.then_some(clients));
     PTP_MAX_STEP_MS.store(cli.ptp_max_step.unwrap_or(0), Ordering::Relaxed);
     PTP_HARDWARE.store(
         match cli.ptp_hardware_timestamps {
@@ -1272,6 +1354,7 @@ fn run(mut cli: Cli) -> Result<()> {
             secondary_interface,
             primary_only,
             redundancy_class,
+            rtcp,
         } => {
             headroom_has_a_card(card_headroom, play || device.is_some() || card.is_some())?;
             let output = match (play, device) {
@@ -1287,6 +1370,7 @@ fn run(mut cli: Cli) -> Result<()> {
                     return Err("name a stream, or give --rtsp <url> or --sdp <file>".into())
                 }
             };
+            RTCP.store(rtcp == OnOff::On, Ordering::Relaxed);
             receive(
                 interface,
                 options,
@@ -1343,8 +1427,12 @@ fn run(mut cli: Cli) -> Result<()> {
             serve_sdp,
             sdp_port,
             sdp_allow,
+            keep_alive,
+            rtcp,
         } => {
+            RTCP.store(rtcp == OnOff::On, Ordering::Relaxed);
             let describing = Describing {
+                keep_alive,
                 channel_order,
                 timestamp_mode,
                 name_grandmaster,
@@ -1636,6 +1724,9 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
                 .into(),
         );
     }
+    if let Some(refusal) = unicast_flags_refused(cli) {
+        return Some(refusal.into());
+    }
     if cli.priority2.is_some() && matches!(cli.command, Command::Card { .. }) {
         return Some(
             "--priority2 is for `ptp`, `receive` and `send`. `card` does not take it: \
@@ -1682,6 +1773,52 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
     domain_refused(profile, domain)
 }
 
+/// Why `--ptp-unicast-master` does not go with the other flags.
+fn unicast_flags_refused(cli: &Cli) -> Option<&'static str> {
+    if cli.ptp_unicast_serve {
+        if matches!(cli.command, Command::Card { .. }) {
+            return Some(
+                "--ptp-unicast-serve is for `ptp`, `receive` and `send`. `card` does not \
+                 take it: its PTP serves by multicast",
+            );
+        }
+        if !cli.ptp_unicast_master.is_empty() {
+            return Some(
+                "--ptp-unicast-serve and --ptp-unicast-master do not go together: a clock \
+                 given the addresses of the clocks to follow gives no time to others",
+            );
+        }
+        if cli.no_serve || cli_profile(cli).follow_only() {
+            return Some(
+                "--ptp-unicast-serve needs a clock that may serve: not with --no-serve or \
+                 --ptp-profile st2059-2",
+            );
+        }
+    }
+    if cli.ptp_unicast_master.is_empty() {
+        return None;
+    }
+    if matches!(cli.command, Command::Card { .. }) {
+        return Some(
+            "--ptp-unicast-master is for `ptp`, `receive` and `send`. `card` does not take \
+             it: its PTP follows by multicast",
+        );
+    }
+    if cli.grandmaster {
+        return Some(
+            "--ptp-unicast-master and --grandmaster do not go together: a clock given the \
+             addresses of the clocks to follow gives no time to others",
+        );
+    }
+    if cli.ptp_on_link_only {
+        return Some(
+            "--ptp-unicast-master and --ptp-on-link-only do not go together: only the \
+             addresses given are heard, on this link or beyond it",
+        );
+    }
+    None
+}
+
 /// Why `domain` is refused under `profile`: 128 to 255 are reserved.
 fn domain_refused(profile: PtpProfile, domain: u8) -> Option<String> {
     (!profile.allows_domain(domain)).then(|| {
@@ -1701,7 +1838,14 @@ fn ptp_config_with_profile(
     minor_version: u8,
     profile: PtpProfile,
 ) -> PtpConfig {
-    let mut config = ptp_config(options, no_serve || profile.follow_only(), minor_version);
+    let masters = PTP_UNICAST_MASTERS.get().copied().unwrap_or_default();
+    let follows_only = no_serve || profile.follow_only() || !masters.is_empty();
+    let mut config = ptp_config(options, follows_only, minor_version);
+    config.unicast.masters = masters;
+    if let Some(Some(clients)) = PTP_UNICAST_CLIENTS.get() {
+        config.unicast.serve = true;
+        config.unicast.clients = *clients;
+    }
     config.profile = profile;
     config.on_link_only = PTP_ON_LINK_ONLY.load(Ordering::Relaxed);
     config.max_step_ns = max_step_ns(PTP_MAX_STEP_MS.load(Ordering::Relaxed));
@@ -1748,6 +1892,52 @@ fn max_step_ns(ms: u64) -> Option<i64> {
     (ms > 0).then(|| ms as i64 * 1_000_000)
 }
 
+/// Said as a clock that follows by address starts: what it stops doing.
+const BY_ADDRESS: &str =
+    "PTP: follows the clock addresses given, and no others. This machine will \
+     not give time to other devices: any that took it from here need another clock";
+
+/// What each clock address given is doing, a line each, when it changes.
+/// The seconds in them do not count as a change.
+#[derive(Default)]
+struct UnicastNarration {
+    said: Vec<Option<UnicastState>>,
+}
+
+impl UnicastNarration {
+    fn lines(&mut self, status: Option<UnicastStatus>) -> Vec<String> {
+        let masters: Vec<_> = status
+            .iter()
+            .flat_map(|status| status.masters)
+            .flatten()
+            .collect();
+        self.said.resize(masters.len(), None);
+        let mut lines = Vec::new();
+        for (said, master) in self.said.iter_mut().zip(masters) {
+            let state = match master.state {
+                UnicastState::NoAnswer { .. } => UnicastState::NoAnswer { for_s: 0 },
+                UnicastState::Followed {
+                    too_far,
+                    unmeasured_s,
+                    ..
+                } => UnicastState::Followed {
+                    granted_s: None,
+                    too_far,
+                    unmeasured_s: unmeasured_s.map(|_| 0),
+                },
+                other => other,
+            };
+            // A first request on its way is no news yet.
+            let waiting = master.state == UnicastState::NoAnswer { for_s: 0 };
+            if *said != Some(state) && !waiting {
+                *said = Some(state);
+                lines.push(format!("  clock {master}"));
+            }
+        }
+        lines
+    }
+}
+
 /// Starts the PTP service the flags ask for (see [`ptp_config`]).
 fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
     let profile = stored_profile();
@@ -1761,6 +1951,9 @@ fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpSer
         ),
     )?;
     say!("{}", ptp_sends_line(ptp.status().ptp_minor_version));
+    if ptp.unicast_status().is_some() {
+        say!("{BY_ADDRESS}");
+    }
     if ptp.identity_is_for_this_run_only() {
         say!(
             "PTP: this clock's identity is made up for this run, as the system gave \
@@ -1817,6 +2010,9 @@ fn follow_only_words(st2059_2: bool) -> &'static str {
 /// link that [`net::link_kind`] read as `link`.
 fn why_not_serving(why: NotServing, link: LinkKind) -> &'static str {
     match why {
+        NotServing::FollowOnly if PTP_UNICAST_MASTERS.get().is_some_and(|t| !t.is_empty()) => {
+            "--ptp-unicast-master given"
+        }
         NotServing::FollowOnly => follow_only_words(stored_profile().follow_only()),
         NotServing::Wireless => "the interface is on Wi-Fi",
         NotServing::UnknownLink if link == LinkKind::Absent => {
@@ -2462,6 +2658,8 @@ fn ptp(
     let mut counted = String::new();
     let mut another_program = false;
     let mut peer_said = String::new();
+    let mut unicast_said = UnicastNarration::default();
+    let mut serving_said = Default::default();
     let mut quality_said = String::new();
     let mut card_said = (false, false);
     let mut departures_said = None;
@@ -2482,6 +2680,13 @@ fn ptp(
         }
         next_status = local_now_ns() + 1_000_000_000;
         println!("{}", ptp_serve_line(&status, service.link()));
+        for line in unicast_said.lines(service.unicast_status()) {
+            println!("{line}");
+        }
+        if let Some(serving) = service.unicast_serving().filter(|now| *now != serving_said) {
+            println!("  {serving}");
+            serving_said = serving;
+        }
         if measure {
             println!("{}", measure_line(&service, &status));
         }
@@ -2626,6 +2831,15 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
         left.middle,
         left.dropped,
         some(left.uncertainty_ns),
+    ));
+    // The time given against the system's own (TAI), which says how right it
+    // is where both ends keep one system clock, as in network namespaces.
+    let before = local_now_ns();
+    let system = net::system_tai_ns();
+    let at = before + (local_now_ns() - before) / 2;
+    line.push_str(&format!(
+        " minus_system_tai_ns={}",
+        some(service.clock().map(|model| model.ptp_ns(at) - system)),
     ));
     if status.peer_delay.mechanism == DelayMechanism::P2P {
         line.push_str(&format!(
@@ -3109,6 +3323,7 @@ fn receive(
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
     let receive_options = {
         let mut options = ReceiveOptions::default();
+        options.no_reports = !RTCP.load(Ordering::Relaxed);
         options.stream_clock = stream_clock;
         options.hold_delay = hold_delay;
         options.read_behind_frames = link_offset_ms.map(ms_to_frames);
@@ -4579,6 +4794,8 @@ fn legs_of(session: &SendSession) -> Vec<(u64, u64, bool)> {
 /// parameters asked for, and whether the grandmaster is always named.
 #[derive(Debug, Clone, Default)]
 struct Describing {
+    /// `--keep-alive`: what is done when a unicast receiver is gone.
+    keep_alive: receiver_watch::KeepAliveArg,
     channel_order: Option<ChannelOrder>,
     timestamp_mode: bool,
     name_grandmaster: bool,
@@ -4891,6 +5108,8 @@ fn send(
     config.name_grandmaster = describing.name_grandmaster;
     config.late_burst = late_burst();
     config.fragments = fragments();
+    config.keep_alive = receiver_watch::policy(describing.keep_alive);
+    config.reports = RTCP.load(Ordering::Relaxed);
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
@@ -4921,6 +5140,7 @@ fn send(
         None => None,
     };
     let two_legs = session.leg_count() > 1;
+    let mut receivers = receiver_watch::Receivers::of(&session);
 
     let mut feeding = match source {
         Source::Tone {
@@ -5086,6 +5306,7 @@ fn send(
         let now = local_now_ns();
         if now >= next_report {
             next_report = lines::next_due(next_report, now);
+            receivers.changes(|line| lines.say(line));
             if let Some(ptp) = &ptp {
                 if let Some(line) = jitter_hint.status(&ptp.status(), ptp.link()) {
                     lines.say(line);
@@ -5170,7 +5391,7 @@ fn send(
                 )
             };
             let line = format!(
-                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}{}",
+                "{clock} | {} packets sent | send lateness {:.3} ms typical, {:.2} ms worst, {over_quarter} over {} ms | resyncs {resyncs}{}{}{}{input}{}{}{}{}",
                 session.sent(),
                 late_sum as f64 / late_count.max(1) as f64 / 1e6,
                 worst_late as f64 / 1e6,
@@ -5180,7 +5401,8 @@ fn send(
                 away_status(away),
                 failed_status(failed),
                 legs_status(&legs_of(&session)),
-                float_status(session.non_finite(), session.subnormal())
+                float_status(session.non_finite(), session.subnormal()),
+                receivers.line()
             );
             lines.status(line, status_to_stderr);
             worst_late = 0;
@@ -6262,6 +6484,70 @@ mod tests {
              a Pdelay_Req every 4 s; more than one port answers: held until 9 more \
              requests are answered by one"
         );
+    }
+
+    #[test]
+    fn clock_addresses_are_off_unless_given_and_do_not_go_with_serving() {
+        let cli = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
+        let why = |args: &[&str]| unicast_flags_refused(&cli(args).unwrap());
+        assert!(cli(&["ptp"]).unwrap().ptp_unicast_master.is_empty());
+        assert!(cli(&["ptp", "--ptp-unicast-master", "clock.example"]).is_err());
+        let given = [
+            "ptp",
+            "--ptp-unicast-master",
+            "192.0.2.1",
+            "--ptp-unicast-master",
+            "192.0.2.2",
+        ];
+        assert_eq!(cli(&given).unwrap().ptp_unicast_master.len(), 2);
+        assert_eq!(why(&given), None);
+        let with = |more: &[&str]| why(&[&given, more].concat()).unwrap();
+        assert!(with(&["--grandmaster"]).contains("gives no time to others"));
+        assert!(with(&["--ptp-on-link-only"]).contains("only the addresses given"));
+        assert_eq!(why(&["ptp", "--grandmaster", "--ptp-on-link-only"]), None);
+    }
+
+    #[test]
+    fn what_a_clock_address_does_is_said_when_it_changes() {
+        use anyway_stream::clock::ClockModel;
+        use anyway_stream::ordinary_clock::{ClockConfig, OrdinaryClock};
+        use anyway_stream::proto::ptp::PortIdentity;
+        let identity = PortIdentity {
+            clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 1]),
+            port: 1,
+        };
+        let mut config = ClockConfig::follow_only(110, identity);
+        config.unicast_masters = UnicastTable::new(&["192.0.2.1".parse().unwrap()]).unwrap();
+        let mut clock = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+        let mut said = UnicastNarration::default();
+        let mut lines = Vec::new();
+        for ms in 0..20_000i64 {
+            let now = ms * 1_000_000;
+            clock.poll(now);
+            lines.extend(said.lines(clock.unicast_status(now)));
+        }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("  clock 192.0.2.1: asked, no answer for "));
+        assert!(said.lines(None).is_empty());
+    }
+
+    #[test]
+    fn serving_by_address_needs_a_clock_that_may_serve() {
+        let cli = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
+        let why = |args: &[&str]| unicast_flags_refused(&cli(args).unwrap());
+        assert!(!cli(&["ptp"]).unwrap().ptp_unicast_serve);
+        assert!(cli(&["ptp", "--ptp-unicast-client", "192.0.2.9"]).is_err());
+        let serve = [
+            "ptp",
+            "--ptp-unicast-serve",
+            "--ptp-unicast-client",
+            "192.0.2.9",
+        ];
+        assert_eq!(why(&serve), None);
+        let with = |more: &[&str]| why(&[&serve, more].concat()).unwrap();
+        assert!(with(&["--no-serve"]).contains("may serve"));
+        assert!(with(&["--ptp-profile", "st2059-2"]).contains("may serve"));
+        assert!(with(&["--ptp-unicast-master", "192.0.2.1"]).contains("do not go together"));
     }
 
     #[test]
@@ -7511,6 +7797,7 @@ mod tests {
                 panic!("not send");
             };
             Describing {
+                keep_alive: receiver_watch::KeepAliveArg::Stop,
                 channel_order,
                 timestamp_mode,
                 name_grandmaster,

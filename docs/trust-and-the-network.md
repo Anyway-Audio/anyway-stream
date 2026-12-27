@@ -38,6 +38,30 @@ What Anyway Stream bounds:
   PTP is unauthenticated: a host on the network that sends Syncs under
   the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
+- A clock that serves by address (`--ptp-unicast-serve`, off by default)
+  sends beyond its own link only to addresses you listed. PTP has no proof
+  of address, so somebody can ask in another machine's name:
+  - *On the link, in a neighbour's name.* One message of 102 octets brings
+    that neighbour 10 s of messages (some 13 kB, or 24 kB at the fastest rate
+    given); a second one 3 to 10 s later up to 60 s more (up to 88 or 168 kB in all). By
+    asking again it goes on, for every place not kept for a listed machine: 64
+    in all, together up to 160 kB a second. New neighbours are refused
+    meanwhile; machines that are served keep their time. None of it leaves the
+    link.
+  - *From beyond the link, in a neighbour's name,* without seeing the answer:
+    ten Announces for a message, however often; to a machine that is being
+    served, up to 60. At most 16 neighbours are on their first grant at a time,
+    so 16 such names, asked for again every 10 s, take every place for new
+    ones. A machine that asks this clock by its name takes the place of one that
+    never did: a new Anyway does so with its second message and gets in, but
+    linuxptp's `ptp4l` (4.4) does not until it has been granted something, and is
+    refused meanwhile. Those that are served, and those listed, lose nothing.
+  - *In the name of an address you listed,* where the network lets forged
+    sources through: one message brings it up to 300 s of messages, some
+    375 kB, or 720 kB at the fastest rate, across the routers. And eight a
+    second hold back that machine's own requests. List only what you need.
+  - In their own names, strangers beyond the link get no answer and take
+    nothing from anybody.
 - A clock that may serve takes the role from the master it follows,
   when that master announces worse, only at its second worse Announce in
   a row: one stray or forged worse Announce changes nothing (SMPTE ER 1009
@@ -106,6 +130,26 @@ Linux and macOS only; on Windows it is off: a multicast leg is bound to
 `0.0.0.0` and takes a unicast datagram to its port from any interface, so
 a host on one network can feed what is counted as the other leg (a unicast
 leg is bound to its own address and is not open to this).
+
+A unicast stream that watches its receiver (`anyway send --dest`, see
+[COMMAND.md](COMMAND.md#is-the-receiver-still-there-unicast---dest)) goes by
+signs that nobody signs. What a stranger can do with it:
+
+- **Who cannot read the traffic** can write no report that counts, so can
+  neither hold a stream nor end it with reports. But he can end one whose receiver
+  sends no reports, with forged "port unreachable" from the receiver's
+  address: he has to go through the sender's ports, and it lasts as long as he
+  goes on and up to a minute after. One who knows the port needs only a packet
+  or two a minute. Packets forged to the receiver's port for reports (the stream's
+  plus one) can slow its first report down. A flood of some 100,000 packets a
+  second to that port, or to the sender's, can drown the reports; pings then
+  carry the stream, and where they do not pass it stops for some seconds.
+- **Who can read the traffic**, or answer ARP or pings in the receiver's place, can
+  do all of it: end a stream, or hold one that nobody receives.
+- **As a reflector** neither end is of use: the sender sends to the receiver's
+  address only. The receiver reports to the stream's source; when its
+  description names no source and nothing came yet, it answers whoever sends it
+  a report, a datagram no longer for each, one a second at most.
 
 What it does not stop: a forged Announce of a better master will be
 followed, and forged audio sent to a stream's address will be played. Do

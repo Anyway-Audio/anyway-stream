@@ -599,6 +599,14 @@ const DELAY_RESP_WINDOW_NS: i64 = 1_000_000_000;
 /// bound meanwhile is not used, the one the lock stands on kept.
 const PATH_CHANGE_GAP_NS: i64 = 10_000_000_000;
 
+/// By address, when the Syncs have moved beyond the lock bound: so many
+/// path delays that all disagree with the one held replace it, and one that
+/// agrees confirms it ([`ByAddress::doubted`]).
+const DOUBTED_DELAYS: usize = 3;
+/// By address, so many path delays of over [`MAX_PATH_DELAY_NS`] in a row,
+/// with none held, say that the way is too long.
+const TOO_LONG_DELAYS: u32 = 3;
+
 /// How long a Delay_Req waits for the previous one's Delay_Resp before it is
 /// sent regardless: 100 ms.
 const DELAY_RESP_PATIENCE_NS: i64 = 100_000_000;
@@ -783,6 +791,114 @@ impl DelayFilter {
     fn clear(&mut self) {
         self.kept.clear();
     }
+
+    /// When the newest was measured.
+    fn newest_ns(&self) -> Option<i64> {
+        self.kept.back().map(|&(at, _)| at)
+    }
+}
+
+/// See [`ByAddress::doubted`].
+#[derive(Debug, Default)]
+struct Doubt {
+    /// Path delays (local time of the request, delay) measured since; `None`
+    /// for one not to be used.
+    since: Vec<(i64, Option<i64>)>,
+    /// It began with a path delay shorter than the one held. Queueing only
+    /// ever adds, so another long one does not confirm the one held then.
+    shorter: bool,
+    /// Where the Syncs begin on which the lock is claimed again (local time).
+    window_ns: i64,
+}
+
+/// By address: a time given further than this from where the exchanges put
+/// the master's is not right ([`Follower::track`]).
+const TRACK_NS: i64 = 300_000;
+/// The Syncs whose shortest stands for the way as it is now came within
+/// this long of the Delay_Req.
+const TRACK_SYNCS_NS: i64 = 500_000_000;
+
+/// An exchange older than this says nothing of where the master's time is
+/// now.
+const TRACK_KEPT_NS: i64 = 30_000_000_000;
+
+/// One exchange of messages with a master followed by address.
+#[derive(Debug, Clone, Copy)]
+struct Exchange {
+    /// When the Delay_Req left (local time).
+    at_ns: i64,
+    /// The master's time less the local one, by that Delay_Req and the
+    /// Syncs about it: right on every way that is alike in both directions,
+    /// however it changed before.
+    offset_ns: i64,
+    /// Half of how long the two took together: the length of the way, and
+    /// what they waited in queues.
+    way_ns: i64,
+    /// The drift of the fit then.
+    drift: f64,
+    /// Whether the time given then agreed with it.
+    agreed: bool,
+    /// Whether it counts for the way as it is now.
+    this_way: bool,
+}
+
+/// The path delay that makes the time given by `fit` right by the exchange of
+/// this way that waited least: queueing only ever adds to `way_ns`, while a
+/// Sync held up makes the offset smaller and a Delay_Req held up makes it
+/// larger. Taken against the fit as it is now, not as it was at each: it may
+/// have followed since. Only exchanges of the time the fit is made over: its
+/// drift is not to be stretched further back.
+fn shortest_way(exchanges: &VecDeque<Exchange>, fit: &Fit) -> Option<i64> {
+    let newest_ns = exchanges.back()?.at_ns;
+    exchanges
+        .iter()
+        .filter(|e| e.this_way && newest_ns.saturating_sub(e.at_ns) <= WINDOW_NS)
+        .min_by_key(|e| e.way_ns)
+        .map(|e| e.offset_ns.saturating_sub(fit.at(e.at_ns)).max(0))
+}
+
+/// Where the exchanges in which the time given was right put the master's
+/// time less the local one at `at_ns`.
+fn expected_offset(exchanges: &VecDeque<Exchange>, at_ns: i64) -> Option<i64> {
+    let kept = |e: &&Exchange| e.agreed && at_ns - e.at_ns <= TRACK_KEPT_NS;
+    let good: Vec<(i64, i64)> = exchanges
+        .iter()
+        .filter(kept)
+        .map(|e| (e.at_ns, e.offset_ns))
+        .collect();
+    let (&(oldest_ns, _), &(newest_ns, newest)) = (good.first()?, good.last()?);
+    let value = if good.len() >= 4 && newest_ns - oldest_ns >= DRIFT_MIN_SPAN_NS {
+        Sums::of(good.iter()).line(true, at_ns, newest).1
+    } else {
+        // Not the drift of the fit as it is now: a change of the way is in it.
+        let drift = exchanges.iter().rfind(kept).map_or(0.0, |e| e.drift);
+        at_ns.saturating_sub(newest_ns) as f64 * drift
+    };
+    Some(newest.saturating_add(value.round() as i64))
+}
+
+/// What a follower by address ([`crate::ptp_unicast`]) goes by besides; its
+/// rules are in `docs/how-it-works.md`, "PTP by address". The way to its
+/// master leads through routers and may become another at any time, and the
+/// master may stop answering Delay_Reqs while its Syncs go on.
+#[derive(Debug, Default)]
+struct ByAddress {
+    /// The interval of the Delay_Reqs that the master followed has granted
+    /// to answer (log seconds); none is sent without.
+    granted: Option<i8>,
+    /// Set while the path delay held is in doubt: the lock was withdrawn
+    /// since it was measured, so the way, or the master's time, moved. No
+    /// lock is claimed meanwhile.
+    doubted: Option<Doubt>,
+    /// Path delays over [`MAX_PATH_DELAY_NS`] in a row.
+    too_long: u32,
+    /// The master waiting to take over is not to yet.
+    holds_candidate: bool,
+    /// The last Syncs, each as it came (arrival, origin - arrival), those
+    /// kept out of the fit too.
+    syncs: VecDeque<(i64, i64)>,
+    /// The last exchanges, as many as path delays are kept.
+    exchanges: VecDeque<Exchange>,
 }
 
 /// Sync intervals without a Sync measured before a master is taken to be
@@ -1317,6 +1433,22 @@ impl Gaps {
     }
 }
 
+/// The Announce receipt time-out of a clock stating `log`, before the
+/// random part and with no gaps measured ([`Gaps::timeout_ns`]).
+pub(crate) fn receipt_timeout_ns(profile: PtpProfile, receipt: Option<u8>, log: i8) -> i64 {
+    Gaps::default().timeout_ns(profile, receipt, log)
+}
+
+/// How long Syncs stating `log` may stay away before they are overdue, as
+/// [`SyncWatch::timeout_ns`] has it with no gaps measured.
+pub(crate) fn sync_timeout_ns(log: i8) -> i64 {
+    SyncWatch {
+        stated_log: Some(log),
+        ..SyncWatch::new(0)
+    }
+    .timeout_ns()
+}
+
 /// How long a clock that could serve waits, after the last Announce of a
 /// better clock, when fewer than [`GAPS_TO_TRUST`] gaps between that
 /// clock's Announces are known (or longer, if a follower would hold that
@@ -1818,6 +1950,8 @@ pub struct Follower {
     own_interval: Option<i8>,
     /// See [`Follower::set_early_delay_req`].
     early_delay_req: bool,
+    /// `None` by multicast.
+    by_address: Option<ByAddress>,
     master: Option<Master>,
     /// minorVersionPTP (the high four bits of header octet 1) of the last
     /// Announce of the master followed, and that master. Shown only; no
@@ -2005,6 +2139,7 @@ impl Follower {
             keeps_records: true,
             own_interval: None,
             early_delay_req: true,
+            by_address: None,
             master: None,
             master_minor: None,
             foreign: Vec::new(),
@@ -2383,6 +2518,16 @@ impl Follower {
     /// Sync measured (with its Follow_Up, if two-step) makes it the master
     /// followed, measured afresh from that Sync.
     fn handle_candidate(&mut self, header: &Header, message: Message, rx_ns: i64) {
+        if self.by_address.as_ref().is_some_and(|b| b.holds_candidate) {
+            if let (Some((candidate, pending)), Message::Sync { .. }) =
+                (self.candidate.as_mut(), message)
+            {
+                candidate.sync.stated_log = Some(header.log_interval);
+                candidate.sync.measured(rx_ns);
+                *pending = None;
+            }
+            return;
+        }
         // A two-step Sync whose Follow_Up was read first is complete.
         if matches!(message, Message::Sync { .. }) && header.two_step() {
             if let Some(origin) =
@@ -2727,9 +2872,12 @@ impl Follower {
         self.sums = Sums::default();
         self.fit = None;
         self.step_strikes = 0;
-        self.delays.clear();
-        self.delay_ns = None;
-        self.delay_reference = None;
+        self.forget_delay();
+        if let Some(by_address) = &mut self.by_address {
+            by_address.too_long = 0;
+            by_address.syncs.clear();
+            by_address.exchanges.clear();
+        }
         // A master followed afresh states its own interval.
         self.delay_interval_ns = DELAY_REQ_START_NS;
         self.agreed_at = None;
@@ -2824,6 +2972,7 @@ impl Follower {
                 self.agreed_at = None;
                 self.unlocked_samples = 0;
                 self.far_windows = 0;
+                self.doubt_delay(false);
                 // Measured from here on as when locking; this one too.
                 return false;
             }
@@ -2893,6 +3042,9 @@ impl Follower {
         let fresh = !self.ever_agreed;
         let window_start = self.samples.len() - LOCK_SAMPLES;
         let fit = self.fit.expect("residuals need a fit");
+        if let Some(doubt) = self.by_address.as_mut().and_then(|b| b.doubted.as_mut()) {
+            doubt.window_ns = self.samples[window_start].0;
+        }
         let mut index = 0;
         self.samples.retain(|&(x, y)| {
             let keep = (index >= window_start || !fresh) && near(y.saturating_sub(fit.at(x)));
@@ -2902,9 +3054,11 @@ impl Follower {
         self.sums = Sums::of(self.samples.iter());
         self.fit = Some(self.compute_fit());
         if fresh {
-            self.delays.clear();
-            self.delay_ns = None;
-            self.delay_reference = None;
+            self.forget_delay();
+            self.next_delay_req_ns = self.next_delay_req_ns.min(rx_ns);
+        } else if self.delay_doubted() {
+            // Only what is asked from here on tells of the way as it is.
+            self.pending_delay = None;
             self.next_delay_req_ns = self.next_delay_req_ns.min(rx_ns);
         }
         self.agreed_at = Some(rx_ns);
@@ -3004,6 +3158,12 @@ impl Follower {
             master.sync.measured(rx_ns);
         }
         let y = origin_ns.saturating_sub(rx_ns);
+        if let Some(by_address) = &mut self.by_address {
+            by_address.syncs.push_back((rx_ns, y));
+            if by_address.syncs.len() > LOCK_SAMPLES {
+                by_address.syncs.pop_front();
+            }
+        }
         if let Some(fit) = &self.fit {
             let off_ns = y.saturating_sub(fit.at(rx_ns));
             // Every Sync taken while locked counts towards this clock's
@@ -3187,24 +3347,348 @@ impl Follower {
     /// Records a delay exchange: our request left at `tx_ns` (local time)
     /// and reached the master at `receive_ns` (PTP time).
     fn add_delay(&mut self, receive_ns: i64, tx_ns: i64) {
-        let Some(fit) = self.fit.as_ref().filter(|_| self.agreed_at.is_some()) else {
+        let Some(fit) = self.fit.filter(|_| self.agreed_at.is_some()) else {
             return;
         };
+        let outward_ns = receive_ns.saturating_sub(tx_ns);
+        if self.by_address.is_some() {
+            self.exchanged(&fit, outward_ns, tx_ns);
+            return;
+        }
         // The fit reads (true offset − delay), and the request measures
         // (true offset + delay), so the difference is twice the delay.
-        let delay = receive_ns
-            .saturating_sub(tx_ns)
-            .saturating_sub(fit.at(tx_ns))
-            / 2;
+        let delay = outward_ns.saturating_sub(fit.at(tx_ns)) / 2;
+        if self.note_delay(delay) {
+            self.take_delay(tx_ns, delay);
+        }
+    }
+
+    /// Notes a path delay as it was measured: whether it is one to use.
+    fn note_delay(&mut self, delay: i64) -> bool {
         if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay) {
             self.delay_resps_refused += 1;
-            return;
+            return false;
         }
         self.last_path_delay_ns = Some(delay);
         if delay < 0 {
             self.negative_path_delays += 1;
         }
-        self.take_delay(tx_ns, delay);
+        true
+    }
+
+    /// By address: what an exchange says of the way. `delay` is the path
+    /// delay that makes the time given right by it, and `way` how long the way
+    /// was, where that is one to use: the two are apart while the time given
+    /// has not followed a change yet. It is taken, unless the one held is in
+    /// doubt; one over a way too long counts too, so that a way that has become
+    /// so is not taken for the short one it was.
+    fn judge_delay(&mut self, tx_ns: i64, delay: i64, usable: bool, too_long: bool) {
+        let alike_ns = self.track_ns();
+        let Some(by_address) = &mut self.by_address else {
+            return;
+        };
+        if usable {
+            // The first after a way that was too long is measured against
+            // Syncs that may not have shown the change yet.
+            let after_long = by_address.too_long > 0 && self.delay_ns.is_none();
+            if after_long && by_address.doubted.is_none() {
+                by_address.doubted = Some(Doubt {
+                    shorter: true,
+                    ..Doubt::default()
+                });
+            }
+            by_address.too_long = 0;
+        } else if too_long {
+            by_address.too_long = by_address.too_long.saturating_add(1);
+        }
+        let long_in_a_row = by_address.too_long;
+        let held = self.delay_reference;
+        let bound = self.lock_bound_ns;
+        let agrees = |delay: i64| held.is_some_and(|held| (delay - held).abs() <= bound);
+        let Some(doubt) = &mut by_address.doubted else {
+            if usable {
+                let _ = self.delays.push(tx_ns, delay.max(0));
+                let smallest = self
+                    .fit
+                    .as_ref()
+                    .and_then(|fit| shortest_way(&by_address.exchanges, fit))
+                    .unwrap_or(delay.max(0));
+                if held.is_none() || agrees(smallest) {
+                    self.delay_ns = Some(smallest);
+                    self.delay_reference = held.or(Some(smallest));
+                } else {
+                    // Measured against Syncs that may not have shown the
+                    // change yet: it says that the way is another, not how
+                    // long it is.
+                    self.delays.kept.pop_back();
+                    self.agreed_at = None;
+                    self.unlocked_samples = 0;
+                    self.far_windows = 0;
+                    self.doubt_delay(held.is_some_and(|held| smallest < held));
+                }
+            } else if long_in_a_row as usize >= DELAY_WINDOW {
+                // None of the last sixteen is one to use.
+                self.forget_delay();
+            }
+            return;
+        };
+        let mut late = false;
+        // The master's time is where it was: the way has changed, and this is
+        // how long it is.
+        if let (true, Some(fit), Some(last)) = (usable, &self.fit, by_address.exchanges.back()) {
+            let expected = expected_offset(&by_address.exchanges, tx_ns);
+            let right = last.offset_ns.saturating_sub(fit.at(last.at_ns));
+            if last.at_ns == tx_ns
+                && expected.is_some_and(|expected| (last.offset_ns - expected).abs() <= alike_ns)
+            {
+                self.settle_doubt(&[(tx_ns, right)], bound);
+                return;
+            }
+            // The Delay_Req came when it should have, so the master's time did
+            // not move: it is the Syncs that are late.
+            let this_way = by_address.exchanges.iter().filter(|e| e.this_way);
+            let shortest_ns = this_way.map(|e| e.way_ns).min();
+            late = expected.zip(shortest_ns).is_some_and(|(expected, way_ns)| {
+                (last.offset_ns - expected + last.way_ns - way_ns).abs() <= alike_ns
+            });
+        }
+        if usable && !doubt.shorter && !late && agrees(delay.max(0)) {
+            // The way is as it was: the master's time moved, or it was noise.
+            by_address.doubted = None;
+            self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0)));
+            return;
+        }
+        doubt.since.push((tx_ns, usable.then_some(delay)));
+        if doubt.since.len() < DOUBTED_DELAYS {
+            return;
+        }
+        let since: Vec<_> = std::mem::take(&mut doubt.since)
+            .into_iter()
+            .filter_map(|(at, delay)| Some((at, delay?)))
+            .collect();
+        self.settle_doubt(&since, bound);
+    }
+
+    /// By address, in doubt and so without a lock: the path delay is the
+    /// shortest of these, or none. Beyond `bound` from the one held it is that
+    /// of another way, and the Syncs of the way before go: a line through both
+    /// has a drift that is no clock's.
+    fn settle_doubt(&mut self, delays: &[(i64, i64)], bound: i64) {
+        let held = self.delay_reference;
+        let window_ns = self
+            .by_address
+            .as_ref()
+            .and_then(|b| b.doubted.as_ref())
+            .map_or(0, |doubt| doubt.window_ns);
+        self.start_way(delays);
+        let (Some(held), Some(delay), Some(&(at_ns, _))) = (held, self.delay_ns, delays.last())
+        else {
+            return;
+        };
+        if (delay - held).abs() <= bound {
+            return;
+        }
+        self.delay_change = Some((held, delay));
+        self.delay_changed_at = Some(at_ns);
+        while self.samples.len() > LOCK_SAMPLES && self.samples[0].0 < window_ns {
+            self.samples.pop_front();
+        }
+        self.sums = Sums::of(self.samples.iter());
+        let fit = self.compute_fit();
+        self.fit = Some(fit);
+        let exchanges = self.by_address.as_ref().map(|b| &b.exchanges);
+        let delay = exchanges.and_then(|exchanges| shortest_way(exchanges, &fit));
+        self.delay_ns = delay.or(self.delay_ns);
+        self.delay_reference = self.delay_ns;
+    }
+
+    /// By address: these path delays (local time, delay) are those of the way
+    /// as it is; none before them counts.
+    fn start_way(&mut self, delays: &[(i64, i64)]) {
+        self.forget_delay();
+        for &(at_ns, delay) in delays {
+            let smallest = self.delays.push(at_ns, delay.max(0));
+            self.delay_ns = Some(smallest);
+            self.delay_reference = Some(smallest);
+            if let Some(by_address) = &mut self.by_address {
+                for exchange in &mut by_address.exchanges {
+                    exchange.this_way |= exchange.at_ns == at_ns;
+                }
+            }
+        }
+    }
+
+    /// How far from one another the offsets of two exchanges may be and say the
+    /// same: [`TRACK_NS`], and more on a noisy way.
+    fn track_ns(&self) -> i64 {
+        (self.lock_bound_ns / 4).max(TRACK_NS)
+    }
+
+    /// By address: an exchange. `outward_ns` is the master's time at which the
+    /// Delay_Req came less the local time `tx_ns` it left at. The shortest of
+    /// the Syncs about it, each taken to `tx_ns` by the drift of the fit, and it
+    /// together give the length of the way and, whatever that is, the offset, if
+    /// it is alike in both directions.
+    fn exchanged(&mut self, fit: &Fit, outward_ns: i64, tx_ns: i64) {
+        let given = self
+            .delay_ns
+            .filter(|_| self.locked())
+            .map(|held| fit.at(tx_ns).saturating_add(held));
+        let alike_ns = self.track_ns();
+        let Some(by_address) = &mut self.by_address else {
+            return;
+        };
+        let near = |&&(at, _): &&(i64, i64)| (at - tx_ns).abs() <= TRACK_SYNCS_NS;
+        let then = |&(at, y): &(i64, i64)| {
+            y.saturating_add((tx_ns.saturating_sub(at) as f64 * fit.drift) as i64)
+        };
+        let shortest = by_address.syncs.iter().filter(near).map(then).max();
+        let Some(inward) = shortest.or(by_address.syncs.back().map(then)) else {
+            return;
+        };
+        let way = outward_ns.saturating_sub(inward) / 2;
+        let offset_ns = inward.saturating_add(way);
+        let agreed = given.is_some_and(|given| (offset_ns - given).abs() <= alike_ns);
+        let exchanges = &mut by_address.exchanges;
+        if let Some(expected) = expected_offset(exchanges, tx_ns) {
+            let elsewhere = (offset_ns - expected).abs() > 2 * alike_ns;
+            let given_is_there = given.is_some_and(|given| (given - expected).abs() <= alike_ns);
+            // Agreeing with the time given, and elsewhere than those before:
+            // the master's time moved. And where neither is where those before
+            // say, and a few in a row say the same, those are of no more use.
+            let last = || exchanges.iter().rev().take(LOCK_AGREEING / 2);
+            let alike = last().count() == LOCK_AGREEING / 2
+                && last().all(|e| (e.offset_ns - offset_ns).abs() <= alike_ns);
+            if elsewhere && (agreed || alike && !given_is_there) {
+                for exchange in exchanges.iter_mut() {
+                    exchange.agreed = false;
+                }
+                if alike {
+                    let first = exchanges.len() - LOCK_AGREEING / 2;
+                    for (n, exchange) in exchanges.iter_mut().enumerate() {
+                        exchange.agreed = n >= first;
+                    }
+                }
+            }
+        }
+        exchanges.push_back(Exchange {
+            at_ns: tx_ns,
+            offset_ns,
+            way_ns: way,
+            drift: fit.drift,
+            agreed,
+            this_way: false,
+        });
+        if exchanges.len() > DELAY_WINDOW {
+            exchanges.pop_front();
+        }
+        let usable = (-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&way);
+        if let Some(last) = exchanges.back_mut() {
+            last.this_way = usable;
+        }
+        self.note_delay(way);
+        let delay = offset_ns.saturating_sub(fit.at(tx_ns));
+        self.judge_delay(tx_ns, delay, usable, way > MAX_PATH_DELAY_NS);
+        if usable {
+            self.track(tx_ns);
+        }
+    }
+
+    /// By address: whether the time given has been drawn away from the
+    /// master's by a way that changed by less than the Syncs show, several
+    /// times over or little by little. Then this exchange is where those
+    /// before it put the master's time, and the time given is not: the path
+    /// delay makes up for it. Where the exchange itself is elsewhere, one
+    /// direction alone took longer (this side's own busy line, say) and the
+    /// time stays, until all exchanges that are kept say that it is off the
+    /// same way.
+    fn track(&mut self, tx_ns: i64) {
+        if !self.locked() {
+            return;
+        }
+        let alike_ns = self.track_ns();
+        let (Some(fit), Some(held), Some(by_address)) =
+            (self.fit, self.delay_ns, self.by_address.as_mut())
+        else {
+            return;
+        };
+        let exchanges = &mut by_address.exchanges;
+        let Some(&last) = exchanges.back().filter(|e| e.at_ns == tx_ns) else {
+            return;
+        };
+        // The path delay that would make the time given right.
+        let right = |e: &Exchange| e.offset_ns.saturating_sub(fit.at(e.at_ns));
+        if let Some(expected) = expected_offset(exchanges, tx_ns) {
+            let given_off = fit.at(tx_ns).saturating_add(held) - expected;
+            let exchange_off = last.offset_ns - expected;
+            if given_off.abs() > alike_ns && 3 * exchange_off.abs() <= given_off.abs() {
+                if let Some(last) = exchanges.back_mut() {
+                    last.agreed = true;
+                }
+                self.take_way(&[(tx_ns, right(&last))]);
+            }
+            return;
+        }
+        let off = |e: &Exchange| right(e) - held;
+        let all_off = exchanges.iter().all(|e| off(e) > alike_ns)
+            || exchanges.iter().all(|e| off(e) < -alike_ns);
+        if exchanges.len() == DELAY_WINDOW && all_off {
+            let all: Vec<_> = exchanges.iter().map(|e| (e.at_ns, right(e))).collect();
+            self.take_way(&all);
+        }
+    }
+
+    /// By address, while locked: as [`Follower::start_way`]. A move of the time
+    /// given beyond the lock's bound is a new lock.
+    fn take_way(&mut self, delays: &[(i64, i64)]) {
+        let held = self.delay_ns;
+        self.start_way(delays);
+        let (Some(held), Some(smallest), Some(&(at_ns, _))) = (held, self.delay_ns, delays.last())
+        else {
+            return;
+        };
+        if (smallest - held).abs() > self.lock_bound_ns {
+            self.delay_change = Some((held, smallest));
+            self.delay_changed_at = Some(at_ns);
+            self.agreed_at = None;
+            self.unlocked_samples = 0;
+            self.far_windows = 0;
+            // The next exchange, on the fit the lock is claimed with, says
+            // whether it still holds.
+            self.doubt_delay(false);
+        }
+    }
+
+    /// The path delay goes: the next measured is the one used.
+    fn forget_delay(&mut self) {
+        self.delays.clear();
+        self.delay_ns = None;
+        self.delay_reference = None;
+        if let Some(by_address) = &mut self.by_address {
+            by_address.doubted = None;
+            for exchange in &mut by_address.exchanges {
+                exchange.this_way = false;
+            }
+        }
+    }
+
+    /// By address, when the lock is withdrawn as the Syncs, or the path
+    /// delay, moved; `shorter` as in [`Doubt`].
+    fn doubt_delay(&mut self, shorter: bool) {
+        let held = self.delay_ns.is_some();
+        if let Some(by_address) = self.by_address.as_mut().filter(|_| held) {
+            by_address.doubted = Some(Doubt {
+                shorter,
+                ..Doubt::default()
+            });
+            self.pending_delay = None;
+        }
+    }
+
+    fn delay_doubted(&self) -> bool {
+        self.by_address
+            .as_ref()
+            .is_some_and(|by_address| by_address.doubted.is_some())
     }
 
     /// A link delay measured by the port's peer delay mechanism at
@@ -3348,6 +3832,45 @@ impl Follower {
                 });
             }
         }
+        // By address, one that is not measured any more is not believed for
+        // ever: the way may have changed by less than the Syncs show.
+        if self.by_address.is_some()
+            && self
+                .delays
+                .newest_ns()
+                .is_some_and(|at| now_local_ns.saturating_sub(at) > DELAY_KEPT_NS)
+        {
+            self.forget_delay();
+        }
+        // Nor is a clock that has gone quiet called locked for longer than its
+        // granted intervals say. The time-outs above grow with the gaps that
+        // loss made, as by multicast nobody knows the interval for certain.
+        if self.by_address.is_some() {
+            let (profile, receipt) = (self.profile, self.receipt_timeout);
+            if let Some(master) = self.master.as_mut() {
+                let quiet = |since: i64, most: i64| now_local_ns.saturating_sub(since) > most;
+                let log = master.interval.log;
+                if quiet(
+                    master.last_seen_ns,
+                    receipt_timeout_ns(profile, receipt, log),
+                ) && quiet(
+                    master.sync.last_ns,
+                    sync_timeout_ns(master.sync.stated_log.unwrap_or(0)),
+                ) {
+                    master.sync.silent = true;
+                }
+            }
+        }
+        // By address, with nobody left to follow, whoever was barred is heard:
+        // it may be good again, and is no worse than none.
+        if self.by_address.is_some()
+            && self.master.is_none()
+            && self.best_foreign(now_local_ns).is_none()
+        {
+            for bar in &mut self.barred {
+                bar.until_ns = bar.until_ns.min(now_local_ns);
+            }
+        }
         self.count_missing(now_local_ns);
         self.master.as_ref()?;
         // A P2P port sends no Delay_Req: its delay is the link's.
@@ -3357,6 +3880,12 @@ impl Follower {
         if self.fit.is_none() || now_local_ns < self.next_delay_req_ns {
             return None;
         }
+        // Followed by address, a master is asked only while it has granted
+        // answers, and at the interval it granted.
+        let granted_ns = match &self.by_address {
+            None => None,
+            Some(by_address) => Some(delay_req_interval_ns(by_address.granted?)),
+        };
         // Only one request is tracked: a short draw waits for the last
         // one's answer, up to [`DELAY_RESP_PATIENCE_NS`]; then it goes at once.
         if self
@@ -3367,7 +3896,11 @@ impl Follower {
         }
         // No path delay held yet: ask again within 1 s if this one's
         // response is lost.
-        let wait_ns = if self.delay_ns.is_none() && self.early_delay_req {
+        let wait_ns = if let Some(granted_ns) = granted_ns {
+            // Within 30 % of the interval granted, and that on average
+            // (IEEE 1588-2019 16.1.1): 0.8 to 1.2 of it.
+            granted_ns * 4 / 5 + self.draw_delay_req_wait(granted_ns / 5)
+        } else if self.delay_ns.is_none() && self.early_delay_req {
             self.delay_interval_ns.min(DELAY_REQ_START_NS)
         } else {
             // Spread at random, with the interval as the mean (IEEE
@@ -3394,8 +3927,91 @@ impl Follower {
     pub(crate) fn delay_req_due_ns(&self) -> Option<i64> {
         (self.master.is_some()
             && self.mechanism == crate::peer_delay::DelayMechanism::E2E
+            && self.by_address.as_ref().is_none_or(|b| b.granted.is_some())
             && self.fit.is_some())
         .then_some(self.next_delay_req_ns)
+    }
+
+    /// For a clock that follows by address ([`crate::ptp_unicast`]):
+    /// whether the master followed has granted answers to Delay_Reqs, and
+    /// at which interval (log seconds). None is sent without.
+    pub(crate) fn set_delay_contract(&mut self, granted: Option<i8>) {
+        self.by_address.get_or_insert_default().granted = granted;
+    }
+
+    /// Whether the master waiting to take over is to wait although its
+    /// Syncs come, as nothing says yet that a path delay to it can be
+    /// measured.
+    pub(crate) fn hold_candidate(&mut self, holds: bool) {
+        self.by_address.get_or_insert_default().holds_candidate = holds;
+    }
+
+    /// Whether a path delay is held, and not in doubt.
+    pub(crate) fn has_delay(&self) -> bool {
+        self.delay_ns.is_some() && !self.delay_doubted()
+    }
+
+    /// How long ago a path delay was last measured, while one is held.
+    pub(crate) fn delay_age_ns(&self, now_ns: i64) -> Option<i64> {
+        let at = self.delays.newest_ns()?;
+        Some(now_ns.saturating_sub(at).max(0))
+    }
+
+    /// Whether the way to the master followed is too long to take its time
+    /// over.
+    pub(crate) fn way_too_long(&self) -> bool {
+        self.delay_ns.is_none()
+            && self
+                .by_address
+                .as_ref()
+                .is_some_and(|by_address| by_address.too_long >= TOO_LONG_DELAYS)
+    }
+
+    /// Leaves the master followed, from which no time can be taken, for
+    /// another qualified one, if there is one, and bars it for a while like
+    /// one that sends no Sync. Gives whether it did.
+    pub(crate) fn give_up_for_another(&mut self, now_ns: i64) -> bool {
+        if self.candidate.is_none() && self.best_foreign(now_ns).is_none() {
+            return false;
+        }
+        let Some(left) = self.master.take() else {
+            return false;
+        };
+        self.reset_measurements();
+        self.bar(left.port, now_ns);
+        self.follow_next(now_ns);
+        true
+    }
+
+    /// The master waiting to take over gives no time either: it is barred.
+    pub(crate) fn refuse_candidate(&mut self, now_ns: i64) {
+        if let Some((candidate, _)) = self.candidate.take() {
+            self.bar(candidate.port, now_ns);
+        }
+    }
+
+    /// The sequenceId of the last Delay_Req made, and going on from
+    /// another (7.3.7: one pool an address).
+    pub(crate) fn delay_sequence(&self) -> u16 {
+        self.delay_sequence
+    }
+
+    pub(crate) fn set_delay_sequence(&mut self, last: u16) {
+        self.delay_sequence = last;
+    }
+
+    /// Stops following `port`, which withdrew its time, if another
+    /// qualified master is there to follow at once; otherwise it is kept
+    /// until its receipt time-out, as one that went quiet.
+    pub(crate) fn leave_for_another(&mut self, port: PortIdentity, now_ns: i64) {
+        self.foreign.retain(|f| f.port != port);
+        if self.candidate_port() == Some(port) {
+            self.candidate = None;
+        }
+        let followed = self.master.as_ref().is_some_and(|m| m.port == port);
+        if followed && (self.candidate.is_some() || self.best_foreign(now_ns).is_some()) {
+            self.leave_master(now_ns);
+        }
     }
 
     /// The wait to the next Delay_Req: uniform from 0 to twice `interval_ns`,
@@ -3598,7 +4214,7 @@ impl Follower {
         self.master.as_ref().is_some_and(|m| !m.sync.silent)
             && self.samples.len() >= LOCK_SAMPLES
             && self.agreed_at.is_some()
-            && self.delay_ns.is_some()
+            && self.has_delay()
     }
 
     /// Syncs from the master followed dropped unmeasured since this

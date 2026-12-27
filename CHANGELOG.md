@@ -13,6 +13,119 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.17 (2026-12-26)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.17. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.16 of its crates, or any later
+0.1, and is built and tested with 0.1.0-beta.16. Nothing breaks (checked
+with `cargo semver-checks` against 0.1.0-beta.16: no break found). Update
+from 0.1.0-beta.16 as it is.
+
+What is in it, what one hears and sees first:
+
+- **PTP by address (off unless asked for).** For a machine that no PTP
+  multicast reaches, as behind a router: `--ptp-unicast-master ADDR` asks a
+  clock at an address for its time, and `--ptp-unicast-serve` gives this
+  machine's time to those that ask. Without the flags nothing changes on the
+  wire. Limits: IPv4 only; tried between two subnets against linuxptp 4.4 on
+  one computer, not against a grandmaster of another make; with a route that
+  changes every 5 s and one Sync a second, the time was (in simulation) over
+  1 ms off for 9 % of the time and 9 ms at worst, with 8 Syncs a second for
+  0.6 % and 3.6 ms (`docs/how-it-works.md`).
+- **A unicast send stops when its receiver is gone** (AES67-2023 6.3), and
+  goes on by itself when it is back. Both ends send RTCP reports on unicast
+  streams about every 5 s. `--keep-alive watch` never stops, `--keep-alive
+  off` is as before. A machine that is there but never says a port is closed
+  (many firewalls) is sent to on and on.
+- **A link over a long line follows the other end to a new address.** A
+  round trip of 50 ms or more used to lose the sound one way for 2 to 31 s
+  when a router gave a new port; that needs Anyway Base 0.1.0-beta.16. A link
+  that has just begun asks for a lost packet after 3 to 4 ms, not 160 ms.
+- **A change of a relay's taps has no gap** when the source runs.
+- **A sound thread is never held by a terminal:** the sound libraries print
+  nothing from a device thread.
+- **A debug build of `anyway.exe` runs on Windows.** It overflowed the main
+  thread's 1 MiB stack before it read an argument (even `--version`); the
+  command now runs on a thread with 16 MiB. The release build, which is what
+  is published, was not affected.
+
+Known limits are given in each entry, as the branches say them.
+
+### Added: PTP by address
+
+For a machine that no PTP multicast reaches, as behind a router
+(`anyway-stream`, `anyway-cli`). Off unless asked for; without it nothing
+changes on the wire. Needs `anyway-stream-proto`
+0.1.0-beta.16 (`ptp::signaling`).
+
+- `anyway ptp`, `receive` and `send` take `--ptp-unicast-master ADDR`, up to
+  8 times: the clocks at these addresses are asked for their time (IEEE
+  1588-2019 16.1, 17.4) and the best is followed. The machine then gives no
+  time to others, and says so as it starts. `anyway ptp` says of each address
+  what it does. IPv4 only.
+- The same commands take `--ptp-unicast-serve`: while this machine's clock
+  leads, it gives its time to machines on its own subnet that ask by address,
+  and to those listed with `--ptp-unicast-client ADDR` beyond it. Multicast
+  goes on beside it, message for message as before.
+- A clock that stops answering Delay_Reqs, one over 10 ms away, and one the way
+  to which changes, do not keep the lock on a path delay that no longer holds,
+  and are left for another that is there. The rules are in `docs/how-it-works.md`.
+- Clients get the time at which a Sync left, also when it waited in the queue of
+  a busy link (Linux, where the driver stamps). What somebody can make the clock
+  send by forging an address is in `docs/trust-and-the-network.md`, with figures.
+- In the library `PtpConfig::unicast`, `PtpService::unicast_status()` and
+  `unicast_serving()`; new module `ptp_unicast`; `Transmit::to`;
+  `Sent::UnicastSync`; `timestamping::Refusal::ByAddress`.
+- `anyway ptp --measure` has `minus_system_tai_ns`: the time given less the
+  system's own.
+- Tried between two subnets against linuxptp 4.4 (`scripts/unicast-ptp-lab.sh`),
+  on one computer. Not tried: a grandmaster of another make, macOS, Windows.
+
+### Fixed: the libraries print nothing on a sound thread
+
+- **Fixed** (`anyway-stream-audio`): the error callback of a capture started by `start_capture` wrote the device's error on stderr, on the device's thread. A terminal that is full or paused held that thread up, and a closed stderr made `eprintln!` panic. The error is counted for the input's priority watch, as before, and written nowhere.
+- **Fixed** (`anyway-card`, macOS): the sound card library wrote "Core Audio answered ... requests for the card's memory with values meant for other requests" on stderr once per process. It no longer writes; the caller has `AccessError::AnswerNotForUs`, and `AttachError::AnswerNotForUs` says the same words when displayed.
+
+### Fixed: a change of a relay's taps had a gap of a packet or two
+
+- **Fixed** (`anyway-stream`): `RelayControl::set` took a source that runs for one that had stopped, until its next
+  packet: the channel fell to silence for about 2 ms, up to 7 ms with packets of 4 ms. A tap taken less than a
+  second before it is set, whose source has brought something since, is now heard at once. So take the new
+  tap the shift and a packet before you set it. One set later than that, or whose source brought nothing, is
+  silent until something new comes, as before.
+
+### Fixed: a link that had just begun could ask late for what was lost
+
+- **Fixed** (`anyway-stream`): in the first moments of a link its round trip is not known yet, and 100 ms was
+  taken for it. On a line that is quicker than that, a copy of a lost packet could be taken for a packet out of
+  order. The link then waited up to 160 ms before it asked for a lost packet, for the next 10 to 20 s, and a
+  copy that was lost too was not asked for in time: a break of a millisecond or more in the audio. It asks
+  after 3 to 4 ms now, as it does later.
+
+### Added: a unicast send stops when its receiver is gone (AES67-2023 6.3)
+
+- **Changed** `anyway send --dest <unicast address>`: it watches the receiver,
+  stops within 60 s when it can tell that it is gone, asks for it every 2 s,
+  and goes on by itself when it is heard. A machine that is there but never says
+  that a port is closed (many firewalls) is sent to on and on. Before, it sent for ever. A receiver never heard is still sent
+  to, now with a warning; `--conformance aes67=strict` gives it up.
+  `--keep-alive watch` never stops, `--keep-alive off` is as before.
+- **Added** RTCP reports on unicast streams, both ways, about every 5 s, on the
+  port after the stream's (`--rtcp off` on `send` and `receive`). None on
+  multicast streams. A receiver's firewall has to let that port in; without it
+  the sender goes by pings and refused ports.
+- **Added** (`anyway-stream`) the module `keepalive`; `SendConfig::keep_alive`
+  and `reports`; `SendSession::keep_alive`, `stopped` and
+  `leg_stopped_packets`; `Sent::stopped`; `ReceiveOptions::no_reports`. A
+  unicast `SendSession` now has a thread of its own for each leg. In the
+  library nothing stops unless asked: `KeepAlive::Watch` is the default,
+  `KeepAlive::Stop` is what the command uses.
+- Tried on Linux, between Anyway Stream programs. On one real Windows 11 machine,
+  pings and refused ports within the machine itself. On macOS they are built and
+  not tried.
+
 ## Anyway Stream 0.1.0-beta.16 (2026-12-26)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
