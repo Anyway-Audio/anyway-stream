@@ -37,6 +37,8 @@
 //!   timestamps stop agreeing with it (a sender restarted on a new one)
 //! * [`media_clock`]: what a description says a stream's media clock is
 //!   (`mediaclk:direct=` or `mediaclk:sender`)
+//! * [`foot`] and [`ptp_look`]: a computer in two networks: sockets held to one
+//!   of them, and who gives the time in each
 //! * [`link_session`]: an audio link between two sites over a private network or
 //!   a VPN, with lost packets asked for again
 //!
@@ -58,6 +60,7 @@ pub mod delivery;
 pub mod describe_server;
 pub mod discovery;
 pub mod follower;
+pub mod foot;
 mod frame_guard;
 mod identity_claim;
 #[cfg(feature = "test-hooks")]
@@ -79,8 +82,11 @@ pub mod passed_on;
 pub mod peer_delay;
 pub mod phc_tools;
 pub mod playout;
+mod ptp_heard;
+pub mod ptp_look;
 mod ptp_management;
 mod ptp_neighbour;
+mod ptp_path_trace;
 pub mod ptp_service;
 pub mod ptp_unicast;
 pub mod ravenna;

@@ -40,6 +40,7 @@ use anyway_stream_proto::dns::{self, Message, Name, RecordData};
 use anyway_stream_proto::rtsp;
 use anyway_stream_proto::sdp::{LeftOut, Sdp, StreamInfo};
 
+use crate::foot::Foot;
 use crate::net::{self, local_now_ns};
 
 const SECOND_NS: i64 = 1_000_000_000;
@@ -801,6 +802,18 @@ const RTSP_PORT: u16 = 554;
 /// included: connecting, sending and reading the answer together, not each
 /// read.
 pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
+    fetch(url, timeout, None)
+}
+
+/// As [`describe_url`], through one interface of this computer, whatever the
+/// routing table says: of two devices with one address in two networks, the
+/// one in that network answers. The URL is to give the device's address: a
+/// name is refused, since the system would look it up in any network.
+pub fn describe_url_through(foot: &Foot, url: &str, timeout: Duration) -> io::Result<String> {
+    fetch(url, timeout, Some(foot))
+}
+
+fn fetch(url: &str, timeout: Duration, foot: Option<&Foot>) -> io::Result<String> {
     let deadline = std::time::Instant::now() + timeout;
     let left = || {
         deadline
@@ -821,15 +834,24 @@ pub fn describe_url(url: &str, timeout: Duration) -> io::Result<String> {
     }
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address");
     let mut connected = None;
-    let addresses = match host.parse::<std::net::Ipv4Addr>() {
-        Ok(ip) => vec![SocketAddr::from((ip, port))],
-        Err(_) => {
-            let host_port = (host.to_string(), port);
-            resolve_within(left()?, move || host_port.to_socket_addrs())?
-        }
-    };
+    let addresses =
+        match host.parse::<std::net::Ipv4Addr>() {
+            Ok(ip) => vec![SocketAddr::from((ip, port))],
+            Err(_) if foot.is_some() => return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a description is fetched in one network by the device's address, not by its name",
+            )),
+            Err(_) => {
+                let host_port = (host.to_string(), port);
+                resolve_within(left()?, move || host_port.to_socket_addrs())?
+            }
+        };
     for address in addresses.into_iter().filter(SocketAddr::is_ipv4) {
-        match TcpStream::connect_timeout(&address, left()?) {
+        let stream = match (foot, address) {
+            (Some(foot), SocketAddr::V4(to)) => foot.connect(to, left()?),
+            _ => TcpStream::connect_timeout(&address, left()?),
+        };
+        match stream {
             Ok(stream) => {
                 connected = Some(stream);
                 break;

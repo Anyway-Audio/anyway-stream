@@ -12,6 +12,7 @@ mod card_report;
 mod conformance;
 mod delivery_report;
 mod doctor;
+mod join;
 mod lines;
 mod link;
 mod link_status;
@@ -522,6 +523,16 @@ enum Command {
         measure: bool,
         #[command(subcommand)]
         query: Option<PtpCommand>,
+    },
+    /// Look at the PTP clocks of two networks this computer stands in, the
+    /// one of --interface and the one of --lead-on: who leads in each, how
+    /// far their times are apart, and which clock the second would follow if
+    /// it were given the first's time. Listens for 6 s or more and sends no
+    /// PTP message. Linux so far
+    PtpLook {
+        /// Address of the interface in the second network
+        #[arg(long, value_name = "ADDR")]
+        lead_on: Ipv4Addr,
     },
     /// Receive a stream and report its health, optionally recording it
     Receive {
@@ -1306,6 +1317,7 @@ fn run(mut cli: Cli) -> Result<()> {
             },
             json,
         ),
+        Command::PtpLook { lead_on } => join::look(interface, lead_on, domain, stopped),
         Command::Ptp {
             seconds, measure, ..
         } => ptp(interface, options, seconds, measure),

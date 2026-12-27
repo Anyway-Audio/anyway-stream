@@ -13,6 +13,21 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: a look at the clocks of two networks
+
+For a computer that stands in two networks (`anyway-stream`, `anyway-cli`).
+Linux so far: elsewhere it is refused, and says so.
+
+- `anyway ptp-look --interface A --lead-on B` listens in both and says who
+  leads in each, how far their times are apart, and which clock the second
+  network would follow if it were given the first's time. What it compares is
+  what would be sent: one step more, and no better than within 1 ms. It sends
+  no PTP message.
+- In the library: `foot::Foot`, an interface with sockets held to it, so that
+  two networks with the same addresses are not mixed up; `ptp_look::PtpLook`,
+  `LeaderSeen` and `Winner`; `ravenna::describe_url_through`, which fetches a
+  description through one interface.
+
 ### Added: PTP by address
 
 For a machine that no PTP multicast reaches, as behind a router

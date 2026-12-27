@@ -351,6 +351,23 @@ anyway ptp query --to 192.0.2.20 default parent    # one clock, two data sets
 anyway --domain 110 ptp query port --json          # domain 110, as JSON
 ```
 
+## `anyway ptp-look --lead-on <ADDR>`
+
+For a computer that stands in two networks: who leads in each, how far
+the two times are apart, and which clock the second network would follow if
+it were given the first's time. The first network is that of
+`--interface`, the second that of the interface with the address
+`--lead-on`. It listens for 6 s (up to 48 s for a clock that announces
+seldom) and sends no PTP message. Linux so far.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--lead-on <ADDR>` | required | The address of the interface in the second network. |
+
+```
+anyway ptp-look --interface 192.0.2.5 --lead-on 198.51.100.5
+```
+
 ## `anyway receive [STREAM]`
 
 Receives a stream and reports its health. `STREAM` is part of the stream's
