@@ -5,14 +5,14 @@
 //! says who gives the time in each, and what would happen if the first's were
 //! given to the other; it only listens. `anyway ptp --lead-on` gives it.
 
-use std::io::BufRead;
+use std::io::{BufRead, BufReader};
 use std::net::Ipv4Addr;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use anyway_stream::foot::{Foot, LINUX_SO_FAR};
 use anyway_stream::leading_port::{
-    Answer, ComesBack, LeadConfig, LeadRefusal, LeadStatus, LeadWhy, Question,
+    Answer, ComesBack, LeadConfig, LeadRefusal, LeadState, LeadStatus, LeadWhy, Question,
 };
 use anyway_stream::net::LinkKind;
 use anyway_stream::proto::ptp::ClockIdentity;
@@ -147,6 +147,7 @@ pub(crate) struct LeadOn {
 pub(crate) struct Joined {
     port: LeadingPort,
     cursor: u64,
+    /// The question as it was printed: what an answer is to.
     asked: Option<Question>,
     also: Option<String>,
     answers: mpsc::Receiver<String>,
@@ -172,9 +173,12 @@ impl Joined {
         std::thread::Builder::new()
             .name("answers".into())
             .spawn(move || {
-                for line in std::io::stdin().lock().lines().map_while(|line| line.ok()) {
-                    if said.send(line).is_err() {
-                        break;
+                let mut input = BufReader::new(std::io::stdin());
+                while !input.buffer().is_empty() || in_front() {
+                    let mut line = String::new();
+                    match input.read_line(&mut line) {
+                        Ok(1..) if said.send(line).is_ok() => {}
+                        _ => break,
                     }
                 }
             })?;
@@ -187,14 +191,26 @@ impl Joined {
         })
     }
 
-    /// What is new, as lines; takes the answers typed since.
+    /// What is new, as lines; takes the answers typed since. They are to what
+    /// was printed before: taken first, so that none is to a question that
+    /// nobody has read.
     pub(crate) fn lines(&mut self) -> Vec<String> {
         let mut lines = Vec::new();
+        while let Ok(typed) = self.answers.try_recv() {
+            let state = self.port.status().state;
+            let answer = answer_to(typed.trim(), self.asked, state);
+            match answer.map(|answer| self.port.answer(answer)) {
+                Ok(true) => {}
+                Ok(false) => lines.push("  that is not what is asked now".to_string()),
+                Err(why) => lines.push(why.to_string()),
+            }
+        }
         let status = self.port.status();
         for change in self.port.changes(&mut self.cursor) {
             lines.push(format!("other network: {}", why_words(change.why, &status)));
         }
-        if self.asked.map(kind) != status.asks.map(kind) {
+        // Also when only the figure is another one: a yes is to what is read.
+        if self.asked != status.asks {
             if let Some(question) = status.asks {
                 lines.push(format!("  {} (yes or no)", question_words(question)));
             }
@@ -204,17 +220,6 @@ impl Joined {
         if also != self.also {
             lines.extend(also.clone());
             self.also = also;
-        }
-        while let Ok(answer) = self.answers.try_recv() {
-            let shown_ns = match self.asked {
-                Some(Question::Jump(ns)) => Some(ns),
-                _ => None,
-            };
-            match answer.trim() {
-                "yes" => self.port.answer(Answer::Yes { shown_ns }),
-                "no" => self.port.answer(Answer::NotNow),
-                _ => lines.push("  the answers are yes and no".to_string()),
-            }
         }
         lines
     }
@@ -245,8 +250,51 @@ impl Joined {
     }
 }
 
-fn kind(question: Question) -> std::mem::Discriminant<Question> {
-    std::mem::discriminant(&question)
+/// What was typed, as an answer to the question that was printed.
+fn answer_to(
+    typed: &str,
+    printed: Option<Question>,
+    state: LeadState,
+) -> std::result::Result<Answer, &'static str> {
+    match (typed, printed) {
+        ("yes", Some(question)) => Ok(Answer::Yes(question)),
+        ("yes", None) if state == LeadState::Off => Ok(Answer::Join),
+        ("yes", None) => Err("  nothing is asked"),
+        ("no", _) => Ok(Answer::NotNow),
+        _ => Err("  the answers are yes and no"),
+    }
+}
+
+/// Waits for something to read on standard input, and until it may be read:
+/// in the background of a terminal the system stops a program that reads, and
+/// the clock with it. False when it cannot be told.
+#[cfg(unix)]
+fn in_front() -> bool {
+    loop {
+        // SAFETY: both only ask about the terminal and this process.
+        let (front, own) = unsafe { (libc::tcgetpgrp(0), libc::getpgrp()) };
+        // -1: no terminal, or not this session's. Nobody is stopped then.
+        if front == -1 || front == own {
+            let mut input = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one live pollfd. Not for long: the program may be put in
+            // the background meanwhile.
+            match unsafe { libc::poll(&mut input, 1, 200) } {
+                0 => continue,
+                1.. => return true,
+                _ => return false,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(not(unix))]
+fn in_front() -> bool {
+    true
 }
 
 /// Why the port is in its state, for people.
@@ -313,11 +361,16 @@ fn question_words(question: Question) -> String {
              same?",
             port.clock
         ),
-        Question::Jump(ns) => format!(
-            "The other network's time would jump by {}, and what plays there may stop for a \
-             moment. Go on?",
-            apart(ns)
-        ),
+        Question::Jump(jump) => match jump.ns {
+            Some(ns) => format!(
+                "The other network's time would jump by {}, and what plays there may stop for a \
+                 moment. Go on?",
+                apart(ns)
+            ),
+            None => "The other network's time may jump, by how much is not known, and what \
+                     plays there may stop for a moment. Go on?"
+                .to_string(),
+        },
         Question::OtherNotKnown => {
             "Nothing known was heard: is this still the other network?".to_string()
         }
@@ -353,6 +406,19 @@ mod tests {
     fn a_time_apart_is_said_in_the_unit_that_suits_it() {
         let said = [400, 850_000, -36_000_000, 3_200_000_000].map(apart);
         assert_eq!(said, ["0.4 µs", "850.0 µs", "36.0 ms", "3.2 s"]);
+    }
+
+    #[test]
+    fn a_yes_is_to_the_question_that_was_printed() {
+        let printed = Some(Question::OtherNotKnown);
+        let giving = LeadState::Giving;
+        let yes = answer_to("yes", printed, giving);
+        assert_eq!(yes, Ok(Answer::Yes(Question::OtherNotKnown)));
+        assert!(answer_to("yes", None, giving).is_err());
+        let off = answer_to("yes", None, LeadState::Off);
+        assert_eq!(off, Ok(Answer::Join));
+        assert_eq!(answer_to("no", printed, giving), Ok(Answer::NotNow));
+        assert!(answer_to("y", printed, giving).is_err());
     }
 
     #[test]

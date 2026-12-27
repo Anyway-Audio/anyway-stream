@@ -19,6 +19,36 @@ const ANNOUNCE_LEN: usize = HEADER_LEN + 30;
 /// no use to it, and it keeps what a forger can make it store small.
 pub(crate) const MAX_PATH: usize = 32;
 
+/// Gives `take` each clock of the Announce `message`'s list, as far as it can
+/// be read: `None` if what follows the Announce is cut short.
+fn each_clock(message: &[u8], mut take: impl FnMut(ClockIdentity)) -> Option<()> {
+    let kind = message.first().map(|octet| octet & 0x0f);
+    if kind != Some(ANNOUNCE) {
+        return Some(());
+    }
+    let length = usize::from(u16::from_be_bytes([*message.get(2)?, *message.get(3)?]));
+    let mut rest = message.get(ANNOUNCE_LEN..length.min(message.len()))?;
+    // Four octets are the least a TLV has; fewer are padding.
+    while rest.len() >= 4 {
+        let kind = u16::from_be_bytes([rest[0], rest[1]]);
+        let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+        let value = rest.get(4..4 + length)?;
+        if kind == PATH_TRACE {
+            let (clocks, odd) = value.as_chunks::<8>();
+            clocks
+                .iter()
+                .copied()
+                .map(ClockIdentity)
+                .for_each(&mut take);
+            if !odd.is_empty() {
+                return None;
+            }
+        }
+        rest = &rest[4 + length..];
+    }
+    Some(())
+}
+
 /// What an Announce says of its path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Path(Vec<ClockIdentity>);
@@ -28,27 +58,21 @@ impl Path {
     /// for a list longer than [`MAX_PATH`], or cut short.
     pub(crate) fn of(message: &[u8]) -> Option<Path> {
         let mut path = Vec::new();
-        let kind = message.first().map(|octet| octet & 0x0f);
-        if kind != Some(ANNOUNCE) {
-            return Some(Path(path));
-        }
-        let length = usize::from(u16::from_be_bytes([*message.get(2)?, *message.get(3)?]));
-        let mut rest = message.get(ANNOUNCE_LEN..length.min(message.len()))?;
-        // Four octets are the least a TLV has; fewer are padding.
-        while rest.len() >= 4 {
-            let kind = u16::from_be_bytes([rest[0], rest[1]]);
-            let length = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
-            let value = rest.get(4..4 + length)?;
-            if kind == PATH_TRACE {
-                let (clocks, rest) = value.as_chunks::<8>();
-                if !rest.is_empty() || path.len() + clocks.len() > MAX_PATH {
-                    return None;
-                }
-                path.extend(clocks.iter().copied().map(ClockIdentity));
+        let whole = each_clock(message, |clock| {
+            // One more than is kept says that there are more.
+            if path.len() <= MAX_PATH {
+                path.push(clock);
             }
-            rest = &rest[4 + length..];
-        }
-        Some(Path(path))
+        });
+        (whole.is_some() && path.len() <= MAX_PATH).then_some(Path(path))
+    }
+
+    /// Whether the Announce `message` says that it has come through `clock`,
+    /// however long its list is, and whatever follows the clock in it.
+    pub(crate) fn passed(message: &[u8], clock: ClockIdentity) -> bool {
+        let mut passed = false;
+        each_clock(message, |one| passed |= one == clock);
+        passed
     }
 
     pub(crate) fn has(&self, clock: ClockIdentity) -> bool {
@@ -78,6 +102,26 @@ impl Path {
         let length = message.len() as u16;
         message[2..4].copy_from_slice(&length.to_be_bytes());
     }
+}
+
+/// For tests only, behind the `test-hooks` feature, not a stable interface:
+/// the list of the Announce `message`, if it can be read; whether it has come
+/// through `clock`; and, for a message without anything after its Announce, it
+/// with `path` listed.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn path_for_test(
+    message: &[u8],
+    clock: ClockIdentity,
+    path: &[ClockIdentity],
+) -> (Option<Vec<ClockIdentity>>, bool, Option<Vec<u8>>) {
+    let read = Path::of(message).map(|path| path.0);
+    let listed = (message.len() == ANNOUNCE_LEN).then(|| {
+        let mut message = message.to_vec();
+        Path(path.to_vec()).append(&mut message);
+        message
+    });
+    (read, Path::passed(message, clock), listed)
 }
 
 #[cfg(test)]
@@ -171,6 +215,9 @@ mod tests {
         let mut message = announce();
         long.append(&mut message);
         assert_eq!(Path::of(&message), None);
+        // Though it is not kept, it says whom the time came through.
+        assert!(Path::passed(&message, id(MAX_PATH as u8)));
+        assert!(!Path::passed(&message, id(99)));
         // Whatever comes, and however short, nothing panics.
         for cut in 0..message.len() {
             let _ = Path::of(&message[..cut]);

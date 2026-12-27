@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 
+use crate::clock::ClockModel;
 use crate::proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
 use crate::ptp_path_trace::Path;
 
@@ -29,6 +30,14 @@ const GONE_NS: i64 = 6 * S;
 /// Clocks kept at once, and other devices.
 const CLOCKS: usize = 16;
 const DEVICES: usize = 64;
+
+/// A clock's name, and when it was first and last heard.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Named {
+    pub(crate) name: ClockIdentity,
+    pub(crate) first_ns: i64,
+    pub(crate) last_ns: i64,
+}
 /// What counts as two times and not one, given by two clocks.
 pub(crate) const APART_NS: i64 = 1_000_000;
 
@@ -123,6 +132,17 @@ impl Heard {
         self.syncs.iter().map(|(_, ahead)| *ahead).max()
     }
 
+    /// Its time, as a line from its last Sync on.
+    pub(crate) fn line(&self) -> Option<ClockModel> {
+        let (last, _) = self.syncs.back()?;
+        let ahead = self.ahead_ns()?;
+        Some(ClockModel {
+            local_ref: *last,
+            ptp_ref: last.saturating_add(ahead),
+            drift: 0.0,
+        })
+    }
+
     /// Whether it has gone: nobody would follow it any more. Its Announces
     /// have timed out, or its Syncs stopped as long ago.
     pub(crate) fn gone(&self, now_ns: i64) -> bool {
@@ -147,7 +167,7 @@ pub(crate) struct Clocks {
     domain: u8,
     heard: Vec<Heard>,
     /// Clocks that asked for a delay: devices that follow somebody.
-    devices: Vec<ClockIdentity>,
+    devices: Vec<Named>,
     /// The PTP domain, and when, of the last Announce of another domain, and
     /// how many came.
     other_domain: Option<(u8, i64, u32)>,
@@ -192,7 +212,7 @@ impl Clocks {
                 if announce.steps_removed >= 255 {
                     return None;
                 }
-                let heard = self.of(header.source, at_ns)?;
+                let heard = self.of(header.source, Some(announce), at_ns)?;
                 // A copy of the last one says nothing new.
                 if heard.sequence.replace(header.sequence_id) == Some(header.sequence_id) {
                     return None;
@@ -212,7 +232,7 @@ impl Clocks {
             Message::Sync { origin_ns } => {
                 let correction = header.correction_ns();
                 let two_step = header.two_step();
-                let heard = self.of(header.source, at_ns)?;
+                let heard = self.of(header.source, None, at_ns)?;
                 if !two_step {
                     heard.sync(at_ns, origin_ns.saturating_add(correction));
                     return None;
@@ -227,7 +247,7 @@ impl Clocks {
             }
             Message::FollowUp { precise_origin_ns } => {
                 let ptp_ns = precise_origin_ns.saturating_add(header.correction_ns());
-                let heard = self.of(header.source, at_ns)?;
+                let heard = self.of(header.source, None, at_ns)?;
                 match heard.waiting_sync.take() {
                     Some((sequence, sync_ns, correction)) if sequence == header.sequence_id => {
                         heard.sync(sync_ns, ptp_ns.saturating_add(correction));
@@ -237,27 +257,42 @@ impl Clocks {
             }
             Message::DelayReq { .. } => {
                 let clock = header.source.clock;
-                if self.devices.len() < DEVICES && !self.devices.contains(&clock) {
-                    self.devices.push(clock);
+                if let Some(known) = self.devices.iter_mut().find(|d| d.name == clock) {
+                    known.last_ns = at_ns;
+                    return None;
                 }
+                if self.devices.len() >= DEVICES {
+                    // The one heard longest ago gives way: a device that is
+                    // there asks again.
+                    let last = self.devices.iter().enumerate();
+                    let (at, _) = last.min_by_key(|(_, device)| device.last_ns)?;
+                    self.devices.swap_remove(at);
+                }
+                self.devices.push(Named {
+                    name: clock,
+                    first_ns: at_ns,
+                    last_ns: at_ns,
+                });
             }
             _ => {}
         }
         None
     }
 
-    /// The clock at `port`, new if there is room. When full, one that does
-    /// not count gives way, the one heard longest ago first: a flood of
-    /// names does not push out a clock that is there.
-    fn of(&mut self, port: PortIdentity, now_ns: i64) -> Option<&mut Heard> {
+    /// The clock at `port`, which `says` this if it is an Announce; new if
+    /// there is room, or another gives way ([`Clocks::gives_way`]).
+    fn of(
+        &mut self,
+        port: PortIdentity,
+        says: Option<&Announce>,
+        now_ns: i64,
+    ) -> Option<&mut Heard> {
         let known = self.heard.iter().position(|h| h.port == port);
         let at = match known {
             Some(at) => at,
             None => {
                 if self.heard.len() >= CLOCKS {
-                    let loose = |h: &(usize, &Heard)| !h.1.counts(now_ns);
-                    let heard = self.heard.iter().enumerate();
-                    let (at, _) = heard.filter(loose).min_by_key(|(_, h)| h.last_ns)?;
+                    let at = self.gives_way(port, says, now_ns)?;
                     self.heard.swap_remove(at);
                 }
                 self.heard.push(Heard::new(port, now_ns));
@@ -266,6 +301,38 @@ impl Clocks {
         };
         self.heard[at].last_ns = now_ns;
         self.heard.get_mut(at)
+    }
+
+    /// Which clock gives way to a new one when all places are taken: one that
+    /// does not count, the one heard longest ago first, but none that has just
+    /// announced itself as the better one. When all count, the worst of them
+    /// to a better one, unless the network follows it. So neither a flood of
+    /// names pushes out a clock that is there, nor does a crowd of worse
+    /// clocks hide a better one.
+    fn gives_way(&self, port: PortIdentity, says: Option<&Announce>, now_ns: i64) -> Option<usize> {
+        let worse = |heard: &Heard| {
+            let said = heard.said.as_ref().map(|said| &said.announce);
+            said.is_none_or(|said| {
+                says.is_some_and(|says| order((says, port), (said, heard.port)).is_lt())
+            })
+        };
+        let all = || self.heard.iter().enumerate();
+        let loose = |(_, heard): &(usize, &Heard)| {
+            !heard.counts(now_ns) && (worse(heard) || now_ns - heard.last_ns >= GONE_NS)
+        };
+        if let Some((at, _)) = all().filter(loose).min_by_key(|(_, heard)| heard.last_ns) {
+            return Some(at);
+        }
+        if !all().all(|(_, heard)| heard.counts(now_ns)) {
+            return None;
+        }
+        let followed = self.followed(now_ns, |_, _| false).map(|heard| heard.port);
+        all()
+            .filter(|(_, heard)| Some(heard.port) != followed)
+            .filter_map(|(at, heard)| Some((at, heard, heard.said.as_ref()?)))
+            .max_by(|(_, a, x), (_, b, y)| order((&x.announce, a.port), (&y.announce, b.port)))
+            .filter(|(_, heard, _)| worse(heard))
+            .map(|(at, ..)| at)
     }
 
     /// Those that count now.
@@ -307,15 +374,23 @@ impl Clocks {
         (times >= 2 && now_ns - at < GONE_NS).then_some(domain)
     }
 
-    /// The clocks that announce, by their own names and their
-    /// grandmasters', and the devices that only follow.
-    pub(crate) fn names(&self) -> (Vec<ClockIdentity>, &[ClockIdentity]) {
-        let mut leaders = Vec::new();
-        for heard in &self.heard {
-            let Some(said) = &heard.said else { continue };
+    /// Whether an Announce of another domain came after `since_ns`.
+    pub(crate) fn other_domain_since(&self, since_ns: i64) -> bool {
+        self.other_domain.is_some_and(|(_, at, _)| at > since_ns)
+    }
+
+    /// The clocks that count, by their own names and their grandmasters',
+    /// and the devices that only follow.
+    pub(crate) fn names(&self, now_ns: i64) -> (Vec<Named>, &[Named]) {
+        let mut leaders: Vec<Named> = Vec::new();
+        for (heard, said) in self.counting(now_ns) {
             for name in [heard.port.clock, said.announce.grandmaster] {
-                if !leaders.contains(&name) {
-                    leaders.push(name);
+                if !leaders.iter().any(|named| named.name == name) {
+                    leaders.push(Named {
+                        name,
+                        first_ns: heard.first_ns,
+                        last_ns: heard.last_ns,
+                    });
                 }
             }
         }
@@ -482,7 +557,7 @@ mod tests {
             header.source.clock.0[..4].copy_from_slice(&n.to_be_bytes());
             give(&mut clocks, header, Message::DelayReq { origin_ns: 0 }, S);
         }
-        assert_eq!(clocks.names().1.len(), DEVICES);
+        assert_eq!(clocks.names(0).1.len(), DEVICES);
     }
 
     #[test]
@@ -493,6 +568,6 @@ mod tests {
         announce(&mut clocks, 1, 1, 2, 2 * S);
         assert_eq!(clocks.other_domain(2 * S), Some(110));
         assert_eq!(clocks.other_domain(9 * S), None);
-        assert_eq!(clocks.names().0, []);
+        assert_eq!(clocks.names(0).0.len(), 0);
     }
 }

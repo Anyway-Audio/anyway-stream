@@ -34,7 +34,7 @@ use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, P
 use crate::clock::ClockModel;
 pub use crate::follower::PortIntervals;
 use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
-use crate::leading_port::{HomeLeader, HomeWord};
+use crate::leading_port::{HomeLeader, HomeWord, DOUBT_NS, STANDBY_NS};
 use crate::peer_delay::PeerDelay;
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
 use crate::phc_tools::nmea::day_may_leap;
@@ -2394,6 +2394,12 @@ struct Led {
     own_port_twice_ns: Option<i64>,
     /// When the leader last offered this clock its own time.
     circle_ns: Option<i64>,
+    /// Whether an Announce that has come through this clock is dropped
+    /// ([`crate::leading_port::LeadConfig::path_trace`]).
+    path_trace: bool,
+    /// The steps held back that a person let go, counted, and how far the
+    /// last one was.
+    accepted: (u64, i64),
 }
 
 /// Paths kept at once: as many as the follower keeps clocks.
@@ -3352,9 +3358,14 @@ impl OrdinaryClock {
         self.config.ptp_minor_version
     }
 
-    /// Whether a port of this clock leads another network from now on.
-    pub(crate) fn set_leads(&mut self, leads: bool) {
-        self.led = leads.then(|| self.led.take().unwrap_or_default());
+    /// A port of this clock leads another network from now on, with path
+    /// trace or without; or none does.
+    pub(crate) fn set_leads(&mut self, path_trace: Option<bool>) {
+        self.led = path_trace.map(|path_trace| {
+            let mut led = self.led.take().unwrap_or_default();
+            led.path_trace = path_trace;
+            led
+        });
     }
 
     /// While a port of this clock leads another network: whether `message` is
@@ -3383,8 +3394,9 @@ impl OrdinaryClock {
             }
             return true;
         }
-        let path = Path::of(buf).filter(|path| !path.has(own.clock));
-        if let Some(path) = path {
+        if !led.path_trace || !Path::passed(buf, own.clock) {
+            // A list that cannot be read is none: the steps guard then.
+            let path = Path::of(buf).unwrap_or_default();
             led.paths.retain(|(port, _)| *port != header.source);
             if led.paths.len() >= PATHS_KEPT {
                 // Not the leader's, however many others come.
@@ -3408,6 +3420,7 @@ impl OrdinaryClock {
     pub(crate) fn home_word(&self, now_ns: i64) -> HomeWord {
         let status = self.follower.status();
         let led = self.led.as_deref();
+        let (sync_ns, sync_every_ns) = self.follower.master_sync().unwrap_or((now_ns, 0));
         let leader = self
             .follower
             .master_announce()
@@ -3420,6 +3433,13 @@ impl OrdinaryClock {
                     .and_then(|led| led.paths.iter().find(|(from, _)| *from == port))
                     .map(|(_, path)| path.clone())
                     .unwrap_or_default(),
+                sync_ns,
+                patience_ns: if self.follower.another_announces(now_ns) {
+                    STANDBY_NS
+                } else {
+                    // One Sync of the slowest may be lost.
+                    DOUBT_NS.max(sync_every_ns * 5 / 2)
+                },
             });
         let time = self.clock();
         let slewing = self.slew.map_or(0, |slew| slew.left_ns(now_ns));
@@ -3435,6 +3455,7 @@ impl OrdinaryClock {
             own: self.own_announce(),
             own_flags: self.announce_flags(now_ns),
             step_held: self.step_hold.is_some(),
+            accepted: led.map_or((0, 0), |led| led.accepted),
             generation: self.generation,
             resumes: self.resumes,
             spread_ns: (status.jitter_ns as i64).saturating_add(slewing),
@@ -4145,7 +4166,10 @@ impl OrdinaryClock {
     /// this clock is locked, else when it next is. Does nothing when no
     /// step is held.
     pub fn accept_step(&mut self, now_ns: i64) {
-        if self.step_hold.take().is_some() {
+        if let Some(hold) = self.step_hold.take() {
+            if let Some(led) = &mut self.led {
+                led.accepted = (led.accepted.0 + 1, hold.by_ns);
+            }
             self.giving = false;
             self.step_accepted = true;
             self.update_role(now_ns);
@@ -7869,7 +7893,7 @@ mod tests {
     fn a_leading_port_changes_nothing_at_home() {
         let run = |leads: bool| {
             let mut home = clock(5, true, 250, 100);
-            home.set_leads(leads);
+            home.set_leads(leads.then_some(true));
             let (mut now, mut said) = (S, Vec::new());
             for n in 0..400u16 {
                 now += S / 8;
@@ -7901,7 +7925,7 @@ mod tests {
         for leads in [true, false] {
             let (mut master, mut now, _) = serve_hearing_itself(1, 13);
             master.config.renew_identity = true;
-            master.set_leads(leads);
+            master.set_leads(leads.then_some(true));
             let own = master.identity();
             for n in 0..4u16 {
                 master.handle_message(&announce_as(port_2(own), 40_000 + n), now);
@@ -7917,7 +7941,7 @@ mod tests {
     fn a_leader_that_offers_this_clock_its_own_time_is_left_while_it_leads() {
         for leads in [true, false] {
             let mut home = clock(5, false, 250, 100);
-            home.set_leads(leads);
+            home.set_leads(leads.then_some(true));
             let mut now = S;
             for n in 0..3 {
                 home.handle_message(&announce_through(9, n, &[9]), now);
@@ -7935,10 +7959,40 @@ mod tests {
         }
     }
 
+    /// A list that cannot be read says nothing of a circle: home goes on as
+    /// it does without a leading port.
+    #[test]
+    fn a_leader_whose_list_cannot_be_read_is_followed_all_the_same() {
+        let odd = |sequence, kind: u8| {
+            let mut bytes = foreign_announce(9, 1, sequence);
+            match kind {
+                0 => (0..33)
+                    .fold(Path::default(), |path, n| path.and(identity(100 + n).clock))
+                    .append(&mut bytes),
+                _ => {
+                    // It states more octets than there are.
+                    bytes.extend([0, 8, 0, 16, 1, 2, 3, 4]);
+                    bytes[2..4].copy_from_slice(&72u16.to_be_bytes());
+                }
+            }
+            bytes
+        };
+        for kind in 0..2 {
+            let mut home = clock(5, false, 250, 100);
+            home.set_leads(Some(true));
+            for n in 0..6 {
+                home.handle_message(&odd(n, kind), S + i64::from(n) * S);
+            }
+            let word = home.home_word(6 * S);
+            assert!(word.leader.is_some(), "{kind}");
+            assert_eq!(word.circle_ns, None);
+        }
+    }
+
     #[test]
     fn a_flood_of_names_does_not_push_out_the_leaders_path() {
         let mut home = clock(5, false, 250, 100);
-        home.set_leads(true);
+        home.set_leads(Some(true));
         for n in 0..3 {
             home.handle_message(&announce_through(9, n, &[9, 7]), S + i64::from(n) * S);
         }
@@ -7950,6 +8004,29 @@ mod tests {
         let leader = home.home_word(3 * S).leader.expect("follows it");
         assert_eq!(leader.path.clocks().len(), 2);
         assert_eq!(home.led.as_ref().unwrap().paths.len(), PATHS_KEPT);
+    }
+
+    /// How long a silent leader is believed: longer while another clock is
+    /// there to take over.
+    #[test]
+    fn homes_word_says_when_its_leader_was_last_heard() {
+        let mut home = clock(5, false, 250, 100);
+        home.set_leads(Some(true));
+        for n in 0..32u16 {
+            let now = S + i64::from(n) * S / 8;
+            if n % 8 == 0 {
+                home.handle_message(&foreign_announce(9, 1, n / 8), now);
+            }
+            home.handle_message(&foreign_sync(9, n, now), now);
+        }
+        let last = S + 31 * S / 8;
+        let heard = |home: &OrdinaryClock, now| {
+            let leader = home.home_word(now).leader.expect("follows it");
+            (leader.sync_ns, leader.patience_ns)
+        };
+        assert_eq!(heard(&home, last + 3 * S), (last, DOUBT_NS));
+        home.handle_message(&foreign_announce(8, 2, 1), last + 3 * S);
+        assert_eq!(heard(&home, last + 3 * S), (last, STANDBY_NS));
     }
 
     #[test]

@@ -29,9 +29,13 @@ use crate::ordinary_clock::{
     announce_hash, mix, with_minor_version, DelayReqLimit, Group, Port, Sent, Transmit,
 };
 use crate::proto::ptp::{self, quality, Announce, ClockIdentity, Header, Message, PortIdentity};
-use crate::ptp_heard::{self, Clocks, Heard, Said, APART_NS, LONG_LOOK_NS, LOOK_NS};
+use crate::ptp_heard::{self, Clocks, Heard, Named, Said, APART_NS, LONG_LOOK_NS, LOOK_NS};
 use crate::ptp_look::{passed_on, WITHIN_1_MS};
 use crate::ptp_path_trace::Path;
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::ptp_path_trace::path_for_test;
 
 mod table;
 #[cfg(test)]
@@ -41,8 +45,13 @@ use table::{cell, Cell, Event};
 
 const S: i64 = 1_000_000_000;
 /// How long a clock that lost its lock is still taken to be the leader's:
-/// longer than it takes to lock again.
-const DOUBT_NS: i64 = 4 * S;
+/// longer than it takes to lock again. So long, too, after the last Sync of
+/// that leader, whatever home still believes of it.
+pub(crate) const DOUBT_NS: i64 = 4 * S;
+/// So long at most while another clock announces itself at home: home goes
+/// over to it 6 to 8 s after the last Sync, and only the name changes in the
+/// other network.
+pub(crate) const STANDBY_NS: i64 = 10 * S;
 /// How long a lock has to stand before it is believed: within that time the
 /// follower takes a false one back.
 const PROVEN_NS: i64 = 16 * S;
@@ -81,10 +90,15 @@ const FLAGS_PASSED_ON: u16 = 0x003f;
 const FLAG_PTP_TIMESCALE: u16 = 0x0008;
 /// timeSource INTERNAL_OSCILLATOR.
 const OSCILLATOR: u8 = 0xa0;
+/// The other network's time, no longer heard or given, is known by its last
+/// line, which an ordinary crystal leaves by 10 ppm: one part in this many.
+const ORDINARY_DRIFT: i64 = 100_000;
 /// What is kept: changes, own Announces, names of a network.
 const CHANGES_KEPT: usize = 64;
 const ANNOUNCES_KEPT: usize = 64;
 const NAMES_KEPT: usize = 32;
+/// A name heard over this time takes the place of one not heard for as long.
+const NAME_STAYS_NS: i64 = 60 * S;
 /// The number of the leading port: home's is 1.
 pub(crate) const PORT_NUMBER: u16 = 2;
 
@@ -121,6 +135,28 @@ pub enum LeadRefusal {
     OtherSubnet,
 }
 
+/// A jump that waits: the other network's time is to move by `ns`, and a yes
+/// is given for this one jump. It is another one, with another number, once it
+/// is more than 1 ms from the figure here, and after home's clock was lost.
+/// More fields may come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Jump {
+    /// Its number, from 1.
+    pub number: u64,
+    /// By how much, within 1 ms; ahead when positive. `None` when that is not
+    /// known, as after a restart or a sleep in a network where no clock is
+    /// heard.
+    pub ns: Option<i64>,
+}
+
+impl Jump {
+    /// Whether it is more than what passes without a word.
+    fn far(&self) -> bool {
+        self.ns.is_none_or(|ns| ns.abs() > APART_NS)
+    }
+}
+
 /// What a person is asked ([`crate::ptp_service::LeadingPort::answer`]).
 /// More may come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +165,8 @@ pub enum Question {
     /// The other network's own clock, at this port, would win against home's:
     /// join all the same?
     HomeWouldLose(PortIdentity),
-    /// The other network's time would jump by this much, ns: go on?
-    Jump(i64),
+    /// The other network's time would jump: go on?
+    Jump(Jump),
     /// Nothing known was seen: is this still the other network?
     OtherNotKnown,
     /// Home's clock is none that was known: is this still home?
@@ -217,16 +253,27 @@ impl NetworkSeen {
         self.leaders.is_empty() && self.devices.is_empty()
     }
 
-    fn learn(kept: &mut Vec<ClockIdentity>, names: &[ClockIdentity]) {
-        for name in names {
-            if !kept.contains(name) {
-                // The oldest goes: devices are replaced over the years.
-                if kept.len() >= NAMES_KEPT {
-                    kept.remove(0);
-                }
-                kept.push(*name);
-            }
+    /// Keeps `name`. When all places are taken, the oldest of those that are
+    /// not `lately` heard gives way, as devices are replaced over the years,
+    /// and only to a name that is `established`: a burst of names pushes out
+    /// none.
+    fn learn(
+        kept: &mut Vec<ClockIdentity>,
+        name: ClockIdentity,
+        established: bool,
+        lately: impl Fn(ClockIdentity) -> bool,
+    ) {
+        if kept.contains(&name) {
+            return;
         }
+        if kept.len() >= NAMES_KEPT {
+            let old = kept.iter().position(|kept| !lately(*kept));
+            let Some(old) = old.filter(|_| established) else {
+                return;
+            };
+            kept.remove(old);
+        }
+        kept.push(name);
     }
 
     /// Whether this is the network, from the clocks and devices heard now.
@@ -240,6 +287,11 @@ impl NetworkSeen {
         names.dedup();
         !names.is_empty() && names.len() >= self.devices.len().min(2)
     }
+}
+
+/// Whether two figures of a jump are one jump's.
+fn near(a: i64, b: i64) -> bool {
+    a.abs_diff(b) <= APART_NS as u64
 }
 
 /// What was seen of both networks.
@@ -288,12 +340,13 @@ impl Default for LeadConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Answer {
-    /// Yes. With the jump that was shown, ns, if one was: if it has grown by
-    /// more than 1 ms since, or turned round, it is asked again.
-    Yes {
-        /// The jump shown.
-        shown_ns: Option<i64>,
-    },
+    /// Join the networks, anew: for a port that is off.
+    Join,
+    /// Yes to this question, *as the person was shown it*: not as
+    /// [`LeadStatus::asks`] has it at the moment of the press, which may be a
+    /// jump that nobody has seen. It counts only while that very question is
+    /// asked.
+    Yes(Question),
     /// Not now.
     NotNow,
 }
@@ -361,6 +414,9 @@ pub(crate) struct HomeWord {
     pub(crate) own_flags: u16,
     /// Whether it holds back a step.
     pub(crate) step_held: bool,
+    /// The steps held back that a person let go, counted, and how far the
+    /// last one was, ns.
+    pub(crate) accepted: (u64, i64),
     /// Counts the steps of its time, and the computer's sleeps.
     pub(crate) generation: u64,
     pub(crate) resumes: u64,
@@ -383,6 +439,19 @@ pub(crate) struct HomeLeader {
     pub(crate) announce: Announce,
     pub(crate) flags: u16,
     pub(crate) path: Path,
+    /// When its last Sync came, and how long after it the time is still taken
+    /// for its own ([`DOUBT_NS`], [`STANDBY_NS`]).
+    pub(crate) sync_ns: i64,
+    pub(crate) patience_ns: i64,
+}
+
+/// What a person has said yes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Yes {
+    /// To joining the networks, and so to the first jump, whatever it is.
+    Join,
+    /// To the jump that waits.
+    Jump,
 }
 
 /// What it says of the time it gives.
@@ -479,17 +548,22 @@ pub(crate) struct Lead {
     /// Since when home's time is good without a step, and when it last was.
     good_since: Option<i64>,
     good_last: Option<i64>,
+    /// The Sync after which home's leader was given up: it is back with the
+    /// next one.
+    dead_sync: Option<i64>,
+    /// How long the name given in the other network is still good without its
+    /// clock, once home follows another.
+    named_until: i64,
     /// When home's steps from its grandmaster changed: when, whose, how many.
     steps: VecDeque<(i64, ClockIdentity, u16)>,
     circle_ns: Option<i64>,
     spread: Spread,
-    /// A step the guard had held back was let go by a person.
-    accepted: bool,
 
     clocks: Clocks,
     judged: Vec<Judged>,
-    /// The time the other network has, less the local clock.
-    ahead_there: Option<i64>,
+    /// The time the other network has, as last given or heard there, while
+    /// this port gives none.
+    line_there: Option<ClockModel>,
 
     seen: BothSeen,
     home_known: bool,
@@ -511,8 +585,12 @@ pub(crate) struct Lead {
     named: Option<ClockIdentity>,
     /// It has given time before.
     proven: bool,
-    /// A person has agreed to the next jump.
-    pressed: bool,
+    /// The jump that waits, or would, and what a person has agreed to: void
+    /// when the jump is another one or home's clock is lost, once it was had.
+    jump: Option<Jump>,
+    jumps: u64,
+    had_home: bool,
+    yes: Option<Yes>,
     quiet_until: Option<i64>,
 
     /// Its last Announces: number, and hash without the flags.
@@ -560,13 +638,14 @@ impl Lead {
             home: None,
             good_since: None,
             good_last: None,
+            dead_sync: None,
+            named_until: 0,
             steps: VecDeque::new(),
             circle_ns: None,
             spread: Spread::default(),
-            accepted: false,
             clocks: Clocks::new(domain),
             judged: Vec::new(),
-            ahead_there: None,
+            line_there: None,
             home_known: home.is_empty(),
             home_unknown_since: None,
             other_known: other.is_empty(),
@@ -580,7 +659,10 @@ impl Lead {
             drift: 0.0,
             named: None,
             proven: false,
-            pressed: first,
+            jump: None,
+            jumps: 0,
+            had_home: false,
+            yes: first.then_some(Yes::Join),
             quiet_until: None,
             sent: VecDeque::new(),
             home_sent: VecDeque::new(),
@@ -634,26 +716,39 @@ impl Lead {
         self.happens(Event::M3, now_ns);
     }
 
-    /// The person answers.
-    pub(crate) fn answer(&mut self, answer: Answer, now_ns: i64) {
-        let Answer::Yes { shown_ns } = answer else {
-            self.happens(Event::M5, now_ns);
-            return;
-        };
-        if self.state == LeadState::Off {
-            // Joined anew.
-            self.first = true;
-            self.pressed = true;
-        }
-        if let (Some(Question::Jump(_)), Some(shown)) = (self.asks, shown_ns) {
-            let grown = self.jump_ns(now_ns).is_some_and(|jump| {
-                jump.signum() != shown.signum() || jump.abs().saturating_sub(shown.abs()) > APART_NS
-            });
-            if grown {
-                return;
+    /// The person answers. Whether it counted: not a yes to what is no
+    /// longer asked, or to a jump that is another one now.
+    pub(crate) fn answer(&mut self, answer: Answer, now_ns: i64) -> bool {
+        match answer {
+            Answer::NotNow => self.happens(Event::M5, now_ns),
+            Answer::Join => {
+                if self.state != LeadState::Off {
+                    return false;
+                }
+                self.first = true;
+                self.yes = Some(Yes::Join);
+                self.happens(Event::M4, now_ns);
+            }
+            Answer::Yes(question) => {
+                let stands = match question {
+                    Question::Jump(jump) => self.jump == Some(jump),
+                    _ => true,
+                };
+                if self.asks != Some(question) || !stands {
+                    return false;
+                }
+                self.happens(Event::M4, now_ns);
             }
         }
-        self.happens(Event::M4, now_ns);
+        true
+    }
+
+    /// Whether it knows of all the computer's sleeps up to `resumes`. If not,
+    /// what is heard now would be answered with the time from before.
+    pub(crate) fn awake(&self, resumes: u64) -> bool {
+        self.home
+            .as_ref()
+            .is_none_or(|home| home.resumes >= resumes)
     }
 
     /// One message heard in the other network, that came at local time
@@ -771,8 +866,10 @@ impl Lead {
 
     // ------------------------------------------------------ home, digested
 
-    fn take_home(&mut self, word: HomeWord, now_ns: i64) {
+    /// Gives how far the step was that a person let go at home just now.
+    fn take_home(&mut self, word: HomeWord, now_ns: i64) -> Option<i64> {
         let before = self.home.take();
+        let mut accepted = None;
         if let Some(sent) = word.announced.filter(|sent| !self.home_sent.contains(sent)) {
             if self.home_sent.len() >= ANNOUNCES_KEPT {
                 self.home_sent.pop_front();
@@ -785,13 +882,15 @@ impl Lead {
                 self.home_known = self.seen.home.is_empty();
                 self.home_unknown_since = None;
             }
-            let same = before.leader.as_ref().map(|l| l.announce.grandmaster)
-                == word.leader.as_ref().map(|l| l.announce.grandmaster);
-            if before.step_held && !word.step_held && same && word.time.is_some() {
-                self.accepted = true;
+            if before.accepted.0 != word.accepted.0 {
+                accepted = Some(word.accepted.1);
             }
             if before.generation != word.generation {
                 self.good_since = None;
+                if self.had_home {
+                    // Joining was no yes to a jump that home made since.
+                    self.yes = None;
+                }
             }
         }
         if word.own_port_ns > self.one_network_ns {
@@ -818,6 +917,15 @@ impl Lead {
         if !word.serving {
             self.spread.take(word.spread_ns, now_ns);
         }
+        if let Some(leader) = &word.leader {
+            let until = leader.sync_ns.saturating_add(leader.patience_ns);
+            if now_ns >= until {
+                self.dead_sync = Some(leader.sync_ns);
+            }
+            if self.named == Some(leader.announce.grandmaster) {
+                self.named_until = until;
+            }
+        }
         self.home = Some(word);
         if self.source(now_ns) == Source::Good {
             self.good_since.get_or_insert(now_ns);
@@ -825,6 +933,43 @@ impl Lead {
             self.recognise_home(now_ns);
         } else {
             self.good_since = None;
+        }
+        accepted
+    }
+
+    /// Which jump waits now: the same one as long as it is within 1 ms of the
+    /// figure it was given.
+    fn weigh_jump(&mut self, accepted: Option<i64>, now_ns: i64) {
+        match self.source(now_ns) {
+            Source::Good => self.had_home = true,
+            Source::Doubted => return,
+            _ => {
+                self.jump = None;
+                if std::mem::take(&mut self.had_home) {
+                    self.yes = None;
+                }
+                return;
+            }
+        }
+        let ns = self.jump_ns(now_ns);
+        let same = self.jump.is_some_and(|jump| match (jump.ns, ns) {
+            (Some(was), Some(is)) => near(was, is),
+            (was, is) => was == is,
+        });
+        if !same {
+            self.jumps += 1;
+            self.jump = Some(Jump {
+                number: self.jumps,
+                ns,
+            });
+            if self.yes == Some(Yes::Jump) {
+                self.yes = None;
+            }
+        }
+        // The person at home has seen this very jump.
+        let seen = accepted.zip(ns).is_some_and(|(a, b)| near(a, b));
+        if seen && self.state == LeadState::Holding {
+            self.yes = Some(Yes::Jump);
         }
     }
 
@@ -842,12 +987,29 @@ impl Lead {
         if home.step_held {
             return Source::StepHeld;
         }
-        match (home.time.is_some(), &home.leader, self.good_last) {
-            (true, Some(_), _) => Source::Good,
-            (_, _, None) => Source::Never,
-            (_, Some(_), Some(last)) if now_ns - last < DOUBT_NS => Source::Doubted,
+        let leader = home.leader.as_ref();
+        let leads = leader.is_some_and(|leader| self.dead_sync != Some(leader.sync_ns));
+        match self.good_last {
+            _ if leads && home.time.is_some() => Source::Good,
+            None => Source::Never,
+            // Of another grandmaster it has no time yet: for a while the name
+            // before is still good.
+            Some(last)
+                if leads
+                    && now_ns - last < DOUBT_NS
+                    && (!self.new_name() || now_ns < self.named_until) =>
+            {
+                Source::Doubted
+            }
             _ => Source::Lost,
         }
+    }
+
+    /// Whether home's leader names another grandmaster than the last one that
+    /// was named in the other network.
+    fn new_name(&self) -> bool {
+        let leader = self.home.as_ref().and_then(|home| home.leader.as_ref());
+        leader.map(|leader| leader.announce.grandmaster) != self.named
     }
 
     fn recognise_home(&mut self, now_ns: i64) {
@@ -863,7 +1025,10 @@ impl Lead {
         self.home_known |= self.seen.home.fits(&names, &[]);
         if self.home_known {
             self.home_unknown_since = None;
-            NetworkSeen::learn(&mut self.seen.home.leaders, &names);
+            for name in names {
+                let kept = &mut self.seen.home.leaders;
+                NetworkSeen::learn(kept, name, true, |kept| names.contains(&kept));
+            }
         } else {
             self.home_unknown_since.get_or_insert(now_ns);
         }
@@ -918,15 +1083,19 @@ impl Lead {
     }
 
     /// How far home's time is ahead of the one the other network has: this
-    /// port's own while it gives it, else that of the clock it follows.
+    /// port's own while it gives it, else the last one given or heard there.
+    /// `None` when that may have drifted by more than 1 ms, and by more than
+    /// the figure itself.
     fn jump_ns(&self, now_ns: i64) -> Option<i64> {
         let home = self.home.as_ref()?;
         let time = home.time.filter(|_| !home.step_held)?.ptp_ns(now_ns);
-        let there = match &self.given {
-            Some(given) if self.sends() => given.line.ptp_ns(now_ns),
-            _ => now_ns.saturating_add(self.ahead_there?),
-        };
-        Some(time.saturating_sub(there))
+        if let Some(given) = self.given.as_ref().filter(|_| self.sends()) {
+            return Some(time.saturating_sub(given.line.ptp_ns(now_ns)));
+        }
+        let there = self.line_there?;
+        let ns = time.saturating_sub(there.ptp_ns(now_ns));
+        let drifted = now_ns.saturating_sub(there.local_ref) / ORDINARY_DRIFT;
+        (drifted <= ns.saturating_abs().max(APART_NS)).then_some(ns)
     }
 
     // ------------------------------------------------------- what happens
@@ -951,12 +1120,17 @@ impl Lead {
             self.proven = false;
             self.home_known = self.seen.home.is_empty();
             self.home_unknown_since = None;
+            // The local clock may have stood still: no line holds any more.
+            self.given = None;
+            self.line_there = None;
+            self.yes = None;
         }
-        self.take_home(word, now_ns);
+        let accepted = self.take_home(word, now_ns);
         if slept {
             self.happens(Event::M1, now_ns);
         }
         self.look_around(now_ns);
+        self.weigh_jump(accepted, now_ns);
         // One thing leads to the next: a look that ends, then home's time.
         for _ in 0..4 {
             let before = self.state;
@@ -976,8 +1150,10 @@ impl Lead {
     /// What the other network's clocks and devices tell, whatever the state.
     fn look_around(&mut self, now_ns: i64) {
         let own_time = |_: &Heard, said: &Said| self.is_own_time(said);
-        if let Some(there) = self.clocks.followed(now_ns, own_time) {
-            self.ahead_there = there.ahead_ns();
+        if let Some(line) = self.clocks.followed(now_ns, own_time).and_then(Heard::line) {
+            if !self.sends() {
+                self.line_there = Some(line);
+            }
         }
         let home = self.home.as_ref();
         let leader = home.and_then(|home| home.leader.as_ref()).map(|l| l.port);
@@ -990,12 +1166,7 @@ impl Lead {
                 self.one_network_ns = Some(now_ns);
             }
         }
-        let (leaders, devices) = self.clocks.names();
-        self.other_known |= self.seen.other.fits(&leaders, devices);
-        if self.other_known && self.state != LeadState::Off {
-            NetworkSeen::learn(&mut self.seen.other.leaders, &leaders);
-            NetworkSeen::learn(&mut self.seen.other.devices, devices);
-        }
+        self.recognise_other(now_ns);
         let time = time.filter(|_| self.source(now_ns) == Source::Good);
         for judged in &mut self.judged {
             let ahead = self.clocks.get(judged.port).and_then(|h| h.ahead_ns());
@@ -1003,6 +1174,32 @@ impl Lead {
                 (now_ns.saturating_add(ahead) - time).abs() > APART_NS
             });
             judged.false_since = apart.then(|| judged.false_since.unwrap_or(now_ns));
+        }
+    }
+
+    fn recognise_other(&mut self, now_ns: i64) {
+        let (leaders, devices) = self.clocks.names(now_ns);
+        if !self.other_known {
+            let names = |heard: &[Named]| heard.iter().map(|named| named.name).collect::<Vec<_>>();
+            self.other_known = self.seen.other.fits(&names(&leaders), &names(devices));
+        }
+        if !self.other_known || self.state == LeadState::Off {
+            return;
+        }
+        let NetworkSeen {
+            leaders: led,
+            devices: asked,
+            ..
+        } = &mut self.seen.other;
+        for (kept, heard) in [(led, &leaders[..]), (asked, devices)] {
+            let lately = |name| {
+                let named = heard.iter().find(|named| named.name == name);
+                named.is_some_and(|named| now_ns - named.last_ns < NAME_STAYS_NS)
+            };
+            for named in heard {
+                let established = named.last_ns - named.first_ns >= NAME_STAYS_NS;
+                NetworkSeen::learn(kept, named.name, established, lately);
+            }
         }
     }
 
@@ -1026,6 +1223,10 @@ impl Lead {
             let over = match self.why {
                 LeadWhy::OneNetwork => !lately(self.one_network_ns),
                 LeadWhy::Refused(_) => true,
+                LeadWhy::OtherDomain(_) => {
+                    let ours = self.clocks.counting(now_ns).next().is_some();
+                    ours || !self.clocks.other_domain_since(now_ns - OVER_NS)
+                }
                 _ => false,
             };
             if over && events.is_empty() {
@@ -1182,18 +1383,19 @@ impl Lead {
         if !self.home_known && !home.serving {
             return Some(Event::H13);
         }
-        let jump = self.jump_ns(now_ns).unwrap_or(0);
-        let named = home.leader.as_ref().map(|l| l.announce.grandmaster);
-        let new = !home.serving && named != self.named;
-        let far = jump.abs() > APART_NS;
+        let new = !home.serving && self.new_name();
+        let far = self.jump.is_none_or(|jump| jump.far());
+        // The figure of a jump is up to 1 ms old; this is as it is now.
+        let jump = self.jump_ns(now_ns);
+        let far = far || jump.is_none_or(|ns| ns.abs() > APART_NS);
         Some(match self.state {
             LeadState::Giving if far && new => Event::H10,
             LeadState::Giving if far => Event::H6,
-            _ if far && self.accepted => Event::H8,
+            LeadState::Holding if far && self.yes == Some(Yes::Jump) => Event::H8,
             _ if far => Event::H2,
             _ if home.serving => Event::H12,
             LeadState::Giving | LeadState::Holding if new => Event::H9,
-            LeadState::Giving if jump != 0 => Event::H5,
+            LeadState::Giving if jump != Some(0) => Event::H5,
             LeadState::Giving if self.says_else() => Event::H11,
             LeadState::Giving if self.spread.class > 0 => Event::H15,
             _ => Event::H1,
@@ -1256,7 +1458,7 @@ impl Lead {
             Cell::Jump => self.jump(now_ns),
             Cell::Accepted if event == Event::H8 => self.jump(now_ns),
             Cell::Accepted => match self.asks.take() {
-                Some(Question::Jump(_)) => self.pressed = true,
+                Some(Question::Jump(_)) => self.yes = Some(Yes::Jump),
                 Some(Question::HomeNotKnown) => self.home_known = true,
                 _ => {}
             },
@@ -1297,26 +1499,21 @@ impl Lead {
         serving || since.is_some_and(|since| now_ns - since >= PROVEN_NS)
     }
 
-    /// The other network's time would jump (note c).
+    /// The other network's time would jump, or may (note c).
     fn jump(&mut self, now_ns: i64) {
-        let jump = self.jump_ns(now_ns).unwrap_or(0);
+        let Some(jump) = self.jump else { return };
         let holds = self.state == LeadState::Holding;
-        let asks = self.config.comes_back == ComesBack::Ask && !self.pressed && !self.accepted;
+        let asks = self.config.comes_back == ComesBack::Ask && self.yes.is_none();
         let stood = self.lock_stood(now_ns);
-        if asks {
-            if holds {
-                self.go(LeadState::Holding, LeadWhy::HomeJumped(jump), now_ns);
-                self.asks = Some(Question::Jump(jump));
-            } else if stood {
-                self.ask(Question::Jump(jump), now_ns);
-            }
-        } else if stood {
+        if stood && !asks {
             self.give(now_ns);
         } else if holds {
-            self.go(LeadState::Holding, LeadWhy::HomeJumped(jump), now_ns);
-            self.asks = None;
-        }
-        if !stood && !holds {
+            let why = LeadWhy::HomeJumped(jump.ns.unwrap_or(0));
+            self.go(LeadState::Holding, why, now_ns);
+            self.asks = asks.then_some(Question::Jump(jump));
+        } else if stood {
+            self.ask(Question::Jump(jump), now_ns);
+        } else {
             self.go(LeadState::Waiting, LeadWhy::NotProven, now_ns);
         }
     }
@@ -1334,7 +1531,8 @@ impl Lead {
                     Event::M6 => LeadWhy::Refused(LeadRefusal::Wireless),
                     _ => LeadWhy::Ended,
                 };
-                self.stop();
+                self.stop(now_ns);
+                self.yes = None;
                 self.go(LeadState::Off, why, now_ns);
             }
             LeadState::Looking => {
@@ -1342,21 +1540,24 @@ impl Lead {
                     match self.asks {
                         // From a jump straight on: only the lock has to stand.
                         Some(Question::Jump(_)) => {
-                            self.pressed = true;
+                            self.yes = Some(Yes::Jump);
                             self.go(LeadState::Waiting, LeadWhy::NotProven, now_ns);
                             return;
                         }
                         Some(Question::OtherNotKnown) => self.other_known = true,
                         Some(Question::HomeNotKnown) => self.home_known = true,
                         Some(Question::PassesTimeOn(port)) => {
-                            NetworkSeen::learn(&mut self.seen.other.replaced, &[port.clock]);
+                            let replaced = &mut self.seen.other.replaced;
+                            NetworkSeen::learn(replaced, port.clock, true, |_| false);
                         }
                         _ => {}
                     }
                     self.first &= self.asks.is_none();
-                    let known = self.other_known;
+                    let (known, yes) = (self.other_known, self.yes);
                     self.look(now_ns);
                     self.other_known = known;
+                    // Still the join that was agreed to.
+                    self.yes = yes.filter(|yes| *yes == Yes::Join);
                 } else {
                     self.look(now_ns);
                 }
@@ -1377,7 +1578,8 @@ impl Lead {
             }
             LeadState::Quiet => {
                 let port = self.there(now_ns).and_then(|(_, port)| port);
-                self.stop();
+                self.stop(now_ns);
+                self.yes = None;
                 self.first = false;
                 self.unjudged = false;
                 let why = self.quiet_why(event, port.unwrap_or(self.me));
@@ -1437,8 +1639,7 @@ impl Lead {
             }
             // The figure of a question is kept as it is now.
             (LeadState::Asking, Event::H1 | Event::H2 | Event::H8 | Event::H12) => {
-                if let Some(Question::Jump(_)) = self.asks {
-                    let jump = self.jump_ns(now_ns).unwrap_or(0);
+                if let (Some(Question::Jump(_)), Some(jump)) = (self.asks, self.jump) {
                     self.ask(Question::Jump(jump), now_ns);
                 }
             }
@@ -1447,18 +1648,21 @@ impl Lead {
     }
 
     fn ask(&mut self, question: Question, now_ns: i64) {
-        self.stop();
+        self.stop(now_ns);
         self.go(LeadState::Asking, LeadWhy::Asked(question), now_ns);
         self.asks = Some(question);
     }
 
-    /// Begins to look at the network anew.
+    /// Begins to look at the network anew. A yes to a jump is void then; that
+    /// to joining holds until a look has ended.
     fn look(&mut self, now_ns: i64) {
-        self.stop();
+        self.stop(now_ns);
+        if !self.first {
+            self.yes = None;
+        }
         self.clocks.clear();
         self.judged.clear();
         self.twin_ns.clear();
-        self.ahead_there = None;
         self.unjudged = false;
         self.other_known = self.seen.other.is_empty();
         let cable = self.cable == Some(true);
@@ -1483,11 +1687,14 @@ impl Lead {
         }
         self.set_given(line, name, now_ns);
         self.proven = true;
-        self.pressed = false;
-        self.accepted = false;
+        self.yes = None;
+        self.jumps += 1;
+        self.jump = Some(Jump {
+            number: self.jumps,
+            ns: Some(0),
+        });
         self.first = false;
         self.unjudged = false;
-        self.ahead_there = None;
         self.asks = None;
         self.go(LeadState::Giving, self.giving_why(), now_ns);
     }
@@ -1543,9 +1750,16 @@ impl Lead {
         }
     }
 
-    /// Nothing is given any more.
-    fn stop(&mut self) {
-        self.given = None;
+    /// Nothing is given any more. The other network goes on with the time it
+    /// had last.
+    fn stop(&mut self, now_ns: i64) {
+        if let Some(given) = self.given.take().filter(|_| self.sends()) {
+            self.line_there = Some(ClockModel {
+                local_ref: now_ns,
+                ptp_ref: given.line.ptp_ns(now_ns),
+                drift: self.drift,
+            });
+        }
         self.asks = None;
     }
 

@@ -209,7 +209,7 @@ fn leader(domain: u8, clocks: &Clocks, now_ns: i64) -> Option<LeaderSeen> {
 }
 
 fn open(foot: &Foot) -> io::Result<[UdpSocket; 2]> {
-    let open = |port| foot.open(ptp::MULTICAST, port, false);
+    let open = |port| foot.open(ptp::MULTICAST, port);
     Ok([open(ptp::EVENT_PORT)?, open(ptp::GENERAL_PORT)?])
 }
 

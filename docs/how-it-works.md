@@ -970,11 +970,17 @@ devices on its own subnet.
 The computer has an interface in both. It works on Linux so far. Without the
 flag nothing here runs, and the clock is as it was.
 
-The clock at A goes on as ever. Beside it, port 2 of the same clock gives
-its time at B. That port never follows, and what is heard at B does not reach
-the clock at A. Its sockets are held to the interface (`SO_BINDTOIFINDEX`:
-without rights from Linux 5.7), and a message of which the system does not say
-the interface is not heard. Its messages are stamped in software.
+The clock at A goes on as ever, but for one thing: it drops an Announce that
+has come through this computer (see Circles). Beside it, port 2 of the same
+clock gives its time at B. That port never follows, and what is heard at B does
+not reach the clock at A. Its sockets are held to the interface
+(`SO_BINDTOIFINDEX`: without rights from Linux 5.7), and a message of which the
+system does not say the interface is not heard. Its messages are stamped in
+software. It hears the PTP group alone, but for the time in which it gives:
+only then does it take what is asked by unicast at B's address, from another
+PTP program there too. (The clock at A, with this flag or without, does so as
+well: of two PTP programs on one computer the system gives unicast to one of
+them, whichever interface it came in on.)
 
 What it does in each of its seven states about all that can happen is one
 table, `crates/anyway-stream/src/leading_port/table.rs`. In short:
@@ -983,13 +989,26 @@ table, `crates/anyway-stream/src/leading_port/table.rs`. In short:
 |---|---|
 | At the start, and after its cable or the computer comes back | listens for 6 s (up to 48 s for a clock that announces seldom), then goes on only if it hears something it knows of that network; after a minute it asks |
 | The clock at A has been locked for 16 s, nobody better is at B | gives its time: Announce every second, 8 Syncs a second, in the grandmaster's name, one step further |
-| That clock is unlocked for less than 4 s | goes on with the last line and the last name |
+| That clock is unlocked, or sends no Sync, for less than 4 s (5 s if it states one Sync in 2 s, and at most 10 s while another clock at A announces itself, which takes over there without a gap) | goes on with the last line and the last name |
 | It is lost, held back by the step guard, or runs in a circle | goes on with the time it had, in its own name: priority1 250, class 248, accuracy unknown |
 | It steps by more than 1 ms, or another leads with another time | holds the old time in its own name until the new lock has stood for 16 s; then one step, or with `--lead-ask` a question first |
+| It comes back at B and its time there would jump by more than 1 ms, or may | the same: 16 s of lock, then a step or a question |
+| Only clocks of another PTP domain are at B | is off, and looks again when none was heard for 10 s or one of its own domain is there |
 | Another carries the same time on, within 1 ms | gives it on under the new name at once |
 | A better clock at B gives time, or one with the same grandmaster | is quiet, and begins again once that has gone |
 | A better Announce at B, no Syncs | says so and goes on |
 | Another time at B in the grandmaster's name | is quiet, and says so |
+
+**A yes is for one jump.** With `--lead-ask` a jump has a number and a figure.
+The question shows them, and the yes names them: when the jump is more than
+1 ms from its figure, or the clock at A was lost, it is another one, the yes is
+void, and it is asked again. What the time at B is, is known from what this port
+gave last or what another clock gives there. After a restart or a sleep, or
+when that is so old that an ordinary crystal (10 ppm) may have left it by 1 ms
+(100 s), the jump is not known: that is asked about too, without a figure.
+Joining is itself the yes to the first jump, if the clock at A does not step
+before it. A step that the step guard at A holds back and a person accepts there
+is not asked about a second time.
 
 **What it says of the time.** Never better than within 1 ms, whatever the
 grandmaster says: its own stamps are taken in software. When the Syncs at A

@@ -1733,14 +1733,7 @@ impl SyncWatch {
     /// states (held to the profile's range) and its last four gaps (each
     /// held to 2 s), or 1 s while it has stated none.
     fn interval_ns(&self) -> i64 {
-        let stated = self.stated_log.map_or(FIRST_SYNC_INTERVAL_NS, |log| {
-            let log = log.clamp(MIN_LOG_SYNC, MAX_LOG_SYNC);
-            if log >= 0 {
-                1_000_000_000 << log
-            } else {
-                1_000_000_000 >> -log
-            }
-        });
+        let stated = self.stated_ns();
         let measured = self
             .gaps
             .largest()
@@ -1753,6 +1746,18 @@ impl SyncWatch {
     /// [`MIN_SYNC_TIMEOUT_NS`].
     fn timeout_ns(&self) -> i64 {
         (SYNC_RECEIPT_TIMEOUT * self.interval_ns()).max(MIN_SYNC_TIMEOUT_NS)
+    }
+
+    /// The interval the master states, held to the profile's range, or 1 s.
+    fn stated_ns(&self) -> i64 {
+        self.stated_log.map_or(FIRST_SYNC_INTERVAL_NS, |log| {
+            let log = log.clamp(MIN_LOG_SYNC, MAX_LOG_SYNC);
+            if log >= 0 {
+                1_000_000_000 << log
+            } else {
+                1_000_000_000 >> -log
+            }
+        })
     }
 
     /// How long after an Announce that came with the Sync overdue the Sync
@@ -4260,6 +4265,18 @@ impl Follower {
     pub(crate) fn master_announce(&self) -> Option<(PortIdentity, Announce, u16)> {
         let master = self.master.as_ref()?;
         Some((master.port, master.announce, master.flags))
+    }
+
+    /// Whether a clock beside the master followed announces itself now.
+    pub(crate) fn another_announces(&self, now_ns: i64) -> bool {
+        self.foreign.iter().any(|foreign| foreign.present(now_ns))
+    }
+
+    /// When the last Sync of the master followed was measured (or when it was
+    /// followed, before the first), and the interval it states.
+    pub(crate) fn master_sync(&self) -> Option<(i64, i64)> {
+        let master = self.master.as_ref()?;
+        Some((master.sync.last_ns, master.sync.stated_ns()))
     }
 
     /// How many times the master followed was found contested: messages

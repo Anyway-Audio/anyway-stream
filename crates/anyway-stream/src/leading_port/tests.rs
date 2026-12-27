@@ -121,6 +121,8 @@ fn leader(gm: u8, steps: u16) -> HomeLeader {
         announce: announce(gm, 128, 6, 0x21, steps),
         flags: 0x003c,
         path: Path::default(),
+        sync_ns: 0,
+        patience_ns: i64::MAX,
     }
 }
 
@@ -137,6 +139,7 @@ impl Sim {
             own: announce(0x40, 250, 248, 0xfe, 0),
             own_flags: 8,
             step_held: false,
+            accepted: (0, 0),
             generation: 0,
             resumes: 0,
             spread_ns: 2_000,
@@ -315,8 +318,45 @@ impl Sim {
         self.lead.why
     }
 
+    /// Says yes to what is asked, as it is shown now.
+    fn press(&mut self) {
+        let asked = self.lead.asks.expect("asks");
+        assert!(self.lead.answer(Answer::Yes(asked), self.now));
+    }
+
+    /// Home's person lets the step go that is held back, `by` that much.
+    fn accept_step(&mut self, by: i64, ahead: i64) {
+        self.word.step_held = false;
+        self.word.accepted = (self.word.accepted.0 + 1, by);
+        self.home(leader(1, 0), ahead);
+    }
+
+    fn asks_first(&mut self) {
+        self.lead.config.comes_back = ComesBack::Ask;
+    }
+
+    /// The jump a person is asked about, if that is what is asked.
+    fn asked_jump(&self) -> Option<Option<i64>> {
+        match self.lead.asks {
+            Some(Question::Jump(jump)) => Some(jump.ns),
+            _ => None,
+        }
+    }
+
+    fn cable_blinks(&mut self) {
+        self.lead.foot(false, None, self.now);
+        self.run(300 * MS);
+        self.lead.foot(true, None, self.now);
+    }
+
+    /// The first time given that is not `HOME`, and when.
+    fn first_other_time(&self) -> Option<(i64, i64)> {
+        self.given().into_iter().find(|(_, ahead)| *ahead != HOME)
+    }
+
     fn yes(&mut self) {
-        self.lead.answer(Answer::Yes { shown_ns: None }, self.now);
+        let answer = self.lead.asks.map_or(Answer::Join, Answer::Yes);
+        self.lead.answer(answer, self.now);
     }
 }
 
@@ -374,6 +414,15 @@ fn h1_home_is_locked() {
         (37, 0x003c, 0x20)
     );
     assert!(sim.given().iter().all(|(_, ahead)| *ahead == HOME));
+    // The same where a clock there has the same time already.
+    let mut sim = Sim::new(LeadConfig::default());
+    sim.others = vec![Other::device(HOME)];
+    sim.run(10 * S);
+    sim.home(leader(1, 0), HOME);
+    sim.run(16 * S - 20 * MS);
+    assert_eq!((sim.state(), sim.out.len()), (LeadState::Waiting, 0));
+    sim.run(40 * MS);
+    assert_eq!(sim.state(), LeadState::Giving);
 }
 
 #[test]
@@ -406,9 +455,7 @@ fn h2_home_is_locked_and_the_other_networks_time_is_far_off() {
     asks.home(leader(1, 0), HOME);
     far(&mut asks);
     asks.run(20 * S);
-    let Some(Question::Jump(ns)) = asks.lead.asks else {
-        panic!("{:?}", asks.why())
-    };
+    let ns = asks.asked_jump().expect("asks").expect("a figure");
     assert!((ns + 3 * S).abs() < MS, "{ns}");
     assert_eq!((asks.state(), asks.out.len()), (LeadState::Asking, 0));
 }
@@ -449,6 +496,25 @@ fn h4_homes_leader_is_lost() {
     assert_eq!(sim.state(), LeadState::Giving);
     sim.run(40 * MS);
     assert_eq!(sim.state(), LeadState::Holding);
+    // Home goes over to another grandmaster 7 s after the last Sync, and has
+    // no time of it for 1 s, or for longer: the name before is good for 10 s.
+    for (long, held) in [(S, false), (4 * S, true)] {
+        let mut sim = Sim::in_state(LeadState::Giving);
+        let last = sim.now;
+        let leader_1 = sim.word.leader.as_mut().unwrap();
+        (leader_1.sync_ns, leader_1.patience_ns) = (last, STANDBY_NS);
+        sim.run(7 * S);
+        sim.word.time = None;
+        sim.word.leader = Some(leader(2, 0));
+        sim.run(long);
+        let says = sim.announces();
+        assert_eq!(says.iter().any(|(_, a, _)| a.grandmaster == ME), held);
+        let named = says.iter().rfind(|(_, a, _)| a.grandmaster == id(1));
+        assert!(named.unwrap().0 - last <= 10 * S);
+        sim.home(leader(2, 0), HOME);
+        sim.run(20 * MS);
+        assert_eq!((sim.state(), sim.last_name()), (LeadState::Giving, id(2)));
+    }
     // The held time runs on at home's rate, not at that of a slew.
     let mut sim = Sim::in_state(LeadState::Giving);
     sim.word.drift = 5e-6;
@@ -518,15 +584,33 @@ fn h6_home_steps_and_a_person_is_asked() {
     sim.home(leader(1, 0), HOME + 3 * S);
     sim.run(60 * S);
     assert_eq!(sim.state(), LeadState::Holding);
-    assert_eq!(sim.lead.asks, Some(Question::Jump(3 * S)));
+    assert_eq!(sim.asked_jump(), Some(Some(3 * S)));
     assert!(sim.given().iter().all(|(_, ahead)| *ahead == HOME));
-    // Shown another figure than it is now: asked again.
-    let shown = |ns| Answer::Yes { shown_ns: Some(ns) };
-    sim.lead.answer(shown(-3 * S), sim.now);
-    sim.lead.answer(shown(3 * S - 2 * MS), sim.now);
+    // It grows: up to 1 ms it is the same, then another one with its figure,
+    // and a yes to the one shown before does not count.
+    let shown = sim.lead.asks.unwrap();
+    sim.home(leader(1, 0), HOME + 3 * S + 900_000);
+    sim.run(20 * S);
+    assert_eq!(sim.lead.asks, Some(shown));
+    sim.home(leader(1, 0), HOME + 500 * S);
+    sim.run(20 * S);
+    assert_eq!(sim.asked_jump(), Some(Some(500 * S)));
+    assert!(!sim.lead.answer(Answer::Yes(shown), sim.now));
+    // Nor one while home has no time.
+    let shown = sim.lead.asks.unwrap();
+    let mut lost = Sim::in_state(LeadState::Quiet);
+    lost.asks_first();
+    lost.others[0].ahead = HOME - 3 * S;
+    lost.run(3 * S);
+    lost.others.clear();
+    lost.run(10 * S);
+    let asked = lost.lead.asks.expect("asks");
+    lost.home_lost();
+    lost.run(S);
+    assert!(!lost.lead.answer(Answer::Yes(asked), lost.now));
     sim.run(S);
     assert_eq!(sim.state(), LeadState::Holding);
-    sim.lead.answer(shown(3 * S), sim.now);
+    assert!(sim.lead.answer(Answer::Yes(shown), sim.now));
     sim.run(20 * MS);
     assert_eq!(sim.state(), LeadState::Giving);
 }
@@ -549,17 +633,26 @@ fn h8_the_step_held_back_is_accepted() {
     sim.lead.config.comes_back = ComesBack::Ask;
     sim.word.step_held = true;
     sim.run(5 * S);
-    sim.word.step_held = false;
-    sim.home(leader(1, 0), HOME + 3 * S);
+    sim.accept_step(3 * S, HOME + 3 * S);
     sim.run(15 * S);
     assert_eq!((sim.state(), sim.lead.asks), (LeadState::Holding, None));
     sim.run(2 * S);
     assert_eq!((sim.state(), sim.last_name()), (LeadState::Giving, id(1)));
+    // But not when a jump waited already: theirs was the held step only.
+    let mut sim = Sim::in_state(LeadState::Giving);
+    sim.asks_first();
+    sim.home(leader(1, 0), HOME + 3 * S);
+    sim.run(20 * S);
+    sim.word.step_held = true;
+    sim.run(5 * S);
+    sim.accept_step(5 * S, HOME + 8 * S);
+    sim.run(20 * S);
+    assert_eq!(sim.first_other_time(), None);
+    assert_eq!(sim.asked_jump(), Some(Some(8 * S)));
     row("OL---QA", S, |sim| {
         sim.word.step_held = true;
         sim.run(S);
-        sim.word.step_held = false;
-        sim.home(leader(1, 0), HOME + 3 * S);
+        sim.accept_step(3 * S, HOME + 3 * S);
     });
 }
 
@@ -953,9 +1046,7 @@ fn b9_the_clock_it_was_quiet_for_is_gone() {
         sim.run(3 * S);
         if asks {
             // The jump against the clock the network followed.
-            let Some(Question::Jump(ns)) = sim.lead.asks else {
-                panic!("{:?}", sim.why())
-            };
+            let ns = sim.asked_jump().expect("asks").expect("a figure");
             assert!((ns + far).abs() < MS, "{ns}");
         } else {
             assert_eq!(sim.state(), LeadState::Giving);
@@ -1134,11 +1225,9 @@ fn c4_the_cable_is_in_again_after_ten_minutes() {
     sim.others = vec![Other::device(HOME + 36 * MS)];
     sim.lead.foot(true, None, sim.now);
     sim.run(7 * S);
-    let Some(Question::Jump(ns)) = sim.lead.asks else {
-        panic!("{:?}", sim.why())
-    };
+    let ns = sim.asked_jump().expect("asks").expect("a figure");
     assert!((ns + 36 * MS).abs() < MS);
-    sim.lead.answer(Answer::Yes { shown_ns: Some(ns) }, sim.now);
+    sim.press();
     sim.run(20 * MS);
     assert_eq!(sim.state(), LeadState::Giving);
 }
@@ -1259,12 +1348,14 @@ fn m4_a_person_says_yes() {
     sim.yes();
     sim.home(leader(1, 0), HOME + S);
     sim.run(30 * S);
-    assert_eq!(sim.lead.asks, Some(Question::Jump(S)));
+    assert_eq!(sim.asked_jump(), Some(Some(S)));
 }
 
 #[test]
 fn m5_a_person_says_not_now() {
-    let not_now = |sim: &mut Sim| sim.lead.answer(Answer::NotNow, sim.now);
+    let not_now = |sim: &mut Sim| {
+        sim.lead.answer(Answer::NotNow, sim.now);
+    };
     row("OOWGHQO", 20 * MS, not_now);
     // About a jump at home: the question stays, and so does the time.
     let mut sim = Sim::in_state(LeadState::Giving);
@@ -1274,13 +1365,351 @@ fn m5_a_person_says_not_now() {
     not_now(&mut sim);
     sim.run(20 * S);
     assert_eq!(sim.state(), LeadState::Holding);
-    assert_eq!(sim.lead.asks, Some(Question::Jump(S)));
+    assert_eq!(sim.asked_jump(), Some(Some(S)));
 }
 
 #[test]
 fn m6_the_port_is_on_wifi() {
     let refused = Some(LeadRefusal::Wireless);
     row("OOOOOOO", S, |sim| sim.lead.foot(true, refused, sim.now));
+}
+
+// ------------------------------------------- a yes is given for one jump
+
+/// The step guard at home lets a step go while the port is quiet: it goes on
+/// as with any other jump, once the better clock is gone.
+#[test]
+fn a_step_let_go_while_it_is_quiet_does_not_stop_it_for_good() {
+    for ask in [false, true] {
+        let mut sim = Sim::in_state(LeadState::Quiet);
+        if ask {
+            sim.asks_first();
+        }
+        sim.word.step_held = true;
+        sim.run(5 * S);
+        sim.word.step_held = false;
+        sim.home(leader(1, 0), HOME + 50 * MS);
+        sim.run(5 * S);
+        sim.others.clear();
+        sim.run(60 * S);
+        if ask {
+            let jump = sim.asked_jump().expect("asks").expect("a figure");
+            assert!((jump - 50 * MS).abs() < MS, "{jump}");
+            sim.press();
+            sim.run(S);
+        }
+        assert_eq!(sim.state(), LeadState::Giving, "ask {ask}");
+    }
+}
+
+/// The other cable out for a moment, the computer asleep, the program started
+/// again: none of them passes a jump on that waits.
+#[test]
+fn a_jump_that_waits_goes_on_waiting_through_a_short_break_of_the_cable() {
+    for ask in [false, true] {
+        let mut sim = Sim::in_state(LeadState::Giving);
+        if ask {
+            sim.asks_first();
+        }
+        let jumped = sim.now;
+        sim.home(leader(1, 0), HOME + 3 * S);
+        sim.run(if ask { 25 * S } else { 4 * S });
+        sim.cable_blinks();
+        sim.run(40 * S);
+        if ask {
+            assert_eq!(sim.first_other_time(), None);
+            let jump = sim.asked_jump().expect("asks").expect("a figure");
+            assert!((jump - 3 * S).abs() < MS, "{jump}");
+            sim.press();
+            sim.run(S);
+        }
+        let (at, ahead) = sim.first_other_time().expect("gives home's time");
+        assert_eq!(ahead, HOME + 3 * S);
+        assert!(at - jumped >= 16 * S, "{}", at - jumped);
+    }
+    // Nor does the way back from being off: refused for a moment, or both
+    // cables in one network.
+    for refused in [false, true] {
+        let mut sim = Sim::in_state(LeadState::Giving);
+        sim.asks_first();
+        sim.home(leader(1, 0), HOME + 3 * S);
+        sim.run(25 * S);
+        if refused {
+            sim.lead.foot(true, Some(LeadRefusal::OtherSubnet), sim.now);
+        } else {
+            sim.word.own_port_ns = Some(sim.now);
+        }
+        sim.run(S);
+        assert_eq!(sim.state(), LeadState::Off);
+        sim.lead.foot(true, None, sim.now);
+        sim.run(40 * S);
+        assert_eq!(sim.first_other_time(), None);
+        assert_eq!(sim.asked_jump(), Some(Some(3 * S)));
+    }
+    // A jump that home takes back never gets there.
+    let mut sim = Sim::in_state(LeadState::Giving);
+    sim.home(leader(1, 0), HOME + 3 * S);
+    sim.run(4 * S);
+    sim.cable_blinks();
+    sim.run(8 * S);
+    sim.home(leader(1, 0), HOME);
+    sim.run(40 * S);
+    assert_eq!(sim.first_other_time(), None);
+    assert_eq!(sim.state(), LeadState::Giving);
+}
+
+#[test]
+fn a_jump_that_is_not_known_is_asked_about_too() {
+    // Home jumps, and the program starts again, or the computer sleeps.
+    for slept in [false, true] {
+        let mut sim = Sim::in_state(LeadState::Giving);
+        sim.asks_first();
+        sim.home(leader(1, 0), HOME + 3 * S);
+        sim.run(25 * S);
+        if slept {
+            sim.word.resumes += 1;
+        } else {
+            let config = LeadConfig {
+                seen: Some(sim.lead.seen()),
+                comes_back: ComesBack::Ask,
+                ..LeadConfig::default()
+            };
+            sim.lead = Lead::new(config, 110, 1, ME, 8, sim.now);
+            sim.lead.foot(true, None, sim.now);
+        }
+        sim.run(60 * S);
+        assert_eq!(sim.first_other_time(), None, "slept {slept}");
+        assert_eq!(sim.asked_jump(), Some(None));
+        sim.press();
+        sim.run(S);
+        assert_eq!(sim.state(), LeadState::Giving);
+    }
+}
+
+#[test]
+fn a_held_step_that_goes_back_by_itself_is_no_yes() {
+    for back in [50 * MS, 3 * S] {
+        let mut sim = Sim::in_state(LeadState::Giving);
+        sim.asks_first();
+        sim.word.step_held = true;
+        sim.run(5 * S);
+        sim.word.step_held = false;
+        sim.home(leader(1, 0), HOME + back);
+        sim.run(60 * S);
+        assert_eq!(sim.first_other_time(), None);
+        assert_eq!(sim.asked_jump(), Some(Some(back)));
+    }
+}
+
+/// A yes before the new lock has stood for 16 s waits for that; a jump that
+/// is another one by then is asked about anew.
+#[test]
+fn a_yes_is_for_the_jump_it_was_shown() {
+    let pressed = || {
+        let mut sim = Sim::in_state(LeadState::Giving);
+        sim.asks_first();
+        sim.home(leader(1, 0), HOME + 3 * S);
+        sim.run(5 * S);
+        sim.press();
+        sim.run(S);
+        sim
+    };
+    let mut sim = pressed();
+    sim.run(12 * S);
+    assert_eq!(
+        sim.first_other_time().map(|(_, ahead)| ahead),
+        Some(HOME + 3 * S)
+    );
+
+    let mut sim = pressed();
+    sim.home(leader(1, 0), HOME + 503 * S);
+    sim.run(60 * S);
+    assert_eq!(sim.first_other_time(), None);
+    assert_eq!(sim.asked_jump(), Some(Some(503 * S)));
+
+    let mut sim = pressed();
+    sim.home_lost();
+    sim.run(600 * S);
+    sim.home(leader(1, 0), HOME + 503 * S);
+    sim.run(60 * S);
+    assert_eq!(sim.first_other_time(), None);
+    assert_eq!(sim.asked_jump(), Some(Some(503 * S)));
+    // Back with the very jump that was agreed to: another moment, asked again.
+    let mut sim = pressed();
+    sim.home_lost();
+    sim.run(600 * S);
+    sim.home(leader(1, 0), HOME + 3 * S);
+    sim.run(60 * S);
+    assert_eq!(sim.first_other_time(), None);
+    assert_eq!(sim.asked_jump(), Some(Some(3 * S)));
+}
+
+/// Joining is a yes to the first jump, whatever it is; but not for one that
+/// home makes after that, nor for a time after the port was quiet.
+#[test]
+fn joining_is_a_yes_for_the_first_time_only() {
+    let start = || {
+        let mut sim = Sim::new(LeadConfig {
+            comes_back: ComesBack::Ask,
+            ..LeadConfig::default()
+        });
+        sim.home(leader(1, 0), HOME);
+        sim.others = vec![Other::device(HOME - 3 * S)];
+        sim.run(10 * S);
+        sim
+    };
+    let mut sim = start();
+    sim.run(10 * S);
+    assert_eq!(sim.state(), LeadState::Giving);
+    let mut sim = start();
+    sim.home(leader(1, 0), HOME + 500 * S);
+    sim.run(60 * S);
+    assert_eq!((sim.state(), sim.out.len()), (LeadState::Asking, 0));
+    let mut sim = start();
+    sim.others.push(Other::better(HOME - 3 * S));
+    sim.run(5 * S);
+    assert_eq!(sim.state(), LeadState::Quiet);
+    sim.others.clear();
+    sim.run(60 * S);
+    assert_eq!((sim.state(), sim.out.len()), (LeadState::Asking, 0));
+}
+
+/// Home's leader is silent, though home still takes it for the leader: its
+/// name goes 4 s after its last Sync, and comes back with the next, not when
+/// another clock is heard at home after that.
+#[test]
+fn a_dead_clocks_name_goes_4_s_after_its_last_sync() {
+    let mut sim = Sim::in_state(LeadState::Giving);
+    let last = sim.now;
+    let silent = |sim: &mut Sim, sync_ns, patience_ns| {
+        let leader = sim.word.leader.as_mut().unwrap();
+        (leader.sync_ns, leader.patience_ns) = (sync_ns, patience_ns);
+    };
+    silent(&mut sim, last, DOUBT_NS);
+    sim.run(4 * S + 20 * MS);
+    silent(&mut sim, last, STANDBY_NS);
+    sim.run(30 * S);
+    assert_eq!(sim.why(), LeadWhy::HomeLost);
+    let says = sim.announces();
+    let named = says.iter().rfind(|(_, says, _)| says.grandmaster == id(1));
+    assert!(named.unwrap().0 - last <= 4 * S);
+    assert!(says
+        .iter()
+        .any(|(at, says, _)| { says.grandmaster == ME && *at - last <= 4 * S + 20 * MS }));
+    let now = sim.now;
+    silent(&mut sim, now, DOUBT_NS);
+    sim.run(S);
+    assert_eq!((sim.state(), sim.last_name()), (LeadState::Giving, id(1)));
+}
+
+#[test]
+fn it_says_when_it_has_not_noticed_a_sleep_yet() {
+    let mut sim = Sim::in_state(LeadState::Giving);
+    assert!(sim.lead.awake(0) && !sim.lead.awake(1));
+    sim.word.resumes = 1;
+    sim.word.time = None;
+    sim.run(20 * MS);
+    assert!(sim.lead.awake(1));
+    assert_eq!(sim.state(), LeadState::Looking);
+}
+
+// ------------------------------------------------------ what strangers do
+
+#[test]
+fn another_domain_that_has_gone_does_not_keep_it_off() {
+    let mut sim = Sim::in_state(LeadState::Giving);
+    let mut stray = Other::better(HOME);
+    stray.domain = 111;
+    sim.cable_blinks();
+    sim.others = vec![stray];
+    sim.run(8 * S);
+    assert_eq!(sim.why(), LeadWhy::OtherDomain(111));
+    // As long as it is there, nothing.
+    sim.out.clear();
+    sim.run(60 * S);
+    assert_eq!(sim.out.len(), 0);
+    sim.others.clear();
+    sim.run(9 * S);
+    assert_eq!(sim.state(), LeadState::Off);
+    sim.run(12 * S);
+    assert_eq!(sim.state(), LeadState::Giving);
+    // Or as soon as a clock of its own domain counts there.
+    let mut sim = Sim::in_state(LeadState::Giving);
+    let mut stray = Other::better(HOME);
+    stray.domain = 111;
+    sim.cable_blinks();
+    sim.others = vec![stray];
+    sim.run(8 * S);
+    sim.others.push(Other::device(HOME));
+    sim.run(12 * S);
+    assert_eq!(sim.state(), LeadState::Giving);
+}
+
+fn asks_for_the_time(sim: &mut Sim, from: ClockIdentity) {
+    let mut asks = Other::device(0).header(ptp::DELAY_REQ);
+    asks.source.clock = from;
+    let request = ptp::write(&asks, &Message::DelayReq { origin_ns: 0 }).unwrap();
+    sim.lead.hear(&request, sim.now, None);
+}
+
+#[test]
+fn a_burst_of_names_does_not_make_it_forget_the_network() {
+    let mut sim = Sim::in_state(LeadState::Giving);
+    let real = [id(1), id(2), id(3)];
+    let hear = |sim: &mut Sim, seconds: i64| {
+        for _ in 0..seconds {
+            for device in real {
+                asks_for_the_time(sim, device);
+            }
+            sim.run(S);
+        }
+    };
+    let burst = |sim: &mut Sim| {
+        for n in 0..70u8 {
+            let mut name = id(n);
+            name.0[1] = 0x99;
+            asks_for_the_time(sim, name);
+        }
+    };
+    hear(&mut sim, 100);
+    burst(&mut sim);
+    hear(&mut sim, 3);
+    let known = sim.lead.seen().other.devices;
+    assert!(
+        real.iter().all(|device| known.contains(device)),
+        "{known:?}"
+    );
+    assert!(known.len() <= NAMES_KEPT);
+    sim.cable_blinks();
+    // Also when it comes in the middle of the look.
+    sim.run(S);
+    burst(&mut sim);
+    hear(&mut sim, 6);
+    sim.run(S);
+    assert_eq!(sim.state(), LeadState::Giving);
+    // A new device takes the place of one of those heard once.
+    for _ in 0..70 {
+        asks_for_the_time(&mut sim, id(9));
+        hear(&mut sim, 1);
+    }
+    let known = sim.lead.seen().other.devices;
+    assert!(known.contains(&id(9)) && real.iter().all(|device| known.contains(device)));
+}
+
+#[test]
+fn a_crowd_of_worse_clocks_does_not_hide_a_better_one() {
+    let mut sim = Sim::in_state(LeadState::Giving);
+    for n in 0..16 {
+        let crowd = Other::new(0x50 + n, announce(0x50 + n, 255, 248, 0xfe, 0), HOME);
+        sim.others.push(crowd);
+    }
+    sim.run(10 * S);
+    assert_eq!(sim.state(), LeadState::Giving);
+    sim.others.push(Other::better(HOME));
+    sim.run(4 * S);
+    assert_eq!(sim.why(), LeadWhy::BetterClock(port(0x21)));
+    sim.run(60 * S);
+    assert_eq!(sim.why(), LeadWhy::BetterClock(port(0x21)));
 }
 
 // ------------------------------------------------------ whatever happens
@@ -1296,9 +1725,17 @@ fn the_table_has_each_row_once_and_in_order() {
 fn what_is_known_of_a_network_is_bounded_and_the_newest() {
     let mut kept = Vec::new();
     let names: Vec<_> = (0..40).map(id).collect();
-    NetworkSeen::learn(&mut kept, &names);
-    NetworkSeen::learn(&mut kept, &names[8..]);
-    assert_eq!(kept, names[8..]);
+    // A burst takes the free places and no other.
+    for name in &names {
+        NetworkSeen::learn(&mut kept, *name, false, |_| false);
+    }
+    assert_eq!(kept, names[..NAMES_KEPT]);
+    // One heard for long takes that of the oldest not heard lately.
+    NetworkSeen::learn(&mut kept, id(35), true, |name| name == id(0));
+    assert_eq!((kept[0], kept[1], kept.len()), (id(0), id(2), NAMES_KEPT));
+    assert_eq!(kept.last(), Some(&id(35)));
+    NetworkSeen::learn(&mut kept, id(36), true, |_| true);
+    assert!(!kept.contains(&id(36)));
     // One device is enough where only one was ever seen, else two.
     let seen = |devices: &[u8]| NetworkSeen {
         devices: devices.iter().map(|n| id(*n)).collect(),

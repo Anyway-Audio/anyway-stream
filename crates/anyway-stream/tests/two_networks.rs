@@ -1505,6 +1505,62 @@ mod leads {
         assert_eq!(answers(Some(n.b), SENDER_B, HERE_B), 0);
     }
 
+    /// As long as it gives no time, what is asked by unicast reaches the
+    /// clock beside it on that interface, as it does without the port.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn while_it_gives_nothing_it_takes_no_unicast_from_a_clock_beside_it() {
+        let Some(n) = networks() else { return };
+        let beside = serving(HERE_B);
+        // Nobody leads home: there is no time to give.
+        let home = PtpService::start_with(HERE_A, PtpConfig::follow(110)).unwrap();
+        let ask = || answers(Some(n.b), SENDER_B, HERE_B);
+        let mut told = vec![ask()];
+        let port = lead(&home);
+        told.push(ask());
+        until("the look's end", 10, || {
+            port.status().state != LeadState::Looking
+        });
+        assert_ne!(port.status().state, LeadState::Giving);
+        told.push(ask());
+        drop(port);
+        println!("measured: answered, of 10: before, looking, after the look {told:?}");
+        assert_eq!(told, [10, 10, 10]);
+        drop(beside);
+    }
+
+    /// `on_link_only` holds in the second network too: a better clock from
+    /// beyond its subnets is not heard, and with the flag off it is.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn on_link_only_is_kept_in_the_second_network() {
+        let Some(n) = networks() else { return };
+        let _site = site(&n);
+        for on_link_only in [true, false] {
+            let mut config = PtpConfig::follow(110);
+            config.on_link_only = on_link_only;
+            let home = PtpService::start_with(HERE_A, config).unwrap();
+            let port = lead(&home);
+            until("giving", 60, || port.status().state == LeadState::Giving);
+            // That address is in the second network too, in no subnet of ours
+            // there.
+            let _far = ptp_sender(n.b, SENDER_A, 7, 1, 1_000_000_000);
+            std::thread::sleep(Duration::from_secs(6));
+            let state = port.status().state;
+            println!(
+                "measured: on_link_only {on_link_only}: {state:?}, {} not heard",
+                port.from_elsewhere()
+            );
+            let want = if on_link_only {
+                LeadState::Giving
+            } else {
+                LeadState::Quiet
+            };
+            assert_eq!(state, want);
+            assert_eq!(port.from_elsewhere() > 0, on_link_only);
+        }
+    }
+
     /// Its interface taken away and made again, it looks and gives again.
     #[test]
     #[ignore = "needs namespaces: scripts/two-networks.sh"]

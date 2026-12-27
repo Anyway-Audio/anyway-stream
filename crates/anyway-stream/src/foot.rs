@@ -105,27 +105,35 @@ impl Foot {
         Ok(socket.into())
     }
 
-    /// A socket on `group` and `port`, held to this interface. With
-    /// `unicast` it is bound to no address, hears what is sent to this
-    /// computer there too, and can send from the port; without it, to the
-    /// group alone, so that it takes no unicast from another program.
+    /// A socket on `group` and `port`, held to this interface and bound to the
+    /// group alone, so that it takes no unicast from another program. It can
+    /// send from the port.
     ///
     /// It shares the port with the sockets of other networks, and says of
     /// each datagram when it came, by which interface and to whom.
-    pub(crate) fn open(&self, group: Ipv4Addr, port: u16, unicast: bool) -> io::Result<UdpSocket> {
+    pub(crate) fn open(&self, group: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
+        self.open_at(group, port)
+    }
+
+    /// As [`Foot::open`], but for what is sent to this computer's own address
+    /// here, and not to a group. It takes that from every other program that
+    /// listens on the port for all interfaces, so it is only for a time in
+    /// which this program has to answer.
+    pub(crate) fn open_unicast(&self, port: u16) -> io::Result<UdpSocket> {
+        self.open_at(Ipv4Addr::UNSPECIFIED, port)
+    }
+
+    fn open_at(&self, address: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
         net::set_multicast_all(&socket, false);
         // Before the bind: from then on datagrams are queued.
         self.hold(&socket)?;
-        let to = if unicast {
-            Ipv4Addr::UNSPECIFIED
-        } else {
-            group
-        };
-        socket.bind(&SockAddr::from(SocketAddrV4::new(to, port)))?;
-        let by_index = socket2::InterfaceIndexOrAddress::Index(self.index);
-        socket.join_multicast_v4_n(&group, &by_index)?;
+        socket.bind(&SockAddr::from(SocketAddrV4::new(address, port)))?;
+        if address.is_multicast() {
+            let by_index = socket2::InterfaceIndexOrAddress::Index(self.index);
+            socket.join_multicast_v4_n(&address, &by_index)?;
+        }
         let _ = socket.set_recv_buffer_size(1 << 20);
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let socket: UdpSocket = socket.into();
@@ -257,7 +265,7 @@ mod tests {
     fn elsewhere_than_on_linux_its_sockets_are_refused_in_words() {
         let foot = Foot::at(Ipv4Addr::LOCALHOST).unwrap();
         let group = Ipv4Addr::new(239, 255, 83, 227);
-        let error = foot.open(group, 0, true).unwrap_err();
+        let error = foot.open(group, 0).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert_eq!(error.to_string(), LINUX_SO_FAR);
     }

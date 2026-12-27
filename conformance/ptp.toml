@@ -1063,7 +1063,7 @@ evidence = [
 
 [[section]]
 clause = "9.2.2.2, 9.3, 16.2"
-title = "A port that leads another network (`--lead-on`, off unless asked for)"
+title = "A port that leads another network (`--lead-on`, off unless asked for, refused under strict)"
 
 [[section.statement]]
 id = "7.5.2.3-b"
@@ -1087,13 +1087,19 @@ value = "a better clock counts when it announces and sends Syncs: one that sends
 id = "9.3.5-b"
 level = "information"
 feature = "What it announces of the grandmaster"
-value = "what its leader does, one step more, but for clockAccuracy: that is the worse of the grandmaster's and its own part's, never better than within 1 ms, which departs from 9.3.5. While its source is lost for over 4 s, in doubt, or has jumped, it says its own name, class 248, accuracy unknown"
+value = "what its leader does, one step more, but for clockAccuracy: that is the worse of the grandmaster's and its own part's, never better than within 1 ms, which departs from 9.3.5. While its source is lost, has sent no Sync for over 4 s (5 s where it states one Sync in 2 s, at most 10 s while another clock there announces itself), is in doubt or has jumped, it says its own name, class 248, accuracy unknown"
 
 [[section.statement]]
 id = "9.3.2.5-c"
 level = "information"
 feature = "Steps from the grandmaster"
 value = "it leaves the grandmaster's name at 8 steps, or on a rise of 2 within 3 s, for 10 s"
+
+[[section.statement]]
+id = "7.7.2-b"
+level = "information"
+feature = "Its delay mechanism, intervals and management"
+value = "end to end only, whatever the first port uses; an Announce every second and 8 Syncs a second, not configurable; no answer to Pdelay_Req or to management messages"
 
 [[section.statement]]
 id = "9.5.2.3-a"
@@ -1105,7 +1111,7 @@ value = "the second goes off, whichever is the lower; a new look after 10 s with
 id = "16.2-a"
 level = "information"
 feature = "Path trace"
-value = "its Announces carry the list of 16.2.5. An Announce whose list has this clock is dropped at both ports, whoever sends it, not only the parent's (16.2.3); one whose list has over 32 clocks or cannot be read too. A clock that is not leading another network neither sends nor reads it"
+value = "its Announces carry the list of 16.2.5. An Announce whose list has this clock is dropped at both ports, whoever sends it, not only the parent's (16.2.3). One whose list has over 32 clocks or cannot be read is dropped at the port that leads, and taken as one without a list at the port that follows. A clock that is not leading another network neither sends nor reads it"
 
 [[section]]
 clause = "Outside"

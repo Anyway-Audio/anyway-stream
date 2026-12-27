@@ -23,7 +23,8 @@ without it nothing changes on the wire.
   It names A's grandmaster only while it gives that clock's time. When that is
   lost it goes on with the time it had, in its own name; when it jumps, B
   follows after 16 s, or after a yes with `--lead-ask`. It is quiet for a better
-  clock at B, never follows there, and says no better than "within 1 ms".
+  clock at B, never follows there, and says no better than "within 1 ms". A yes
+  is for the one jump that was shown: when it is another one, it is asked again.
 - It sends nothing before it has listened for 6 s and the clock at A has been
   locked for 16 s.
 - In the library `PtpService::lead_on`, `LeadingPort`, and the module

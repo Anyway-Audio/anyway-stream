@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{drain_queued, recover, reply_to, to_unicast, until_next_pass, PtpService, Shared};
+use super::{
+    drain_queued, recover, reply_to, to_unicast, until_next_pass, Arrivals, Heard, PtpService,
+    Shared,
+};
 use crate::foot::{Foot, FootState, LINUX_SO_FAR};
 use crate::leading_port::{
     Answer, BothSeen, HomeWord, Lead, LeadChange, LeadConfig, LeadRefusal, LeadStatus,
@@ -30,13 +33,22 @@ use crate::timestamping::DepartureStamps;
 const ADDRESSES_NS: i64 = 1_000_000_000;
 /// How often it is asked how many times a cable was found.
 const CABLES_NS: i64 = 50_000_000;
+/// How soon the socket for unicast is tried again when it could not be opened.
+const ASKED_AGAIN_NS: i64 = 1_000_000_000;
 
-/// The sockets on one interface: opened again when that is made again.
+/// The sockets on one interface: opened again when that is made again. They
+/// hear the group alone, and take no unicast from another program.
 struct Sockets {
     foot: Foot,
     event: UdpSocket,
     general: UdpSocket,
     departures: Departures,
+    /// The one that is asked by unicast: only while the port gives time.
+    asked: Mutex<Option<Arc<Asked>>>,
+}
+
+struct Asked {
+    socket: UdpSocket,
     /// Listed as one of this program's, so that home's service does not take
     /// it for another program's.
     _ours: Option<Neighbour>,
@@ -46,7 +58,7 @@ impl Sockets {
     fn open(foot: &Foot) -> io::Result<Sockets> {
         let open = |port| {
             let socket = foot
-                .open(ptp::MULTICAST, port, true)
+                .open(ptp::MULTICAST, port)
                 .map_err(|error| super::port_error(error, port))?;
             foot.send_from(&socket, net::DSCP_CLOCK)?;
             Ok::<_, io::Error>(socket)
@@ -56,11 +68,30 @@ impl Sockets {
         departures.ask(&event);
         Ok(Sockets {
             foot: foot.clone(),
-            _ours: Neighbour::of(&event),
             general: open(ptp::GENERAL_PORT)?,
             event,
             departures,
+            asked: Mutex::new(None),
         })
+    }
+
+    fn asked(&self) -> Option<Arc<Asked>> {
+        recover(&self.asked).clone()
+    }
+
+    /// Opens the socket for unicast, or closes it. Whether it is as wanted.
+    fn be_asked(&self, wanted: bool) -> bool {
+        let mut asked = recover(&self.asked);
+        if asked.is_some() != wanted {
+            let open = || self.foot.open_unicast(ptp::EVENT_PORT).ok();
+            *asked = wanted.then(open).flatten().map(|socket| {
+                Arc::new(Asked {
+                    _ours: Neighbour::of(&socket),
+                    socket,
+                })
+            });
+        }
+        asked.is_some() == wanted
     }
 
     /// Sends a message to the group. For an event message, when it left.
@@ -93,8 +124,10 @@ struct Leading {
     stop: AtomicBool,
     /// Set by a sleep: what is queued from before it is thrown away.
     drain: AtomicBool,
-    /// Messages from another interface, or of which the system did not say.
+    /// Messages not heard for where they came from.
     elsewhere: AtomicU64,
+    /// Whether only senders on the interface's own subnets are heard.
+    on_link_only: bool,
 }
 
 /// A second port of a [`PtpService`]'s clock, that gives the time of the
@@ -183,8 +216,9 @@ impl PtpService {
         }
         let sockets = Sockets::open(foot)?;
         let seed = mix(now as u64 ^ u64::from_be_bytes(word.identity.0));
+        let path_trace = config.path_trace;
         let lead = Lead::new(config, self.domain, minor_version, word.identity, seed, now);
-        self.clock.with(|clock| clock.set_leads(true));
+        self.clock.with(|clock| clock.set_leads(Some(path_trace)));
         let port = LeadingPort {
             leading: Arc::new(Leading {
                 lead: Mutex::new(lead),
@@ -195,6 +229,7 @@ impl PtpService {
                 stop: AtomicBool::new(false),
                 drain: AtomicBool::new(false),
                 elsewhere: AtomicU64::new(0),
+                on_link_only: self.on_link_only,
             }),
         };
         let (hears, sends) = (port.leading.clone(), port.leading.clone());
@@ -227,10 +262,11 @@ impl LeadingPort {
         recover(&self.leading.lead).changes(cursor)
     }
 
-    /// Answers what it asks ([`LeadStatus::asks`]). A yes to a port that is
-    /// off joins the networks anew.
-    pub fn answer(&self, answer: Answer) {
-        recover(&self.leading.lead).answer(answer, local_now_ns());
+    /// Answers what it asks ([`LeadStatus::asks`]). Gives whether the answer
+    /// counted: a yes does not to a question that is no longer asked, nor to
+    /// a jump that is another one now, which is then asked about anew.
+    pub fn answer(&self, answer: Answer) -> bool {
+        recover(&self.leading.lead).answer(answer, local_now_ns())
     }
 
     /// Tells it that this is still the network it was: for a host that knows
@@ -261,8 +297,9 @@ impl LeadingPort {
         recover(&self.leading.sockets).departures.status()
     }
 
-    /// Messages it did not hear, as they came in by another interface or the
-    /// system did not say by which.
+    /// Messages it did not hear, as they came in by another interface, or the
+    /// system did not say by which, or with
+    /// [`super::PtpConfig::on_link_only`] from beyond the interface's subnets.
     pub fn from_elsewhere(&self) -> u64 {
         self.leading.elsewhere.load(Ordering::Relaxed)
     }
@@ -272,7 +309,7 @@ impl Drop for LeadingPort {
     fn drop(&mut self) {
         self.end();
         self.leading.stop.store(true, Ordering::Relaxed);
-        self.leading.home.with(|clock| clock.set_leads(false));
+        self.leading.home.with(|clock| clock.set_leads(None));
     }
 }
 
@@ -320,6 +357,7 @@ impl Leading {
             near: home,
         };
         let mut resumes = None;
+        let mut asked_again_ns = 0;
         while !self.stop.load(Ordering::Relaxed) {
             if self.home_stopped.load(Ordering::Relaxed) {
                 recover(&self.lead).end(local_now_ns());
@@ -332,12 +370,17 @@ impl Leading {
             if resumes.replace(word.resumes) != Some(word.resumes) {
                 self.drain.store(true, Ordering::SeqCst);
             }
-            let due = {
-                let now = local_now_ns();
+            let now = local_now_ns();
+            let (due, gives) = {
                 let mut lead = recover(&self.lead);
                 lead.tick(word, now);
-                lead.poll(now)
+                (lead.poll(now), lead.sends())
             };
+            // Only who gives time is asked for it: held longer, the socket
+            // would take the requests from another clock on this computer.
+            if (!gives || now >= asked_again_ns) && !sockets.be_asked(gives) {
+                asked_again_ns = now + ASKED_AGAIN_NS;
+            }
             for Transmit {
                 port,
                 bytes,
@@ -437,18 +480,22 @@ impl Leading {
 
     fn listen(&self) {
         let mut buf = [0u8; 1500];
+        let mut arrivals = Arrivals::on(self.sockets().foot.address, self.on_link_only);
+        let mut sleeps = self.home.monitor().cursor();
         while !self.stop.load(Ordering::Relaxed) {
             let sockets = self.sockets();
-            let both = [&sockets.event, &sockets.general];
+            let asked = sockets.asked();
+            let mut all = vec![&sockets.event, &sockets.general];
+            all.extend(asked.as_ref().map(|asked| &asked.socket));
             if self.drain.swap(false, Ordering::SeqCst) {
-                for socket in both {
+                for socket in &all {
                     drain_queued(socket);
                 }
             }
-            let Ok(Some(ready)) = net::wait_readable(&both, Duration::from_millis(50)) else {
+            let Ok(Some(ready)) = net::wait_readable(&all, Duration::from_millis(50)) else {
                 continue;
             };
-            let (received, addressing, on) = match net::recv_addressed_on(both[ready], &mut buf) {
+            let (received, addressing, on) = match net::recv_addressed_on(all[ready], &mut buf) {
                 Ok(heard) => heard,
                 Err(error) => {
                     if !net::is_timeout(&error) && !net::is_datagram_error(&error) {
@@ -457,13 +504,23 @@ impl Leading {
                     continue;
                 }
             };
-            if on != Some(sockets.foot.index) {
+            let here = on == Some(sockets.foot.index);
+            if !here || arrivals.hear(addressing, on, local_now_ns()) == Heard::OffLink {
                 self.elsewhere.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let message = &buf[..received.length];
             let source = addressing.source.map(|from| *from.ip());
-            let reply = recover(&self.lead).hear(message, received.arrival_ns, source);
+            // After a sleep the time from before it is not to be given: the
+            // other thread may not have noticed yet.
+            sleeps.check();
+            let reply = {
+                let mut lead = recover(&self.lead);
+                if sleeps.recording() || !lead.awake(sleeps.seen()) {
+                    continue;
+                }
+                lead.hear(message, received.arrival_ns, source)
+            };
             let Some(reply) = reply else { continue };
             match reply_to(message, addressing, ptp::GENERAL_PORT) {
                 Some(to) => {
