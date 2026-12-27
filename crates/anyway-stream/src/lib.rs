@@ -82,6 +82,7 @@ pub mod playout;
 mod ptp_management;
 mod ptp_neighbour;
 pub mod ptp_service;
+pub mod ptp_unicast;
 pub mod ravenna;
 pub mod realtime;
 pub mod receive_session;

@@ -38,6 +38,30 @@ What Anyway Stream bounds:
   PTP is unauthenticated: a host on the network that sends Syncs under
   the grandmaster's identity can pull the time given. Anyway Stream does not
   prevent this; it says when the master looks contested.
+- A clock that serves by address (`--ptp-unicast-serve`, off by default)
+  sends beyond its own link only to addresses you listed. PTP has no proof
+  of address, so somebody can ask in another machine's name:
+  - *On the link, in a neighbour's name.* One message of 102 octets brings
+    that neighbour 10 s of messages (some 13 kB, or 24 kB at the fastest rate
+    given); a second one 3 to 10 s later up to 60 s more (up to 88 or 168 kB in all). By
+    asking again it goes on, for every place not kept for a listed machine: 64
+    in all, together up to 160 kB a second. New neighbours are refused
+    meanwhile; machines that are served keep their time. None of it leaves the
+    link.
+  - *From beyond the link, in a neighbour's name,* without seeing the answer:
+    ten Announces for a message, however often; to a machine that is being
+    served, up to 60. At most 16 neighbours are on their first grant at a time,
+    so 16 such names, asked for again every 10 s, take every place for new
+    ones. A machine that asks this clock by its name takes the place of one that
+    never did: a new Anyway does so with its second message and gets in, but
+    linuxptp's `ptp4l` (4.4) does not until it has been granted something, and is
+    refused meanwhile. Those that are served, and those listed, lose nothing.
+  - *In the name of an address you listed,* where the network lets forged
+    sources through: one message brings it up to 300 s of messages, some
+    375 kB, or 720 kB at the fastest rate, across the routers. And eight a
+    second hold back that machine's own requests. List only what you need.
+  - In their own names, strangers beyond the link get no answer and take
+    nothing from anybody.
 - A clock that may serve takes the role from the master it follows,
   when that master announces worse, only at its second worse Announce in
   a row: one stray or forged worse Announce changes nothing (SMPTE ER 1009

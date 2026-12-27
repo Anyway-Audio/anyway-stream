@@ -142,6 +142,12 @@ impl Departures {
         })
     }
 
+    /// Whether this driver stamps what is sent: it has, and did lately.
+    pub(crate) fn stamping(&self) -> bool {
+        let queue = recover(&self.queue);
+        queue.stamps && queue.retry_at_ns.is_none()
+    }
+
     /// Runs `send` and gives its result with the local times just before
     /// and after.
     pub(crate) fn time<R>(&self, send: impl FnOnce() -> R) -> (R, i64, i64) {

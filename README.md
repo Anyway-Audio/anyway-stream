@@ -144,7 +144,7 @@ network", before running them on a network that carries live audio.
   engine of the user at the Mac's screen only; the card itself is an ordinary Core Audio device for every user's programs) and the PipeWire card on Linux, alpha, on their own track; the
   Windows kernel driver is at stage 1, not linked to the engine.
 - **Not built:** encrypted (SRTP) streams (marked `!` in `discover`, refused
-  by `receive`), unicast stream setup and unicast PTP, following PTP over
+  by `receive`), unicast stream setup, following PTP over
   Wi-Fi, AES70 and NMOS control. The full list:
   [docs/how-it-works.md](docs/how-it-works.md#not-built-yet).
 

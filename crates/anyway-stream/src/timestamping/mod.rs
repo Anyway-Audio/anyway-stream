@@ -248,6 +248,9 @@ pub fn filter_stamps(filter: u32, message_type: u8) -> bool {
 pub enum Refusal {
     /// [`HardwareTimestamps::Off`] was asked for.
     Off,
+    /// The clock follows by address ([`crate::ptp_unicast`]): its messages
+    /// are timed in software so far.
+    ByAddress,
     /// Not on this system: only Linux offers them here.
     NotOnThisSystem,
     /// The interface is not known, or the system would not say what its
@@ -284,6 +287,9 @@ impl Refusal {
     pub fn explain(self) -> String {
         match self {
             Refusal::Off => "hardware timestamps were turned off".into(),
+            Refusal::ByAddress => "a clock followed by address is timed in software so far; \
+                 the network card's stamps are used by multicast only"
+                .into(),
             Refusal::NotOnThisSystem => "hardware timestamps are used on Linux only".into(),
             Refusal::NoCapabilities(errno) => format!(
                 "the system would not say what this interface's card can stamp{}",

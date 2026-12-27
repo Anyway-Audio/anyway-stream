@@ -13,6 +13,36 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: PTP by address
+
+For a machine that no PTP multicast reaches, as behind a router
+(`anyway-stream`, `anyway-cli`). Off unless asked for; without it nothing
+changes on the wire. Needs `anyway-stream-proto`
+0.1.0-beta.16 (`ptp::signaling`).
+
+- `anyway ptp`, `receive` and `send` take `--ptp-unicast-master ADDR`, up to
+  8 times: the clocks at these addresses are asked for their time (IEEE
+  1588-2019 16.1, 17.4) and the best is followed. The machine then gives no
+  time to others, and says so as it starts. `anyway ptp` says of each address
+  what it does. IPv4 only.
+- The same commands take `--ptp-unicast-serve`: while this machine's clock
+  leads, it gives its time to machines on its own subnet that ask by address,
+  and to those listed with `--ptp-unicast-client ADDR` beyond it. Multicast
+  goes on beside it, message for message as before.
+- A clock that stops answering Delay_Reqs, one over 10 ms away, and one the way
+  to which changes, do not keep the lock on a path delay that no longer holds,
+  and are left for another that is there. The rules are in `docs/how-it-works.md`.
+- Clients get the time at which a Sync left, also when it waited in the queue of
+  a busy link (Linux, where the driver stamps). What somebody can make the clock
+  send by forging an address is in `docs/trust-and-the-network.md`, with figures.
+- In the library `PtpConfig::unicast`, `PtpService::unicast_status()` and
+  `unicast_serving()`; new module `ptp_unicast`; `Transmit::to`;
+  `Sent::UnicastSync`; `timestamping::Refusal::ByAddress`.
+- `anyway ptp --measure` has `minus_system_tai_ns`: the time given less the
+  system's own.
+- Tried between two subnets against linuxptp 4.4 (`scripts/unicast-ptp-lab.sh`),
+  on one computer. Not tried: a grandmaster of another make, macOS, Windows.
+
 ### Fixed: the libraries print nothing on a sound thread
 
 - **Fixed** (`anyway-stream-audio`): the error callback of a capture started by `start_capture` wrote the device's error on stderr, on the device's thread. A terminal that is full or paused held that thread up, and a closed stderr made `eprintln!` panic. The error is counted for the input's priority watch, as before, and written nowhere.

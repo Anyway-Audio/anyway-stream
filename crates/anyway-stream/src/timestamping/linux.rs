@@ -158,6 +158,53 @@ pub(crate) fn enable_timestamping(socket: &UdpSocket, hardware: bool) -> io::Res
     asked_in_turn(hardware, |flags| set_timestamping(socket, flags))
 }
 
+/// Asks for the kernel's stamps on `socket`, each departure's returned with
+/// the packet itself, so that many may be on their way at once
+/// ([`tx_packet`]). Where the system keeps packets from programs without
+/// privilege (`net.core.tstamp_allow_data` 0), it is refused or gives none.
+pub(crate) fn enable_timestamping_with_packets(socket: &UdpSocket) -> io::Result<()> {
+    set_timestamping(
+        socket,
+        SOF_OPT_ID | SOF_RX_SOFTWARE | SOF_TX_SOFTWARE | SOF_SOFTWARE,
+    )
+}
+
+/// A departure's stamp with the packet it is of ([`tx_packet`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TxPacket {
+    /// Where it went.
+    pub to: Ipv4Addr,
+    /// The sequenceId of the PTP message in it.
+    pub sequence: u16,
+    /// The kernel's stamp, on the wall clock.
+    pub wall_ns: i64,
+}
+
+/// The next departure's stamp waiting on `socket`'s error queue, of an IPv4
+/// datagram that holds a PTP message of `length` octets; others are read and
+/// passed over. `None` when there is no more. Nothing is waited for.
+pub(crate) fn tx_packet(socket: &UdpSocket, length: usize) -> io::Result<Option<TxPacket>> {
+    let mut data = [0u8; 256];
+    while let Some((stamp, size)) = read_error_queue_with(socket, &mut data)? {
+        // Whatever the link puts before it, it ends with the IPv4 header
+        // (20 octets, of a socket without options), UDP's 8 and the message.
+        let start = size.min(data.len()).checked_sub(length + 28);
+        let (Some(start), Some(wall_ns)) = (start, stamp.software_ns) else {
+            continue;
+        };
+        let packet = &data[start..];
+        if packet[0] != 0x45 || packet[9] != libc::IPPROTO_UDP as u8 {
+            continue;
+        }
+        return Ok(Some(TxPacket {
+            to: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+            sequence: u16::from_be_bytes([packet[28 + 30], packet[28 + 31]]),
+            wall_ns,
+        }));
+    }
+    Ok(None)
+}
+
 /// Asks with `set` for the stamps wanted: for the card's, first with the
 /// kernel's beside them, and where that is refused (the option is Linux
 /// 4.13's) for the card's alone.
@@ -251,8 +298,17 @@ pub(crate) fn tx_stamp(socket: &UdpSocket, timeout: Duration) -> io::Result<Opti
 }
 
 fn read_error_queue(socket: &UdpSocket) -> io::Result<Option<TxStamp>> {
+    let read = read_error_queue_with(socket, &mut [0u8; 64])?;
+    Ok(read.map(|(stamp, _)| stamp))
+}
+
+/// The next stamp on the error queue, with the octets of its packet put in
+/// `data`.
+fn read_error_queue_with(
+    socket: &UdpSocket,
+    data: &mut [u8],
+) -> io::Result<Option<(TxStamp, usize)>> {
     loop {
-        let mut data = [0u8; 64];
         let mut control = [0u64; 32];
         let mut iov = libc::iovec {
             iov_base: data.as_mut_ptr() as *mut libc::c_void,
@@ -314,11 +370,12 @@ fn read_error_queue(socket: &UdpSocket) -> io::Result<Option<TxStamp>> {
         }
         // Anything else on the queue (an ICMP error) is read and passed over.
         if let (Some([software, _, hardware]), Some(key)) = (stamps, key) {
-            return Ok(Some(TxStamp {
+            let stamp = TxStamp {
                 key,
                 hardware_ns: (hardware != 0).then_some(hardware),
                 software_ns: (software != 0).then_some(software),
-            }));
+            };
+            return Ok(Some((stamp, length as usize)));
         }
     }
 }
