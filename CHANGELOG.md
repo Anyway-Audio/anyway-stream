@@ -47,6 +47,46 @@ Linux so far: elsewhere it is refused, and says so.
   `LeaderSeen` and `Winner`; `ravenna::describe_url_through`, which fetches a
   description through one interface.
 
+## Anyway Stream 0.1.0-beta.17 (2026-12-26)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.17. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.16 of its crates, or any later
+0.1, and is built and tested with 0.1.0-beta.16. Nothing breaks (checked
+with `cargo semver-checks` against 0.1.0-beta.16: no break found). Update
+from 0.1.0-beta.16 as it is.
+
+What is in it, what one hears and sees first:
+
+- **PTP by address (off unless asked for).** For a machine that no PTP
+  multicast reaches, as behind a router: `--ptp-unicast-master ADDR` asks a
+  clock at an address for its time, and `--ptp-unicast-serve` gives this
+  machine's time to those that ask. Without the flags nothing changes on the
+  wire. Limits: IPv4 only; tried between two subnets against linuxptp 4.4 on
+  one computer, not against a grandmaster of another make; with a route that
+  changes every 5 s and one Sync a second, the time was (in simulation) over
+  1 ms off for 9 % of the time and 9 ms at worst, with 8 Syncs a second for
+  0.6 % and 3.6 ms (`docs/how-it-works.md`).
+- **A unicast send stops when its receiver is gone** (AES67-2023 6.3), and
+  goes on by itself when it is back. Both ends send RTCP reports on unicast
+  streams about every 5 s. `--keep-alive watch` never stops, `--keep-alive
+  off` is as before. A machine that is there but never says a port is closed
+  (many firewalls) is sent to on and on.
+- **A link over a long line follows the other end to a new address.** A
+  round trip of 50 ms or more used to lose the sound one way for 2 to 31 s
+  when a router gave a new port; that needs Anyway Base 0.1.0-beta.16. A link
+  that has just begun asks for a lost packet after 3 to 4 ms, not 160 ms.
+- **A change of a relay's taps has no gap** when the source runs.
+- **A sound thread is never held by a terminal:** the sound libraries print
+  nothing from a device thread.
+- **A debug build of `anyway.exe` runs on Windows.** It overflowed the main
+  thread's 1 MiB stack before it read an argument (even `--version`); the
+  command now runs on a thread with 16 MiB. The release build, which is what
+  is published, was not affected.
+
+Known limits are given in each entry, as the branches say them.
+
 ### Added: PTP by address
 
 For a machine that no PTP multicast reaches, as behind a router

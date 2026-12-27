@@ -937,7 +937,31 @@ enum PtpCommand {
     },
 }
 
+/// The stack the command runs on. Windows gives the main thread 1 MiB, and a
+/// debug build of the command line (a long `match` over every command, and
+/// the parser of every flag) needs more than that before it has read an
+/// argument: `anyway.exe --version` overflowed it. The other systems give
+/// 8 MiB. A release build was well under.
+const STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() {
+    // `exit` is called from the thread itself; a panic there ends the process
+    // as it would on the main thread (status 101, the message already said).
+    let ran = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(STACK_BYTES)
+        .spawn(command);
+    match ran.map(|thread| thread.join()) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => std::process::exit(101),
+        Err(error) => {
+            lines::last_words(format!("error: cannot start the command's thread: {error}"));
+            std::process::exit(1);
+        }
+    }
+}
+
+fn command() {
     let cli = Cli::parse();
     let _ = ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed));
     if let Err(error) = run(cli) {

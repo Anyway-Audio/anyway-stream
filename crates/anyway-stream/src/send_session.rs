@@ -3605,8 +3605,12 @@ pub(crate) mod tests {
             assert_eq!(leg.send(&[0; 300], false, false).is_ok(), sent, "{error}");
             leg.fail_sends_for_test = 0;
         }
+        // One came, and no second. macOS hands a packet on loopback over a moment later.
+        to.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        to.recv(&mut [0; 300]).expect("the packet made again");
         to.set_nonblocking(true).unwrap();
-        assert!(to.recv(&mut [0; 300]).is_ok() && to.recv(&mut [0; 300]).is_err());
+        assert!(to.recv(&mut [0; 300]).is_err());
     }
 
     /// The record of sleeps of the test below, and whether its next wait
