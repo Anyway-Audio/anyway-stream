@@ -100,6 +100,8 @@ pub(crate) struct Flags {
     pub allow_list: bool,
     /// `receive --sync-failure retime`, given.
     pub sync_failure_retime: bool,
+    /// `ptp --lead-on`: a port that leads another network.
+    pub lead_on: bool,
     /// `send --keep-alive watch` or `off`.
     pub never_stops: bool,
 }
@@ -352,6 +354,16 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
         return Err(Refused(format!(
             "error: --keep-alive watch and off depart from AES67-2023 6.3\n  \
              (departure aes67.unicast-keepalive).\n  \
+             It is off here (from --conformance).\n  \
+             To allow it: --conformance {fix}"
+        )));
+    }
+    if flags.lead_on && !on("ptp.sync-required") {
+        let mut fix = *resolved.spec();
+        let _ = fix.set_departure(id("ptp.sync-required"), Some(true));
+        return Err(Refused(format!(
+            "error: --lead-on departs from IEEE 1588-2019 9.3.3 and 9.3.5\n  \
+             (as departure ptp.sync-required does).\n  \
              It is off here (from --conformance).\n  \
              To allow it: --conformance {fix}"
         )));
@@ -760,6 +772,13 @@ mod tests {
         };
         let e = chosen(Some("strict"), false, retime).unwrap_err();
         assert!(e.0.contains("aes67.sync-fallback=on"), "{e}");
+        let leads = Flags {
+            lead_on: true,
+            ..Flags::default()
+        };
+        let e = chosen(Some("strict"), false, leads).unwrap_err();
+        assert!(e.0.contains("ptp.sync-required=on"), "{e}");
+        assert!(chosen(None, false, leads).is_ok());
     }
 
     #[test]

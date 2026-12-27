@@ -7,9 +7,6 @@
 //! What a leading port ([`crate::leading_port`]) and the look before two
 //! networks are joined ([`crate::ptp_look`]) both go by.
 
-// More of it is for the leading port.
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 
 use crate::proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
@@ -56,6 +53,8 @@ pub(crate) struct Heard {
     waiting_sync: Option<(u16, i64, i64)>,
     waiting_follow_up: Option<(u16, i64)>,
     last_ns: i64,
+    /// When it was first heard.
+    pub(crate) first_ns: i64,
 }
 
 /// What a clock's last Announce says.
@@ -68,7 +67,7 @@ pub(crate) struct Said {
 }
 
 impl Heard {
-    fn new(port: PortIdentity) -> Heard {
+    fn new(port: PortIdentity, now_ns: i64) -> Heard {
         Heard {
             port,
             said: None,
@@ -77,7 +76,8 @@ impl Heard {
             syncs: VecDeque::with_capacity(SYNCS),
             waiting_sync: None,
             waiting_follow_up: None,
-            last_ns: 0,
+            last_ns: now_ns,
+            first_ns: now_ns,
         }
     }
 
@@ -123,9 +123,14 @@ impl Heard {
         self.syncs.iter().map(|(_, ahead)| *ahead).max()
     }
 
-    /// When it was first heard to announce, of what is kept.
-    pub(crate) fn since_ns(&self) -> Option<i64> {
-        self.announces.front().copied()
+    /// Whether it has gone: nobody would follow it any more. Its Announces
+    /// have timed out, or its Syncs stopped as long ago.
+    pub(crate) fn gone(&self, now_ns: i64) -> bool {
+        let silent = self
+            .syncs
+            .back()
+            .is_none_or(|(at, _)| now_ns - at >= GONE_NS);
+        !self.there(now_ns) || silent
     }
 
     fn sync(&mut self, at_ns: i64, ptp_ns: i64) {
@@ -255,7 +260,7 @@ impl Clocks {
                     let (at, _) = heard.filter(loose).min_by_key(|(_, h)| h.last_ns)?;
                     self.heard.swap_remove(at);
                 }
-                self.heard.push(Heard::new(port));
+                self.heard.push(Heard::new(port, now_ns));
                 self.heard.len() - 1
             }
         };

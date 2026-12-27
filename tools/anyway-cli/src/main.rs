@@ -521,6 +521,24 @@ enum Command {
         /// stamps are used)
         #[arg(long)]
         measure: bool,
+        /// Give this network's time to a second one this computer stands in,
+        /// by the interface with this address; nothing heard there reaches
+        /// the clock here. Off unless given. Look first with `anyway
+        /// ptp-look`. Questions are answered with yes or no on standard
+        /// input. Linux so far
+        #[arg(long, value_name = "ADDR")]
+        lead_on: Option<Ipv4Addr>,
+        /// Ask before the second network's time jumps by more than 1 ms,
+        /// after the first time
+        #[arg(long, requires = "lead_on")]
+        lead_ask: bool,
+        /// Do not list the clocks the time came through (for tests, and for
+        /// a device that cannot bear it)
+        #[arg(long, requires = "lead_on", hide = true)]
+        lead_no_path_trace: bool,
+        /// Do not leave a grandmaster for its steps (for tests)
+        #[arg(long, requires = "lead_on", hide = true)]
+        lead_no_step_rule: bool,
         #[command(subcommand)]
         query: Option<PtpCommand>,
     },
@@ -942,6 +960,13 @@ fn conformance_flags(cli: &Cli) -> conformance::Flags {
         management_off: cli.ptp_management == OnOff::Off,
         step_guard: cli.ptp_max_step.is_some(),
         p2p: cli.ptp_profile == ProfileArg::Aes67 && cli.ptp_delay_mechanism == Some(DelayArg::P2p),
+        lead_on: matches!(
+            cli.command,
+            Command::Ptp {
+                lead_on: Some(_),
+                ..
+            }
+        ),
         ..conformance::Flags::default()
     };
     match &cli.command {
@@ -1319,8 +1344,22 @@ fn run(mut cli: Cli) -> Result<()> {
         ),
         Command::PtpLook { lead_on } => join::look(interface, lead_on, domain, stopped),
         Command::Ptp {
-            seconds, measure, ..
-        } => ptp(interface, options, seconds, measure),
+            seconds,
+            measure,
+            lead_on,
+            lead_ask,
+            lead_no_path_trace,
+            lead_no_step_rule,
+            query: None,
+        } => {
+            let lead = lead_on.map(|address| join::LeadOn {
+                address,
+                ask: lead_ask,
+                path_trace: !lead_no_path_trace,
+                step_rule: !lead_no_step_rule,
+            });
+            ptp(interface, options, seconds, measure, lead)
+        }
         Command::Receive {
             stream,
             sdp,
@@ -2632,8 +2671,12 @@ fn ptp(
     options: PtpOptions,
     seconds: Option<u64>,
     measure: bool,
+    lead: Option<join::LeadOn>,
 ) -> Result<()> {
     let service = start_ptp(interface, options)?;
+    let mut joined = lead
+        .map(|lead| join::Joined::start(&service, interface, lead))
+        .transpose()?;
     say!(
         "PTP domain {}, {}",
         options.domain,
@@ -2663,6 +2706,9 @@ fn ptp(
         if let Some(line) = said.lock(status.locked()) {
             println!("{line}");
         }
+        for line in joined.iter_mut().flat_map(|joined| joined.lines()) {
+            println!("{line}");
+        }
         if local_now_ns() < next_status {
             continue;
         }
@@ -2677,6 +2723,9 @@ fn ptp(
         }
         if measure {
             println!("{}", measure_line(&service, &status));
+            if let Some(joined) = &joined {
+                println!("{}", joined.measure_line());
+            }
         }
         let uncertain = service.departure_stamps().uncertainty_ns;
         if let Some(line) = departures_line(&mut departures_said, uncertain) {

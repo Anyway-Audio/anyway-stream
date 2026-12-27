@@ -1062,6 +1062,52 @@ evidence = [
 ]
 
 [[section]]
+clause = "9.2.2.2, 9.3, 16.2"
+title = "A port that leads another network (`--lead-on`, off unless asked for)"
+
+[[section.statement]]
+id = "7.5.2.3-b"
+level = "information"
+feature = "Its port number"
+value = "2, under the clock identity of the port that follows"
+
+[[section.statement]]
+id = "9.2.2.2-a"
+level = "information"
+feature = "Is it a masterOnly port"
+value = "no: it never follows, but it listens, and is quiet while a better clock, or another with the same grandmaster, gives time there"
+
+[[section.statement]]
+id = "9.3.3-b"
+level = "information"
+feature = "What it weighs"
+value = "a better clock counts when it announces and sends Syncs: one that sends none is said and not obeyed, which departs from 9.3.3. While it is not giving time itself it is quiet for an equal clock too"
+
+[[section.statement]]
+id = "9.3.5-b"
+level = "information"
+feature = "What it announces of the grandmaster"
+value = "what its leader does, one step more, but for clockAccuracy: that is the worse of the grandmaster's and its own part's, never better than within 1 ms, which departs from 9.3.5. While its source is lost for over 4 s, in doubt, or has jumped, it says its own name, class 248, accuracy unknown"
+
+[[section.statement]]
+id = "9.3.2.5-c"
+level = "information"
+feature = "Steps from the grandmaster"
+value = "it leaves the grandmaster's name at 8 steps, or on a rise of 2 within 3 s, for 10 s"
+
+[[section.statement]]
+id = "9.5.2.3-a"
+level = "information"
+feature = "Both ports in one network"
+value = "the second goes off, whichever is the lower; a new look after 10 s without a sign. Only that they hear the same leader's port tells on Linux, which drops what bears one of the computer's own addresses"
+
+[[section.statement]]
+id = "16.2-a"
+level = "information"
+feature = "Path trace"
+value = "its Announces carry the list of 16.2.5. An Announce whose list has this clock is dropped at both ports, whoever sends it, not only the parent's (16.2.3); one whose list has over 32 clocks or cannot be read too. A clock that is not leading another network neither sends nor reads it"
+
+[[section]]
 clause = "Outside"
 title = "What this clock is not"
 
@@ -1069,10 +1115,10 @@ title = "What this clock is not"
 id = "10-a"
 level = "information"
 feature = "Boundary and transparent clocks"
-value = "neither: one port, an ordinary clock"
+value = "neither: one port, an ordinary clock. With `--lead-on` (off unless asked for, Linux) it has a second port that gives its time to another network: the part of a boundary clock that only leads. Its rows are below"
 
 [[section.statement]]
 id = "16-a"
 level = "information"
 feature = "Options of clauses 16 and 17"
-value = "unicast negotiation (16.1) and discovery (17.4), off unless asked for by flag; and 17.8, which strict turns off (I.3.3-a). No path trace, security TLV or enhanced accuracy"
+value = "unicast negotiation (16.1) and discovery (17.4), off unless asked for by flag; and 17.8, which strict turns off (I.3.3-a). No security TLV or enhanced accuracy. Path trace (16.2) only while `--lead-on` is used"

@@ -13,6 +13,25 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: one clock for two networks
+
+For a computer that stands in two networks (`anyway-stream`, `anyway-cli`).
+Linux so far: elsewhere it is refused, and says so. Off unless asked for;
+without it nothing changes on the wire.
+
+- `anyway ptp --interface A --lead-on B` gives the time of A's network to B's.
+  It names A's grandmaster only while it gives that clock's time. When that is
+  lost it goes on with the time it had, in its own name; when it jumps, B
+  follows after 16 s, or after a yes with `--lead-ask`. It is quiet for a better
+  clock at B, never follows there, and says no better than "within 1 ms".
+- It sends nothing before it has listened for 6 s and the clock at A has been
+  locked for 16 s.
+- In the library `PtpService::lead_on`, `LeadingPort`, and the module
+  `leading_port`. The rules, and where they depart from IEEE 1588-2019, are in
+  `docs/how-it-works.md`.
+- Tried among linuxptp 4.4 clocks in network namespaces on one computer. Not
+  tried: real cards and switches, other makers' devices.
+
 ### Added: a look at the clocks of two networks
 
 For a computer that stands in two networks (`anyway-stream`, `anyway-cli`).

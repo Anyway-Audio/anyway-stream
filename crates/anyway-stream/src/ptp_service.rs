@@ -137,8 +137,10 @@ pub use crate::timestamping::DepartureStamps;
 pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
 
 mod by_address;
+mod leading;
 
 use by_address::ByAddress;
+pub use leading::{LeadingPort, Side};
 
 /// How often the sending thread looks for work at least: time-outs, a new
 /// role, a sleep, the interface. What it sends on time it wakes for

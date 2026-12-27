@@ -294,6 +294,8 @@ allowed to (see `--grandmaster`, `--no-serve`).
 |---|---|---|
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 | `--measure` | off | Also print one line a second of `key=value` measurements for a script: `stamping` (`hardware`, `kernel` or `software`), `offset_ns` (the last Sync from the time followed), `delay_ns`, `jitter_ns`, `drift_ppm`, `last_delay_ns` (as measured, below zero too) and `negative_delays`, how departures were stamped (`tx_card`, `tx_kernel`, `tx_middle`, `tx_dropped`, and `tx_uncertainty_ns` for those taken at the middle), `minus_system_tai_ns` (the time given less the system's own), and with hardware stamps the card's (`card_offset_ns`, `card_freq_ppb`, `tx_missed`, `rx_unstamped`, `cross_window_ns`, ...). `-` where there is no value. |
+| `--lead-on <ADDR>` | off | Give this network's time to a second one, by the interface with this address: see [One clock for two networks](how-it-works.md#one-clock-for-two-networks). Nothing heard there reaches the clock here. Refused on Wi-Fi, on a link not known to be wired, in the same subnet, with `--ptp-profile st2059-2`, with PTP by address and under `--conformance strict`. It says on standard output what it does and why; answer its questions with `yes` or `no` on standard input. Look first with `anyway ptp-look`. Linux so far. |
+| `--lead-ask` | off | With `--lead-on`: ask before the second network's time jumps by more than 1 ms, after the first time. |
 
 ## `anyway ptp query [WHAT]...`
 

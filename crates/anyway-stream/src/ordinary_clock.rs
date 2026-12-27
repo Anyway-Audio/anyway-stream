@@ -34,9 +34,11 @@ use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, P
 use crate::clock::ClockModel;
 pub use crate::follower::PortIntervals;
 use crate::follower::{Follower, LockState, PtpProfile, ServeGuard, Status, ANNOUNCE_INTERVAL_NS};
+use crate::leading_port::{HomeLeader, HomeWord};
 use crate::peer_delay::PeerDelay;
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
 use crate::phc_tools::nmea::day_may_leap;
+use crate::ptp_path_trace::Path;
 use crate::ptp_unicast::{
     self, Asker, Destination, Due, Grantor, UnicastClients, UnicastServing, UnicastStatus,
     UnicastTable,
@@ -210,11 +212,11 @@ impl Requester {
 /// identity can drain only the shared total: a follower already
 /// established is still answered from its reserve.
 #[derive(Debug, Clone)]
-struct DelayReqLimit {
+pub(crate) struct DelayReqLimit {
     all: Option<Bucket>,
     requesters: Vec<Requester>,
     sources: Vec<(Ipv4Addr, Bucket)>,
-    refused: u64,
+    pub(crate) refused: u64,
     /// When idle requesters were last swept out.
     swept_ns: Option<i64>,
 }
@@ -329,7 +331,12 @@ impl DelayReqLimit {
     }
 
     /// Whether to answer a request from `requester` at `now_ns`.
-    fn admit(&mut self, requester: PortIdentity, source: Option<Ipv4Addr>, now_ns: i64) -> bool {
+    pub(crate) fn admit(
+        &mut self,
+        requester: PortIdentity,
+        source: Option<Ipv4Addr>,
+        now_ns: i64,
+    ) -> bool {
         // The address's bucket: one over its rate takes nothing from the
         // requester's or the total's, unless the requester's reserve pays.
         let source_index =
@@ -1169,6 +1176,12 @@ impl Slew {
             ptp_ref: followed.ptp_ns(self.start_ns).saturating_sub(self.by_ns),
             drift: followed.drift + self.by_ns.signum() as f64 * SLEW_RATE,
         }
+    }
+
+    /// How much of it is still to come, without its sign.
+    fn left_ns(&self, now_ns: i64) -> i64 {
+        let done = now_ns.saturating_sub(self.start_ns).max(0) as f64 * SLEW_RATE;
+        (self.by_ns.unsigned_abs() as f64 - done).max(0.0) as i64
     }
 
     fn done(&self, now_ns: i64) -> bool {
@@ -2365,7 +2378,26 @@ pub struct OrdinaryClock {
     /// (worse, or naming an unlisted grandmaster), for
     /// [`ClockStatus::master_announces`].
     master_announces_withheld: u64,
+    /// Set while a port of this clock leads another network.
+    led: Option<Box<Led>>,
 }
+
+/// What this clock keeps for a port of its own that leads another network
+/// ([`crate::leading_port`]). Without one nothing here is asked.
+#[derive(Default)]
+struct Led {
+    /// The path the last Announce of each clock heard came by.
+    paths: VecDeque<(PortIdentity, Path)>,
+    /// When the leading port was last heard here, and the time before that if
+    /// it was within [`CLASH_WINDOW_NS`].
+    own_port_ns: Option<i64>,
+    own_port_twice_ns: Option<i64>,
+    /// When the leader last offered this clock its own time.
+    circle_ns: Option<i64>,
+}
+
+/// Paths kept at once: as many as the follower keeps clocks.
+const PATHS_KEPT: usize = 16;
 
 /// Where this clock's Announce numbers start: from its seed time, so that
 /// two clocks that share an identity and started apart are unlikely to send
@@ -2377,7 +2409,7 @@ fn first_sequence(own_time: &ClockModel, seed: u64) -> u16 {
 
 /// A hash (64-bit FNV-1a) of an Announce as sent, without the flag field
 /// (header bytes 6 and 7) and the correction field (8 to 15).
-fn announce_hash(buf: &[u8]) -> u64 {
+pub(crate) fn announce_hash(buf: &[u8]) -> u64 {
     buf.iter()
         .enumerate()
         .map(|(index, &byte)| if (6..16).contains(&index) { 0 } else { byte })
@@ -2395,7 +2427,7 @@ fn announce_hash(buf: &[u8]) -> u64 {
 /// keeps the 2008 values only for the version 1 hardware option (C.4.2),
 /// which is not offered here, and says it is ignored on receipt. At minor
 /// version 0 it keeps the values the 2008 edition asks for.
-fn with_minor_version(mut bytes: Vec<u8>, minor: u8) -> Vec<u8> {
+pub(crate) fn with_minor_version(mut bytes: Vec<u8>, minor: u8) -> Vec<u8> {
     if let Some(octet) = bytes.get_mut(1) {
         *octet = (minor & 0x0f) << 4 | (*octet & 0x0f);
     }
@@ -2426,7 +2458,7 @@ fn moved_on(model: ClockModel, by_ns: i64) -> ClockModel {
 }
 
 /// A well-mixed 64-bit value from `x` (splitmix64's finaliser).
-fn mix(mut x: u64) -> u64 {
+pub(crate) fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -2566,6 +2598,7 @@ impl OrdinaryClock {
             step_accepted: false,
             given_grandmaster: None,
             master_announces_withheld: 0,
+            led: None,
         }
     }
 
@@ -3093,6 +3126,10 @@ impl OrdinaryClock {
         } else {
             buf
         };
+        if self.for_the_led_network(buf, &header, &message, rx_local_ns) {
+            self.update_role(rx_local_ns);
+            return Vec::new();
+        }
         if let (true, Message::Announce(_)) =
             (header.source.clock == self.config.identity.clock, &message)
         {
@@ -3289,6 +3326,123 @@ impl OrdinaryClock {
         }
         self.update_role(rx_local_ns);
         out
+    }
+
+    /// Why no port of this clock can lead another network, if so.
+    pub(crate) fn why_it_cannot_lead(&self) -> Option<&'static str> {
+        if self.led.is_some() {
+            return Some("this clock leads another network already");
+        }
+        if self.unicast.is_some() || self.grantor.is_some() {
+            return Some(
+                "a clock that follows or serves by address gives no other network its time",
+            );
+        }
+        (self.config.profile == PtpProfile::St2059_2)
+            .then_some("under the ST 2059-2 profile this clock only follows")
+    }
+
+    /// The port's address, as given to it.
+    pub(crate) fn port_address(&self) -> Option<Ipv4Addr> {
+        self.port_addresses.0
+    }
+
+    /// minorVersionPTP of what it sends.
+    pub(crate) fn ptp_minor_version(&self) -> u8 {
+        self.config.ptp_minor_version
+    }
+
+    /// Whether a port of this clock leads another network from now on.
+    pub(crate) fn set_leads(&mut self, leads: bool) {
+        self.led = leads.then(|| self.led.take().unwrap_or_default());
+    }
+
+    /// While a port of this clock leads another network: whether `message` is
+    /// that port's, or an Announce that has come through this clock (IEEE
+    /// 1588-2019 16.2.3), and so not for the follower. Notes the path of any
+    /// other Announce.
+    fn for_the_led_network(
+        &mut self,
+        buf: &[u8],
+        header: &Header,
+        message: &Message,
+        now_ns: i64,
+    ) -> bool {
+        let own = self.config.identity;
+        let (Some(led), Message::Announce(_)) = (self.led.as_mut(), message) else {
+            return false;
+        };
+        if header.source.clock == own.clock {
+            if header.source.port == own.port {
+                return false;
+            }
+            // Its own port, not a twin: both cables are in one network.
+            let before = led.own_port_ns.replace(now_ns);
+            if before.is_some_and(|before| now_ns - before <= CLASH_WINDOW_NS) {
+                led.own_port_twice_ns = Some(now_ns);
+            }
+            return true;
+        }
+        let path = Path::of(buf).filter(|path| !path.has(own.clock));
+        if let Some(path) = path {
+            led.paths.retain(|(port, _)| *port != header.source);
+            if led.paths.len() >= PATHS_KEPT {
+                // Not the leader's, however many others come.
+                let master = self.follower.status().master;
+                let oldest = led.paths.iter().position(|(port, _)| Some(*port) != master);
+                led.paths.remove(oldest.unwrap_or(0));
+            }
+            led.paths.push_back((header.source, path));
+            return false;
+        }
+        let from_master = self.follower.status().master == Some(header.source);
+        if from_master {
+            led.circle_ns = Some(now_ns);
+        }
+        self.named_as_grandmaster(header, from_master, now_ns);
+        true
+    }
+
+    /// What a port that leads another network goes by: the time, whose it is
+    /// and how good it is, in one go.
+    pub(crate) fn home_word(&self, now_ns: i64) -> HomeWord {
+        let status = self.follower.status();
+        let led = self.led.as_deref();
+        let leader = self
+            .follower
+            .master_announce()
+            .filter(|_| self.role == Role::Follower)
+            .map(|(port, announce, flags)| HomeLeader {
+                port,
+                announce,
+                flags,
+                path: led
+                    .and_then(|led| led.paths.iter().find(|(from, _)| *from == port))
+                    .map(|(_, path)| path.clone())
+                    .unwrap_or_default(),
+            });
+        let time = self.clock();
+        let slewing = self.slew.map_or(0, |slew| slew.left_ns(now_ns));
+        HomeWord {
+            identity: self.config.identity.clock,
+            serving: self.role == Role::Master,
+            time,
+            drift: match self.follower.clock() {
+                Some(followed) if self.role == Role::Follower => followed.drift,
+                _ => time.map_or(0.0, |time| time.drift),
+            },
+            leader,
+            own: self.own_announce(),
+            own_flags: self.announce_flags(now_ns),
+            step_held: self.step_hold.is_some(),
+            generation: self.generation,
+            resumes: self.resumes,
+            spread_ns: (status.jitter_ns as i64).saturating_add(slewing),
+            announced: self.announced.back().copied(),
+            own_port_ns: led.and_then(|led| led.own_port_twice_ns),
+            circle_ns: led.and_then(|led| led.circle_ns),
+            returns: 0,
+        }
     }
 
     /// A message to a clock that follows by address: with the interval its
@@ -7700,6 +7854,115 @@ mod tests {
     /// program made takes a new one, random, when a twin is heard, and
     /// serves under it once it has listened; a forger repeating the old
     /// identity then changes nothing, nor does one who follows the new one.
+    /// An Announce of the clock `last`, whose time has come through `path`.
+    fn announce_through(last: u8, sequence: u16, path: &[u8]) -> Vec<u8> {
+        let mut bytes = foreign_announce(last, 1, sequence);
+        let path = path.iter().map(|&last| identity(last).clock);
+        path.fold(Path::default(), |path, clock| path.and(clock))
+            .append(&mut bytes);
+        bytes
+    }
+
+    /// A clock that follows clock 9 and is locked, with a leading port beside
+    /// it or without: given the same, it gives the same.
+    #[test]
+    fn a_leading_port_changes_nothing_at_home() {
+        let run = |leads: bool| {
+            let mut home = clock(5, true, 250, 100);
+            home.set_leads(leads);
+            let (mut now, mut said) = (S, Vec::new());
+            for n in 0..400u16 {
+                now += S / 8;
+                if n % 8 == 0 {
+                    // A path that has not come through this clock changes nothing.
+                    let through = announce_through(9, n / 8, &[9, 7]);
+                    said.extend(home.handle_message(&through, now));
+                }
+                said.extend(home.handle_message(&foreign_sync(9, n, now), now));
+                for transmit in home.poll(now) {
+                    if let Some(what) = transmit.report {
+                        home.sent(what, now);
+                    }
+                    said.push(transmit);
+                }
+                if leads {
+                    let _ = home.home_word(now);
+                }
+            }
+            let sent: Vec<_> = said.into_iter().map(|t| t.bytes).collect();
+            (sent, format!("{:?}{:?}", home.status(), home.clock()))
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn its_own_other_port_heard_at_home_is_no_twin_while_it_leads() {
+        let port_2 = |own: PortIdentity| PortIdentity { port: 2, ..own };
+        for leads in [true, false] {
+            let (mut master, mut now, _) = serve_hearing_itself(1, 13);
+            master.config.renew_identity = true;
+            master.set_leads(leads);
+            let own = master.identity();
+            for n in 0..4u16 {
+                master.handle_message(&announce_as(port_2(own), 40_000 + n), now);
+                idle(&mut master, &mut now, 500_000_000);
+            }
+            // Without a leading port it is a twin, as before.
+            assert_eq!(master.identity() == own, leads);
+            assert_eq!(master.home_word(now).own_port_ns.is_some(), leads);
+        }
+    }
+
+    #[test]
+    fn a_leader_that_offers_this_clock_its_own_time_is_left_while_it_leads() {
+        for leads in [true, false] {
+            let mut home = clock(5, false, 250, 100);
+            home.set_leads(leads);
+            let mut now = S;
+            for n in 0..3 {
+                home.handle_message(&announce_through(9, n, &[9]), now);
+                now += S;
+            }
+            let word = home.home_word(now);
+            let leader = word.leader.expect("follows it");
+            assert_eq!(leader.path.clocks().len(), usize::from(leads));
+            home.handle_message(&announce_through(9, 3, &[9, 5, 7]), now);
+            // One such Announce changes nothing.
+            assert!(home.status().follower.master.is_some());
+            home.handle_message(&announce_through(9, 4, &[9, 5, 7]), now + S);
+            assert_eq!(home.status().follower.master.is_none(), leads);
+            assert_eq!(home.home_word(now + S).circle_ns.is_some(), leads);
+        }
+    }
+
+    #[test]
+    fn a_flood_of_names_does_not_push_out_the_leaders_path() {
+        let mut home = clock(5, false, 250, 100);
+        home.set_leads(true);
+        for n in 0..3 {
+            home.handle_message(&announce_through(9, n, &[9, 7]), S + i64::from(n) * S);
+        }
+        for n in 0..1_000u16 {
+            let mut other = identity(9);
+            other.clock.0[1..3].copy_from_slice(&n.to_be_bytes());
+            home.handle_message(&announce_as(other, n), 3 * S);
+        }
+        let leader = home.home_word(3 * S).leader.expect("follows it");
+        assert_eq!(leader.path.clocks().len(), 2);
+        assert_eq!(home.led.as_ref().unwrap().paths.len(), PATHS_KEPT);
+    }
+
+    #[test]
+    fn homes_word_says_what_is_left_of_a_slew() {
+        let slew = Slew {
+            start_ns: S,
+            by_ns: -900_000,
+        };
+        assert_eq!(slew.left_ns(S), 900_000);
+        assert_eq!(slew.left_ns(5 * S), 500_000);
+        assert_eq!(slew.left_ns(20 * S), 0);
+    }
+
     #[test]
     fn a_twin_makes_a_clock_take_a_new_identity_once() {
         let (mut master, mut now, announced) = serve_hearing_itself(1, 13);

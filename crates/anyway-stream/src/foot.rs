@@ -13,9 +13,6 @@
 //! Elsewhere a foot can be looked up, and its sockets are refused with
 //! [`std::io::ErrorKind::Unsupported`].
 
-// More of it is for the leading port.
-#![allow(dead_code)]
-
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
 use std::time::Duration;
@@ -156,6 +153,7 @@ impl Foot {
 
 /// An interface's state, read by its name. Cheap: two system calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(crate) enum FootState {
     /// No interface has the name.
     Absent,

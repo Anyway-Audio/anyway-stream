@@ -8,9 +8,6 @@
 //! To move to Anyway Base beside `ptp::parse`, which does not read what
 //! follows an Announce.
 
-// The leading port writes paths.
-#![allow(dead_code)]
-
 use crate::proto::ptp::{ClockIdentity, ANNOUNCE, HEADER_LEN};
 
 /// tlvType PATH_TRACE (Table 52).

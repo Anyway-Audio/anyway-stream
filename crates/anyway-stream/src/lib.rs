@@ -67,6 +67,7 @@ mod identity_claim;
 #[doc(hidden)]
 pub mod judged;
 pub mod keepalive;
+pub mod leading_port;
 mod leg_senders;
 mod leg_times;
 mod leg_watch;
