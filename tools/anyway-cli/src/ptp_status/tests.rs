@@ -552,3 +552,71 @@ fn each_option_named_in_a_reason_exists() {
     }
     assert!(named >= 8, "{named}");
 }
+
+/// What `--watch` writes, with the question about a jump asked for each of
+/// `asked` in turn, a look each: none where that is empty.
+fn watched(given: &[&str], asked: &[&[&str]]) -> Vec<String> {
+    let mut clock = good();
+    clock.networks = vec![WrittenNetwork::default()];
+    let looks = std::cell::Cell::new(0);
+    let look = || {
+        let networks = asked[looks.get().min(asked.len() - 1)];
+        looks.set(looks.get() + 1);
+        let mut clock = clock.clone();
+        clock.questions = (!networks.is_empty())
+            .then(|| WrittenQuestion {
+                code: "jump".into(),
+                since_ns: clock.written_ns - 60 * S,
+                networks: networks.iter().map(|n| n.to_string()).collect(),
+                text: "Go on?".into(),
+                next: "So.".into(),
+                ..WrittenQuestion::default()
+            })
+            .into_iter()
+            .collect();
+        vec![found(clock)]
+    };
+    let lines = std::cell::RefCell::new(Vec::new());
+    let print = |line: &str| {
+        lines.borrow_mut().push(line.to_string());
+        true
+    };
+    super::watch(&args(given), &look, &|| looks.get() > asked.len(), &print).unwrap();
+    lines.into_inner()
+}
+
+#[test]
+fn watch_tells_a_question_when_it_is_asked_and_when_it_is_over() {
+    const A: &str = "192.0.2.5";
+    const B: &str = "192.0.2.77";
+    let count = |lines: &[String], text: &str| lines.iter().filter(|l| l.contains(text)).count();
+    let begun = "\"event\":\"question\"";
+    let over = "\"event\":\"question_gone\"";
+    // Open when it starts: told once, by the text of the clock without --json.
+    let lines = watched(&["--watch", "--json"], &[&[A], &[A], &[A]]);
+    assert_eq!(
+        (count(&lines, begun), count(&lines, over)),
+        (1, 0),
+        "{lines:?}"
+    );
+    let lines = watched(&["--watch"], &[&[A], &[A], &[A]]);
+    assert_eq!(count(&lines, "Go on?"), 1, "{lines:?}");
+    // Asked later, then over.
+    let asked: [&[&str]; 5] = [&[], &[], &[A], &[A], &[]];
+    let lines = watched(&["--watch", "--json"], &asked);
+    assert_eq!(
+        (count(&lines, begun), count(&lines, over)),
+        (1, 1),
+        "{lines:?}"
+    );
+    let lines = watched(&["--watch"], &asked);
+    assert_eq!(count(&lines, "Go on?"), 1, "{lines:?}");
+    assert_eq!(count(&lines, "not asked any more"), 1, "{lines:?}");
+    // One network fewer or more is the same question; another one is not.
+    let lines = watched(&["--watch"], &[&[A, B], &[A], &[A, B], &[B]]);
+    assert_eq!(count(&lines, "Go on?"), 1, "{lines:?}");
+    assert_eq!(count(&lines, "not asked any more"), 0, "{lines:?}");
+    let lines = watched(&["--watch"], &[&[A], &[B]]);
+    assert_eq!(count(&lines, "Go on?"), 2, "{lines:?}");
+    assert_eq!(count(&lines, "not asked any more"), 1, "{lines:?}");
+}

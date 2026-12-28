@@ -58,6 +58,12 @@ fn state_code(state: LeadState) -> &'static str {
     }
 }
 
+/// Whether a network has time from its port: one that stands still, since
+/// `stands_still_ns`, sends nothing, whatever its state was.
+fn gets_time(state: LeadState, stands_still_ns: Option<i64>) -> bool {
+    matches!(state, LeadState::Giving | LeadState::Holding) && stands_still_ns.is_none()
+}
+
 fn question_code(question: &Question) -> &'static str {
     match question {
         Question::HomeWouldLose(_) => "home_would_lose",
@@ -114,13 +120,12 @@ pub(super) fn write(
     let named = |address: &Ipv4Addr| address.to_string();
     let ports = leads.ports.iter().map(|line| {
         let status = &line.status;
-        let sends = matches!(status.state, LeadState::Giving | LeadState::Holding);
         WrittenNetwork {
             interface: line.foot.name.clone(),
             address: named(&line.foot.address),
             state: state_code(status.state).into(),
             since_ns: Some(status.since_ns),
-            gets_time: sends && status.stands_still_ns.is_none(),
+            gets_time: gets_time(status.state, status.stands_still_ns),
             text: join::line_words(leads, status),
         }
     });
@@ -183,6 +188,17 @@ mod tests {
         assert_eq!(since.take(&[other(vec![3])], 40), [40]);
         assert_eq!(since.take(&[], 50), [0i64; 0]);
         assert_eq!(since.take(&[other(vec![3])], 60), [60]);
+    }
+
+    #[test]
+    fn a_port_that_stands_still_gives_no_time() {
+        for state in [LeadState::Giving, LeadState::Holding] {
+            assert!(gets_time(state, None));
+            assert!(!gets_time(state, Some(10)));
+        }
+        for state in [LeadState::Waiting, LeadState::Asking, LeadState::Quiet] {
+            assert!(!gets_time(state, None));
+        }
     }
 
     /// No way is named that does not lead on.

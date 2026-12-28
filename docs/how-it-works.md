@@ -1105,6 +1105,12 @@ at A comes back to within 1 ms of the one held, or, after a worse clock, one tha
 is as good as the first gives another time for 16 s, it goes on without an answer.
 Waiting is no answer: what the crystal may have drifted since the time last stood
 (10 ppm) is allowed for up to the moment the doubt began, and no more after it.
+After a third jump the question ends by itself too, once the clock at A has been
+steady for an hour (no jump, no loss), is no worse than what stood, and gave from the
+start of that hour a time that the crystal may have drifted away from since the
+time last stood (10 ppm, 36 ms an hour, and the 1 ms). For this alone
+clockClass 7, holdover within its limits, counts as no worse than 6. A time further
+off is asked about for as long as it takes, and so is a worse clock.
 Only a network whose cable
 was out meanwhile gets nothing until then, as does one that is joined in between:
 joining is no yes to a clock in doubt. A sleep of the computer ends the time that

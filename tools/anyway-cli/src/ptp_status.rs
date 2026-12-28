@@ -423,7 +423,8 @@ pub fn run(
         clocks
     };
     if args.watch {
-        return watch(args, &look, stopped);
+        let write = |text: &str| print(text).is_ok();
+        return watch(args, &look, &stopped, &write);
     }
     let mut clocks = look();
     if let Some(limit) = args.wait {
@@ -535,14 +536,19 @@ fn waits_for(args: &StatusArgs, clocks: &[Found]) -> String {
     lines.join("\n")
 }
 
-/// `--watch`: how it is, then a line for each change.
-fn watch(args: &StatusArgs, look: &dyn Fn() -> Vec<Found>, stopped: fn() -> bool) -> Result<i32> {
+/// `--watch`: how it is, then a line for each change, until `print` says that
+/// nobody reads it.
+fn watch(
+    args: &StatusArgs,
+    look: &dyn Fn() -> Vec<Found>,
+    stopped: &dyn Fn() -> bool,
+    print: &dyn Fn(&str) -> bool,
+) -> Result<i32> {
     /// The clocks known, by process and interface, with the number of the
     /// last change told and whether it was silent.
     type Known = Vec<((u32, String), Written, u64, bool)>;
     let mut known: Known = Vec::new();
     let mut clocks = look();
-    let print = |text: &str| print(text).is_ok();
     if !args.json && !print(&args.text(&clocks)) {
         return Ok(args.exit(&clocks));
     }
@@ -569,7 +575,12 @@ fn watch(args: &StatusArgs, look: &dyn Fn() -> Vec<Found>, stopped: fn() -> bool
                 } else {
                     0
                 };
-                known.push((key, written.clone(), told, clock.silent()));
+                let mut was = written.clone();
+                if args.json {
+                    // Nothing has told of a question that is open already.
+                    was.questions.clear();
+                }
+                known.push((key, was, told, clock.silent()));
                 if !first && !args.json && !print(&args.text(std::slice::from_ref(clock))) {
                     return Ok(args.exit(&clocks));
                 }
@@ -603,10 +614,14 @@ fn watch(args: &StatusArgs, look: &dyn Fn() -> Vec<Found>, stopped: fn() -> bool
                     open &= tell(&change.event, &change.code, change.number, line);
                 }
             }
-            // They are no changes of the clock itself, and have no number.
+            // They are no changes of the clock itself, and have no number. One
+            // of the same kind that shares a network is the same: the others may
+            // come and go.
             let asks = |of: &Written, question: &file::WrittenQuestion| {
                 let same = |q: &file::WrittenQuestion| {
-                    (&q.code, &q.networks) == (&question.code, &question.networks)
+                    let shared = |network| question.networks.contains(network);
+                    q.code == question.code
+                        && (q.networks == question.networks || q.networks.iter().any(shared))
                 };
                 of.questions.iter().any(same)
             };

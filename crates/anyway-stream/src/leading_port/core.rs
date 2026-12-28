@@ -17,6 +17,9 @@ const LEAPS_NS: i64 = 600 * S;
 /// So long in a row a lesser clock has to give the same time until the best
 /// one that stood is forgotten.
 const FORGOTTEN_NS: i64 = 24 * 3600 * S;
+/// So long a clock that jumped again and again has to be steady until it is
+/// believed again without an answer.
+const STEADY_NS: i64 = 3600 * S;
 /// A port that has done no pass for this long stands still.
 pub(super) const STANDS_STILL_NS: i64 = 2 * S;
 /// timeTraceable (IEEE 1588-2019 Table 37).
@@ -137,6 +140,13 @@ fn best(a: Said, b: Said) -> Said {
     (a.0 || b.0, a.1.min(b.1))
 }
 
+/// The same for a clock that jumped again and again: class 7 is class 6 in
+/// holdover within its limits (IEEE 1588-2019 7.6.2.5), and no worse here.
+fn worse_than_steady(now: Said, than: Said) -> bool {
+    let class = if now.1 == 7 { 6 } else { now.1 };
+    worse((now.0, class), than)
+}
+
 /// What the ports need between two words: a copy, so that a flood in one
 /// network never holds up another.
 #[derive(Debug, Clone, Default)]
@@ -210,6 +220,13 @@ pub(crate) struct Core {
     last_good: Option<ClockModel>,
     leaps: VecDeque<i64>,
     doubt: Option<JumpDoubt>,
+    /// Since when home's time is good and has not jumped, and whether it was
+    /// then one that this computer's crystal may have left since it stood. Only
+    /// then is that known: later on, the drift would explain any time.
+    steady: Option<(i64, bool)>,
+    /// Since when a clock that is no worse than what stood leads home, while
+    /// there is a doubt.
+    fit_since: Option<i64>,
 }
 
 impl Core {
@@ -252,6 +269,8 @@ impl Core {
             last_good: None,
             leaps: VecDeque::new(),
             doubt: None,
+            steady: None,
+            fit_since: None,
         }
     }
 
@@ -323,6 +342,7 @@ impl Core {
             }
             if before.generation != word.generation {
                 self.good_since = None;
+                self.steady = None;
                 self.waits.stepped();
             }
         }
@@ -352,9 +372,9 @@ impl Core {
                 self.recognise_home(now_ns);
                 self.doubt_it(now_ns);
             }
-            Source::Doubted => self.good_since = None,
+            Source::Doubted => self.not_good(),
             _ => {
-                self.good_since = None;
+                self.not_good();
                 self.lesser = None;
                 self.losses += u64::from(std::mem::take(&mut self.had_home));
             }
@@ -373,6 +393,13 @@ impl Core {
         }
     }
 
+    /// Whatever has to be so for a while without a break begins anew.
+    fn not_good(&mut self) {
+        self.good_since = None;
+        self.steady = None;
+        self.fit_since = None;
+    }
+
     /// The computer slept: whatever was proven was so before, and the local
     /// clock may have stood still, so no line holds any more. What was known
     /// of home's clock, and a doubt about it, stay.
@@ -388,6 +415,8 @@ impl Core {
             stood.slept = true;
         }
         self.last_good = None;
+        self.steady = None;
+        self.fit_since = None;
         self.lesser = None;
         self.leaps.clear();
     }
@@ -503,7 +532,12 @@ impl Core {
         self.last_good = Some(line);
         if leapt {
             self.leaps.push_back(now_ns);
+            self.steady = None;
         }
+        let explained = |stood: Stood| !left(stood.line, line, now_ns);
+        let explained = self.stood.is_none_or(explained);
+        let (steady, at_first) = *self.steady.get_or_insert((now_ns, explained));
+        let steady = now_ns - steady >= STEADY_NS && at_first && explained;
         while self.leaps.len() > LEAPS
             || self.leaps.front().is_some_and(|at| now_ns - at >= LEAPS_NS)
         {
@@ -513,7 +547,7 @@ impl Core {
         let away = self.stood.map(|stood| (stood, stood.left_by(line)));
         let stood = match away {
             Some((stood, Some(true))) => stood,
-            // A doubt from before a sleep: only a clock that is as good ends it.
+            // A doubt from before a sleep: it ends as any other does.
             Some((stood, None)) if self.doubt.is_some() => stood,
             _ => return self.settle(now_ns, false),
         };
@@ -521,10 +555,26 @@ impl Core {
         if self.unattended {
             return;
         }
+        let again = self.doubt == Some(JumpDoubt::Again);
+        let worse = if again {
+            worse_than_steady(said, stood.said)
+        } else {
+            worse(said, stood.said)
+        };
+        if worse || self.doubt.is_none() {
+            self.fit_since = None;
+        } else {
+            self.fit_since.get_or_insert(now_ns);
+        }
+        // One that shows itself for a moment ends no doubt.
+        let fits = self.serving() || self.fit_since.is_some_and(|at| now_ns - at >= PROVEN_NS);
+        let fits = !worse && fits && self.lock_stood(now_ns);
         self.doubt = match self.doubt {
-            Some(JumpDoubt::Again) => self.doubt,
-            _ if self.leaps.len() >= LEAPS => Some(JumpDoubt::Again),
-            _ => worse(said, stood.said).then_some(JumpDoubt::Worse),
+            Some(JumpDoubt::Again) if !(fits && steady) => self.doubt,
+            None | Some(JumpDoubt::Worse) if self.leaps.len() >= LEAPS => Some(JumpDoubt::Again),
+            None if worse => Some(JumpDoubt::Worse),
+            Some(JumpDoubt::Worse) if !fits => self.doubt,
+            _ => None,
         };
         if let (Some(_), Some(stood)) = (self.doubt, &mut self.stood) {
             stood.doubted_ns.get_or_insert(now_ns);

@@ -788,6 +788,124 @@ fn a_question_about_a_leader_that_jumps_does_not_answer_itself() {
 
 const HOUR: i64 = 3600 * S;
 
+/// It ends by itself when the leader has been steady for an hour, and gives a
+/// time that this computer's crystal may have left: the clock is right, and
+/// only the held time has drifted.
+#[test]
+fn a_leader_that_jumped_and_is_steady_for_an_hour_is_believed_again() {
+    let jumps = || {
+        let mut several = Several::giving(2, LeadConfig::default());
+        for n in 1..=3 {
+            several.home(leader(1, 0), HOME + n * 20 * MS);
+            several.run(30 * S);
+        }
+        several.are("HH");
+        several.run_by(HOUR, S);
+        several.are("HH");
+        several
+    };
+    let classed = |class, flags| {
+        let mut leader = leader(1, 0);
+        (leader.announce.clock_class, leader.flags) = (class, flags);
+        leader
+    };
+    // What is held is HOME + 40 ms.
+    let right = HOME + 47 * MS;
+    // Class 7 is class 6 in holdover, within its limits.
+    for class in [6, 7] {
+        let mut several = jumps();
+        several.home(classed(class, leader(1, 0).flags), right);
+        several.run_by(HOUR - 60 * S, S);
+        several.are("HH");
+        assert_eq!(doubt(&several), Some(JumpDoubt::Again));
+        several.run_by(120 * S, S);
+        several.are("GG");
+        // It stands from here on: what was best is still known.
+        several.home(worse(9), right + 3 * S);
+        several.run(30 * S);
+        assert_eq!(doubt(&several), Some(JumpDoubt::Worse));
+    }
+    // A worse clock, one that says no longer that it is traceable, and a time
+    // that no crystal explains: these are asked about for as long as it takes.
+    let flags = leader(1, 0).flags;
+    for (leader, ahead) in [
+        (classed(52, flags), right),
+        (classed(248, flags), right),
+        (classed(7, 0x0008), right),
+        (classed(6, flags), right + 3 * S),
+        (classed(6, flags), right + 60 * MS),
+    ] {
+        let mut several = jumps();
+        several.home(leader, ahead);
+        several.run_by(10 * 24 * HOUR, S);
+        several.are("HH");
+        assert_eq!(doubt(&several), Some(JumpDoubt::Again));
+    }
+    // The hour begins anew with a jump and with a loss.
+    for lost in [false, true] {
+        let mut several = jumps();
+        several.home(leader(1, 0), right);
+        several.run_by(HOUR - 60 * S, S);
+        if lost {
+            several.home_lost();
+            several.run(20 * S);
+        }
+        several.home(leader(1, 0), right + if lost { 0 } else { 5 * MS });
+        several.run_by(HOUR - 60 * S, S);
+        several.are("HH");
+        several.run_by(120 * S, S);
+        several.are("GG");
+    }
+}
+
+/// A better clock that shows itself for a second with the time in question, so
+/// that nothing steps, does not end the question, before a sleep or after it.
+#[test]
+fn a_good_clock_seen_for_a_second_does_not_end_the_question() {
+    for slept in [false, true] {
+        let mut several = Several::giving(2, LeadConfig::default());
+        several.home(worse(9), HOME + 3 * S);
+        several.run(30 * S);
+        several.word.resumes += u64::from(slept);
+        several.run(30 * S);
+        let asks = if slept { "AA" } else { "HH" };
+        several.are(asks);
+        several.home(leader(1, 0), HOME + 3 * S);
+        several.run(S);
+        several.are(asks);
+        several.home(worse(9), HOME + 3 * S);
+        several.run(60 * S);
+        several.are(asks);
+        assert_eq!(doubt(&several), Some(JumpDoubt::Worse));
+        // Once it has stood for as long as any other, it does.
+        several.home(leader(1, 0), HOME + 3 * S);
+        several.run(15 * S);
+        several.are(asks);
+        several.run(2 * S);
+        several.are("GG");
+    }
+}
+
+/// A yes while this computer's own clock leads home is to the time, and says
+/// nothing of how good a clock has to be: the best that stood is kept.
+#[test]
+fn a_yes_while_the_own_clock_leads_keeps_the_best_that_stood() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.home(worse(9), HOME + 3 * S);
+    several.run(30 * S);
+    several.word.serving = true;
+    several.run(5 * S);
+    several.are("HH");
+    assert!(several.yes(0));
+    several.run(5 * S);
+    several.are("GG");
+    several.word.serving = false;
+    several.home(worse(8), HOME + 5 * S);
+    several.run(30 * S);
+    several.are("HH");
+    assert_eq!(doubt(&several), Some(JumpDoubt::Worse));
+}
+
 /// The best clock that stood is forgotten once a lesser one, or this computer's
 /// own, has led home for 24 h in a row with the same time.
 #[test]

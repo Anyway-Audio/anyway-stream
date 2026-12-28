@@ -53,6 +53,8 @@ Known limits:
   cable, are not recognised. While the time is held its drift is this computer's
   crystal's: 10 ppm is 36 ms an hour. A restart of the program forgets a question
   that stood, and counts as a yes.
+  With no clock in the first network for more than a day, a worse clock is taken
+  without a question if this computer's crystal could explain the difference.
 - `anyway ptp status` shows a question and takes no answer: that is typed where
   `anyway ptp` runs.
 - The others are in each entry.
@@ -335,6 +337,8 @@ without it nothing changes on the wire.
   question is to be shown again.
 - A question that stands is not answered by waiting: a worse clock is not taken
   because the computer's crystal may have drifted that far meanwhile.
+  After a third jump it ends by itself once the clock has been steady for an hour,
+  is no worse than before, and differs by no more than the crystal explains.
 - "Worse" is measured against the best clock that led the first network with this
   time. It is forgotten after 24 h in a row on a lesser clock, or on this
   computer's own, so that a good clock that was there for a minute does not make a
@@ -344,7 +348,9 @@ without it nothing changes on the wire.
   to answer. It says, as the screen and the question do, which networks get no time
   until then, because their cable was out or they were joined meanwhile. With
   `--json` these are `leads` and `questions`, with `--metrics`
-  `anyway_ptp_lead_gets_time` and `anyway_ptp_question_age_seconds`.
+  `anyway_ptp_lead_gets_time` and `anyway_ptp_question_age_seconds`. `--watch` tells
+  of a question when it is asked and when it is over, with `--json` also of one that
+  was open when it started.
 - With standard input closed, as in a service, nobody can answer, and `anyway ptp
   --lead-on` says so: a restart counts as a yes to a jump, or start it with
   `--lead-unattended`.
