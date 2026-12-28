@@ -540,20 +540,44 @@ fn streams_without_a_common_clock_are_lined_up_by_arrival() {
     assert_eq!(own, judged(&recorded.tracks[1]).1.iter().map(|g| g.1).sum());
 }
 
-/// The clock set by an hour in the middle: the tracks neither jump nor grow
-/// by it.
+/// The clock set by an hour in the middle, either way: the tracks neither
+/// jump nor end by it, and a stream with a clock of its own has no gap.
 #[test]
 fn a_clock_that_is_set_moves_no_track() {
-    let recorded = recorded_with("set", &SCRIPTS[..1], 4, |ms, clock| {
-        let mut model = clock.0.lock().unwrap();
-        if ms > 2_500 && model.ptp_ns(0) < EPOCH_NS {
-            let now = local_now_ns();
-            *model = ClockModel::fixed(now, model.ptp_ns(now) + 2 * 3_600_000_000_000);
-        }
-    });
-    assert_eq!(recorded.tracks[0][0].len(), 4 * RATE as usize);
-    let said = recorded.said.join("\n");
-    assert!(said.contains("the common clock was set by"), "{said}");
+    const STREAMS: [Stream; 2] = [
+        Stream {
+            name: "clocked",
+            offset: Some(0),
+            script: |_| Some(PLAIN),
+        },
+        Stream {
+            name: "own",
+            offset: None,
+            script: |_| {
+                Some(Sent {
+                    offset: 99,
+                    ..PLAIN
+                })
+            },
+        },
+    ];
+    for (name, step) in [("set-on", 3_600), ("set-back", -3_600)] {
+        let set = AtomicBool::new(false);
+        let recorded = recorded_with(name, &STREAMS, 4, |ms, clock| {
+            if ms > 3_000 && !set.swap(true, Ordering::Relaxed) {
+                let mut model = clock.0.lock().unwrap();
+                let now = local_now_ns();
+                *model = ClockModel::fixed(now, model.ptp_ns(now) + step * 1_000_000_000);
+            }
+        });
+        let own = &recorded.tracks[1];
+        assert_eq!(own[0].len(), 4 * RATE as usize);
+        assert_eq!(judged(own).1, [], "{name}");
+        // Its timestamps are the old time's: silence, not another place.
+        assert_eq!(judged(&recorded.tracks[0]).1.len(), 1, "{name}");
+        let said = recorded.said.join("\n");
+        assert!(said.contains("the common clock was set by"), "{said}");
+    }
 }
 
 /// A disk for one stream, two channels.
