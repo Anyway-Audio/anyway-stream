@@ -1005,3 +1005,30 @@ fn a_correction_is_not_heard() {
         assert!(is.1 < 0.0656, "{ppm}: {}", is.1);
     }
 }
+
+/// Nor is a way that creeps past 10 ms, or was nearly that long before: never
+/// called locked while more than 20 us off, nor off by more than stated.
+#[test]
+fn a_way_that_creeps_past_ten_ms_is_said() {
+    // A debug build is thirty times slower.
+    let few = cfg!(debug_assertions);
+    let ways: &[(f64, f64)] = if few {
+        &[(60.0, 0.0), (5.0, 9e6)]
+    } else {
+        &[(1.0, 0.0), (60.0, 0.0), (600.0, 0.0), (5.0, 9e6)]
+    };
+    for p2p in [false, true] {
+        for &(secs, before) in ways {
+            let late = move |t: f64, _: bool, r: &mut R, _: &mut f64| {
+                400.0 * r.u() + before + (12e6 - before) * ((t - 100.0) / secs).clamp(0.0, 1.0)
+            };
+            let name = format!("from {} to 12 ms in {secs} s, P2P {p2p}", before / 1e6);
+            let mut s = steady(&name, Box::new(late));
+            (s.p2p, s.secs) = (p2p, if few { 250.0 } else { 1000.0 });
+            let is = run(&s, 1, false);
+            assert!(is.worst > 1e6, "{name}: the time does not go off");
+            assert!(is.said_locked < 0.5, "{name}: {:.1} s", is.said_locked);
+            assert!(is.short_run <= SHOWN_SYNCS, "{name}: {}", is.short_run);
+        }
+    }
+}
