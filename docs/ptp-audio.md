@@ -42,7 +42,7 @@ a list of them with checksums in `/etc/anyway-ptp-audio/installed`:
 | File | For |
 |---|---|
 | `/etc/systemd/system/anyway-ptp-audio.service` | The service. It only follows, it never gives time to others. |
-| `/usr/local/lib/anyway/bin/anyway` | A copy of the program that only root can change. A service with rights must not run a file out of somebody's home folder. |
+| `/opt/anyway/bin/anyway` | A copy of the program that only root can change. A service with rights must not run a file out of somebody's home folder. |
 | `/etc/udev/rules.d/90-anyway-ptp-audio.rules` | Every program may read this one card's clock (`/dev/ptpN`), and the service may set it. |
 | `/etc/sysusers.d/anyway-ptp-audio.conf` | The user `anyway-ptp`, which the service runs as. |
 

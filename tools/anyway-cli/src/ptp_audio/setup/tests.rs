@@ -41,12 +41,7 @@ impl Pretended {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("anyway-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for folder in [
-            "etc/systemd/system",
-            "etc/udev/rules.d",
-            "usr/local/lib",
-            "dev",
-        ] {
+        for folder in ["etc/systemd/system", "etc/udev/rules.d", "opt", "dev"] {
             std::fs::create_dir_all(root.join(folder)).unwrap();
         }
         let host = Pretended {
@@ -379,7 +374,7 @@ fn nothing_that_was_there_before_is_written_over() {
 fn a_user_and_folders_that_were_there_stay() {
     let mut host = Pretended::new("user");
     host.user = true;
-    std::fs::create_dir_all(host.at("/usr/local/lib/anyway")).unwrap();
+    std::fs::create_dir_all(host.at("/opt/anyway")).unwrap();
     std::fs::create_dir_all(host.at("/etc/sysusers.d")).unwrap();
     std::fs::write(host.at("/etc/sysusers.d/other.conf"), "other").unwrap();
     let before = host.seen();
