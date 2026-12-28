@@ -221,11 +221,14 @@ fn a_card_that_passes_over_ptp_2_1_follows_a_leader_of_it() {
 #[test]
 #[ignore = "the far end of scripts/card-stamps-lab.sh"]
 fn lead_with_ptp_2_1() {
+    use anyway_stream::ptp_service::PtpOptions;
     let Some(addresses) = addresses("ANYWAY_STREAM_CARD_LEADER") else {
         return;
     };
-    let mut config = PtpConfig::prefer(101, 100);
-    config.ptp_minor_version = 1;
-    let _service = PtpService::start_with(addresses[0], config).unwrap();
+    // Whatever the link: a veth pair is not known to be wired.
+    let mut options = PtpOptions::follow(101);
+    (options.grandmaster, options.priority1) = (true, 100);
+    options.ptp_minor_version = 1;
+    let _service = PtpService::start(addresses[0], options).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(300));
 }
