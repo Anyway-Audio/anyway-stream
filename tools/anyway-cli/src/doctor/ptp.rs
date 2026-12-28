@@ -203,6 +203,11 @@ impl Heard {
         out
     }
 
+    /// Every domain a PTP message was heard on, whoever sent it.
+    pub(crate) fn domains(&self) -> BTreeSet<u8> {
+        self.selection.0.keys().copied().collect()
+    }
+
     fn domains_with_leaders(&self) -> BTreeSet<u8> {
         self.clocks
             .iter()
