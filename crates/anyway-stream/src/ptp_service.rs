@@ -4710,12 +4710,14 @@ mod tests {
 
     /// Follows a leader with 8 Syncs a second and as many Delay_Reqs, each
     /// message handed on as the sockets' threads do it, for `seconds`. The way
-    /// takes 0.1 ms, and `late(ns, towards the leader)` ns more. Gives, at every
+    /// takes 10 us, and `late(ns, towards the leader)` ns more; our own `call(n)`th
+    /// send call takes so long, and the message leaves as it begins. Gives, at every
     /// 10 ms: the time, s; the state; how far off the time given is; and how far
     /// it is said to be.
     fn followed_through_the_service(
         seconds: i64,
         late: impl Fn(i64, bool) -> i64,
+        call: impl Fn(i64) -> i64,
     ) -> Vec<(f64, LockState, Option<i64>, Option<i64>)> {
         const AHEAD_NS: i64 = 2_000_000_000_000;
         let plan = Plan::new(
@@ -4733,6 +4735,7 @@ mod tests {
         // What is on its way: when it is there, to the leader, the message.
         let mut under_way: Vec<(i64, bool, Vec<u8>)> = Vec::new();
         let mut looks = Vec::new();
+        let (mut calls, mut ended) = (0, 0);
         for tick in 0..seconds * 100 {
             let now = tick * 10_000_000;
             let mut sent: Vec<(i64, bool, Vec<u8>)> = Vec::new();
@@ -4742,6 +4745,8 @@ mod tests {
                     break;
                 }
                 let (at, to_leader, message) = under_way.remove(0);
+                // Read, and stamped, once the call is over.
+                let at = if to_leader { at } else { at.max(ended + 2_000) };
                 let replies = if to_leader {
                     leader.handle_message(&message, at)
                 } else {
@@ -4756,7 +4761,7 @@ mod tests {
                     if message[0] & 0x0f == ptp::DELAY_RESP {
                         message[33] = -3i8 as u8;
                     }
-                    let there = at + 100_000 + late(at, to_leader);
+                    let there = at + 10_000 + late(at, to_leader);
                     under_way.push((there, to_leader, message));
                 }
             }
@@ -4766,16 +4771,19 @@ mod tests {
             while let Some((to_leader, transmit)) = due.pop() {
                 if let Some(report) = transmit.report {
                     let more = if to_leader {
+                        calls += 1;
+                        let after = now + call(calls);
+                        ended = after;
                         service
                             .clock
-                            .with_at(|| now, |clock| clock.sent(report, now))
+                            .with_at(|| now, |clock| clock.sent_between(report, now, after))
                     } else {
                         leader.sent(report, now)
                     };
                     due.extend(more.into_iter().map(|t| (to_leader, t)));
                 }
                 let message = transmit.bytes;
-                under_way.push((now + 100_000 + late(now, to_leader), to_leader, message));
+                under_way.push((now + 10_000 + late(now, to_leader), to_leader, message));
             }
             let status = service.clock.with_at(|| now, |clock| clock.status());
             let given = service.clock.with_at(|| now, |clock| clock.clock());
@@ -4805,7 +4813,7 @@ mod tests {
                 0
             }
         };
-        for (t, state, off, _) in followed_through_the_service(60, held_up) {
+        for (t, state, off, _) in followed_through_the_service(60, held_up, |_| 2_000) {
             if t > 15.0 {
                 assert_eq!(state, LockState::Locked, "{t} s");
                 assert!(off.unwrap().abs() < 10_000, "{t} s: {off:?} ns");
@@ -4819,12 +4827,41 @@ mod tests {
                 0
             }
         };
-        for (t, state, off, _) in followed_through_the_service(60, at_first) {
+        for (t, state, off, _) in followed_through_the_service(60, at_first, |_| 2_000) {
             if (15.0..30.0).contains(&t) {
                 assert_eq!(state, LockState::Locking, "{t} s");
             } else if t > 32.0 {
                 assert_eq!(state, LockState::Locked, "{t} s");
                 assert!(off.unwrap().abs() < 10_000, "{t} s: {off:?} ns");
+            }
+        }
+    }
+
+    /// A computer whose send stamps are taken at the middle of the call: one call
+    /// that was held up makes its Delay_Req look quicker than any was. The time is
+    /// right, and stays locked. And where every call is a long one, it locks too.
+    #[test]
+    fn a_long_send_call_does_not_make_it_unsure() {
+        let jitter = |at: i64, _| at / 10_000 % 7 * 500;
+        let now_and_then = |n| {
+            if n % 97 == 0 {
+                500_000
+            } else {
+                4_000 + n % 5 * 1_000
+            }
+        };
+        let always = |n| 30_000 + n % 7 * 10_000;
+        let calls: [(&str, Box<dyn Fn(i64) -> i64>); 2] = [
+            ("one in 97 of 0.5 ms", Box::new(now_and_then)),
+            ("30 to 90 us each", Box::new(always)),
+        ];
+        for (name, call) in calls {
+            for (t, state, off, said) in followed_through_the_service(400, jitter, call) {
+                if t > 15.0 {
+                    assert_eq!(state, LockState::Locked, "{name}: {t} s, {said:?}");
+                    assert!(off.unwrap().abs() < 40_000, "{name}: {t} s: {off:?} ns");
+                    assert!(off.unwrap().abs() < said.unwrap() + 5_000, "{name}: {t} s");
+                }
             }
         }
     }
@@ -4848,7 +4885,7 @@ mod tests {
                 }
             };
             let mut short = Vec::new();
-            let looks = followed_through_the_service(240, longer);
+            let looks = followed_through_the_service(240, longer, |_| 2_000);
             for &(t, state, off, said) in &looks {
                 let Some(off) = off.filter(|_| t > 15.0) else {
                     continue;
