@@ -651,6 +651,15 @@ mod tests {
         assert!(capabilities("a-name-far-too-long-for-linux").is_err());
     }
 
+    #[test]
+    fn an_interface_is_named_by_its_number() {
+        let number = crate::net::interface_index_and_netmask(Ipv4Addr::LOCALHOST)
+            .expect("loopback has a number")
+            .0;
+        assert_eq!(interface_of(number).as_deref(), Some("lo"));
+        assert_eq!(interface_of(0), None, "no interface has it");
+    }
+
     /// A kernel before 4.13 refuses the option for both stamps: the card's
     /// are asked for alone, as before there was that option.
     #[test]
