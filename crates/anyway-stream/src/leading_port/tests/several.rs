@@ -80,11 +80,13 @@ impl Several {
         if self.word.time.is_some_and(|time| time.ptp_ref != ahead) {
             self.word.generation += 1;
         }
+        self.word.number += 1;
         self.word.time = Some(ClockModel::fixed(0, ahead));
         self.word.leader = Some(leader);
     }
 
     fn home_lost(&mut self) {
+        self.word.number += 1;
         self.word.time = None;
         self.word.leader = None;
     }
@@ -783,6 +785,11 @@ fn a_port_that_asks_goes_on_when_home_is_right_again() {
             several.run_by(later, 100 * MS);
             several.home(leader(1, 0), HOME);
             several.run(17 * S);
+            if ask && later > 0 {
+                // Its network's time is not known any more: that is asked too.
+                assert_eq!(doubt(&several), None);
+                continue;
+            }
             several.are("G".repeat(count));
             assert_eq!(several.times(0).last().unwrap().1, HOME);
         }
@@ -814,9 +821,20 @@ fn a_sleep_does_not_answer_the_question() {
         several.run(17 * S);
         several.are("GG");
     }
+    // Ahead by 3 s, which the sleep may explain: it was asked before it.
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.home(worse(1), HOME + 3 * S);
+    several.run(30 * S);
+    several.word.resumes += 1;
+    several.home(worse(1), HOME + 5000 * S);
+    several.forget();
+    several.run(60 * S);
+    several.are("AA");
+    assert_eq!(doubt(&several), Some(JumpDoubt::Worse));
+    assert_eq!(several.ports[0].out.len(), 0);
     // The clock that led before leads still, or a lesser one with a time that
     // may be right: nothing to ask.
-    for clock in [leader(1, 0), worse(9)] {
+    for clock in [leader(1, 0), worse(1)] {
         let mut several = Several::giving(2, LeadConfig::default());
         several.word.resumes += 1;
         several.home(clock, HOME + 5000 * S);
@@ -886,10 +904,69 @@ fn joining_is_no_yes_to_a_clock_in_doubt() {
     several.add();
     several.run(30 * S);
     several.are("AAA");
-    several.one_question();
+    for asked in several.asked() {
+        // By how much the new network's time jumps is not known.
+        assert!(matches!(asked, Some(Question::Jump(jump)) if jump.doubt.is_some()));
+    }
+    // One yes to that clock is one for all.
     assert!(several.yes(2));
     several.run(S);
     several.are("GGG");
+}
+
+/// Its thread hangs in a driver: what is said of it is not what it does.
+#[test]
+fn a_port_that_hangs_is_said_to() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    let still = |several: &Several| {
+        let status = |port: &One| port.lead.status(several.now).stands_still_ns;
+        several.ports.iter().map(status).collect::<Vec<_>>()
+    };
+    several.ports[1].stuck = several.now + 10 * S;
+    let last = several.now + APART;
+    several.run(S);
+    assert_eq!(still(&several), [None, None]);
+    several.run(2 * S);
+    assert_eq!(still(&several), [None, Some(last)]);
+    several.run(8 * S);
+    assert_eq!(still(&several), [None, None]);
+}
+
+/// The question of a night: what two clocks of another rate do to its figure is
+/// not another question.
+#[test]
+fn a_question_is_what_was_shown_until_its_figure_is_another_one() {
+    let mut several = Several::giving(1, LeadConfig::default());
+    several.home(worse(1), HOME - 7200 * S);
+    several.word.time = Some(ClockModel {
+        local_ref: several.now,
+        ptp_ref: several.now + HOME - 7200 * S,
+        drift: 40e-6,
+    });
+    several.run(20 * S);
+    let mut shown = several.asked()[0].expect("asks");
+    let (mut times, until) = (1, several.now + 8 * 3600 * S);
+    while several.now < until {
+        several.run_by(S, 100 * MS);
+        several.forget();
+        let asked = several.asked()[0].expect("asks");
+        if !asked.is_as_shown(&shown) {
+            (shown, times) = (asked, times + 1);
+        }
+    }
+    // 1.15 s in 8 h.
+    assert_eq!(times, 2);
+    let jump = |ns| {
+        Question::Jump(Jump {
+            number: 1,
+            ns,
+            doubt: None,
+        })
+    };
+    let is = |now: i64, shown: i64| jump(Some(now)).is_as_shown(&jump(Some(shown)));
+    assert!(is(4 * MS, 2 * MS) && !is(5 * MS, 2 * MS));
+    assert!(!is(-2 * MS, 2 * MS) && !is(5 * S, 3 * S));
+    assert!(!jump(None).is_as_shown(&jump(Some(S))));
 }
 
 /// The question about home's clock that all ask, and why.
@@ -901,11 +978,12 @@ fn doubt(several: &Several) -> Option<JumpDoubt> {
 }
 
 /// The same random things as they befall one port, with the packets it sent
-/// before a clock could lead several networks (966d95a9): byte for byte.
+/// before a clock could lead several networks (966d95a9): byte for byte, where
+/// nobody is to be asked. Where somebody is, a port that asked about a jump
+/// that is over goes on since, and did not then.
 #[test]
 fn one_port_sends_what_it_did_before_there_could_be_several() {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mut sent = 0;
+    let mut sums = [(0, 0xcbf2_9ce4_8422_2325_u64); 2];
     let config = |ask| LeadConfig {
         unattended: true,
         comes_back: if ask {
@@ -916,12 +994,14 @@ fn one_port_sends_what_it_did_before_there_could_be_several() {
         ..LeadConfig::default()
     };
     for run in 0..60u64 {
+        let (sent, hash) = &mut sums[usize::from(run % 2 == 0)];
         for (at, bytes) in random_run(run, config(run % 2 == 0)) {
-            sent += 1;
+            *sent += 1;
             for byte in at.to_be_bytes().into_iter().chain(bytes) {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
             }
         }
     }
-    assert_eq!((sent, hash), (26_992, 11_972_798_094_883_891_536));
+    assert_eq!(sums[0], (18_785, 13_096_787_266_384_851_021));
+    assert_eq!(sums[1], (9_731, 15_096_060_365_754_278_860));
 }

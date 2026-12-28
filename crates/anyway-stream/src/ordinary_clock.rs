@@ -3470,6 +3470,7 @@ impl OrdinaryClock {
         let time = self.clock();
         let slewing = self.slew.map_or(0, |slew| slew.left_ns(now_ns));
         HomeWord {
+            number: 0,
             identity: self.config.identity.clock,
             serving: self.role == Role::Leader,
             time,

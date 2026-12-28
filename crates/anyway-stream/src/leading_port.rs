@@ -48,7 +48,7 @@ mod table;
 mod tests;
 
 pub(crate) use core::Core;
-use core::{Agreed, View, Waits};
+use core::{Agreed, View, Waits, STANDS_STILL_NS};
 use table::{cell, Cell, Event};
 
 const S: i64 = 1_000_000_000;
@@ -144,9 +144,10 @@ pub enum LeadRefusal {
 }
 
 /// A jump that waits: the other network's time is to move by `ns`, and a yes
-/// is given for this one jump. It is another one, with another number, once it
-/// is more than 1 ms from the figure here, and after home's clock was lost.
-/// More fields may come.
+/// is given for this one jump. It has another number once it is more than 1 ms
+/// from the figure here, and after home's clock was lost. Two clocks drift, so
+/// the number may change every few seconds while the jump is what a person has
+/// read ([`Question::is_as_shown`]). More fields may come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Jump {
@@ -177,6 +178,31 @@ impl Jump {
     /// Whether it is more than what passes without a word.
     fn far(&self) -> bool {
         self.ns.is_none_or(|ns| ns.abs() > APART_NS)
+    }
+
+    /// Whether it is the jump of `other`, whose figure is up to 1 ms old as
+    /// this one's is.
+    fn one_with(&self, other: &Jump) -> bool {
+        let near = match (self.ns, other.ns) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= 2 * APART_NS as u64,
+            (a, b) => a == b,
+        };
+        near && self.doubt == other.doubt
+    }
+
+    /// Whether somebody who was shown `shown` has seen this one too: the same
+    /// doubt, the same direction, and a size that has not changed by more than
+    /// `times` the size shown, or `times` a second for a large one.
+    fn is_as(&self, shown: &Jump, times: u64) -> bool {
+        let like = match (self.ns, shown.ns) {
+            (Some(now), Some(then)) => {
+                let much = then.unsigned_abs().clamp(APART_NS as u64, S as u64);
+                near(now, then)
+                    || (now.signum() == then.signum() && now.abs_diff(then) <= times * much)
+            }
+            (now, then) => now == then,
+        };
+        like && self.doubt == shown.doubt
     }
 
     /// Whether `ns` is this jump still.
@@ -213,8 +239,25 @@ impl Question {
     /// clock is asked once for all the networks led, though each port has it.
     pub fn is_one_with(&self, other: &Question) -> bool {
         match (self, other) {
-            (Question::Jump(a), Question::Jump(b)) => a.doubt == b.doubt && a.near(b.ns),
+            (Question::Jump(a), Question::Jump(b)) => a.one_with(b),
             (a, b) => *a == Question::HomeNotKnown && a == b,
+        }
+    }
+
+    /// Whether this is what a person was `shown`, so that there is nothing to
+    /// show again. The figure of a jump moves all the time, by as much as the
+    /// two clocks differ in rate: it is another one when it has doubled, or
+    /// moved by a second, or changed its direction. A yes to what was shown
+    /// counts a little longer than that, up to twice as far, as somebody may be
+    /// about to say it ([`Answer::Yes`]).
+    pub fn is_as_shown(&self, shown: &Question) -> bool {
+        self.is_as(shown, 1)
+    }
+
+    fn is_as(&self, shown: &Question, times: u64) -> bool {
+        match (self, shown) {
+            (Question::Jump(now), Question::Jump(shown)) => now.is_as(shown, times),
+            (now, shown) => now == shown,
         }
     }
 }
@@ -392,8 +435,9 @@ pub enum Answer {
     Join,
     /// Yes to this question, *as the person was shown it*: not as
     /// [`LeadStatus::asks`] has it at the moment of the press, which may be a
-    /// jump that nobody has seen. It counts only while that very question is
-    /// asked.
+    /// jump that nobody has seen. It counts only while that question is asked,
+    /// and to a jump whose figure has drifted a little since
+    /// ([`Question::is_as_shown`]).
     Yes(Question),
     /// Not now.
     NotNow,
@@ -428,6 +472,10 @@ pub struct LeadStatus {
     pub claims: Option<PortIdentity>,
     /// Delay_Reqs not answered, as too many.
     pub delay_reqs_refused: u64,
+    /// Since when (local time) this port has done nothing at all, once that is
+    /// 2 s: its thread hangs, in a driver say. Everything else here is as it was
+    /// then, and nothing is sent. `None` while it runs.
+    pub stands_still_ns: Option<i64>,
 }
 
 /// A change of state or of its reason.
@@ -448,6 +496,9 @@ pub struct LeadChange {
 /// how good it is belong together.
 #[derive(Debug, Clone)]
 pub(crate) struct HomeWord {
+    /// Its place in the order in which the clock at home gave its words, by
+    /// which two ports that ask at one moment are told apart.
+    pub(crate) number: u64,
     pub(crate) identity: ClockIdentity,
     /// Whether this clock leads home itself.
     pub(crate) serving: bool,
@@ -601,6 +652,8 @@ pub(crate) struct Lead {
     why: LeadWhy,
     since_ns: i64,
     asks: Option<Question>,
+    /// When it last did a pass.
+    passed_ns: i64,
 
     clocks: Clocks,
     judged: Vec<Judged>,
@@ -694,6 +747,7 @@ impl Lead {
             why: LeadWhy::Ended,
             since_ns: now_ns,
             asks: None,
+            passed_ns: now_ns,
             clocks: Clocks::new(domain),
             judged: Vec::new(),
             line_there: None,
@@ -790,15 +844,16 @@ impl Lead {
                 self.happens(core, Event::M4, now_ns);
             }
             Answer::Yes(question) => {
-                let stands = match question {
-                    Question::Jump(jump) => self.waits(core).jump == Some(jump),
-                    _ => true,
+                // The jump may be another one since it was last asked about.
+                let asked = match (self.asks, self.waits(core).jump) {
+                    (Some(Question::Jump(_)), jump) => jump.map(Question::Jump),
+                    (asked, _) => asked,
                 };
-                if self.asks != Some(question) || !stands {
+                let Some(asked) = asked.filter(|asked| asked.is_as(&question, 2)) else {
                     return false;
-                }
+                };
                 self.happens(core, Event::M4, now_ns);
-                let agreed = match question {
+                let agreed = match asked {
                     Question::Jump(jump) => Agreed::Jump(jump),
                     Question::HomeNotKnown => Agreed::HomeKnown,
                     _ => return true,
@@ -806,7 +861,7 @@ impl Lead {
                 core.agreed = (core.agreed.0 + 1, Some(agreed));
                 self.agreed = core.agreed.0;
                 if let (Agreed::Jump(jump), Some(held)) = (agreed, core.waits.jump) {
-                    if core.held.is_some() && jump.doubt == held.doubt && held.near(jump.ns) {
+                    if core.held.is_some() && held.one_with(&jump) {
                         core.waits.yes = Some(Yes::Jump);
                     }
                 }
@@ -1049,12 +1104,11 @@ impl Lead {
         // A person said yes at another port: to the same thing?
         self.agreed = core.agreed.0;
         let same = match (core.agreed.1, self.waits.jump) {
-            (Some(Agreed::Jump(jump)), Some(waits)) => {
-                jump.doubt == waits.doubt && waits.near(jump.ns)
-            }
+            (Some(Agreed::Jump(jump)), Some(waits)) => waits.one_with(&jump),
             _ => false,
         };
-        if same && self.waits.yes.is_none() {
+        let doubted = self.waits.jump.is_some_and(|jump| jump.doubt.is_some());
+        if same && (self.waits.yes.is_none() || doubted) {
             self.waits.yes = Some(Yes::Jump);
         }
         if self.state == LeadState::Asking {
@@ -1096,6 +1150,7 @@ impl Lead {
     }
 
     fn pass(&mut self, core: &mut Core, now_ns: i64) {
+        self.passed_ns = now_ns;
         if self.take_home(core, now_ns) {
             self.happens(core, Event::M1, now_ns);
         }
@@ -1417,7 +1472,7 @@ impl Lead {
             }
         }
         match cell {
-            Cell::Stay | Cell::Never => self.say_again(core, event, now_ns),
+            Cell::Stay | Cell::Never => self.say_again(event, now_ns),
             Cell::To(state) => self.enter(core, state, event, now_ns),
             Cell::Look => self.look(core, now_ns),
             Cell::Proven => {
@@ -1458,6 +1513,27 @@ impl Lead {
             Cell::Anew => {
                 self.go(LeadState::Waiting, LeadWhy::HomeHasNoTime, now_ns);
             }
+            Cell::AskStill => {
+                let (Some(Question::Jump(_)), Some(jump)) = (self.asks, self.waits.jump) else {
+                    return;
+                };
+                if event == Event::H2 && self.has_to_ask(core, &jump) {
+                    // The figure of a question is kept as it is now.
+                    self.ask(core, Question::Jump(jump), now_ns);
+                } else {
+                    self.go(LeadState::Waiting, LeadWhy::HomeHasNoTime, now_ns);
+                }
+            }
+        }
+    }
+
+    /// Whether a person has to say yes to `jump` first, and has not. Joining the
+    /// networks was a yes to their first jump, not to a clock that is in doubt.
+    fn has_to_ask(&self, core: &Core, jump: &Jump) -> bool {
+        let yes = self.waits(core).yes;
+        match jump.doubt {
+            Some(_) => yes != Some(Yes::Jump),
+            None => core.comes_back == ComesBack::Ask && yes.is_none(),
         }
     }
 
@@ -1473,8 +1549,7 @@ impl Lead {
             return;
         }
         let holds = self.state == LeadState::Holding;
-        let asks = core.comes_back == ComesBack::Ask || jump.doubt.is_some();
-        let asks = asks && self.waits(core).yes.is_none();
+        let asks = self.has_to_ask(core, &jump);
         let stood = core.lock_stood(now_ns);
         if stood && !asks {
             self.give(core, now_ns);
@@ -1584,7 +1659,7 @@ impl Lead {
     }
 
     /// The state stays; its reason may be another one now.
-    fn say_again(&mut self, core: &mut Core, event: Event, now_ns: i64) {
+    fn say_again(&mut self, event: Event, now_ns: i64) {
         match (self.state, event) {
             (LeadState::Quiet, Event::B4 | Event::B5 | Event::B6 | Event::B8) => {
                 if let Some((_, Some(port))) = self.there(now_ns) {
@@ -1607,12 +1682,6 @@ impl Lead {
             }
             (LeadState::Waiting, Event::H3 | Event::H4 | Event::H7 | Event::H14) => {
                 self.go(LeadState::Waiting, LeadWhy::HomeHasNoTime, now_ns);
-            }
-            // The figure of a question is kept as it is now.
-            (LeadState::Asking, Event::H1 | Event::H2 | Event::H8 | Event::H12) => {
-                if let (Some(Question::Jump(_)), Some(jump)) = (self.asks, self.waits.jump) {
-                    self.ask(core, Question::Jump(jump), now_ns);
-                }
             }
             _ => {}
         }
@@ -1875,6 +1944,7 @@ impl Lead {
             also_gives,
             claims,
             delay_reqs_refused: self.delay_reqs.refused,
+            stands_still_ns: (now_ns - self.passed_ns >= STANDS_STILL_NS).then_some(self.passed_ns),
         }
     }
 

@@ -123,6 +123,10 @@ pub(crate) enum Cell {
     AskOrQuiet,
     /// Quiet, if the other one is nearer: Figure 35 (note q).
     IfNearer,
+    /// The question stays, with its figure as it is now, if it is about a jump
+    /// that still needs a person: else compared anew, as home's clock is right
+    /// again, say. Any other question stays.
+    AskStill,
     /// Compared anew: the first that fits of the rows of home (notes o, u).
     Anew,
     /// A look at the network first, however short the break was (note z).
@@ -130,7 +134,8 @@ pub(crate) enum Cell {
 }
 
 use Cell::{
-    Accepted, Anew, AskLater, AskOrQuiet, HoldAndAsk, IfNearer, Jump, Look, Never, Proven, Stay, To,
+    Accepted, Anew, AskLater, AskOrQuiet, AskStill, HoldAndAsk, IfNearer, Jump, Look, Never,
+    Proven, Stay, To,
 };
 use Event::*;
 
@@ -147,8 +152,8 @@ const A: Cell = To(LeadState::Asking);
 #[rustfmt::skip]
 pub(crate) const TABLE: [(Event, [Cell; 7]); 41] = [
     //     O      L           W         G         H         Q      A
-    (H1,  [Stay,  Stay,       Proven,   Stay,     G,        Stay,  Stay]),
-    (H2,  [Stay,  Stay,       Jump,     H,        Jump,     Stay,  Stay]),
+    (H1,  [Stay,  Stay,       Proven,   Stay,     G,        Stay,  AskStill]),
+    (H2,  [Stay,  Stay,       Jump,     H,        Jump,     Stay,  AskStill]),
     (H3,  [Stay,  Stay,       Stay,     Stay,     Stay,     Stay,  Stay]),
     (H4,  [Stay,  Stay,       Stay,     H,        Stay,     Stay,  Stay]),
     (H5,  [Stay,  Stay,       Stay,     Stay,     Stay,     Stay,  Stay]),
@@ -158,7 +163,7 @@ pub(crate) const TABLE: [(Event, [Cell; 7]); 41] = [
     (H9,  [Stay,  Stay,       Stay,     Stay,     G,        Stay,  Stay]),
     (H10, [Stay,  Stay,       Stay,     H,        Stay,     Stay,  Stay]),
     (H11, [Stay,  Stay,       Stay,     Stay,     Stay,     Stay,  Stay]),
-    (H12, [Stay,  Stay,       G,        Stay,     G,        Stay,  Stay]),
+    (H12, [Stay,  Stay,       G,        Stay,     G,        Stay,  AskStill]),
     (H13, [Stay,  Stay,       AskLater, HoldAndAsk, HoldAndAsk, Stay, Stay]),
     (H14, [Stay,  Stay,       Stay,     H,        Stay,     Stay,  Stay]),
     (H15, [Stay,  Stay,       Stay,     Stay,     Never,    Stay,  Stay]),

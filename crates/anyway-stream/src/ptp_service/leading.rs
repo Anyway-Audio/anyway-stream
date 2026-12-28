@@ -130,7 +130,7 @@ struct Found {
     /// The one with its address, unless there is none.
     foot: Option<Foot>,
     wireless: bool,
-    /// Its interface has another address now.
+    /// Its interface has an address in another subnet now, and none in its own.
     other_address: bool,
 }
 
@@ -180,6 +180,8 @@ fn found_again(before: Option<u64>, now: Option<u64>) -> bool {
 struct Common {
     core: Arc<Mutex<Core>>,
     near: HomeFoot,
+    /// Counts home's words.
+    words: AtomicU64,
     /// The watching thread ends with this.
     _watched: mpsc::Sender<()>,
 }
@@ -258,7 +260,7 @@ impl Leads {
             }
             for (_, port) in ports {
                 let was = port.sockets().foot.clone();
-                let foot = at(was.address);
+                let foot = was.among(&feet);
                 let wireless = foot
                     .as_ref()
                     .is_some_and(|foot| foot.link_kind() == LinkKind::Wireless);
@@ -479,6 +481,7 @@ impl PtpService {
                 cable: AtomicBool::new(true),
                 returns: AtomicU64::new(0),
             },
+            words: AtomicU64::new(0),
             _watched: watched,
         }))
     }
@@ -658,15 +661,22 @@ impl Leading {
 
     /// Home's word now, noticing a sleep first.
     fn word(&self, now: i64) -> HomeWord {
-        let mut word = self.home.with(|clock| clock.home_word(now));
         let near = &self.common.near;
-        word.resumes = self.home.acked.load(Ordering::SeqCst);
-        word.returns = self.rejoins.load(Ordering::Relaxed) + near.returns.load(Ordering::Relaxed);
-        if !near.cable.load(Ordering::Relaxed) && !word.serving {
+        // All of it in one go, and numbered: two ports that ask at one moment
+        // may give their words to what they have in common in the other order.
+        self.home.with(|clock| {
+            let returns = &near.returns;
+            let word = clock.home_word(now);
             // No Sync comes without a cable: known before the time-out.
-            word.time = None;
-        }
-        word
+            let cable = near.cable.load(Ordering::Relaxed) || word.serving;
+            HomeWord {
+                number: self.common.words.fetch_add(1, Ordering::Relaxed) + 1,
+                resumes: self.home.acked.load(Ordering::SeqCst),
+                returns: self.rejoins.load(Ordering::Relaxed) + returns.load(Ordering::Relaxed),
+                time: word.time.filter(|_| cable),
+                ..word
+            }
+        })
     }
 
     fn run(&self) {
@@ -755,8 +765,9 @@ impl Leading {
         lead.foot(up && !feet.missing, feet.refused, now);
     }
 
-    /// Its interface as last listed: made again it needs new sockets, and with
-    /// another address it is in another network.
+    /// Its interface as last listed: made again, or with another address in the
+    /// same subnet, it needs new sockets, and in another subnet it is in another
+    /// network.
     fn take_found(&self, foot: &Foot, feet: &mut Feet, found: Found) {
         let Some(at) = found.foot else {
             feet.missing = !found.other_address;
@@ -765,7 +776,7 @@ impl Leading {
         };
         feet.missing = false;
         feet.refused = found.wireless.then_some(LeadRefusal::Wireless);
-        if at.index != foot.index {
+        if (at.index, at.address) != (foot.index, foot.address) {
             // Joining a group may wait for the system: this port's thread alone.
             if let Ok(sockets) = Sockets::open(&at) {
                 *recover(&self.sockets) = Arc::new(sockets);
@@ -775,10 +786,15 @@ impl Leading {
 
     fn listen(&self) {
         let mut buf = [0u8; 1500];
-        let mut arrivals = Arrivals::on(self.sockets().foot.address, self.on_link_only);
+        let mut address = self.sockets().foot.address;
+        let mut arrivals = Arrivals::on(address, self.on_link_only);
         let mut sleeps = self.home.monitor().cursor();
         while !self.stop.load(Ordering::Relaxed) {
             let sockets = self.sockets();
+            if sockets.foot.address != address {
+                address = sockets.foot.address;
+                arrivals = Arrivals::on(address, self.on_link_only);
+            }
             let asked = sockets.asked();
             let mut all = vec![&sockets.event, &sockets.general];
             all.extend(asked.as_ref().map(|asked| &asked.socket));

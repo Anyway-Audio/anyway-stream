@@ -15,16 +15,19 @@ use super::*;
 const LEAPS: usize = 3;
 const LEAPS_NS: i64 = 600 * S;
 /// A port that has done no pass for this long stands still.
-const STANDS_STILL_NS: i64 = 2 * S;
+pub(super) const STANDS_STILL_NS: i64 = 2 * S;
 /// timeTraceable (IEEE 1588-2019 Table 37).
 const FLAG_TIME_TRACEABLE: u16 = 0x0010;
 
 /// What waits for one network, or for all those that have the time given
 /// here: the jump, or would-be jump, and what a person has agreed to: void
-/// when the jump is another one or home's clock is lost, once it was had.
+/// when the jump is another one or home's clock is lost, once it was had. A
+/// figure that only drifts, as two clocks do, is the same jump's.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Waits {
     pub(super) jump: Option<Jump>,
+    /// The figure when it was last weighed.
+    pub(super) last: Option<i64>,
     pub(super) had_home: bool,
     pub(super) yes: Option<Yes>,
 }
@@ -54,6 +57,9 @@ impl Waits {
         let same = self
             .jump
             .is_some_and(|jump| jump.doubt == doubt && jump.near(ns));
+        let drifts = self.jump.is_some_and(|jump| jump.doubt == doubt)
+            && self.last.zip(ns).is_some_and(|(was, is)| near(was, is));
+        self.last = ns;
         if !same {
             *numbers += 1;
             self.jump = Some(Jump {
@@ -61,7 +67,7 @@ impl Waits {
                 ns,
                 doubt,
             });
-            if self.yes == Some(Yes::Jump) {
+            if self.yes == Some(Yes::Jump) && !drifts {
                 self.yes = None;
             }
         }
@@ -88,13 +94,28 @@ pub(super) enum Agreed {
     HomeKnown,
 }
 
-/// Home's time as it was last taken without a doubt, and what its leader said
-/// of it.
+/// Home's time as it was last taken without a doubt, and the best that a leader
+/// said of it: one that gives the same time in its place, and says less of it,
+/// takes nothing from that.
 #[derive(Debug, Clone, Copy)]
 struct Stood {
     line: ClockModel,
+    /// The computer slept since: the local clock may have stood still, and all
+    /// that is known of the time is that it did not go back.
+    slept: bool,
     traceable: bool,
     class: u8,
+}
+
+impl Stood {
+    /// Whether home's time `now` is another one. `None` when nobody can tell.
+    fn left_by(&self, now: ClockModel) -> Option<bool> {
+        if !self.slept {
+            return Some(left(self.line, now));
+        }
+        let back = now.ptp_ref < self.line.ptp_ref.saturating_sub(APART_NS);
+        back.then_some(true)
+    }
 }
 
 /// What the ports need between two words: a copy, so that a flood in one
@@ -248,12 +269,19 @@ impl Core {
 
     // ------------------------------------------------------ home, digested
 
-    /// Takes home's word. One that was asked for before the last one and comes
-    /// after it changes nothing.
+    /// Takes home's word. One that was given before the last one and comes
+    /// after it, as when two ports ask at one moment, changes nothing: taken,
+    /// it would make three jumps of one, there, back and there again.
     pub(super) fn take(&mut self, word: HomeWord, now_ns: i64) {
-        if now_ns < self.now_ns {
+        if self
+            .word
+            .as_ref()
+            .is_some_and(|last| word.number < last.number)
+        {
             return;
         }
+        // The moment it was asked for is not in the words' order.
+        let now_ns = now_ns.max(self.now_ns);
         self.now_ns = now_ns;
         self.me = word.identity;
         let before = self.word.take();
@@ -322,7 +350,8 @@ impl Core {
     }
 
     /// The computer slept: whatever was proven was so before, and the local
-    /// clock may have stood still, so no line holds any more.
+    /// clock may have stood still, so no line holds any more. What was known
+    /// of home's clock, and a doubt about it, stay.
     fn slept(&mut self) {
         self.good_last = None;
         self.home_known = self.seen.is_empty();
@@ -331,7 +360,10 @@ impl Core {
         self.held = None;
         self.givers.clear();
         self.waits.yes = None;
-        (self.stood, self.last_good, self.doubt) = (None, None, None);
+        if let Some(stood) = &mut self.stood {
+            stood.slept = true;
+        }
+        self.last_good = None;
         self.leaps.clear();
     }
 
@@ -459,9 +491,12 @@ impl Core {
             ),
             _ => (false, home.own.clock_class),
         };
-        let Some(stood) = self.stood.filter(|stood| left(stood.line, line)) else {
-            self.settle();
-            return;
+        let away = self.stood.map(|stood| (stood, stood.left_by(line)));
+        let stood = match away {
+            Some((stood, Some(true))) => stood,
+            // A doubt from before a sleep: only a clock that is as good ends it.
+            Some((stood, None)) if self.doubt.is_some() => stood,
+            _ => return self.settle(now_ns, false),
         };
         if self.unattended {
             return;
@@ -473,13 +508,15 @@ impl Core {
             _ => worse.then_some(JumpDoubt::Worse),
         };
         if self.doubt.is_none() && self.lock_stood(now_ns) {
-            self.settle();
+            self.settle(now_ns, false);
         }
     }
 
-    /// Home's time is right as it is now. While this computer's clock leads
-    /// home, what the clock before said of its time is kept.
-    fn settle(&mut self) {
+    /// Home's time is right as it is now. What the best clock said of it is
+    /// kept while others have the same time, this computer's own among them, and
+    /// a better one counts once its lock has stood. `anew`: a person has said yes
+    /// to the clock that leads now, and it is measured by itself from here on.
+    fn settle(&mut self, now_ns: i64, anew: bool) {
         self.doubt = None;
         let (Some(line), Some(home)) = (self.last_good, &self.word) else {
             return;
@@ -490,9 +527,16 @@ impl Core {
             (traceable, leader.announce.clock_class)
         });
         let before = self.stood.map(|stood| (stood.traceable, stood.class));
-        let (traceable, class) = said.or(before).unwrap_or((false, home.own.clock_class));
+        let (traceable, class) = match (said, before.filter(|_| !anew)) {
+            (Some(said), Some(best)) if self.lock_stood(now_ns) => {
+                (said.0 || best.0, said.1.min(best.1))
+            }
+            (_, Some(best)) => best,
+            (said, None) => said.or(before).unwrap_or((false, home.own.clock_class)),
+        };
         self.stood = Some(Stood {
             line,
+            slept: false,
             traceable,
             class,
         });
@@ -618,18 +662,22 @@ impl Core {
                     ns: Some(0),
                     doubt: None,
                 }),
+                last: Some(0),
                 had_home: true,
                 yes: None,
             };
         }
         let doubted = yes.1.is_some_and(|jump| jump.doubt.is_some());
-        if theirs || (yes.0 == Some(Yes::Jump) && doubted) {
-            // A person has seen what home's clock does. One who joined another
-            // network, or answered about that alone, has not.
+        // A person has seen what home's clock does. One who joined another
+        // network, or answered about that alone, has not.
+        let seen = theirs || (yes.0 == Some(Yes::Jump) && doubted);
+        if seen {
             self.leaps.clear();
         }
         self.held = None;
-        self.settle();
+        if seen || self.doubt.is_none() {
+            self.settle(now_ns, seen);
+        }
         if self.givers.iter().all(|(n, _)| *n != port) {
             self.givers.push((port, now_ns));
         }

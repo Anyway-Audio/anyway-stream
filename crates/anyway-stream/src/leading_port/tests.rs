@@ -145,6 +145,7 @@ impl Sim {
     fn new(config: LeadConfig) -> Sim {
         let now = 1000 * S;
         let word = HomeWord {
+            number: 0,
             identity: ME,
             serving: false,
             time: None,
