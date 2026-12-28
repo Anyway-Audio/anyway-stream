@@ -2093,8 +2093,16 @@ mod tests {
             }
             membership
         };
-        // Far ahead of what the other tests' looks at loopback use.
+        // Far ahead of what the other tests' looks at loopback use. What they
+        // read of it may differ from what is given here, a return: long over
+        // when this one is joined.
         let from = 1_000_000_000_000;
+        let mut returns = RETURNS.lock().unwrap();
+        let long_before = (from - 100_000) * MS;
+        returns.look(Ipv4Addr::LOCALHOST, long_before, true, |_| {
+            (Some(1), Some(true))
+        });
+        drop(returns);
         at(from, 1);
         at(from + 1_000, 1);
         assert!(heard(&pair, group, 1));
