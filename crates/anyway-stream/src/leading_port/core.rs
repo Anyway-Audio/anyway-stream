@@ -105,13 +105,17 @@ struct Stood {
     slept: bool,
     traceable: bool,
     class: u8,
+    /// When the first doubt about the time since began: what the crystal
+    /// drifted counts up to here, or a question would answer itself in time.
+    doubted_ns: Option<i64>,
 }
 
 impl Stood {
     /// Whether home's time `now` is another one. `None` when nobody can tell.
     fn left_by(&self, now: ClockModel) -> Option<bool> {
         if !self.slept {
-            return Some(left(self.line, now));
+            let until = self.doubted_ns.unwrap_or(now.local_ref);
+            return Some(left(self.line, now, until));
         }
         let back = now.ptp_ref < self.line.ptp_ref.saturating_sub(APART_NS);
         back.then_some(true)
@@ -474,7 +478,7 @@ impl Core {
             ptp_ref: time.ptp_ns(now_ns),
             drift: home.drift,
         };
-        let leapt = self.last_good.is_some_and(|last| left(last, line));
+        let leapt = self.last_good.is_some_and(|last| left(last, line, now_ns));
         self.last_good = Some(line);
         if leapt {
             self.leaps.push_back(now_ns);
@@ -507,6 +511,9 @@ impl Core {
             _ if self.leaps.len() >= LEAPS => Some(JumpDoubt::Again),
             _ => worse.then_some(JumpDoubt::Worse),
         };
+        if let (Some(_), Some(stood)) = (self.doubt, &mut self.stood) {
+            stood.doubted_ns.get_or_insert(now_ns);
+        }
         if self.doubt.is_none() && self.lock_stood(now_ns) {
             self.settle(now_ns, false);
         }
@@ -539,6 +546,7 @@ impl Core {
             slept: false,
             traceable,
             class,
+            doubted_ns: None,
         });
     }
 
@@ -739,9 +747,10 @@ impl Core {
     }
 }
 
-/// Whether `now` is further from `before` than a line may drift on its own.
-fn left(before: ClockModel, now: ClockModel) -> bool {
+/// Whether `now` is further from `before` than a line may drift on its own up
+/// to `until`.
+fn left(before: ClockModel, now: ClockModel, until: i64) -> bool {
     let at = now.local_ref;
-    let drifted = at.saturating_sub(before.local_ref) / ORDINARY_DRIFT;
+    let drifted = until.min(at).saturating_sub(before.local_ref) / ORDINARY_DRIFT;
     now.ptp_ref.saturating_sub(before.ptp_ns(at)).abs() > APART_NS + drifted
 }

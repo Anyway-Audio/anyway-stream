@@ -740,6 +740,54 @@ fn what_the_crystal_drifted_meanwhile_is_no_jump() {
     }
 }
 
+/// A question that stands is not answered by waiting: what the crystal may have
+/// drifted counts up to the moment the doubt began, and no longer.
+#[test]
+fn a_question_does_not_answer_itself() {
+    for off in [5 * MS, 100 * MS, 3 * S] {
+        let mut several = Several::giving(2, LeadConfig::default());
+        several.home(worse(9), HOME + off);
+        several.run(20 * S);
+        several.are("HH");
+        several.run_by(10 * 24 * HOUR, S);
+        several.are("HH");
+        assert_eq!(doubt(&several), Some(JumpDoubt::Worse), "{off}");
+        // Neither by a better clock that shows itself for a moment, nor by a loss.
+        several.home(leader(2, 0), HOME + 3 * off);
+        several.run(5 * S);
+        several.home_lost();
+        several.run(60 * S);
+        several.home(worse(9), HOME + off);
+        several.run(60 * S);
+        several.are("HH");
+        // The clock that is right ends it, and so does a person.
+        several.home(leader(1, 0), HOME + 100);
+        several.run(20 * S);
+        several.are("GG");
+        several.home(worse(9), HOME + off);
+        several.run(20 * S);
+        assert!(several.yes(1));
+        several.run(S);
+        several.are("GG");
+    }
+}
+
+/// With a leader that is asked about because it jumps again and again, too.
+#[test]
+fn a_question_about_a_leader_that_jumps_does_not_answer_itself() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    for n in 1..=3 {
+        several.home(leader(1, 0), HOME + n * 20 * MS);
+        several.run(30 * S);
+    }
+    several.are("HH");
+    several.run_by(24 * HOUR, S);
+    several.are("HH");
+    assert_eq!(doubt(&several), Some(JumpDoubt::Again));
+}
+
+const HOUR: i64 = 3600 * S;
+
 /// One jump, and one port whose word of home was asked for before it and taken
 /// after another's: one jump still.
 #[test]
