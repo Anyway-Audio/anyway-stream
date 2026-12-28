@@ -58,7 +58,7 @@ fn wire(encoding: Encoding, frame: i64, channel: usize) -> u32 {
     match encoding {
         Encoding::L16 => n as u32 & 0xFFFF,
         Encoding::L24 => n as u32 & 0xFF_FFFF,
-        _ if n % 101 == 0 => SPECIAL[(n / 101) as usize % SPECIAL.len()],
+        _ if n.is_multiple_of(101) => SPECIAL[(n / 101) as usize % SPECIAL.len()],
         _ => {
             // SplitMix64: patterns without a pattern.
             let mut z = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
