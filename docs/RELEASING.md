@@ -489,12 +489,11 @@ What fits and what does not:
   **UNVERIFIED**; the owner looks at "Settings, Trusted Publishing" of
   crates.io before the first publish. Until then, the first publish of a
   new crate name needs a token ("First publish of the `anyway-*` names").
-- None of the eight `anyway-*` names is on crates.io yet (the plan, not a
-  fact read from the registry: UNVERIFIED until the owner has published).
-  The eight old names (`paradiso`, `paradiso-proto`, `paradiso-dns`, ...)
-  were published on 2026-12-16 (`cargo owner --list` was not read: TO
-  CONFIRM 1); a trusted publisher set up for an old name does not carry to
-  a new one.
+- The `anyway-*` names are on crates.io since their first publish, beta 3
+  (2026-12-18; see "First publish of the `anyway-*` names"). The eight old
+  names (`paradiso`, `paradiso-proto`, `paradiso-dns`, ...) were published on
+  2026-12-16 (`cargo owner --list` was not read: TO CONFIRM 1); a trusted
+  publisher set up for an old name does not carry to a new one.
 - It is configured per crate, not per workspace. For each of the eight
   crates, once the crate exists: crates.io "Settings, Trusted Publishing,
   Add, GitHub": repository owner `Anyway-Audio`, repository name
