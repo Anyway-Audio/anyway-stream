@@ -600,3 +600,23 @@ fn loopback_has_no_clock_and_is_never_tested_live() {
     ));
     assert!(inspect(Ipv4Addr::new(192, 0, 2, 254)).is_err());
 }
+
+/// The kernel's own stamp of a departure is not the card's: loopback has no card.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stamp_of_the_kernel_is_not_taken_for_the_cards() {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    super::super::linux::enable_timestamping(&socket, true).unwrap();
+    let to = socket.local_addr().unwrap();
+    let mut line = Socket {
+        socket,
+        start: std::time::Instant::now(),
+    };
+    // It is there, and passed over.
+    line.socket.send_to(&[0; 44], to).unwrap();
+    let taken = super::super::linux::tx_stamp(&line.socket, Duration::from_secs(1)).unwrap();
+    assert!(taken.is_some_and(|s| s.software_ns.is_some() && s.hardware_ns.is_none()));
+    line.socket.send_to(&[0; 44], to).unwrap();
+    let until = line.now() + Duration::from_millis(100);
+    assert_eq!(line.stamp(until).unwrap(), None);
+}
