@@ -612,12 +612,11 @@ fn difference(facts: &Facts, sys: Option<&SysFacts>) -> Option<(i64, Compared)> 
         return sys.at_start_ns.map(|ns| (ns, Compared::AtStart));
     }
     let theirs_ns = facts.leaders_time_ns?;
-    let clocks = net::read_clocks();
     net::system_clock_synchronised().then(|| {
-        let here = facts.utc_offset_here.map_or(net::TAI_OFFSET_S, i64::from) * S;
-        let theirs = theirs_ns.saturating_add(clocks.local_ns() - facts.now_ns);
-        let apart = theirs.saturating_sub(clocks.wall_ns).saturating_sub(here);
-        (apart, Compared::Now)
+        // A few microseconds apart, where seconds are asked for.
+        let (local_ns, here_ns) = (net::local_now_ns(), net::system_tai_ns());
+        let now_ns = theirs_ns.saturating_add(local_ns - facts.now_ns);
+        (now_ns.saturating_sub(here_ns), Compared::Now)
     })
 }
 
