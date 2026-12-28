@@ -2231,7 +2231,7 @@ impl ClockStatus {
     pub fn locked(&self) -> bool {
         match self.role {
             Role::Leader => true,
-            Role::Follower => self.follower.state == LockState::Locked,
+            Role::Follower => self.follower.state.has_time(),
             Role::Listening => false,
         }
     }
@@ -3520,7 +3520,7 @@ impl OrdinaryClock {
         ptp_unicast::Followed {
             leader: status.leader,
             waiting: self.follower.candidate_port(),
-            locked: status.state == LockState::Locked,
+            locked: status.state.has_time(),
             delay_age_ns: self
                 .follower
                 .has_delay()

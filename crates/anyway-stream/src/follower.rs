@@ -1260,6 +1260,19 @@ pub enum LockState {
     Locking,
     /// Enough measurements agree: see [`Follower::locked`].
     Locked,
+    /// Locked, with a time given as before, but the leader's Syncs say that it
+    /// is off: the leader's clock is being slewed, or the way to it has
+    /// changed. [`Status::time_error_ns`] says by how much, and it is
+    /// [`LockState::Locked`] again once they agree with it.
+    Unsure,
+}
+
+impl LockState {
+    /// Whether there is a time to give: [`LockState::Locked`], or
+    /// [`LockState::Unsure`] of it.
+    pub fn has_time(self) -> bool {
+        matches!(self, LockState::Locked | LockState::Unsure)
+    }
 }
 
 /// What a grandmaster's Announce says of its time (IEEE 1588-2019 7.6 and
@@ -1380,6 +1393,11 @@ pub struct Status {
     /// Scatter of Sync arrivals around the fit (RMS). This is the timestamp
     /// noise the fit averages away, not the error of the clock itself.
     pub jitter_ns: f64,
+    /// How far off the time given may be, ns, as far as the leader's Syncs show
+    /// it: their noise, and all that the latest of them are away from it. An
+    /// estimate, no bound: a way that takes longer in one direction than in the
+    /// other shows in no Sync. `None` while there is no time.
+    pub time_error_ns: Option<i64>,
     /// Leader rate relative to the local clock, in parts per million.
     pub drift_ppm: f64,
     /// Sync messages from the leader followed measured since the follower
@@ -2080,6 +2098,10 @@ pub struct Follower {
     /// and its origin with corrections, until
     /// [`Follower::take_measurement`] reads it.
     last_measurement: Option<(i64, i64)>,
+    /// The follower as it was before it told a time that is off from noise,
+    /// for comparison.
+    #[cfg(test)]
+    as_before: bool,
 }
 
 /// One Sync of the leader followed, as measured, for a servo steering a
@@ -2200,6 +2222,8 @@ impl Follower {
             outstanding: VecDeque::new(),
             leader_announce_log: None,
             last_measurement: None,
+            #[cfg(test)]
+            as_before: false,
         }
     }
 
@@ -4318,6 +4342,9 @@ impl Follower {
             last_path_delay_ns: self.last_path_delay_ns,
             negative_path_delays: self.negative_path_delays,
             jitter_ns: self.fit.map_or(0.0, |f| f.rms_ns),
+            time_error_ns: self
+                .locked()
+                .then(|| self.fit.map_or(0, |f| f.rms_ns as i64)),
             drift_ppm: self.fit.map_or(0.0, |f| f.drift * 1e6),
             sync_count: self.sync_count,
         }
@@ -4331,14 +4358,14 @@ pub(crate) mod tests {
     const PTP_START: i64 = 1_797_000_000_000_000_000;
     const DELAY_NS: i64 = 150_000;
 
-    fn port(last: u8) -> PortIdentity {
+    pub(super) fn port(last: u8) -> PortIdentity {
         PortIdentity {
             clock: ClockIdentity([0, 0x1d, 0xc1, 0xff, 0xfe, 0, 0, last]),
             port: 1,
         }
     }
 
-    fn announce(priority1: u8, grandmaster: PortIdentity) -> Announce {
+    pub(super) fn announce(priority1: u8, grandmaster: PortIdentity) -> Announce {
         Announce {
             origin_ns: 0,
             utc_offset: 37,
@@ -9094,3 +9121,6 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod cases;

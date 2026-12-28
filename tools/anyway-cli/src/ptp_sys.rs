@@ -299,6 +299,7 @@ mod linux {
             LockState::NoLeader => "no-leader",
             LockState::Locking => "locking",
             LockState::Locked => "locked",
+            LockState::Unsure => "unsure",
             _ => "other",
         }
     }

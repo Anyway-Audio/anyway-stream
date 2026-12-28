@@ -519,10 +519,7 @@ impl PtpSys {
     }
 
     fn check(&mut self, followed: &Followed, clocks: &ClockReading) -> Result<Reading, NoReading> {
-        let Some(model) = followed
-            .model
-            .filter(|_| followed.state == LockState::Locked)
-        else {
+        let Some(model) = followed.model.filter(|_| followed.state.has_time()) else {
             return Err(NoReading::NotLocked);
         };
         let real = follower_reading(&model, clocks);

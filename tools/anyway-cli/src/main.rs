@@ -2578,7 +2578,7 @@ impl JitterHint {
 
     /// As [`JitterHint::second`], from a clock's status.
     fn status(&mut self, status: &ClockStatus, link: LinkKind) -> Option<String> {
-        let following = status.role == Role::Follower && status.follower.state == LockState::Locked;
+        let following = status.role == Role::Follower && status.follower.state.has_time();
         let leader = status.grandmaster().map(|g| g.to_string());
         if leader != self.leader {
             self.leader = leader;
