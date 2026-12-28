@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+- **Late time messages no longer move the network card's clock**
+  (`--ptp-steer-card-clock`, `anyway ptp audio`). Several in a row that were late by
+  the same still set it off by as much, up to 12 ms, and back. It now follows the time
+  that the rest of the program goes by, which many messages made; while that is in
+  doubt it runs on at its last good rate, for up to 40 s. It is stepped at the start
+  and when that time has moved by over 1 ms, and else steered by rate, within 200 ppm.
+  `card_locked` is now true on a network that scatters the messages by some
+  microseconds, where it never was, and false while another leader's time is
+  being measured or slewed to.
+
 ## Anyway Stream 0.1.0-beta.18 (2026-12-28)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
