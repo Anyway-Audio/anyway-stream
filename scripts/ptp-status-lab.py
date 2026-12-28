@@ -813,7 +813,7 @@ def main():
         while waiting and len(running) < o.jobs:
             name = waiting.pop(0)
             out = tempfile.TemporaryFile("w+")
-            words = ["unshare", "-Urnm", sys.executable, "-I", os.path.abspath(__file__)]
+            words = ["unshare", "-nm" if os.geteuid() == 0 else "-Urnm", sys.executable, "-I", os.path.abspath(__file__)]
             words += ["--binary", binary, "--inside", name]
             running[name] = (subprocess.Popen(words, stdout=out, stderr=out), out, time.monotonic())
         for name, (child, out, began) in list(running.items()):
