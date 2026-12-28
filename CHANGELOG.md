@@ -83,6 +83,16 @@ under them and stay as written.
   Linux only.
 - **Fixed** A PTP clock that served while its link was gone announced itself to the network for a moment when the link came back, until it heard the leader there. It now listens first, as at start (IEEE 1588-2019 9.2): it sends nothing of a serving port for about 6 s, and goes on giving its host its own time, so nothing there stops. `ClockStatus::listening_after_link` says so.
 
+- **Late time messages no longer move the network card's clock**
+  (`--ptp-steer-card-clock`, `anyway ptp audio`). Several in a row that were late by
+  the same still set it off by as much, up to 12 ms, and back. It now follows the time
+  that the rest of the program goes by, which many messages made; while that is in
+  doubt it runs on at its last good rate, for up to 40 s. It is stepped at the start
+  and when that time has moved by over 1 ms, and else steered by rate, within 200 ppm.
+  `card_locked` is now true on a network that scatters the messages by some
+  microseconds, where it never was, and false while another leader's time is
+  being measured or slewed to.
+
 ## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

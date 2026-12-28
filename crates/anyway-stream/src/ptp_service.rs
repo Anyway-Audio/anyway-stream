@@ -1327,6 +1327,12 @@ impl Shared {
             place.is_some_and(|place| recording || self.drain[place.0].load(Ordering::SeqCst));
         let result = (!stale).then(|| f(&mut clock));
         let mut status = clock.status();
+        if let Some(hardware) = &self.hardware {
+            let gives = status.role == Role::Follower && status.step_held.is_none();
+            if !gives || clock.clock().is_none() {
+                hardware.no_time();
+            }
+        }
         let model = match &self.hardware {
             Some(hardware) if status.role == Role::Follower => {
                 hardware.media_model(clock.clock(), local_now_ns())

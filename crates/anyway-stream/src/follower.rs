@@ -2163,7 +2163,7 @@ pub struct Follower {
 
 /// One Sync of the leader followed, as measured, for a servo steering a
 /// network card's clock ([`crate::timestamping::servo`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SyncMeasurement {
     /// Its arrival, on the local clock, as given to the follower.
     pub rx_local_ns: i64,
@@ -2175,6 +2175,14 @@ pub(crate) struct SyncMeasurement {
     /// made; `None` unless that is locked, sure of itself and made of Syncs that
     /// scatter by [`STEADY_SCATTER_NS`] at most.
     pub from_followed_ns: Option<i64>,
+    /// The time given, which the card's clock is steered to; `None` while there
+    /// is none.
+    pub given: Option<ClockModel>,
+    /// How far that is from the time followed, ns: what is left of a slew to
+    /// another leader.
+    pub slew_left_ns: i64,
+    /// Whether the time followed is locked and nothing says that it is off.
+    pub sure: bool,
 }
 
 /// Scatter of the Syncs up to which one of them is judged by the time that all
@@ -2397,6 +2405,9 @@ impl Follower {
             from_followed_ns: by_this
                 .zip(followed)
                 .map(|(by_this, followed)| by_this.saturating_sub(followed.ptp_ns(rx_local_ns))),
+            given: self.clock(),
+            slew_left_ns: 0,
+            sure,
         })
     }
 

@@ -4981,8 +4981,20 @@ impl OrdinaryClock {
     /// time this clock gives and to nothing else.
     pub(crate) fn take_sync_measurement(&mut self) -> Option<crate::follower::SyncMeasurement> {
         let measurement = self.follower.take_measurement()?;
-        (self.role == Role::Follower && self.step_hold.is_none() && self.follower.locked())
-            .then_some(measurement)
+        (self.role == Role::Follower && self.step_hold.is_none() && self.follower.locked()).then(
+            || {
+                let at = measurement.rx_local_ns;
+                let given = self.clock();
+                let left = given
+                    .zip(measurement.given)
+                    .map(|(given, followed)| given.ptp_ns(at).saturating_sub(followed.ptp_ns(at)));
+                crate::follower::SyncMeasurement {
+                    given,
+                    slew_left_ns: left.unwrap_or(0),
+                    ..measurement
+                }
+            },
+        )
     }
 
     /// The map from local time to PTP time: this clock's own when leader,

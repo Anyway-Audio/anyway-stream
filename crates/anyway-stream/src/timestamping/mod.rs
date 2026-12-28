@@ -51,10 +51,11 @@
 //! [`plan`] is not asked.
 
 // Its decisions are built and tested everywhere, and called on Linux.
+#[cfg(test)]
+mod card_cases;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod check;
 pub(crate) mod departures;
-pub(crate) mod gate;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod keep;
 #[cfg(target_os = "linux")]

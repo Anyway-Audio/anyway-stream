@@ -6,9 +6,8 @@
 //! servo behind it.
 //!
 //! A servo is given, for each Sync measured, the card clock's offset from
-//! the leader (the Sync's arrival on the card's clock, less its origin and
-//! corrections, less the path delay: IEEE 1588-2019 11.3 for the
-//! delay request-response mechanism), and answers with what to do to the
+//! the time followed, which many Syncs made (never from what one Sync says:
+//! that may be late), and answers with what to do to the
 //! card's clock: step it, set its frequency, or nothing. It does no I/O,
 //! so another servo (a Kalman filter, being built separately) can take
 //! its place by implementing [`Servo`].
@@ -33,10 +32,15 @@ pub enum Steer {
 
 /// A servo for a card's clock.
 pub trait Servo: Send {
-    /// Takes one measurement: the card's clock less the leader's time,
+    /// Takes one measurement: the card's clock less the time followed,
     /// `offset_ns`, measured at local time `local_ns`; answers with what to
     /// do to the clock.
     fn sample(&mut self, offset_ns: i64, local_ns: i64) -> Steer;
+    /// Instead of a measurement, at local time `local_ns`, while the time
+    /// followed cannot be trusted: the clock goes on at its last good rate.
+    fn coast(&mut self, _local_ns: i64) -> Steer {
+        Steer::Hold
+    }
     /// Whether the clock is held to the leader's time.
     fn locked(&self) -> bool;
     /// Starts again (a new leader, a step of its time, a sleep), keeping
@@ -45,6 +49,11 @@ pub trait Servo: Send {
     /// The frequency adjustment it last asked for, ppb.
     fn frequency_ppb(&self) -> f64;
 }
+
+/// How far from the rate it holds a clock is run to take an offset off, ppb:
+/// 200 ppm, twice the rate at which the time followed itself is slewed
+/// ([`crate::ordinary_clock::SLEW_RATE`]), so that 1 ms goes in 5 s.
+const PULL_PPB: f64 = 2e9 * crate::ordinary_clock::SLEW_RATE;
 
 /// Settings for [`PiServo`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,7 +99,8 @@ impl Default for PiConfig {
 /// With `e` the offset at a measurement `T` seconds after the last, it
 /// asks for `-(kp e + I) / T` ppb with `I` accumulating `ki e`: the
 /// offset then shrinks by `kp` of itself at each measurement, whatever
-/// the Sync rate. With the defaults (0.2, 0.02) the loop's poles are
+/// the Sync rate, but by no more than 200 millionths of the time that passes
+/// (`I` then stands still). With the defaults (0.2, 0.02) the loop's poles are
 /// within 0.9 of the origin (stable, slightly underdamped).
 #[derive(Debug, Clone)]
 pub struct PiServo {
@@ -98,9 +108,13 @@ pub struct PiServo {
     /// The frequency adjustment the integral holds, ppb.
     integral_ppb: f64,
     frequency_ppb: f64,
+    /// What the integral was, on average, over the last 16 or so measurements
+    /// that found the clock locked: its last good rate.
+    good_ppb: Option<f64>,
     /// The first measurement, while the frequency is being measured.
     first: Option<(i64, i64)>,
     last_local_ns: Option<i64>,
+    last_offset_ns: i64,
     within: u32,
     locked: bool,
 }
@@ -113,8 +127,10 @@ impl PiServo {
             config,
             integral_ppb: frequency_ppb,
             frequency_ppb,
+            good_ppb: None,
             first: None,
             last_local_ns: None,
+            last_offset_ns: 0,
             within: 0,
             locked: false,
         }
@@ -138,7 +154,12 @@ impl Servo for PiServo {
             // The offset's change over the interval is the frequency error:
             // the card runs fast by that, so slow it by as much.
             let span_s = (local_ns - first_local) as f64 / 1e9;
-            let error_ppb = (offset_ns - first_offset) as f64 / span_s;
+            let error_ppb = offset_ns.saturating_sub(first_offset) as f64 / span_s;
+            if error_ppb.abs() > 2.0 * self.config.max_ppb {
+                // No clock runs so: the time jumped between the two.
+                self.first = Some((offset_ns, local_ns));
+                return Steer::Hold;
+            }
             self.integral_ppb = self.clamp(self.frequency_ppb - error_ppb);
             self.frequency_ppb = self.integral_ppb;
             self.within = 0;
@@ -161,8 +182,19 @@ impl Servo for PiServo {
             };
         }
         let e = offset_ns as f64;
-        self.integral_ppb = self.clamp(self.integral_ppb - self.config.ki * e / interval_s);
-        self.frequency_ppb = self.clamp(self.integral_ppb - self.config.kp * e / interval_s);
+        let pull = self.config.kp * e / interval_s;
+        // At the limit the offset says nothing of the rate, unless it does not
+        // go as it should: by half of the pull at least.
+        let at_limit = |e: f64| (self.config.kp * e / interval_s).abs() > PULL_PPB;
+        let was = self.last_offset_ns as f64;
+        let gone = (was - e) * was.signum();
+        if !at_limit(e) || (at_limit(was) && gone < PULL_PPB * interval_s / 2.0) {
+            let most = PULL_PPB * self.config.ki / self.config.kp;
+            let more = (self.config.ki * e / interval_s).clamp(-most, most);
+            self.integral_ppb = self.clamp(self.integral_ppb - more);
+        }
+        self.last_offset_ns = offset_ns;
+        self.frequency_ppb = self.clamp(self.integral_ppb - pull.clamp(-PULL_PPB, PULL_PPB));
         if offset_ns.abs() <= self.config.lock_ns {
             self.within = self.within.saturating_add(1);
             if self.within >= self.config.lock_count {
@@ -175,6 +207,24 @@ impl Servo for PiServo {
                 self.locked = false;
             }
         }
+        if self.locked && self.within > 0 {
+            let good = self.good_ppb.unwrap_or(self.integral_ppb);
+            self.good_ppb = Some(good + (self.integral_ppb - good) / 16.0);
+        }
+        Steer::Frequency(self.frequency_ppb)
+    }
+
+    fn coast(&mut self, local_ns: i64) -> Steer {
+        if self.last_local_ns.is_none() || self.first.is_some() {
+            return Steer::Hold; // Not begun.
+        }
+        self.last_local_ns = Some(local_ns);
+        // Not the integral of a loop that was settling.
+        self.integral_ppb = self.good_ppb.unwrap_or(self.integral_ppb);
+        if self.frequency_ppb == self.integral_ppb {
+            return Steer::Hold;
+        }
+        self.frequency_ppb = self.integral_ppb;
         Steer::Frequency(self.frequency_ppb)
     }
 
@@ -320,13 +370,57 @@ mod tests {
         };
         let mut servo = PiServo::new(config, 0.0);
         servo.sample(0, 0);
-        let steer = servo.sample(500_000, 125_000_000);
+        let steer = servo.sample(200, 125_000_000);
         match steer {
             Steer::Step { frequency_ppb, .. } | Steer::Frequency(frequency_ppb) => {
                 assert!(frequency_ppb.abs() <= 1_000.0)
             }
             Steer::Hold => panic!("held"),
         }
+        // Nothing drifts by 40 000 ppm: the time jumped, and that says nothing
+        // of the rate.
+        let mut servo = PiServo::new(config, 0.0);
+        servo.sample(0, 0);
+        assert_eq!(servo.sample(5_000_000, 125_000_000), Steer::Hold);
+        let step = Steer::Step {
+            by_ns: -5_000_000,
+            frequency_ppb: 0.0,
+        };
+        assert_eq!(servo.sample(5_000_000, 250_000_000), step);
+    }
+
+    /// Pulled no faster than the limit; and what goes on while the time cannot be
+    /// trusted is the rate that held it, not that of a pull under way.
+    #[test]
+    fn an_offset_goes_by_rate_within_a_limit_and_coasting_is_at_the_good_rate() {
+        let mut card = FakeCard {
+            offset_ns: 0.0,
+            error_ppb: 30_000.0,
+            adjust_ppb: 0.0,
+        };
+        let mut servo = PiServo::new(PiConfig::default(), 0.0);
+        let mut t = 0;
+        let mut next = |card: &mut FakeCard, servo: &mut PiServo| {
+            card.run(0.125);
+            t += 125_000_000;
+            card.apply(servo.sample(card.offset_ns as i64, t));
+            t
+        };
+        for _ in 0..200 {
+            next(&mut card, &mut servo);
+        }
+        assert!(servo.locked());
+        card.offset_ns += 900_000.0;
+        for _ in 0..10 {
+            next(&mut card, &mut servo);
+            let pull = servo.frequency_ppb() + 30_000.0;
+            assert!(pull.abs() <= 1.01 * PULL_PPB, "{pull}");
+        }
+        let t = next(&mut card, &mut servo);
+        assert!(matches!(servo.coast(t + 125_000_000), Steer::Frequency(_)));
+        let from_good = servo.frequency_ppb() + 30_000.0;
+        assert!(from_good.abs() < 100.0, "{from_good}");
+        assert_eq!(servo.coast(t + 250_000_000), Steer::Hold);
     }
 
     #[test]
