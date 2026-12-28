@@ -730,6 +730,24 @@ def ptp_sys_observes(rig):
     return out
 
 
+def doctor(rig, words, *leader):
+    rig.leader("--no-announce", "--no-sync", *leader)
+    checkup = [rig.binary, "--interface", HERE, "--domain", str(DOMAIN), "doctor", "--seconds", "5"]
+    out = subprocess.run(checkup, capture_output=True, text=True).stdout
+    check(words in out, out)
+    return "\n".join(line for line in out.splitlines() if words in line)
+
+
+@case
+def doctor_names_gptp(rig):
+    return doctor(rig, "gPTP (802.1AS, as used by AVB) is heard.", "--ethernet", "1")
+
+
+@case
+def doctor_names_version_1(rig):
+    return doctor(rig, "Only PTP version 1 is heard", "--version-1")
+
+
 def by_address(rig, *words):
     rig.anyway("--no-serve", "--ptp-unicast-leader", "198.51.100.2", *words)
 
