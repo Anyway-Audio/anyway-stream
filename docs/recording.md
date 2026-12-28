@@ -61,7 +61,11 @@ something is missing (see `recording.txt`); 1, it could not record.
 
 ## Measured, and not
 
-MEASURED
+64 channels at 48 kHz (8 streams of 8, one minute, on a PC with a 3.7 GHz
+processor, sent and received on that one computer): 64 files, 9.2 MB/s to the
+disk, no gap, 14 % of one processor core and 90 MB of memory. The size of a file
+over 4 GB was tested with a file that is mostly a hole, not with eight hours of
+audio.
 
 Not tried yet: a Raspberry Pi, a real power cut (a killed process is tested),
 a memory card or USB disk, a real network with devices of other makers, macOS
