@@ -52,7 +52,7 @@
 //! that another process holds too is not reported. With more than 32
 //! memberships on the interface the
 //! groups take turns, over two seconds at most. A link that comes and goes
-//! counts as returned once a second at most ([`RETURN_AGAIN_NS`]). How a returned link
+//! counts as returned once a second at most. How a returned link
 //! is known, by a look ten times a second (Windows: four): on Linux by the
 //! kernel's own count of carriers found, so that no break is too short; on
 //! macOS and Windows, which give no such count, by the link found down and
