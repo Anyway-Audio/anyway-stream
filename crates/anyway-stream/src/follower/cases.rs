@@ -73,6 +73,15 @@ struct Out {
     worst_locked: f64,
     /// Looks at which the error was within the one stated.
     covered: u64,
+    /// Seconds in which the time was off by over 20 us more than stated, but
+    /// for what no exchange of messages shows ([`Unseen`]); the longest of them
+    /// in a row, in Sync intervals; and the most by which it was, ns.
+    short_s: f64,
+    short_run: f64,
+    short_most: f64,
+    /// Seconds without a time, and those unsure of one within 20 us.
+    timeless_s: f64,
+    unsure_right_s: f64,
     /// Times the lock was lost, and times it was called unsure.
     lost: u32,
     unsure: u32,
@@ -85,6 +94,29 @@ struct Out {
     errs: Vec<f32>,
     /// The time given at each look (local time).
     given: Vec<(i64, ClockModel)>,
+}
+
+/// How far off the time may be with nothing to show it: half of what the
+/// quickest exchange of the last 128 s, that has a path delay of a LAN, was held
+/// up by.
+#[derive(Default)]
+struct Unseen(VecDeque<(f64, f64)>);
+
+impl Unseen {
+    fn exchange(&mut self, t: f64, path: (f64, f64), held_up: (f64, f64)) {
+        if (path.0 + path.1 + held_up.0 + held_up.1) / 2.0 > MAX_PATH_DELAY_NS as f64 {
+            return;
+        }
+        self.0.push_back((t, (held_up.0 + held_up.1) / 2.0));
+        while self.0.front().is_some_and(|(at, _)| t - at > 128.0) {
+            self.0.pop_front();
+        }
+    }
+
+    fn ns(&self) -> f64 {
+        let all = self.0.iter().map(|&(_, held_up)| held_up);
+        all.fold(f64::INFINITY, f64::min)
+    }
 }
 
 fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
@@ -111,6 +143,7 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
     let log = -(1.0 / sc.dt).log2().round() as i8;
     let per_s = ((1.0 / sc.dt).round() as u64).max(1);
     let (mut had, mut unsure) = (false, false);
+    let (mut unseen, mut forward, mut short_since) = (Unseen::default(), 0.0, None);
     let mut last: Option<(f64, i64)> = None;
     // The playout's loop (playout.rs: OMEGA, KP, KI, SMOOTHING_S).
     let (w, h) = (std::f64::consts::TAU * 0.1, 0.01);
@@ -127,15 +160,19 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
         if late >= 0.0 {
             let rx = (now + (sc.path.0 + late) as i64).max(last_rx + 1_000);
             last_rx = rx;
+            forward = late;
             let origin_ns = leaders(now) + (sc.stamp)(&mut r) as i64;
             let sync = Message::Sync { origin_ns };
             let bytes = ptp::write(&header(ptp::SYNC, k as u16, log), &sync).unwrap();
             f.handle_message(&bytes, rx);
+            // As the service does after every message.
+            f.take_measurement();
         }
         let from = now.max(last_rx);
         if sc.p2p && k % per_s == 0 {
             let there = (sc.late)(t, true, &mut r, &mut there).max(0.0);
             let back = (sc.late)(t, false, &mut r, &mut back).max(0.0);
+            unseen.exchange(t, sc.path, (there, back));
             f.link_delay(from, 21_000 + ((there + back) / 2.0) as i64);
         }
         for at in (from..(now + ns(sc.dt)).max(from + 1)).step_by(10_000_000) {
@@ -148,8 +185,10 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
                         requesting: ptp::parse(&req).unwrap().0.source,
                     };
                     let h = header(ptp::DELAY_RESP, sequence, sc.resp_log);
+                    unseen.exchange(t, sc.path, (forward, late));
                     let back_at = at + (sc.path.0 + sc.path.1 + late) as i64;
                     f.handle_message(&ptp::write(&h, &answer).unwrap(), back_at);
+                    f.take_measurement();
                 }
             }
             let has = f.locked();
@@ -166,6 +205,8 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
             unsure = doubts;
             let Some(given) = f.clock().filter(|_| has) else {
                 last = None;
+                short_since = None;
+                o.timeless_s += h;
                 continue;
             };
             o.timed += 1;
@@ -178,6 +219,7 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
                 (o.worst, o.worst_at) = (off, t);
             }
             o.unsure_s += if doubts { h } else { 0.0 };
+            o.unsure_right_s += if doubts && off <= 20_000.0 { h } else { 0.0 };
             if !doubts {
                 o.worst_locked = o.worst_locked.max(off);
             }
@@ -186,6 +228,15 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
                 o.said_locked += if doubts || off <= 20_000.0 { 0.0 } else { h };
             }
             o.covered += u64::from(off <= status.time_error_ns.unwrap_or(0) as f64);
+            let short = off - status.time_error_ns.unwrap_or(0) as f64 - unseen.ns();
+            if short > 20_000.0 {
+                let since = *short_since.get_or_insert(at);
+                o.short_s += h;
+                o.short_run = o.short_run.max((at - since) as f64 / 1e9 / sc.dt);
+                o.short_most = o.short_most.max(short);
+            } else {
+                short_since = None;
+            }
             match last {
                 Some((was, was_at)) => {
                     let run = given.drift * (at - was_at) as f64;
@@ -222,6 +273,11 @@ fn sum(runs: &[Out]) -> Out {
         s.lost += o.lost;
         s.unsure += o.unsure;
         s.unsure_s += o.unsure_s;
+        s.short_s += o.short_s;
+        s.short_run = s.short_run.max(o.short_run);
+        s.short_most = s.short_most.max(o.short_most);
+        s.timeless_s += o.timeless_s;
+        s.unsure_right_s += o.unsure_right_s;
         s.jump = s.jump.max(o.jump);
         s.pitch = s.pitch.max(o.pitch);
         s.errs.extend(&o.errs);
@@ -236,13 +292,17 @@ impl Out {
     }
 
     fn line(&self) -> String {
+        if self.errs.is_empty() {
+            return format!("no time; lost {}", self.lost);
+        }
         let q = |p: f64| self.errs[((self.errs.len() - 1) as f64 * p) as usize];
         format!(
-            "median {:.1} p99 {:.1} rms {:.1} worst {:.1} us @{:.0}; over 10 us {:.1} s, over 20 us and called locked {:.1} s (to {:.0} us); stated holds {:.2} %; lost {} unsure {} ({:.0} s); jump {:.1} us pitch {:.0} ppm",
+            "median {:.1} p99 {:.1} rms {:.1} worst {:.1} us @{:.0}; over 10 us {:.1} s, over 20 us and called locked {:.1} s (to {:.0} us); stated holds {:.2} %; lost {} unsure {} ({:.0} s); jump {:.1} us pitch {:.0} ppm; no time {:.1} s; off by more than stated {:.1} s, {:.1} Syncs in a row, by {:.0} us",
             q(0.5), q(0.99), self.rms_us(), self.worst / 1e3, self.worst_at, self.over10,
             self.said_locked, self.worst_locked / 1e3,
             100.0 * self.covered as f64 / self.timed.max(1) as f64,
             self.lost, self.unsure, self.unsure_s, self.jump / 1e3, self.pitch,
+            self.timeless_s, self.short_s, self.short_run, self.short_most / 1e3,
         )
     }
 }
@@ -452,6 +512,42 @@ fn harder_world(seed: u64) -> Sc {
     s
 }
 
+/// Either kind of world with loads of up to 40 ms on top, one way or both, and
+/// every Sync rate.
+fn loaded_world(seed: u64) -> Sc {
+    let mut s = if seed.is_multiple_of(2) {
+        any_world(seed)
+    } else {
+        harder_world(seed)
+    };
+    let mut r = R(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    for _ in 0..9 {
+        r.u();
+    }
+    s.name = format!("loaded world {seed}");
+    s.dt = [1.0, 0.125, 0.125, 0.0625, 0.03125][(5.0 * r.u()) as usize];
+    // From when, how long, how late, and which way.
+    let loads: Vec<(f64, f64, f64, usize)> = (0..1 + (3.0 * r.u()) as usize)
+        .map(|_| {
+            let (from, lasts) = (45.0 + 150.0 * r.u(), 0.3 * 100f64.powf(r.u()));
+            let late = 1e6 * 40f64.powf(r.u());
+            (from, lasts, late, (3.0 * r.u()) as usize)
+        })
+        .collect();
+    let under = s.late;
+    s.late = Box::new(move |t, forward, r, state| {
+        let late = under(t, forward, r, state);
+        if late < 0.0 {
+            return late;
+        }
+        let on = |&&(from, lasts, _, way): &&(f64, f64, f64, usize)| {
+            (from..from + lasts).contains(&t) && (way == 2 || (way == 1) == forward)
+        };
+        late + loads.iter().filter(on).map(|load| load.2).sum::<f64>()
+    });
+    s
+}
+
 /// A leader slewed as an NTP client slews one, on a quiet network (185 ppm was
 /// seen on a Raspberry Pi): the state and the error stated show it from the
 /// first Syncs that do.
@@ -521,21 +617,16 @@ fn longer(from: f64, by: f64) -> Late {
 }
 
 /// The way to the leader grows past 10 ms after the lock: no path delay over
-/// that is taken, so there is no time, instead of one that is off by all of it.
+/// that is taken, so the time is off by all of it. It is given on, and said.
 #[test]
-fn a_way_grown_too_long_gives_no_time() {
+fn a_way_grown_too_long_is_said() {
     for p2p in [false, true] {
         let mut s = steady("the way grows by 12 ms", longer(100.0, 12e6));
-        (s.secs, s.p2p) = (160.0, p2p);
-        let mut out = run(&s, 1, false);
-        out.errs.sort_by(f32::total_cmp);
-        println!("{} P2P {p2p}: {}", s.name, out.line());
-        assert!(
-            out.said_locked < 2.5,
-            "called locked for {:.1} s",
-            out.said_locked
-        );
-        assert!(out.over10 < 8.0, "a time for {:.1} s", out.over10);
+        s.p2p = p2p;
+        let (was, is) = both(&s);
+        assert!(is.short_run <= SHOWN_SYNCS, "{:.1}", is.short_run);
+        assert!(is.said_locked < 2.5, "locked {:.1} s", is.said_locked);
+        assert_eq!((is.lost, is.timeless_s), (was.lost, was.timeless_s));
     }
 }
 
@@ -565,26 +656,129 @@ fn a_way_short_again_gives_the_time_again() {
     }
 }
 
-/// One direction busy, so that Delay_Reqs wait and Syncs do not: the time is
-/// right by the path delay held, and stays.
-#[test]
-fn a_few_delay_reqs_held_up_do_not_take_the_time() {
-    let late = |t: f64, forward: bool, r: &mut R, _: &mut f64| {
-        400.0 * r.u()
-            + if !forward && t % 60.0 < 8.0 {
-                25e6
-            } else {
-                0.0
-            }
+/// `by` ns more one way or both, from 100 s on for `secs`.
+fn loaded(name: String, ways: (bool, bool), by: f64, secs: f64, log: i8) -> Sc {
+    let late = move |t: f64, forward: bool, r: &mut R, _: &mut f64| {
+        let on = if forward { ways.0 } else { ways.1 };
+        let now = on && (100.0..100.0 + secs).contains(&t);
+        400.0 * r.u() + if now { by } else { 0.0 }
     };
-    let out = run(
-        &steady("Delay_Reqs held up for 8 s", Box::new(late)),
-        1,
-        false,
-    );
-    assert_eq!(out.lost, 0);
-    assert!(out.worst < 10_000.0, "{:.0} us", out.worst / 1e3);
+    let mut s = steady(&format!("{name}, Delay_Reqs 2^{log} s"), Box::new(late));
+    (s.resp_log, s.secs) = (log, 300.0);
+    s
 }
+
+/// One direction busy, so that Delay_Reqs wait and Syncs do not: the Syncs show
+/// that the time is right by the path delay held, and it stays, locked, however
+/// long it lasts.
+#[test]
+fn delay_reqs_held_up_do_not_take_the_time() {
+    for log in [-3, 0, 1] {
+        for secs in [5.0, 20.0, 60.0] {
+            let s = loaded(
+                format!("{secs} s, only the way back"),
+                (false, true),
+                26e6,
+                secs,
+                log,
+            );
+            let (_, is) = both(&s);
+            assert_eq!((is.lost, is.unsure), (0, 0));
+            assert!(is.worst < 10_000.0, "{:.0} us", is.worst / 1e3);
+        }
+    }
+}
+
+/// A way that takes longer, by any amount, one way or both, for good or for a
+/// time: never off by more than stated, but for half of what one direction takes
+/// longer than the other for over two minutes.
+#[test]
+fn a_longer_way_is_never_off_by_more_than_stated() {
+    let (mut worst, mut said) = (Vec::new(), 0.0f64);
+    for log in [-3, 0, 3, 5] {
+        for by in [100e3, 400e3, 800e3, 3e6, 6e6, 9e6, 15e6] {
+            for ways in [(true, true), (true, false), (false, true)] {
+                for secs in [5.0, 1e9] {
+                    let name = format!("+{:.1} ms, ways {ways:?}, {secs} s", by / 1e6);
+                    let mut s = loaded(name, ways, by, secs, log);
+                    let mut of = vec![both(&s)];
+                    if log == 0 {
+                        s.name += ", no answers";
+                        s.drop = Box::new(|t, _| t > 95.0);
+                        of.push(both(&s));
+                    }
+                    for (was, is) in of {
+                        assert!(is.lost <= was.lost, "{}", s.name);
+                        said = said.max(is.said_locked);
+                        if is.short_run > SHOWN_SYNCS {
+                            worst.push((s.name.clone(), is.short_run, is.short_most));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("called locked and over 20 us off for {said:.1} s at most");
+    assert!(worst.is_empty(), "{worst:#?}");
+}
+
+/// Syncs late in bursts shorter than a third of a second say nothing at any
+/// rate: a queue makes them so.
+#[test]
+fn a_short_burst_is_not_called_unsure() {
+    for dt in [1.0 / 128.0, 1.0 / 64.0, 1.0 / 32.0, 1.0 / 16.0, 0.125] {
+        for (ms, us) in [(40.0, 60.0), (40.0, 200.0), (150.0, 100.0), (260.0, 100.0)] {
+            let late = move |t: f64, forward: bool, r: &mut R, _: &mut f64| {
+                let on = forward && t % 5.0 < ms / 1e3;
+                5e3 * r.u() + if on { us * 1e3 } else { 0.0 }
+            };
+            let mut s = steady(
+                &format!("{us} us for {ms} ms, a Sync every {dt} s"),
+                Box::new(late),
+            );
+            (s.dt, s.secs) = (dt, 140.0);
+            let (_, is) = both(&s);
+            assert_eq!(is.unsure, 0, "{}", s.name);
+        }
+    }
+}
+
+/// A leader that wavers without end.
+#[test]
+fn a_wavering_leader_is_never_off_by_more_than_stated() {
+    use std::f64::consts::TAU;
+    let mut worst = Vec::new();
+    for (ppm, per) in [
+        (100.0, 20.0),
+        (100.0, 60.0),
+        (20.0, 60.0),
+        (300.0, 40.0),
+        (100.0, 6.0),
+    ] {
+        for (p2p, dt, log) in [
+            (false, 0.125, 0),
+            (true, 0.125, 0),
+            (false, 0.125, 3),
+            (false, 1.0, 0),
+        ] {
+            let phase = move |t: f64| ppm * 1e3 * per / TAU * (1.0 - (TAU * t / per).cos());
+            let name =
+                format!("+-{ppm} ppm every {per} s, P2P {p2p}, a Sync every {dt} s, 2^{log}");
+            let mut s = sc(name, Box::new(phase), uni(400.0));
+            (s.dt, s.p2p, s.resp_log) = (dt, p2p, log);
+            let (was, is) = both(&s);
+            assert!(is.lost <= was.lost, "{}", s.name);
+            if is.short_run > SHOWN_SYNCS {
+                worst.push((s.name.clone(), is.short_run, is.short_most));
+            }
+        }
+    }
+    assert!(worst.is_empty(), "{worst:#?}");
+}
+
+/// So many Syncs may pass before the error stated has what a leader or a network
+/// just did in it.
+const SHOWN_SYNCS: f64 = 4.0;
 
 fn worlds() -> usize {
     std::env::var("ANYWAY_STREAM_WORLDS")
@@ -599,6 +793,9 @@ fn compare(world: fn(u64) -> Sc, name: &str, most_worse: usize) {
     let worlds = worlds() as u64;
     let (mut all, mut worse, mut lost, mut changed) = ([0.0; 2], Vec::new(), Vec::new(), 0);
     let (mut over, mut locked, mut louder, mut better) = ([0.0; 2], [0.0; 2], Vec::new(), 0);
+    let (mut short, mut run_most, mut said, mut none) = ([0.0; 2], (0.0f64, 0), [0.0; 2], [0.0; 2]);
+    let (mut locks, mut looked) = ([0; 2], 0.0);
+    let mut shorts: Vec<(u64, i64, i64)> = Vec::new();
     let from = std::env::var("ANYWAY_STREAM_WORLDS_FROM").ok();
     let from: u64 = from.and_then(|n| n.parse().ok()).unwrap_or(1);
     for seed in from..from + worlds {
@@ -608,6 +805,17 @@ fn compare(world: fn(u64) -> Sc, name: &str, most_worse: usize) {
         over = [over[0] + was.over10, over[1] + is.over10];
         locked = [locked[0] + was.said_locked, locked[1] + is.said_locked];
         changed += u32::from(was.err2 != is.err2);
+        short = [short[0] + was.short_s, short[1] + is.short_s];
+        said = [said[0] + is.unsure_s, said[1] + is.unsure_right_s];
+        none = [none[0] + was.timeless_s, none[1] + is.timeless_s];
+        locks = [locks[0] + was.lost, locks[1] + is.lost];
+        looked += is.looks as f64 * 0.01;
+        if is.short_run > run_most.0 {
+            run_most = (is.short_run, seed);
+        }
+        if is.short_run > SHOWN_SYNCS {
+            shorts.push((seed, is.short_run as i64, (is.short_most / 1e3) as i64));
+        }
         let by =
             (is.worst - 1.3 * was.worst - 20e3).max((is.rms_us() - 1.3 * was.rms_us() - 5.0) * 1e3);
         if by > 0.0 {
@@ -632,6 +840,15 @@ fn compare(world: fn(u64) -> Sc, name: &str, most_worse: usize) {
     println!(
         "{name}: {worlds} worlds, {changed} changed; error squared {:.3} of before; over 10 us {:.0} s, was {:.0}; over 20 us and called locked {:.0} s, was {:.0}; largest error better in {better}, worse in {}: {worse:?}; louder in {louder:?}",
         all[1] / all[0], over[1], over[0], locked[1], locked[0], worse.len(),
+    );
+    println!(
+        "  of {looked:.0} s: off by more than stated {:.1} s, was {:.1}, {:.1} Syncs in a row at most (seed {}); unsure {:.0} s, {:.0} s of them within 20 us; no time {:.1} s, was {:.1}; locks lost {}, was {}; longer than {SHOWN_SYNCS} Syncs in {}: {:?}",
+        short[1], short[0], run_most.0, run_most.1, said[0], said[1], none[1], none[0], locks[1], locks[0],
+        shorts.len(), &shorts[..shorts.len().min(40)],
+    );
+    assert!(
+        shorts.is_empty(),
+        "off by more than stated: (seed, Syncs, us) {shorts:?}"
     );
     assert_eq!(lost, [], "locks lost more often: (seed, before, after)");
     assert!(all[1] <= 1.001 * all[0], "the errors are larger");
@@ -666,6 +883,12 @@ fn few_worlds_are_worse_than_before() {
 #[test]
 fn nor_are_harder_worlds_but_for_a_few_steps() {
     compare(harder_world, "harder", 1 + worlds() / 500);
+}
+
+/// Ways of up to 40 ms more, one way or both.
+#[test]
+fn nor_are_worlds_with_long_ways() {
+    compare(loaded_world, "loads to 40 ms", 1 + worlds() / 500);
 }
 
 /// What a card plays by the time given while the leader is slewed: no jump, no
