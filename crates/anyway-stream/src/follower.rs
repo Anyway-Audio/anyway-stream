@@ -2171,6 +2171,9 @@ pub(crate) struct SyncMeasurement {
     pub origin_ns: i64,
     /// The path delay measured last, if one has been.
     pub path_delay_ns: Option<i64>,
+    /// The leader's time by this Sync less the time followed, which many Syncs
+    /// made; `None` unless that is locked and sure of itself.
+    pub from_followed_ns: Option<i64>,
 }
 
 /// Delay_Reqs whose answers are watched for at once: more than are sent
@@ -2376,10 +2379,15 @@ impl Follower {
     /// The last Sync measured since this was last asked, if any.
     pub(crate) fn take_measurement(&mut self) -> Option<SyncMeasurement> {
         let (rx_local_ns, origin_ns) = self.last_measurement.take()?;
+        let followed = self.clock().filter(|_| self.locked() && !self.unsure());
+        let by_this = self.delay_ns.map(|delay| origin_ns.saturating_add(delay));
         Some(SyncMeasurement {
             rx_local_ns,
             origin_ns,
             path_delay_ns: self.delay_ns,
+            from_followed_ns: by_this
+                .zip(followed)
+                .map(|(by_this, followed)| by_this.saturating_sub(followed.ptp_ns(rx_local_ns))),
         })
     }
 

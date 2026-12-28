@@ -78,6 +78,10 @@ pub enum Reason {
         event: bool,
         general: bool,
     },
+    SyncsUnstamped {
+        leader: ClockIdentity,
+        permitted: bool,
+    },
     StampsGone,
     OwnIdentityUsed {
         identity: ClockIdentity,
@@ -222,6 +226,7 @@ pub enum Reason {
     CardApart {
         seconds: u32,
         off_ns: Option<i64>,
+        disagree: bool,
     },
     CardRefuses,
 }
@@ -265,6 +270,7 @@ impl Reason {
             Reason::InterfaceAway { .. } => "interface_away",
             Reason::NoLink { .. } => "no_link",
             Reason::CannotSend { .. } => "cannot_send",
+            Reason::SyncsUnstamped { .. } => "syncs_unstamped",
             Reason::StampsGone => "stamps_gone",
             Reason::OwnIdentityUsed { .. } => "own_identity_used",
             Reason::NotAllowed { .. } => "not_allowed",
@@ -397,8 +403,12 @@ impl Reason {
                  {}).",
                 ports(*event, *general)
             ),
-            Reason::StampsGone => "The network card stopped stamping, and this clock may use only \
-                 the card's stamps. It takes no time from the leader."
+            Reason::SyncsUnstamped { leader, .. } => format!(
+                "The time messages (Sync) of the clock {leader} arrive, but the network card puts \
+                 no stamp on them, so they are not used."
+            ),
+            Reason::StampsGone => "The network card's stamps do not come, and this clock may use \
+                 no others. It cannot keep to the leader."
                 .into(),
             Reason::OwnIdentityUsed { identity } => {
                 format!("Another clock uses the identity of this one, {identity}.")
@@ -539,12 +549,14 @@ impl Reason {
             Reason::LeaderMoves {
                 off_ns: Some(off_ns),
             } => format!(
-                "The time given is off by about {}, and more is possible: the leader's clock is \
-                 being moved, or the way to it changed.",
+                "The time given may be {} off: the leader's clock is being moved, the way to it \
+                 changed, or its messages are held up. What one direction always takes longer \
+                 than the other shows in no message and is not in that figure.",
                 span(*off_ns)
             ),
-            Reason::LeaderMoves { off_ns: None } => "The time given is off, by how much is not \
-                 known: the leader's clock is being moved, or the way to it changed."
+            Reason::LeaderMoves { off_ns: None } => "The time given may be off, by how much is \
+                 not known: the leader's clock is being moved, the way to it changed, or its \
+                 messages are held up."
                 .into(),
             Reason::Noisy { ms } => format!(
                 "The time messages arrive very unevenly, by {} ms.",
@@ -655,9 +667,11 @@ impl Reason {
             Reason::EthernetNotLooked => "Whether there is PTP straight over Ethernet or gPTP is \
                  not known: this program may not look."
                 .into(),
-            Reason::AnotherProgram => "Another PTP program runs on this computer.".into(),
-            Reason::StampsSoft => "The network card stopped stamping. Times are now stamped by \
-                 the system, which is less exact."
+            Reason::AnotherProgram => {
+                "Another PTP program, or another Anyway, runs on this computer.".into()
+            }
+            Reason::StampsSoft => "The network card does not stamp what this clock needs. Times \
+                 are stamped by the system, which is less exact."
                 .into(),
             Reason::TimeNotCompared => "Whether the leader's time of day is right was not \
                  checked: this computer's own clock is not known to be right."
@@ -670,7 +684,16 @@ impl Reason {
             }
             Reason::CardApart {
                 seconds,
+                disagree: true,
+                ..
+            } => format!(
+                "The network card's clock has not followed the leader for {seconds} s: the time \
+                 messages that come do not agree on the time."
+            ),
+            Reason::CardApart {
+                seconds,
                 off_ns: Some(off_ns),
+                ..
             } => format!(
                 "The network card's clock has not followed the leader for {seconds} s. It was \
                  last {} off. Why is not known here.",
@@ -696,6 +719,15 @@ impl Reason {
             Reason::CannotSend { .. } => "Let UDP ports 319 and 320 out at the firewall of this \
                  computer. If they are open, look at its network settings: it needs a way to \
                  224.0.1.129, or to the clock given by address."
+                .into(),
+            Reason::SyncsUnstamped {
+                permitted: false, ..
+            } => "Give this program the right to set the card: anyway doctor names the command. \
+                 Or start this clock with --ptp-hardware-timestamps auto."
+                .into(),
+            Reason::SyncsUnstamped { .. } => "Wait some seconds: the card is set otherwise by \
+                 itself, if it can be. If it stays so, start this clock with \
+                 --ptp-hardware-timestamps auto, or let that device send PTP 2.0."
                 .into(),
             Reason::StampsGone => "Wait: the card is set again by itself. If it stays so, start \
                  this clock with --ptp-hardware-timestamps auto."
@@ -824,7 +856,9 @@ impl Reason {
                  look at the leader."
                 .into(),
             Reason::LeaderMoves { .. } => {
-                "Wait. If it stays, look at the leader's time source.".into()
+                "Wait. If it stays, look at the leader's time source, and at what loads the \
+                 network."
+                    .into()
             }
             Reason::Noisy { .. } => "Use a cable instead of Wi-Fi. Look for a busy switch.".into(),
             Reason::Adjusting => "Wait. It takes up to 10 s.".into(),
@@ -886,7 +920,10 @@ impl Reason {
                 .into(),
             Reason::EthernetNotLooked => "To look, run sudo anyway doctor.".into(),
             Reason::AnotherProgram => {
-                "Let only one of them take part. Stop the other one, for example ptp4l.".into()
+                "Nothing, if it is in another PTP domain or only follows. Two that may both lead \
+                 in one domain do not always hear each other: start one of them so that it only \
+                 follows (here: --no-serve)."
+                    .into()
             }
             Reason::StampsSoft => "Nothing at once. If it happens again, run anyway doctor.".into(),
             Reason::TimeNotCompared => {
@@ -896,6 +933,10 @@ impl Reason {
                  mode), or start that program so that it only follows, with --no-serve."
                 .into(),
             Reason::CardSettling => "Wait. It usually takes a few seconds.".into(),
+            Reason::CardApart { disagree: true, .. } => "Look whether another device sends in the \
+                 leader's name: anyway doctor names the addresses. If none does, look whether the \
+                 network is very busy."
+                .into(),
             Reason::CardApart { .. } => "Look whether another program sets the card's clock, for \
                  example ptp4l or phc2sys, and whether the network is very busy. If neither is \
                  so, start this clock again."
@@ -922,6 +963,7 @@ impl Reason {
             Reason::OwnIdentityUsed { identity } => vec![("identity", text(identity))],
             Reason::NotAllowed { leader }
             | Reason::AnnounceNoSync { leader }
+            | Reason::SyncsUnstamped { leader, .. }
             | Reason::SyncNoFollowUp { leader }
             | Reason::LeaderCopied { leader } => vec![("leader", text(leader))],
             Reason::LeaderSilent { leader, seconds } => vec![
@@ -979,7 +1021,9 @@ impl Reason {
                 ("seconds", number((*seconds).into())),
                 ("us", Field::Number(off_ns.map(|ns| ns as f64 / 1e3))),
             ],
-            Reason::CardApart { seconds, off_ns } => vec![
+            Reason::CardApart {
+                seconds, off_ns, ..
+            } => vec![
                 ("seconds", number((*seconds).into())),
                 ("us", Field::Number(off_ns.map(|ns| ns as f64 / 1e3))),
             ],
@@ -1033,6 +1077,14 @@ impl Reason {
             Reason::CannotSend {
                 event: true,
                 general: false,
+            },
+            Reason::SyncsUnstamped {
+                leader: clock,
+                permitted: true,
+            },
+            Reason::SyncsUnstamped {
+                leader: clock,
+                permitted: false,
             },
             Reason::StampsGone,
             Reason::OwnIdentityUsed { identity: clock },
@@ -1187,10 +1239,17 @@ impl Reason {
             Reason::CardApart {
                 seconds: 20,
                 off_ns: Some(-40_000),
+                disagree: false,
             },
             Reason::CardApart {
                 seconds: 20,
                 off_ns: None,
+                disagree: false,
+            },
+            Reason::CardApart {
+                seconds: 20,
+                off_ns: None,
+                disagree: true,
             },
             Reason::CardRefuses,
         ]

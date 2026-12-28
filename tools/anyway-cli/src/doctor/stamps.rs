@@ -532,7 +532,10 @@ fn of_the_card(
     );
     let setting = match (card.setting, card.set_on(), card.ptp_program) {
         (Err(_), ..) => "its setting cannot be read, so Anyway leaves it and stamps in software",
-        (_, Some(_), PtpProgram::OnThisCard) => "a PTP program on this card holds its setting",
+        (_, Some(_), PtpProgram::OnThisCard) => {
+            "its setting is on; a PTP program on this card may use it, or one that has ended \
+             left it on"
+        }
         (_, Some(_), PtpProgram::CardUnknown) => {
             "its setting is on, and a PTP program may run on it"
         }

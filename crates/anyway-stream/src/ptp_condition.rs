@@ -79,6 +79,13 @@ const READY_SYNCS: u64 = 8;
 pub const STEADY_NS: i64 = 2 * S;
 /// Scatter of the Syncs beyond which no stream is timed by PTP.
 const NOISY_NS: f64 = crate::sync_watch::NOISY_LOCK_NS;
+/// A time that may be off by up to this much is still good for audio: 1 ms.
+/// The time is put right at 200 ppm, which nobody hears, and no stream breaks
+/// for it. Until then the sound comes that much too early or too late, and has
+/// so much less reserve at every receiver: up to 1 ms that is one packet of
+/// AES67, of the three or more its receivers have room for. More could cost
+/// packets.
+const SOUND_OFF_NS: i64 = 1_000_000;
 /// How long a second sender in the leader's name is told of.
 const COPIED_NS: i64 = 60 * S;
 /// Two clocks that both lead for this long do not hear each other.
@@ -267,6 +274,10 @@ pub struct CardClock {
     pub leader_here: bool,
     /// Its time less the leader's, ns, when a Sync last measured it.
     pub offset_ns: Option<i64>,
+    /// Whether time messages came lately that were passed over in setting it,
+    /// as they are far off and agree neither with the time followed nor with
+    /// one another.
+    pub disagree: bool,
     /// How often its time was set in one step, and by how much last, ns.
     pub steps: u64,
     /// See [`CardClock::steps`].
@@ -304,6 +315,10 @@ pub(crate) struct Facts {
     pub(crate) stamps: Timestamping,
     pub(crate) card_fell_back: bool,
     pub(crate) card_fails: bool,
+    /// Whose Syncs arrive without the card's stamp, and so are not used.
+    pub(crate) unstamped: Option<PortIdentity>,
+    /// The card could be set so that it stamps them, and this program may not.
+    pub(crate) card_not_permitted: bool,
     /// The card's clock, if this program sets it.
     pub(crate) card: Option<CardClock>,
     pub(crate) around: Around,
@@ -813,10 +828,10 @@ pub(crate) fn judge(facts: &Facts, memory: &mut Memory) -> Condition {
         of_the_date(facts, state, &mut found);
         of_this_computer(facts, &mut found);
     }
-    let gives_time = matches!(state, State::Locked | State::Leading);
-    let measured = state != State::Locked
+    let measured = state == State::Leading
         || seen.syncs_since_lock >= READY_SYNCS && !seen.unused && seen.way_changed_ns.is_none();
-    let holds = gives_time && measured && !found.stops(Purpose::Audio);
+    let holds =
+        (state == State::Leading || gives_time(state)) && measured && !found.stops(Purpose::Audio);
     let (audio, audio_since_ns) = memory.ready(Purpose::Audio, holds, facts.now_ns);
     let (mut time_of_day, mut time_of_day_since_ns) = (Ready::NotSetHere, None);
     let sys = facts.sys.as_ref().filter(|sys| sys.steers);
@@ -1079,6 +1094,12 @@ impl Memory {
     }
 }
 
+/// Whether audio may run by the time given: an unsure one says by itself how
+/// far off it may be ([`SOUND_OFF_NS`]).
+fn gives_time(state: State) -> bool {
+    matches!(state, State::Locked | State::Unsure)
+}
+
 fn state_of(facts: &Facts, memory: &Memory) -> State {
     if facts.away {
         return State::NoNetwork;
@@ -1182,8 +1203,12 @@ fn without_a_leader(facts: &Facts, state: State, memory: &Memory, found: &mut Fo
     let without_sync =
         |heard: &&Beside| heard.announcing(now_ns) && heard.unsynced_ns(now_ns) >= LISTEN_NS;
     if let Some(heard) = ours(facts).filter(|_| !leading).find(without_sync) {
-        found.add(Reason::AnnounceNoSync {
-            leader: heard.port.clock,
+        found.add(if facts.unstamped == Some(heard.port) {
+            syncs_unstamped(facts, heard.port)
+        } else {
+            Reason::AnnounceNoSync {
+                leader: heard.port.clock,
+            }
         });
     }
     let without_follow_up = |heard: &&Beside| {
@@ -1278,12 +1303,20 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
     let follower = &status.follower;
     let grandmaster = follower.grandmaster.unwrap_or_default();
     let port = follower.leader.map_or(grandmaster, |port| port.clock);
-    if facts.card_fails {
+    // They arrive: it is the card that says nothing of them.
+    let unstamped = follower
+        .leader
+        .filter(|leader| facts.unstamped == Some(*leader) && (seen.no_syncs || facts.card_fails));
+    if let Some(leader) = unstamped {
+        found.add(syncs_unstamped(facts, leader));
+    } else if facts.card_fails {
         found.add(Reason::StampsGone);
     }
     let mut its_own = ours(facts).filter(|heard| Some(heard.port) == follower.leader);
     if its_own.any(|heard| heard.no_follow_up_for_ns(facts.now_ns) >= UNUSED_NS) {
         found.add(Reason::SyncNoFollowUp { leader: port });
+    } else if unstamped.is_some() {
+        // Said.
     } else if seen.no_syncs && !seen.unused {
         found.add(Reason::AnnounceNoSync { leader: port });
     } else if seen.silent_ns > 0 {
@@ -1342,7 +1375,7 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
         }
     }
     let changed_ns = seen.way_changed_ns.filter(|ns| *ns >= MEASURE_AGAIN_NS);
-    if let Some(ns) = changed_ns.filter(|_| state == State::Locked && !silent) {
+    if let Some(ns) = changed_ns.filter(|_| gives_time(state) && !silent) {
         found.add(Reason::WayNotMeasuredSince {
             leader: port.to_string(),
             seconds: whole_seconds(ns),
@@ -1355,9 +1388,14 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
         found.add(Reason::StepHeld { by_ns });
     }
     if state == State::Unsure {
-        found.add(Reason::LeaderMoves {
+        let reason = Reason::LeaderMoves {
             off_ns: facts.off_ns,
-        });
+        };
+        // Within that, audio goes on as it does while locked. The time of day
+        // is another question.
+        let sounds = facts.off_ns.is_some_and(|off| off <= SOUND_OFF_NS);
+        let audio = if sounds { Level::Note } else { Level::Stops };
+        found.0.push((reason, audio, Level::Stops));
     }
     if follower.jitter_ns > NOISY_NS && follower.sync_count >= READY_SYNCS {
         found.add(Reason::Noisy {
@@ -1366,6 +1404,14 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
     }
     if state == State::Adjusting {
         found.add(Reason::Adjusting);
+    }
+}
+
+/// The Syncs of `leader` arrive without the card's stamp.
+fn syncs_unstamped(facts: &Facts, leader: PortIdentity) -> Reason {
+    Reason::SyncsUnstamped {
+        leader: leader.clock,
+        permitted: !facts.card_not_permitted,
     }
 }
 
@@ -1545,6 +1591,7 @@ fn of_the_cards_clock(
         Reason::CardApart {
             seconds: whole_seconds(apart_ns),
             off_ns: card.offset_ns,
+            disagree: card.disagree,
         }
     });
 }

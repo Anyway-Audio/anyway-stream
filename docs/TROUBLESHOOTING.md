@@ -57,8 +57,8 @@ ask for this.
 
 When the clock falls back to software stamps, or another PTP program says it
 timed out waiting for a transmit timestamp, ask `anyway doctor`: its `stamps`
-line says whether the card can stamp PTP packets both ways, who holds its
-setting, and which right is missing, with the command that gives it. Then stop
+line says whether the card can stamp PTP packets both ways, whether its
+setting is on, and which right is missing, with the command that gives it. Then stop
 any PTP program on that card and run `sudo anyway doctor --interface ADDRESS
 --stamp-test`: it sends PTP on a domain nobody uses and says how late the
 slowest stamp came and how many did not. Late or missing stamps are the

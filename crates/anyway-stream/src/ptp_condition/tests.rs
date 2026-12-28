@@ -70,6 +70,8 @@ fn locked() -> Facts {
         stamps: Timestamping::Hardware,
         card_fell_back: false,
         card_fails: false,
+        unstamped: None,
+        card_not_permitted: false,
         card: None,
         around: Around::default(),
         peers_heard: PeersHeard::None,
@@ -229,6 +231,15 @@ fn cases() -> Vec<(&'static str, Condition)> {
     case(
         "stamps_gone",
         after(&with(locking(), &|f| f.card_fails = true), 1),
+    );
+    case(
+        "syncs_unstamped",
+        after(
+            &with(locking(), &|f| {
+                (f.card_fails, f.unstamped) = (true, f.status.follower.leader);
+            }),
+            1,
+        ),
     );
     case(
         "own_identity_used",
@@ -566,6 +577,7 @@ fn card_held() -> CardClock {
         held: true,
         leader_here: false,
         offset_ns: Some(-35),
+        disagree: false,
         steps: 1,
         last_step_ns: Some(4 * S),
         refusals: 0,
@@ -590,6 +602,96 @@ fn a_card_clock_that_is_set_has_to_be_held_before_the_clock_is_ready() {
     let mut alone = alone();
     alone.card = facts.card;
     assert_eq!(stops(&after(&alone, 9)), ["no_leader"]);
+}
+
+/// Time messages come and are not let to the card's clock: that they come is
+/// not denied.
+#[test]
+fn a_card_clock_that_no_message_may_set_is_not_said_to_hear_none() {
+    let mut facts = locked();
+    let mut card = card_held();
+    (card.held, card.offset_ns, card.disagree) = (false, None, true);
+    facts.card = Some(card);
+    let apart = after(&facts, 20);
+    assert_eq!(stops(&apart), ["card_apart"]);
+    let said = apart.reasons[0].reason.sentence();
+    assert!(said.contains("do not agree"), "{said}");
+    card.disagree = false;
+    facts.card = Some(card);
+    let said = after(&facts, 20).reasons[0].reason.sentence();
+    assert!(said.contains("no time message came"), "{said}");
+}
+
+/// Found on a Raspberry Pi 5 on 2026-12-28: a card that passes over PTP 2.1
+/// was taken for a firewall.
+#[test]
+fn syncs_that_arrive_without_the_cards_stamp_are_not_said_to_stay_away() {
+    let mut facts = locking();
+    let leader = facts.status.follower.leader;
+    let quiet = |facts: &Facts| {
+        run(facts, &mut Memory::default(), 5, |now, _| {
+            (now.status.leader_syncs, now.status.follower.sync_count) = (0, 0);
+        })
+    };
+    assert_eq!(stops(&quiet(&facts)), ["announce_no_sync"]);
+    for (fails, not_permitted) in [(false, false), (true, false), (true, true)] {
+        facts.unstamped = leader;
+        (facts.card_fails, facts.card_not_permitted) = (fails, not_permitted);
+        let condition = quiet(&facts);
+        assert_eq!(stops(&condition), ["syncs_unstamped"]);
+        let reason = &condition.reasons[0].reason;
+        assert!(reason.sentence().contains("arrive"), "{reason:?}");
+        let next = reason.next_step();
+        assert!(!next.contains("firewall"), "{next}");
+        assert_eq!(next.contains("the right"), not_permitted, "{next}");
+    }
+    // Another clock's, and the leader's do stay away.
+    facts.card_fails = false;
+    facts.unstamped = Some(port(9));
+    assert_eq!(stops(&quiet(&facts)), ["announce_no_sync"]);
+}
+
+/// An unsure time says how far off it may be, and audio goes on by it: ready
+/// up to 1 ms, and not beyond, or when that is not known. The time of day is
+/// not ready.
+#[test]
+fn an_unsure_clock_is_ready_for_audio_as_long_as_the_sound_does_not_mind() {
+    let mut facts = steering();
+    facts.lock = Lock::Unsure;
+    for (off_ns, ready) in [
+        (Some(312_000), Ready::Yes),
+        (Some(1_000_000), Ready::Yes),
+        (Some(1_000_001), Ready::No),
+        (Some(8_000_000), Ready::No),
+        (None, Ready::No),
+    ] {
+        facts.off_ns = off_ns;
+        let condition = after(&facts, 4);
+        assert_eq!(
+            (condition.state, condition.audio),
+            (State::Unsure, ready),
+            "{off_ns:?}"
+        );
+        assert_eq!(condition.time_of_day, Ready::No);
+        assert_eq!(condition.time_error_ns, off_ns);
+        let said = match ready {
+            Ready::Yes => notes(&condition),
+            _ => stops(&condition),
+        };
+        assert_eq!(said, ["leader_moves"]);
+    }
+    // It becomes unsure and sure again while it runs: ready throughout.
+    let mut memory = Memory::default();
+    for look in 0..80 {
+        facts.now_ns += S / 4;
+        facts.status.follower.sync_count += 2;
+        facts.status.leader_syncs += 2;
+        facts.status.leader_announces += look % 2;
+        facts.lock = [Lock::Locked, Lock::Unsure][usize::from(look % 9 >= 5)];
+        facts.off_ns = Some(200_000);
+        let audio = judge(&facts, &mut memory).audio;
+        assert!(audio == Ready::Yes || look < 20, "{look}");
+    }
 }
 
 #[test]
@@ -809,6 +911,7 @@ fn it_never_says_more_than_the_clock_does() {
             facts.delay_age_ns = Some(random(140) as i64 * S * random(2) as i64);
             facts.slewing = one(random(20));
             facts.card_fails = one(random(40));
+            facts.off_ns = Some(random(2_000_000) as i64);
             facts.status.step_held = one(random(40)).then_some(S);
             facts.status.follower.sync_count += random(9);
             facts.status.leader_syncs += random(9);
@@ -829,7 +932,11 @@ fn it_never_says_more_than_the_clock_does() {
                     Ready::Yes => {
                         ready += 1;
                         assert!(!stops, "{condition:?}");
-                        assert!([State::Locked, State::Leading].contains(&condition.state));
+                        assert!([State::Locked, State::Unsure, State::Leading]
+                            .contains(&condition.state));
+                        if condition.state == State::Unsure {
+                            assert!(purpose == Purpose::Audio && facts.off_ns <= Some(S / 1_000));
+                        }
                         assert!(facts.link_up != Some(false));
                         if condition.state == State::Leading {
                             assert!(facts.unsent == [0; 2]);

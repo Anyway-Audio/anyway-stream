@@ -118,7 +118,7 @@ fn a_missing_right_comes_with_its_command() {
     });
     let check = said(&held, false, Arrivals::default(), &Live::NotAsked);
     assert_eq!(check.fix, None);
-    assert!(check.details[0].contains("a PTP program on this card holds"));
+    assert!(check.details[0].contains("a PTP program on this card may use it"));
 }
 
 #[test]

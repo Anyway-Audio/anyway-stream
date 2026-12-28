@@ -78,6 +78,10 @@ pub(crate) const STEP_GUARD_NS: i64 = 1_000_000;
 /// 10 s.
 const LOCAL_SOURCE_KEPT_NS: i64 = 10_000_000_000;
 
+/// How long a Sync without the card's stamp says that its sender's come so:
+/// 10 s, some of the slowest Sync intervals.
+const UNSTAMPED_KEPT_NS: i64 = 10_000_000_000;
+
 /// What the card is doing for a PTP service, for
 /// [`crate::ptp_service::PtpService::hardware_status`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +143,9 @@ pub struct HardwareStatus {
     pub held: bool,
     /// How long ago a Sync last measured it, ns; `None` before the first.
     pub measured_age_ns: Option<i64>,
+    /// How long ago a Sync was last passed over in setting it, ns: one far
+    /// off, that neither the time followed nor the Syncs before it agree with.
+    pub passed_over_age_ns: Option<i64>,
     /// The card clock's offset from the leader at the last Sync, ns.
     pub offset_ns: Option<i64>,
     /// The frequency adjustment the servo asks, ppb.
@@ -434,6 +441,11 @@ pub(crate) struct Hardware {
     offset_ns: AtomicI64,
     /// When a Sync last measured the card's clock (local time).
     measured_ns: AtomicI64,
+    /// When a Sync was last not let to the servo ([`Gate`]).
+    passed_over_ns: AtomicI64,
+    /// The last Sync of another machine that came without the card's stamp
+    /// and was not used: whose, and when.
+    unstamped_sync: Mutex<Option<([u8; 10], i64)>>,
     servo_locked: AtomicBool,
     held: AtomicBool,
     /// Syncs in a row that speak against what `held` says.
@@ -522,6 +534,8 @@ impl Hardware {
             steps: AtomicU64::new(0),
             last_step_ns: AtomicI64::new(i64::MIN),
             measured_ns: AtomicI64::new(i64::MIN),
+            passed_over_ns: AtomicI64::new(i64::MIN),
+            unstamped_sync: Mutex::default(),
             steer_errors: AtomicU64::new(0),
             offset_ns: AtomicI64::new(i64::MIN),
             servo_locked: AtomicBool::new(false),
@@ -793,10 +807,31 @@ impl Hardware {
             return ArrivalTime::At(software_ns);
         }
         self.rx_unstamped.fetch_add(1, Ordering::Relaxed);
+        if kind.class == Class::Sync {
+            self.note_unstamped_sync(kind.from, timed, software_ns);
+        }
         if timed {
             self.unstamped(kind, minor_of(message), software_ns);
         }
         ArrivalTime::Drop
+    }
+
+    /// A Sync of `from` was dropped, as no stamp of the card came with it. That
+    /// of the leader followed (`timed`) is remembered before others'.
+    fn note_unstamped_sync(&self, from: [u8; 10], timed: bool, now_ns: i64) {
+        let mut last = recover(&self.unstamped_sync);
+        let old = |&(_, at): &([u8; 10], i64)| now_ns.saturating_sub(at) >= UNSTAMPED_KEPT_NS;
+        if timed || last.as_ref().is_none_or(|was| was.0 == from || old(was)) {
+            *last = Some((from, now_ns));
+        }
+    }
+
+    /// Whose Syncs arrive without the card's stamp and are not used, at local
+    /// time `now_ns`.
+    pub(crate) fn unstamped_sync(&self, now_ns: i64) -> Option<[u8; 10]> {
+        let last = *recover(&self.unstamped_sync);
+        let lately = |at: i64| now_ns.saturating_sub(at) < UNSTAMPED_KEPT_NS;
+        last.filter(|&(_, at)| lately(at)).map(|(from, _)| from)
     }
 
     fn streak(&self, kind: Kind) -> MutexGuard<'_, Streak> {
@@ -1162,10 +1197,17 @@ impl Hardware {
             .max(-i64::MAX);
         let mut servo = recover(servo);
         let held = self.held.load(Ordering::Relaxed);
-        if !recover(&self.gate).takes(offset, measurement.rx_local_ns, held) {
-            // Far off, and alone with it so far. It says nothing of how the
-            // clock stands; many of them say that it is not held.
-            self.judge_held(offset, false);
+        let (rx_local_ns, from_followed_ns) =
+            (measurement.rx_local_ns, measurement.from_followed_ns);
+        if !recover(&self.gate).takes(offset, rx_local_ns, held, from_followed_ns) {
+            self.passed_over_ns.store(rx_local_ns, Ordering::Relaxed);
+            // Far off, and alone with it so far: many of them say that the
+            // clock is not held. Not so one that the time followed gives the
+            // lie to: a forger's would keep a clock that is held from being
+            // called so.
+            if from_followed_ns.is_none() {
+                self.judge_held(offset, false);
+            }
             return;
         }
         self.offset_ns.store(offset, Ordering::Relaxed);
@@ -1261,7 +1303,8 @@ impl Hardware {
     /// What the card does, at local time `now_ns`.
     pub(crate) fn status_at(&self, now_ns: i64) -> HardwareStatus {
         let some = |ns: &AtomicI64| Some(ns.load(Ordering::Relaxed)).filter(|&ns| ns != i64::MIN);
-        let measured_age_ns = some(&self.measured_ns).map(|at| now_ns.saturating_sub(at).max(0));
+        let age = |ns: &AtomicI64| some(ns).map(|at| now_ns.saturating_sub(at).max(0));
+        let measured_age_ns = age(&self.measured_ns);
         let fresh = measured_age_ns.is_some_and(|age| age < HELD_NS);
         let fallen_back = self.fallen_back.load(Ordering::Relaxed);
         let failing = self.clock_failing.load(Ordering::Relaxed)
@@ -1288,6 +1331,7 @@ impl Hardware {
             servo_locked: self.servo_locked.load(Ordering::Relaxed) && fresh,
             held: self.held.load(Ordering::Relaxed) && fresh,
             measured_age_ns,
+            passed_over_age_ns: age(&self.passed_over_ns),
             offset_ns: some(&self.offset_ns),
             frequency_ppb: f64::from_bits(self.frequency_bits.load(Ordering::Relaxed)),
             steps: self.steps.load(Ordering::Relaxed),
@@ -1719,6 +1763,7 @@ pub(crate) mod tests {
                 rx_local_ns: local,
                 origin_ns: leader(arrival) - delay,
                 path_delay_ns: Some(delay),
+                from_followed_ns: None,
             });
         }
         let last = 400 * 125_000_000;
@@ -1762,6 +1807,7 @@ pub(crate) mod tests {
                     rx_local_ns: local,
                     origin_ns: 1_000_000_000_000_000 + t + extra,
                     path_delay_ns: Some(0),
+                    from_followed_ns: None,
                 });
             }
             hardware.status_at(t)
@@ -1800,6 +1846,7 @@ pub(crate) mod tests {
                     rx_local_ns: local,
                     origin_ns: 1_000_000_000_000_000 + t + extra,
                     path_delay_ns: Some(0),
+                    from_followed_ns: None,
                 });
             }
             hardware.status_at(t)
@@ -1831,6 +1878,38 @@ pub(crate) mod tests {
         assert_eq!(hardware.status().steps, before.0);
     }
 
+    /// One false Sync a second beside a leader of one a second: no four in a
+    /// row agree, and the card is set all the same, by those that say what the
+    /// time followed says. The false ones move it by nothing.
+    #[test]
+    fn a_forger_does_not_hold_a_leader_of_slow_syncs_off() {
+        for (followed, sets) in [(false, false), (true, true)] {
+            let (hardware, state) = card(1e15 - 5e9, 5e-6, true);
+            let mut now = 0;
+            for n in 0..120 {
+                now += 500_000_000;
+                let extra = if n % 2 == 0 { 7_000_000 } else { 0 };
+                if let ArrivalTime::At(local) = arrive(&hardware, &state, now, true, OTHER) {
+                    hardware.measured(SyncMeasurement {
+                        rx_local_ns: local,
+                        origin_ns: 1_000_000_000_000_000 + now + extra,
+                        path_delay_ns: Some(0),
+                        from_followed_ns: followed.then_some(extra),
+                    });
+                }
+            }
+            let status = hardware.status_at(now);
+            assert_eq!(status.offset_ns.is_some(), sets, "{status:?}");
+            assert_eq!(status.steps, u64::from(sets), "{status:?}");
+            assert!(status
+                .passed_over_age_ns
+                .is_some_and(|age| age <= 500_000_000));
+            if sets {
+                assert!(status.held && status.offset_ns.unwrap().abs() < 1_000);
+            }
+        }
+    }
+
     /// A leader whose rate jumps is followed all the same: what the gate holds
     /// back at first does not keep the card from it.
     #[test]
@@ -1846,6 +1925,7 @@ pub(crate) mod tests {
                         rx_local_ns: local,
                         origin_ns: leader.round() as i64,
                         path_delay_ns: Some(0),
+                        from_followed_ns: None,
                     });
                 }
                 hardware.status_at(t)
@@ -1889,6 +1969,7 @@ pub(crate) mod tests {
             rx_local_ns: 0,
             origin_ns: 0,
             path_delay_ns: Some(0),
+            from_followed_ns: None,
         });
         assert_eq!(hardware.status().offset_ns, None);
     }
@@ -1900,6 +1981,7 @@ pub(crate) mod tests {
             rx_local_ns: 12345,
             origin_ns: 0,
             path_delay_ns: Some(0),
+            from_followed_ns: None,
         });
         assert_eq!(hardware.status().offset_ns, None);
         assert_eq!(recover(&state).adjust_ppb, 0.0);
@@ -2117,6 +2199,7 @@ pub(crate) mod tests {
                     rx_local_ns: local,
                     origin_ns: leader(t) - delay,
                     path_delay_ns: Some(delay),
+                    from_followed_ns: None,
                 });
             }
         }
@@ -2131,6 +2214,7 @@ pub(crate) mod tests {
                 rx_local_ns: t,
                 origin_ns: leader(t) + jump,
                 path_delay_ns: Some(0),
+                from_followed_ns: None,
             });
             assert_eq!(hardware.epoch(), epoch);
         }
@@ -2144,6 +2228,7 @@ pub(crate) mod tests {
             rx_local_ns: local,
             origin_ns: leader(t) + jump,
             path_delay_ns: Some(0),
+            from_followed_ns: None,
         });
         let status = hardware.status();
         assert_eq!(hardware.epoch(), epoch + 1);
@@ -2317,6 +2402,7 @@ pub(crate) mod tests {
                     rx_local_ns: local,
                     origin_ns: leader(t),
                     path_delay_ns: Some(0),
+                    from_followed_ns: None,
                 });
             }
         }
@@ -2499,6 +2585,24 @@ pub(crate) mod tests {
         fn in_software(&self) -> ArrivalTime {
             ArrivalTime::At(self.now + 50_000)
         }
+    }
+
+    #[test]
+    fn whose_syncs_come_without_a_stamp_is_known() {
+        use super::super::FILTER_PTP_V2_EVENT;
+        let mut card = passing(FILTER_PTP_V2_EVENT, false, true);
+        let whose = |card: &Passing, after| {
+            let from = card.hardware.unstamped_sync(card.now + after);
+            from.map(|octets| octets[9])
+        };
+        assert_eq!(whose(&card, 0), None);
+        card.sync(1, 3);
+        assert_eq!(whose(&card, 0), Some(3));
+        // The leader's come before another's.
+        card.sync(1, 1);
+        card.sync(1, 3);
+        assert_eq!(whose(&card, 0), Some(1));
+        assert_eq!(whose(&card, UNSTAMPED_KEPT_NS), None);
     }
 
     #[test]

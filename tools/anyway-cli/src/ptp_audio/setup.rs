@@ -946,9 +946,18 @@ fn remove(host: &mut dyn Host, list: &Installed) -> TakenBack {
         let put = host
             .may("the clock's rate")
             .and_then(|()| host.set_rate(&list.place, rate));
-        if let Err(error) = put {
-            done.failed
-                .push(failed("the rate of the card's clock")(error));
+        match put {
+            Ok(()) => {}
+            // The kernel lets nobody set it then, and trying again would not
+            // help.
+            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => done.left.push(
+                "The clock of the network card keeps the rate it has: virtual clocks run on it, \
+                 and while they do the system lets nobody set it. It does no harm."
+                    .into(),
+            ),
+            Err(error) => done
+                .failed
+                .push(failed("the rate of the card's clock")(error)),
         }
     }
 

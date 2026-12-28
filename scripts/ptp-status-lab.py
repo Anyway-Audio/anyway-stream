@@ -345,8 +345,6 @@ def text_of(rig, *words):
 # ------------------------------------------------------------------- the cases
 
 CASES = {}
-# Run only when named.
-LATER = {"leader_moves"}
 
 
 def case(f):
@@ -649,12 +647,13 @@ def noisy(rig):
 
 @case
 def leader_moves(rig):
-    """Needs a follower that says it is unsure (fix/locked-but-wrong): run only
-    when it is named, until that is in."""
+    """A leader whose clock is being corrected at 185 ppm: the time given is off
+    by some 0.5 ms at most, which audio does not mind."""
     rig.leader("--slew-at", "14")
     rig.anyway("--no-serve")
     check(rig.status("--wait", "13")[0] == 0, "not ready before the leader moves")
-    clock, _ = until(rig, "leader_moves", 40, after_lock=True)
+    clock, _ = until(rig, "leader_moves", 40, level="note", after_lock=True)
+    check(50e3 < clock["time_error_ns"] <= 1e6, clock)
     check(clock["state"] == "unsure" and "Locked" not in text_of(rig), clock)
     said = text_of(rig)
     check(rig.status("--wait", "60")[0] == 0, "not ready after the leader has moved")
@@ -1244,7 +1243,7 @@ def main():
     unknown = [name for name in o.cases if name not in CASES]
     if unknown:
         p.error(f"no such case: {', '.join(unknown)}; there are {', '.join(CASES)}")
-    waiting = o.cases or [name for name in CASES if name not in LATER]
+    waiting = o.cases or list(CASES)
     print(f"ptp-status-lab: {len(waiting)} cases, {o.jobs} at once")
     running, wrong = {}, []
     while waiting or running:

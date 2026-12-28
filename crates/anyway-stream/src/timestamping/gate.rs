@@ -3,7 +3,9 @@
 
 //! What a Sync may do to a card's clock. PTP is not authenticated and a
 //! message may be held up on its way, so one Sync alone never moves the clock
-//! far: only [`AGREEING`] in a row that say the same do.
+//! far. [`AGREEING`] in a row that say the same do, and so does one that says
+//! what the time followed says, which many Syncs made: else somebody who sends
+//! one false Sync a second would keep a leader of slow Syncs from the clock.
 
 /// Syncs in a row that must say the same before the card's clock is set by
 /// them, at the start and later. A true one between them starts the count
@@ -15,6 +17,9 @@ pub(crate) const AGREEING: u32 = 4;
 pub(crate) const APART_HELD_NS: i64 = 100_000;
 /// The same of a clock that is not held: 1 ms, where the servo steps.
 pub(crate) const APART_NS: i64 = 1_000_000;
+/// A Sync says what the time followed says within this: 100 µs, no more than
+/// a clock that is held takes from one alone.
+pub(crate) const FOLLOWED_NS: i64 = 100_000;
 
 /// Two say the same when they are no further apart than this, and what a clock
 /// may drift from one to the other (600 ppm).
@@ -33,8 +38,19 @@ pub(crate) struct Gate {
 
 impl Gate {
     /// Whether the measurement `offset_ns` at local time `local_ns` is to be
-    /// used; `held`: the clock is held to the leader.
-    pub(crate) fn takes(&mut self, offset_ns: i64, local_ns: i64, held: bool) -> bool {
+    /// used; `held`: the clock is held to the leader; `from_followed_ns`: how
+    /// far this Sync is from the time followed, while that is locked.
+    pub(crate) fn takes(
+        &mut self,
+        offset_ns: i64,
+        local_ns: i64,
+        held: bool,
+        from_followed_ns: Option<i64>,
+    ) -> bool {
+        if from_followed_ns.is_some_and(|ns| ns.unsigned_abs() <= FOLLOWED_NS as u64) {
+            (self.begun, self.last) = (true, None);
+            return true;
+        }
         let bound = if held { APART_HELD_NS } else { APART_NS };
         if self.begun && offset_ns.unsigned_abs() <= bound as u64 {
             // The next one that is far starts the count again.
@@ -66,7 +82,7 @@ mod tests {
     fn taken(gate: &mut Gate, held: bool, offsets: &[i64]) -> Vec<bool> {
         static NOW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let next = || EVERY + NOW.fetch_add(EVERY, std::sync::atomic::Ordering::Relaxed);
-        let one = |&offset: &i64| gate.takes(offset, next(), held);
+        let one = |&offset: &i64| gate.takes(offset, next(), held, None);
         offsets.iter().map(one).collect()
     }
 
@@ -105,14 +121,38 @@ mod tests {
         );
     }
 
+    /// The reviewer's forger of 2026-12-28: one false Sync a second beside a
+    /// leader that sends one a second. No four in a row agree, ever.
+    #[test]
+    fn a_forger_does_not_keep_the_leader_that_is_followed_from_the_clock() {
+        let every = 500_000_000;
+        let mut gate = Gate::default();
+        let mut takes = |followed: bool| -> Vec<bool> {
+            let one = |n: i64| {
+                let off = if n % 2 == 0 { 7_000_000 } else { 0 };
+                gate.takes(
+                    5_000_000_000 + off,
+                    n * every,
+                    false,
+                    followed.then_some(off),
+                )
+            };
+            (0..20).map(one).collect()
+        };
+        assert!(!takes(false).contains(&true));
+        // With the time followed the true ones are told from the others.
+        let expected: Vec<bool> = (0..20).map(|n| n % 2 == 1).collect();
+        assert_eq!(takes(true), expected);
+    }
+
     #[test]
     fn slow_syncs_agree_too_and_ones_out_of_order_do_not() {
         let mut gate = Gate::default();
         let two_s = 2_000_000_000;
         let takes: Vec<bool> = (1..5)
-            .map(|n| gate.takes(7_000_000 + n * 1_000_000, n * two_s, false))
+            .map(|n| gate.takes(7_000_000 + n * 1_000_000, n * two_s, false, None))
             .collect();
         assert_eq!(takes, [false, false, false, true]);
-        assert!(!gate.takes(7_000_000, 0, false));
+        assert!(!gate.takes(7_000_000, 0, false, None));
     }
 }

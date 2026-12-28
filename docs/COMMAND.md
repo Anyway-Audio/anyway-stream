@@ -390,21 +390,23 @@ anyway ptp status --leader any --wait 60          # ... and follows a device
 anyway ptp status --json                          # for a program
 ```
 
-The states are `locked`, `unsure` (it gives a time, and the leader's messages
-say that it is off), `adjusting` (its time is still being moved to the leader's,
+The states are `locked`, `unsure` (it gives a time that may be off by
+`time_error_ns`: ready for audio up to 1 ms, as streams go on and the time is put
+right too slowly to be heard, and not ready for the time of day), `adjusting` (its time is still being moved to the leader's,
 by 1 ms at most), `holding` (it runs on alone), `locking`, `listening`,
 `no_leader`, `leading` and `no_network`. The codes of the reasons never change:
 
 | Code | When |
 |---|---|
 | `interface_away`, `no_link`, `cannot_send` | The interface is not there, or the cable is out; the system refuses what the clock sends (a firewall, for what goes out). |
-| `stamps_gone`, `stamps_soft` | The network card stopped stamping. |
+| `syncs_unstamped` | The leader's Syncs arrive, but without the network card's stamp, and are not used. |
+| `stamps_gone`, `stamps_soft` | The network card does not stamp what the clock needs: it takes no other stamps, or the system's. |
 | `no_leader`, `leads_alone`, `may_not_lead`, `not_allowed`, `other_domain`, `heard_not_followed` | Nobody to follow, and what is known of why. |
 | `only_version_1`, `only_ethernet`, `only_gptp`, `ethernet_not_looked` | PTP is heard that this clock cannot follow, or that was not looked for. |
 | `announce_no_sync`, `sync_no_announce`, `sync_no_follow_up`, `leader_silent` | A part of the leader's messages, or all of them, do not arrive. |
 | `delay_unanswered`, `delay_old`, `way_not_measured_since`, `peer_unanswered`, `delay_way_differs_we_e2e`, `delay_way_may_differ`, `delay_way_differs_we_p2p`, `way_too_long` | The way to the leader cannot be measured, or not any more, or is over 10 ms. |
 | `leader_copied`, `own_identity_used`, `two_leaders`, `another_program` | Two of something there should be one of. |
-| `noisy`, `leader_moves`, `step_held` | The leader's time messages are uneven, or its time moved. |
+| `noisy`, `leader_moves`, `step_held` | The leader's time messages are uneven or late, or its time or the way to it moved. |
 | `leader_1970`, `leader_37`, `leader_36`, `leader_off`, `utc_offset_wrong`, `time_not_compared` | The leader's date. Compared with this computer's clock only while that is kept to UTC by somebody else. |
 | `time_not_vouched`, `time_scale_own`, `accuracy_not_said`, `utc_offset_not_known`, `step_refused`, `shared_clock`, `date_not_checked`, `time_not_settled` | `ptp sys` only. |
 | `asked_no_answer`, `asked_refused`, `asked_withdrawn`, `asked_wrong_rate` | PTP by address (`--ptp-unicast-leader`). |
@@ -800,7 +802,7 @@ The checks, always all of them, in this order:
 | `ptp` | every PTP clock heard, on every domain; which leads on `--domain` by the best timeTransmitter clock comparison; the version each writes (2.0 or 2.1); followers heard | WARN when no leader is heard, or when two clocks keep announcing as grandmaster; FAIL when leaders are only on another domain (and it names the `--domain` to pass) |
 | `ptp-identity` | one port identity (clock identity and port number) sent from more than one address | FAIL: two machines share an identity (a cloned image, or one `--clock-id`). One clock whose ports send from several addresses is fine, and said |
 | `dscp` | the DSCP the leader's Syncs arrive with; and, from another machine running `doctor`, whether its marked test packets keep their mark | OK when the leader's Syncs are marked (46, EF, as AES67 asks, or another mark, which is said), or a peer's 34 arrives as 34; WARN when they arrive unmarked (0) or a peer's mark is changed. From the leader alone it cannot tell a device that does not mark from a switch that clears marks, and says so |
-| `stamps` | whether the network card stamps PTP packets going out and coming in, and has a clock of its own; whether its filter takes PTP 2.0 and 2.1; who holds its setting; a right this program lacks, with the command that gives it; the driver and kernel. With `--stamp-test`, how late the slowest send stamp came and how many did not | OK when the card can, and when it cannot (Anyway then stamps in software); a missing right is said with its fix, not graded. WARN when another program holds the card's setting in a way Anyway cannot use, when PTP arrives and the card passes it over (8 or more of a version, none stamped), when send stamps come late or some do not, when a stamp test asked for was not made, or when it could not leave the card as it was; FAIL when no send stamp came. SKIP on Wi-Fi, on a virtual card, on a bond of several cards, and where the system does not say (macOS, Windows) |
+| `stamps` | whether the network card stamps PTP packets going out and coming in, and has a clock of its own; whether its filter takes PTP 2.0 and 2.1; whether its setting is on, and whether a PTP program runs on it; a right this program lacks, with the command that gives it; the driver and kernel. With `--stamp-test`, how late the slowest send stamp came and how many did not | OK when the card can, and when it cannot (Anyway then stamps in software); a missing right is said with its fix, not graded. WARN when another program holds the card's setting in a way Anyway cannot use, when PTP arrives and the card passes it over (8 or more of a version, none stamped), when send stamps come late or some do not, when a stamp test asked for was not made, or when it could not leave the card as it was; FAIL when no send stamp came. SKIP on Wi-Fi, on a virtual card, on a bond of several cards, and where the system does not say (macOS, Windows) |
 | `time` | whether this machine's clock is kept by a time service; on Linux, which time programs run (chronyd, ptp4l, phc2sys, ...); the leader's time against this machine's clock, its UTC offset and timescale flags | OK, with the fix as a note, when no time service keeps the clock (audio does not need one); SKIP when it cannot be told (macOS, or a clock kept by phc2sys); WARN when the leader states a UTC offset other than 37 s as valid, or when both say they keep true time on the PTP timescale and are more than a second apart |
 | `sessions` | the streams announced over SAP or listed by RAVENNA devices, and problems in their descriptions: two senders on one multicast address and port (FAIL), one name from two senders, no reference clock, a reference clock that is not the domain's leader or is on a domain with no leader, an encoding outside AES67 (L20, F32), a stream left out (protected, or an encoding this build cannot read). One device announcing a stream over SAP and listing it for RAVENNA, or again after a restart, is one sender. Settings only some AES67 devices take (not 48 kHz, not 1 ms packets, more than 8 channels) are listed as notes, not graded | SKIP when none is heard on a run under 35 s; OK, saying so, when none is heard in 35 s or more |
 | `ports` | UDP 319, 320, 5004, 9875 and 5353: free, shared with another program, or held by one that does not share | FAIL when held: on 319 or 320 that is another PTP program (ptp4l or a vendor's service), which matters if Anyway is to take part in PTP on this machine |

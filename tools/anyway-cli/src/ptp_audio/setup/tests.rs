@@ -36,6 +36,8 @@ struct Pretended {
     /// What the card is called, and the rate of its clock.
     name: &'static str,
     rate: i64,
+    /// Virtual clocks run on its clock, whose rate then stays.
+    virtual_clocks: bool,
     /// The program and the unit that were started last.
     started: (Vec<u8>, Vec<u8>),
     /// A folder that belongs to another user than root.
@@ -71,6 +73,7 @@ impl Pretended {
             changes: 0,
             name: "eth0",
             rate: RATE,
+            virtual_clocks: false,
             started: Default::default(),
             bobs: None,
         };
@@ -205,6 +208,9 @@ impl Host for Pretended {
     }
 
     fn set_rate(&mut self, _place: &str, rate: i64) -> io::Result<()> {
+        if self.virtual_clocks {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
         self.rate = rate;
         Ok(())
     }
@@ -623,6 +629,20 @@ fn stamps_that_somebody_else_uses_or_set_stay() {
         assert_eq!(done.left.len(), 1, "{done:?}");
         assert!(done.failed.is_empty() && !host.at(LIST).exists());
     }
+}
+
+/// Started on the card's clock while the service ran: `off` comes to its end.
+#[test]
+fn virtual_clocks_on_the_card_do_not_keep_off_from_its_end() {
+    let mut host = Pretended::new("virtual");
+    on(&mut host, 0, b"program").unwrap();
+    host.virtual_clocks = true;
+    let done = off(&mut host);
+    assert!(done.failed.is_empty(), "{done:?}");
+    assert_eq!(done.left.len(), 1, "{done:?}");
+    assert!(done.left[0].contains("virtual clocks"), "{done:?}");
+    assert_eq!((host.stamps, host.rate), (OFF, RATE_BY_SERVICE));
+    assert!(!host.at(LIST).exists() && !host.at(PROGRAM).exists());
 }
 
 #[test]

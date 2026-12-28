@@ -1584,6 +1584,19 @@ fn port_octets(port: PortIdentity) -> [u8; 10] {
     octets
 }
 
+/// The port identity in those octets.
+fn port_of_octets(octets: [u8; 10]) -> PortIdentity {
+    let [clock @ .., high, low] = octets;
+    PortIdentity {
+        clock: ClockIdentity(clock),
+        port: u16::from_be_bytes([high, low]),
+    }
+}
+
+/// For how long a Sync that was passed over in setting the card's clock is
+/// told of: 5 s, over twice the slowest Sync interval AES67 allows.
+const DISAGREE_NS: i64 = 5_000_000_000;
+
 /// [`PtpService::holds_card_clock`].
 fn holds_card_clock(card: &HardwareStatus, status: &ClockStatus) -> bool {
     card.steering
@@ -3131,6 +3144,7 @@ impl PtpService {
             leader_here: leader
                 .is_some_and(|port| hardware.is_local_source(port_octets(port), now_ns)),
             offset_ns: card.offset_ns,
+            disagree: card.passed_over_age_ns.is_some_and(|age| age < DISAGREE_NS),
             steps: card.steps,
             last_step_ns: card.last_step_ns,
             refusals: card.steer_errors,
@@ -3270,7 +3284,7 @@ impl PtpService {
             away: self.interface_away(),
             asked_to_lead: self.asked_to_lead,
             lock,
-            off_ns: None,
+            off_ns: status.follower.time_error_ns,
             slewing,
             delay_age_ns,
             long_way_ns,
@@ -3280,6 +3294,17 @@ impl PtpService {
             },
             card_fell_back: card.is_some_and(|card| card.fallen_back),
             card_fails: card.is_some_and(|card| card.failing),
+            unstamped: self
+                .clock
+                .hardware
+                .as_ref()
+                .and_then(|hardware| hardware.unstamped_sync(now_ns).map(port_of_octets)),
+            card_not_permitted: card.is_some_and(|card| {
+                matches!(
+                    card.why,
+                    Some(crate::timestamping::Refusal::ArrivalsNotPermitted { .. })
+                )
+            }),
             card: self.card_clock(&status, now_ns),
             around: self.clock.beside.around(),
             peers_heard: Default::default(),
