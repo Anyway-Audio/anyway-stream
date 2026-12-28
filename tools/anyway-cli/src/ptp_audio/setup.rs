@@ -541,7 +541,13 @@ fn install(host: &mut dyn Host, card: &Card, domain: u8, program: Vec<u8>) -> St
     for file in &files {
         put(host, file.path, file.mode, &file.bytes)?;
     }
-    if host.at(SELINUX).exists() {
+    // A system with SELinux in its kernel and no tools for it has no policy.
+    let labels = [
+        "/usr/sbin/restorecon",
+        "/usr/bin/restorecon",
+        "/sbin/restorecon",
+    ];
+    if host.at(SELINUX).exists() && labels.iter().any(|tool| host.at(tool).exists()) {
         // By the policy, and not as the folder around it: so it stays when the
         // system is labelled anew.
         do_run(host, "restorecon", &["-R", PROGRAM_FOLDER])?;
