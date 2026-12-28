@@ -647,17 +647,26 @@ def noisy(rig):
 
 @case
 def leader_moves(rig):
-    """A leader whose clock is being corrected at 185 ppm: the time given is off
-    by some 0.5 ms at most, which audio does not mind."""
+    """A leader whose clock is being corrected at 185 ppm: unsure, and ready for
+    audio exactly while the time given is not more than 1 ms off by its own word."""
     rig.leader("--slew-at", "14")
     rig.anyway("--no-serve")
     check(rig.status("--wait", "13")[0] == 0, "not ready before the leader moves")
-    clock, _ = until(rig, "leader_moves", 40, level="note", after_lock=True)
-    check(50e3 < clock["time_error_ns"] <= 1e6, clock)
-    check(clock["state"] == "unsure" and "Locked" not in text_of(rig), clock)
-    said = text_of(rig)
+    end, unsure, said = time.monotonic() + 40, [], ""
+    while time.monotonic() < end and len(unsure) < 15:
+        exit_code, clock = rig.look()
+        level = {r["code"]: r["level"] for r in clock["reasons"]}.get("leader_moves")
+        check((level is None) == (clock["state"] != "unsure"), clock)
+        if level:
+            off_ns = clock["time_error_ns"]
+            check(off_ns > 50e3 and level == ("note" if off_ns <= 1e6 else "stops"), clock)
+            check(exit_code == 3 or level == "note", clock)
+            unsure.append(off_ns)
+            said = said or text_of(rig)
+        time.sleep(0.1)
+    check(len(unsure) == 15 and "Locked" not in said, f"unsure at {len(unsure)} looks: {said}")
     check(rig.status("--wait", "60")[0] == 0, "not ready after the leader has moved")
-    return said + text_of(rig)
+    return said + f"\noff by up to {max(unsure) / 1e3:.0f} us, as it says\n" + text_of(rig)
 
 
 @case
