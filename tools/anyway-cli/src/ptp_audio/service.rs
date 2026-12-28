@@ -190,7 +190,7 @@ impl World for Here {
     }
 
     fn say(&self, line: &str) {
-        println!("{line}");
+        tell!("{line}");
     }
 }
 
@@ -286,13 +286,13 @@ pub(super) fn run(interface: &str, domain: u8) -> Result<i32> {
         },
         now: None,
     };
-    println!(
+    tell!(
         "Anyway {}: the clock of {} follows the leader in PTP domain {domain}. This computer's \
          time of day is not touched.",
         env!("CARGO_PKG_VERSION"),
         shown(interface)
     );
-    println!(
+    tell!(
         "Programs here ask whom it follows at {}",
         folder.join("management").display()
     );

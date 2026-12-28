@@ -12,6 +12,16 @@
 //! What is said stands in `words`; how the clock stands is said by
 //! `anyway ptp status`'s own judge.
 
+/// Says a line on standard output. Where nobody takes it any more (`| head`),
+/// the work goes on: a program that ends there would leave it half done.
+#[cfg(target_os = "linux")]
+macro_rules! tell {
+    ($($words:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($words)*);
+    }};
+}
+
 #[cfg(target_os = "linux")]
 mod askers;
 #[cfg(target_os = "linux")]

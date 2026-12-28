@@ -1088,7 +1088,7 @@ fn alone() -> Result<Alone> {
 }
 
 fn asked_yes() -> io::Result<bool> {
-    print!("Go on? [y/N] ");
+    write!(io::stdout(), "Go on? [y/N] ")?;
     io::stdout().flush()?;
     let mut input = libc::pollfd {
         fd: 0,
@@ -1098,7 +1098,7 @@ fn asked_yes() -> io::Result<bool> {
     // SAFETY: one pollfd, as said. Ctrl-C is looked for ten times a second.
     while unsafe { libc::poll(&mut input, 1, 100) } <= 0 {
         if crate::stopped() {
-            println!();
+            tell!();
             return Ok(false);
         }
     }
@@ -1128,15 +1128,15 @@ pub(super) fn on_command(name: Option<String>, domain: Option<u8>, yes: bool) ->
     let name = name.or(before.as_ref().map(|b| b.interface.clone()));
     let domain = domain.or(before.as_ref().map(|b| b.domain)).unwrap_or(0);
     let looked = look::look(name, domain, before.is_some());
-    print!("{}", looked.text);
-    println!();
+    tell!("{}", looked.text.trim_end_matches('\n'));
+    tell!();
     let Some(card) = looked.card else {
-        println!("Nothing was changed.");
+        tell!("Nothing was changed.");
         return Ok(3);
     };
-    println!("{}", would_do(&card));
+    tell!("{}", would_do(&card));
     if crate::stopped() || !yes && !asked_yes()? {
-        println!("Nothing was changed.");
+        tell!("Nothing was changed.");
         return Ok(1);
     }
     let program = std::fs::read("/proc/self/exe")?;
@@ -1145,8 +1145,8 @@ pub(super) fn on_command(name: Option<String>, domain: Option<u8>, yes: bool) ->
     let working = alone()?;
     let mut host = Here { stops: true };
     match install(&mut host, &card, domain, program) {
-        Ok(Done::AsItWas) => println!("It was set up like this already."),
-        Ok(Done::SetUp) => println!("Set up."),
+        Ok(Done::AsItWas) => tell!("It was set up like this already."),
+        Ok(Done::SetUp) => tell!("Set up."),
         Err(broken) => return say_broken(broken),
     }
     drop(working);
@@ -1155,7 +1155,7 @@ pub(super) fn on_command(name: Option<String>, domain: Option<u8>, yes: bool) ->
     if let Ok(_working) = alone() {
         note_stamps(&mut here())?;
     }
-    println!(
+    tell!(
         "\n{}",
         words::to_copy(&card.interface, &card.device(), service::SOCKET)
     );
@@ -1166,28 +1166,28 @@ pub(super) fn on_command(name: Option<String>, domain: Option<u8>, yes: bool) ->
 /// half-way.
 fn say_broken(broken: Broken) -> Result<i32> {
     let (Broken::Nothing(why) | Broken::AsBefore(why, _) | Broken::Halfway(why)) = &broken;
-    println!("It did not work: {}", shown(why));
+    tell!("It did not work: {}", shown(why));
     match broken {
         Broken::Nothing(_) if installed()?.is_some() => {
-            println!(
+            tell!(
                 "What was set up before is not touched. To take it back: sudo anyway ptp audio off"
             );
         }
-        Broken::Nothing(_) => println!("Nothing was changed."),
+        Broken::Nothing(_) => tell!("Nothing was changed."),
         Broken::AsBefore(_, troubles) if troubles.is_empty() => {
-            println!("What was set up before is back in its place, and runs.");
+            tell!("What was set up before is back in its place, and runs.");
         }
         Broken::AsBefore(_, troubles) => {
             for why in &troubles {
-                println!("! This did not work either: {}", shown(why));
+                tell!("! This did not work either: {}", shown(why));
             }
-            println!(
+            tell!(
                 "What was set up before is not wholly back. Try again: sudo anyway ptp audio on. \
                  Or take all of it back: sudo anyway ptp audio off"
             );
         }
         Broken::Halfway(_) => {
-            println!("The service's own words: journalctl -u {UNIT}");
+            tell!("The service's own words: journalctl -u {UNIT}");
             if let Some(list) = installed()? {
                 take_back(&list)?;
             }
@@ -1203,11 +1203,11 @@ fn wait_until_it_follows() -> bool {
     while !crate::stopped() {
         let (ready, waits) = match standing() {
             Standing::Clock(clock) if clock.ready => {
-                println!("\n{}", clock.text);
+                tell!("\n{}", clock.text);
                 return true;
             }
             Standing::Clock(clock) if Instant::now() >= end => {
-                println!("\n{}", clock.text);
+                tell!("\n{}", clock.text);
                 break;
             }
             Standing::Clock(clock) => (clock.ready, clock.waits),
@@ -1215,7 +1215,7 @@ fn wait_until_it_follows() -> bool {
             Standing::Nothing => (false, "Waiting: the service starts.".into()),
         };
         if !ready && said != waits {
-            println!("{waits}");
+            tell!("{waits}");
             said = waits;
         }
         if Instant::now() >= end {
@@ -1223,7 +1223,7 @@ fn wait_until_it_follows() -> bool {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    println!(
+    tell!(
         "The card's clock does not follow yet. The service goes on by itself: anyway ptp audio \
          status."
     );
@@ -1260,19 +1260,19 @@ const NOT_FOLLOWING: &str = "The network card's clock follows no leader now.";
 /// `anyway ptp audio status`: first how the card's clock stands.
 pub(super) fn status_command() -> Result<i32> {
     let Some(list) = installed()? else {
-        println!("Nothing is set up here. To look at what it would do: anyway ptp audio");
+        tell!("Nothing is set up here. To look at what it would do: anyway ptp audio");
         return Ok(1);
     };
     let code = if is_active(&mut here()) {
         match standing() {
             Standing::Clock(clock) => {
-                println!("{}", clock.text);
+                tell!("{}", clock.text);
                 let here = words::utc_here();
                 let card = look::clock_at(&list.place)
                     .filter(|_| clock.card.is_some() && !clock.names_the_date);
                 let time = card.and_then(|card| check::clock_time(card).ok());
                 if let Some(line) = time.and_then(|time| words::odd_date(time, here)) {
-                    println!("{line}");
+                    tell!("{line}");
                 }
                 if clock.ready {
                     0
@@ -1281,28 +1281,28 @@ pub(super) fn status_command() -> Result<i32> {
                 }
             }
             Standing::Waits(lines) => {
-                println!("{NOT_FOLLOWING}\n{lines}");
+                tell!("{NOT_FOLLOWING}\n{lines}");
                 3
             }
             Standing::Nothing => {
-                println!("{NOT_FOLLOWING}\n  The service has just started. Ask again in a moment.");
+                tell!("{NOT_FOLLOWING}\n  The service has just started. Ask again in a moment.");
                 3
             }
         }
     } else {
-        println!(
+        tell!(
             "{NOT_FOLLOWING}\n! The service does not run.\n  Its own words: journalctl -u {UNIT}"
         );
         1
     };
     if !list.finished {
-        println!(
+        tell!(
             "! Setting it up was broken off.\n  Set it up again (sudo anyway ptp audio on), or \
              take it back (sudo anyway ptp audio off)."
         );
     }
     if let Some(why) = program_in_danger(&here()) {
-        println!("! The service is not safe, and does not start again as it is.\n  {why}.");
+        tell!("! The service is not safe, and does not start again as it is.\n  {why}.");
     }
     let copy = careful::plain(Path::new(PROGRAM))
         .ok()
@@ -1310,7 +1310,7 @@ pub(super) fn status_command() -> Result<i32> {
         .map(|bytes| checksum(&bytes));
     let own = std::fs::read("/proc/self/exe").ok().map(|b| checksum(&b));
     if copy != own {
-        println!(
+        tell!(
             "- The service runs a copy of Anyway {}, and this command is another one ({}).\n  To \
              give the service this one: sudo anyway ptp audio on",
             shown(&list.version),
@@ -1323,10 +1323,10 @@ pub(super) fn status_command() -> Result<i32> {
 fn take_back(list: &Installed) -> Result<bool> {
     let done = remove(&mut here(), list);
     for line in &done.left {
-        println!("- {}", shown(line));
+        tell!("- {}", shown(line));
     }
     if done.failed.is_empty() {
-        println!(
+        tell!(
             "{} that anyway ptp audio on set up is taken back. The card's clock keeps the time it \
              has until something sets it. What you wrote into PipeWire's settings is still there.",
             if done.left.is_empty() {
@@ -1338,9 +1338,9 @@ fn take_back(list: &Installed) -> Result<bool> {
         return Ok(true);
     }
     for why in &done.failed {
-        println!("! This did not work: {}", shown(why));
+        tell!("! This did not work: {}", shown(why));
     }
-    println!("The rest is taken back. Try again: sudo anyway ptp audio off");
+    tell!("The rest is taken back. Try again: sudo anyway ptp audio off");
     Ok(false)
 }
 
@@ -1353,7 +1353,7 @@ pub(super) fn off_command() -> Result<i32> {
     let _alone = Alone::take_over(Path::new(ALONE))?;
     let Some(list) = installed()? else {
         tidy(&here());
-        println!("Nothing is set up here.");
+        tell!("Nothing is set up here.");
         return Ok(0);
     };
     Ok(if take_back(&list)? { 0 } else { 1 })

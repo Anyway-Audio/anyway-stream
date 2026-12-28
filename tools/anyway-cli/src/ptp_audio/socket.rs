@@ -401,10 +401,11 @@ impl Desk {
             return;
         }
         self.said.insert(user, Instant::now());
-        println!(
+        tell!(
             "Programs of user {} (process {}) ask whom the clock follows and do not take the \
              answers. They get no more until they do. Others are answered.",
-            from.user, from.process
+            from.user,
+            from.process
         );
     }
 }

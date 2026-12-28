@@ -453,23 +453,23 @@ pub(super) fn look(given: Option<String>, domain: u8, ours: bool) -> Looked {
 /// `anyway ptp audio`: looks and changes nothing.
 pub(super) fn command(given: Option<String>, domain: Option<u8>) -> Result<i32> {
     if let Some(installed) = setup::installed()? {
-        println!(
+        tell!(
             "It is set up here, on {}: anyway ptp audio status says how it stands.",
             shown(&installed.interface)
         );
         return Ok(0);
     }
     let looked = look(given, domain.unwrap_or(0), false);
-    print!("{}", looked.text);
-    println!();
+    tell!("{}", looked.text.trim_end_matches('\n'));
+    tell!();
     match looked.card {
         None => {
-            println!("Nothing was changed.");
+            tell!("Nothing was changed.");
             Ok(3)
         }
         Some(card) => {
-            println!("{}", setup::would_do(&card));
-            println!("Nothing was changed. To set it up: sudo anyway ptp audio on");
+            tell!("{}", setup::would_do(&card));
+            tell!("Nothing was changed. To set it up: sudo anyway ptp audio on");
             Ok(0)
         }
     }
