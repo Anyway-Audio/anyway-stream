@@ -514,8 +514,10 @@ fn do_run(host: &mut dyn Host, program: &str, args: &[&str]) -> Step<String> {
 
 /// Whether the file at `path` is one that the list knows, or none is there.
 fn is_ours(host: &dyn Host, path: &str, list: Option<&Installed>) -> Step<bool> {
-    let bytes = match std::fs::read(host.at(path)) {
-        Ok(bytes) => bytes,
+    let bytes = match careful::plain(&host.at(path)) {
+        Ok(Some(bytes)) => bytes,
+        // A pipe or a device: nothing of ours, and nothing to read.
+        Ok(None) => return Ok(false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(error) => return Err(failed(path)(error)),
     };
@@ -1261,15 +1263,6 @@ pub(super) fn status_command() -> Result<i32> {
         println!("Nothing is set up here. To look at what it would do: anyway ptp audio");
         return Ok(1);
     };
-    if !list.finished {
-        println!(
-            "! Setting it up was broken off.\n  Set it up again (sudo anyway ptp audio on), or \
-             take it back (sudo anyway ptp audio off)."
-        );
-    }
-    if let Some(why) = program_in_danger(&here()) {
-        println!("! The service is not safe, and does not start again as it is.\n  {why}.");
-    }
     let code = if is_active(&mut here()) {
         match standing() {
             Standing::Clock(clock) => {
@@ -1302,7 +1295,19 @@ pub(super) fn status_command() -> Result<i32> {
         );
         1
     };
-    let copy = std::fs::read(PROGRAM).ok().map(|bytes| checksum(&bytes));
+    if !list.finished {
+        println!(
+            "! Setting it up was broken off.\n  Set it up again (sudo anyway ptp audio on), or \
+             take it back (sudo anyway ptp audio off)."
+        );
+    }
+    if let Some(why) = program_in_danger(&here()) {
+        println!("! The service is not safe, and does not start again as it is.\n  {why}.");
+    }
+    let copy = careful::plain(Path::new(PROGRAM))
+        .ok()
+        .flatten()
+        .map(|bytes| checksum(&bytes));
     let own = std::fs::read("/proc/self/exe").ok().map(|b| checksum(&b));
     if copy != own {
         println!(
@@ -1322,8 +1327,8 @@ fn take_back(list: &Installed) -> Result<bool> {
     }
     if done.failed.is_empty() {
         println!(
-            "{} that anyway ptp audio on set up is taken back. The card's clock runs on as it is \
-             until something sets it. What you wrote into PipeWire's settings is still there.",
+            "{} that anyway ptp audio on set up is taken back. The card's clock keeps the time it \
+             has until something sets it. What you wrote into PipeWire's settings is still there.",
             if done.left.is_empty() {
                 "Everything"
             } else {

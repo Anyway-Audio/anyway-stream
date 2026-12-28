@@ -37,11 +37,29 @@ pub(super) fn settings(path: &Path, program: &str) -> io::Result<Vec<u8>> {
     if !about.is_file() || about.len() > LARGEST || others || !may_run(program, about.uid()) {
         return Err(io::Error::other("not a file of the system's settings"));
     }
-    // The very same file, whatever stands at `path` by now.
+    read_again(&found, LARGEST)
+}
+
+/// The contents of the very file that `found` was opened as (`O_PATH`),
+/// whatever stands at its name by now.
+fn read_again(found: &File, most: u64) -> io::Result<Vec<u8>> {
     let file = File::open(format!("/proc/self/fd/{}", found.as_raw_fd()))?;
     let mut bytes = Vec::new();
-    file.take(LARGEST).read_to_end(&mut bytes)?;
+    file.take(most).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Reads one of the files that `on` writes, whoever put it there by now;
+/// `None` when it is no plain file. 1 GiB at most.
+pub(super) fn plain(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let found = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)?;
+    if !found.metadata()?.is_file() {
+        return Ok(None);
+    }
+    read_again(&found, 1 << 30).map(Some)
 }
 
 /// Reads a short file that a program of ours keeps in `/run`: a plain one, not
@@ -308,6 +326,8 @@ mod tests {
             assert!(read.is_err(), "{bad}");
             assert_ne!(read.unwrap_err().kind(), io::ErrorKind::NotFound, "{bad}");
         }
+        assert_eq!(plain(&at("pipe")).unwrap(), None);
+        assert_eq!(plain(&at("others")).unwrap().unwrap(), b"x");
         assert!(start.elapsed() < Duration::from_secs(5));
         let none = settings(&at("none"), "chronyd").unwrap_err();
         assert_eq!(none.kind(), io::ErrorKind::NotFound);
