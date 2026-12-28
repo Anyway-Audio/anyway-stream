@@ -9,10 +9,22 @@ Copyright (C) 2026 Chase Fiore
     anyway record show --all                                # every stream announced
 
 Every channel becomes a WAV file of its own in the folder `show`, named by
-stream and channel (`Stage left ch01.wav`), 24 bits. Drag them all to the
+stream and channel (`Stage left ch01.wav`). Drag them all to the
 beginning of an audio editor's timeline and they line up. Ctrl-C ends the
 recording. If something is in the folder already, the recording goes into
 `show/take-2`, then `take-3`: nothing is ever overwritten.
+
+## What is saved unchanged, and what is not
+
+Every sample of an L16, L20, L24 or 32-bit float stream is saved with exactly
+the value it was sent with: whole numbers as 24-bit WAV, floats as 32-bit float
+WAV, nothing rounded, clipped or resampled. Not saved as sent are packets that
+never came (silence, listed) and, of an AES3 stream (AM824), everything but its
+audio.
+
+A float stream may carry samples that are not numbers (NaN or infinity). They
+are kept too, and the command and `recording.txt` say so, because a player may
+fall silent, make a loud noise or refuse such a file.
 
 ## What lines up, and how well
 
@@ -40,6 +52,14 @@ costs some tens of its packets. Every gap is:
   10,000 a stream);
 - counted in the status line and at the end.
 
+**A sender that restarts with its timestamps off** (by 100 ms, say) is recorded
+where its timestamps say: on a common clock they are the only word on where the
+audio belongs. If they jumped by more than 2 ms (or a packet's length, if that is
+more) against when the packets come, `recording.txt` and a marker say by how many
+samples, where the new audio begins. Whether the timestamps or the network's
+delay changed cannot be told from here, so nothing is moved. A stream without a
+common clock that is off by more than 20 ms is put where its packets come instead.
+
 The exit status says it to a script: 0, nothing is missing; 3, recorded, but
 something is missing (see `recording.txt`); 1, it could not record.
 
@@ -54,8 +74,9 @@ something is missing (see `recording.txt`); 1, it could not record.
   goes on by itself once there is room again.
 - **A slow disk** holds nothing up: 10 seconds of audio (at most 256 MB) are
   kept in memory. What does not fit any more becomes a listed gap.
-- One channel at 48 kHz takes 518 MB an hour; 64 channels take 33 GB.
-- A file over 4 GB (8 hours of a channel at 48 kHz) becomes RF64, which most
+- One channel at 48 kHz takes 518 MB an hour, 64 channels 33 GB; of a float
+  stream 691 MB and 44 GB.
+- A file over 4 GB (8 hours of a channel at 48 kHz, 6 of a float one) becomes RF64, which most
   audio editors read. A disk formatted as FAT32 cannot hold files that large:
   use exFAT, NTFS, APFS or ext4.
 
@@ -66,6 +87,11 @@ processor, sent and received on that one computer): 64 files, 9.2 MB/s to the
 disk, no gap, 14 % of one processor core and 90 MB of memory. The size of a file
 over 4 GB was tested with a file that is mostly a hole, not with eight hours of
 audio.
+
+Sent and received on one computer, over one path and over two that each lost a
+third of the packets, compared bit for bit with the files: all 65,536 values of
+L16, all 16,777,216 of L24, and 18 million floats: random patterns, both zeros,
+subnormals, infinities and NaNs.
 
 With a PTP leader (linuxptp), two senders and the recorder on a virtual network
 of one computer, tones of two streams, one of them sent on two paths, were

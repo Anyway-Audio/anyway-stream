@@ -143,8 +143,14 @@ impl Arrival {
     /// What to add to a frame of the line's clock to get the stream's
     /// timestamp, once heard for long enough.
     pub fn offset(&self, local: i64) -> Option<u32> {
-        let began = self.began?;
-        (local - began >= Self::LONG_NS).then(|| self.first.wrapping_add(self.ahead as u32))
+        let long = local - self.began? >= Self::LONG_NS;
+        self.so_far().filter(|_| long)
+    }
+
+    /// The same by what was heard until now, if anything was.
+    pub fn so_far(&self) -> Option<u32> {
+        self.began?;
+        Some(self.first.wrapping_add(self.ahead as u32))
     }
 }
 

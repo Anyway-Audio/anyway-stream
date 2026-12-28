@@ -40,6 +40,8 @@ pub(super) struct StreamFiles {
     pub name: String,
     pub rate: u32,
     pub channels: u16,
+    /// 32-bit float; else 24-bit PCM.
+    pub float: bool,
     pub one_file: bool,
     pub paths: Vec<PathBuf>,
 }
@@ -56,6 +58,12 @@ pub(super) enum Message {
     Upto { stream: usize, frames: u64 },
     /// A gap, over by now.
     Gap { stream: usize, gap: Gap },
+    /// Something at a position, for the list and the files' markers.
+    Mark {
+        stream: usize,
+        at: u64,
+        text: String,
+    },
     /// A line for the list.
     Note(String),
 }
@@ -270,7 +278,7 @@ fn open_all(streams: &[StreamFiles], list: &Path, made: &mut Vec<PathBuf>) -> io
     let mut tracks = Vec::new();
     for stream in streams {
         let channels = if stream.one_file { stream.channels } else { 1 };
-        let shape = Shape::new(channels, stream.rate).ok_or_else(|| {
+        let shape = Shape::new(channels, stream.rate, stream.float).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -385,6 +393,15 @@ impl Writer {
                 }
             }
             Message::Gap { stream, gap } => self.gap(stream, gap),
+            Message::Mark { stream, at, text } => {
+                self.mark(
+                    stream,
+                    at,
+                    0,
+                    text.clone(),
+                    &format!("{text}, from sample {at} on"),
+                );
+            }
             Message::Note(line) => self.note(&line),
         }
     }
@@ -420,27 +437,36 @@ impl Writer {
     }
 
     fn gap(&mut self, stream: usize, gap: Gap) {
+        let (at, frames) = (gap.at.max(0) as u64, gap.frames as u64);
+        let long = long_text(frames, self.streams[stream].files.rate);
+        let why = gap.why.text();
+        self.mark(
+            stream,
+            at,
+            frames,
+            format!("Silence, {long}: {why}"),
+            &format!("silence of {frames} samples ({long}) from sample {at}: {why}"),
+        );
+    }
+
+    /// A marker for the stream's files, and a line for the list.
+    fn mark(&mut self, stream: usize, at: u64, frames: u64, marker: String, line: &str) {
         let written = &mut self.streams[stream];
         let rate = written.files.rate;
-        let (at, frames) = (gap.at.max(0) as u64, gap.frames as u64);
         if written.markers.len() < MOST_MARKERS {
             written.markers.push(Marker {
                 at,
                 frames,
-                text: format!("Silence, {}: {}", long_text(frames, rate), gap.why.text()),
+                text: marker,
             });
         }
         written.lines += 1;
         let line = match written.lines {
-            n if n < MOST_LINES => format!(
-                "{}  \"{}\"  silence of {frames} samples ({}) from sample {at}: {}",
-                at_text(at, rate),
-                written.files.name,
-                long_text(frames, rate),
-                gap.why.text()
-            ),
+            n if n < MOST_LINES => {
+                format!("{}  \"{}\"  {line}", at_text(at, rate), written.files.name)
+            }
             MOST_LINES => format!(
-                "{}  \"{}\"  further gaps of this stream are only counted",
+                "{}  \"{}\"  further gaps and jumps of this stream are only counted",
                 at_text(at, rate),
                 written.files.name
             ),

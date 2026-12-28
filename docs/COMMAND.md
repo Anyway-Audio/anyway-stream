@@ -569,8 +569,8 @@ as for `receive`, on the domain most of the streams name.
 | `--stream-clock` | off | Ignore PTP: line every stream up by when its packets come. |
 | `--secondary-interface <ADDR>`, `--primary-only`, `--redundancy-class <a\|b\|d>`, `--rtcp <on\|off>` | as for `receive` | For streams sent twice, and unicast ones. |
 
-An F32 stream is recorded as 24 bits, clipped at full scale (`receive --wav`
-keeps its float).
+The files are 24-bit PCM, and 32-bit float for an F32 stream, whose every value is
+kept, also one above full scale or that is no number.
 
 ## `anyway send`
 

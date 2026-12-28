@@ -18,6 +18,8 @@ use super::line::{Arrival, Gap, Silences, Why};
 use super::names::{at_text, file_part, stream_names, track_files, utc_text};
 use super::*;
 
+mod bits;
+
 const RATE: i64 = 48_000;
 /// Frames of a packet.
 const PACKET: i64 = 48;
@@ -214,8 +216,7 @@ fn recorded_with(
     let scripts = scripts.map(|(s, f)| (s.script, f.stream.port)).collect();
     let mut tracks = Vec::new();
     for (index, found) in found.iter().enumerate() {
-        let mut options = ReceiveOptions::default();
-        options.read_behind_frames = Some(behind(RATE as u32));
+        let mut options = receive_options(RATE as u32);
         options.no_reports = true;
         options.stream_clock = !matches!(found.stream.ref_clock, RefClock::Ptp { .. });
         let session = ReceiveSession::start_with(
@@ -271,7 +272,15 @@ fn recorded_with(
 struct Read {
     rf64: bool,
     channels: u16,
+    /// 1: whole numbers; 3: floating point.
+    tag: u16,
+    bits: u16,
+    /// The samples as the file has them.
+    data: Vec<u8>,
+    /// The same as numbers, if they are 24-bit.
     samples: Vec<i32>,
+    /// What the `fact` chunk says.
+    fact: Option<u64>,
     cues: Vec<u32>,
 }
 
@@ -293,7 +302,11 @@ fn read(path: &Path) -> Read {
     let mut found = Read {
         rf64,
         channels: 0,
+        tag: 0,
+        bits: 0,
+        data: Vec::new(),
         samples: Vec::new(),
+        fact: None,
         cues: Vec::new(),
     };
     let mut at = 12;
@@ -306,13 +319,24 @@ fn read(path: &Path) -> Read {
         match &b[at..at + 4] {
             b"fmt " => {
                 found.channels = number(&body[2..4]) as u16;
-                assert_eq!(number(&body[14..16]), 24);
+                found.tag = number(&body[..2]) as u16;
+                if found.tag == 0xFFFE {
+                    assert_eq!(number(&body[18..20]), number(&body[14..16]));
+                    assert_eq!(body[26..], *b"\0\0\0\0\x10\0\x80\0\0\xAA\0\x38\x9B\x71");
+                    found.tag = number(&body[24..26]) as u16;
+                }
+                found.bits = number(&body[14..16]) as u16;
+                let frame = found.channels * found.bits / 8;
+                assert_eq!(number(&body[12..14]), u64::from(frame));
+                let second = number(&body[4..8]) * u64::from(frame);
+                assert_eq!(number(&body[8..12]), second);
             }
             b"data" => {
-                found.samples = body
-                    .chunks(3)
-                    .map(|s| i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8)
-                    .collect();
+                found.data = body.to_vec();
+                if found.bits == 24 {
+                    let whole = |s: &[u8]| i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
+                    found.samples = body.chunks(3).map(whole).collect();
+                }
             }
             b"cue " => {
                 found.cues = body[4..]
@@ -321,6 +345,7 @@ fn read(path: &Path) -> Read {
                     .collect();
                 assert_eq!(number(&body[..4]) as usize, found.cues.len());
             }
+            b"fact" => found.fact = Some(number(body)),
             b"JUNK" | b"ds64" | b"LIST" => {}
             other => panic!("a chunk {other:?}"),
         }
@@ -540,6 +565,134 @@ fn streams_without_a_common_clock_are_lined_up_by_arrival() {
     assert_eq!(own, judged(&recorded.tracks[1]).1.iter().map(|g| g.1).sum());
 }
 
+/// A sender that restarts with timestamps that are off: its audio is where
+/// they say, and how far they jumped against when its packets come is in the
+/// list and a marker, where the new audio begins. One whose timestamps are
+/// right after the restart has no such line.
+#[test]
+fn a_jump_of_the_timestamps_at_a_restart_is_noted() {
+    const fn after(offset: i32) -> Sent {
+        Sent {
+            offset: offset as u32,
+            ssrc: 8,
+            sequence: 30_000,
+            late: 0,
+        }
+    }
+    macro_rules! restarts {
+        ($name:literal, $clock:expr, $jump:expr) => {
+            Stream {
+                name: $name,
+                offset: $clock,
+                script: |ms| match ms {
+                    ..4_000 => Some(PLAIN),
+                    4_000..4_200 => None,
+                    _ => Some(after($jump)),
+                },
+            }
+        };
+    }
+    const STREAMS: [Stream; 8] = [
+        restarts!("true", Some(0), 0),
+        restarts!("5 later", Some(0), 240),
+        restarts!("100 later", Some(0), 4_800),
+        restarts!("100 earlier", Some(0), -4_800),
+        restarts!("200 earlier", Some(0), -9_600),
+        restarts!("own true", None, 0),
+        restarts!("own 10 later", None, 480),
+        // Too far for the network's doing: its packets say where it goes on.
+        restarts!("own 100 later", None, 4_800),
+    ];
+    let recorded = recorded("jumps", &STREAMS, 6);
+    let list = &recorded.list;
+    for (stream, jump) in STREAMS
+        .iter()
+        .zip([0i64, 240, 4_800, -4_800, -9_600, 0, 480, 0])
+    {
+        let name = stream.name;
+        let noted: Vec<&str> = list
+            .lines()
+            .filter(|line| line.contains(&format!("\"{name}\"  its sender restarted")))
+            .collect();
+        let file = read(&recorded.folder.0.join(format!("{name} ch01.wav")));
+        let gaps = listed(list, name);
+        if jump == 0 {
+            assert!(noted.is_empty(), "{noted:?}");
+            assert_eq!(file.cues.len(), gaps.len(), "{name}");
+            continue;
+        }
+        assert_eq!(noted.len(), 1, "{name}: {list}");
+        let after = |words: &str| {
+            let rest = noted[0].split_once(words).unwrap().1;
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<i64>().unwrap()
+        };
+        let far = after("(");
+        assert!((far - jump.abs()).abs() <= 96, "{}", noted[0]);
+        let way = if jump > 0 { "later" } else { "earlier" };
+        assert!(noted[0].contains(way), "{}", noted[0]);
+        let at = after("from sample ");
+        assert!(file.cues.contains(&(at as u32)), "{name}: {:?}", file.cues);
+        assert_eq!(file.cues.len(), gaps.len() + 1, "{name}");
+        // From there on it is the new sender's, all of it by its timestamps.
+        let from: Vec<Vec<i32>> = recorded.tracks
+            [STREAMS.iter().position(|s| s.name == name).unwrap()]
+        .iter()
+        .map(|t| t[at as usize..].to_vec())
+        .collect();
+        let before: Vec<Vec<i32>> = recorded.tracks[0]
+            .iter()
+            .map(|t| t[..48_000].to_vec())
+            .collect();
+        assert_ne!(from[0][0], 0, "{name}: the marker is where it begins");
+        if stream.offset.is_some() {
+            let moved = judged(&from).0 - at - judged(&before).0;
+            assert_eq!(
+                moved.rem_euclid(1 << 22),
+                (-jump).rem_euclid(1 << 22),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// A stream with a clock of its own whose timestamps jump by 15 ms three
+/// times, each noted, and that then restarts with quite other ones, without a
+/// pause: what is recorded is not written over, and how late the new audio
+/// lies is noted.
+#[test]
+fn a_restart_that_would_write_over_what_is_recorded_goes_on_behind_it() {
+    const STREAMS: [Stream; 1] = [Stream {
+        name: "own",
+        offset: None,
+        script: |ms| {
+            let offset = match ms {
+                ..2_500 => 0,
+                2_500..3_700 => 720,
+                3_700..4_900 => 1_440,
+                4_900..6_100 => 2_160,
+                _ => 2_000_000_000,
+            };
+            Some(Sent { offset, ..PLAIN })
+        },
+    }];
+    let recorded = recorded("behind", &STREAMS, 7);
+    let list = &recorded.list;
+    let noted: Vec<&str> = list
+        .lines()
+        .filter(|line| line.contains("sender restarted: "))
+        .collect();
+    assert_eq!(noted.len(), 4, "{list}");
+    for line in &noted[..3] {
+        assert!(line.contains("later than before"), "{list}");
+    }
+    assert!(noted[3].contains("later than its packets came"), "{list}");
+    let far = noted[3].split_once('(').unwrap().1;
+    let far: i64 = far.split_once(' ').unwrap().0.parse().unwrap();
+    // Less by what of the old sender's last audio was not taken yet.
+    assert!((97..=2_160 + 96).contains(&far), "{list}");
+}
+
 /// The clock set by an hour in the middle, either way: the tracks neither
 /// jump nor end by it, and a stream with a clock of its own has no gap.
 #[test]
@@ -590,6 +743,7 @@ fn small_disk(folder: &Folder, most: u64) -> (Disk, Vec<PathBuf>) {
         name: "s".into(),
         rate: 48_000,
         channels: 2,
+        float: false,
         one_file: false,
         paths: paths.clone(),
     };
@@ -701,6 +855,7 @@ fn nothing_is_overwritten() {
         name: "s".into(),
         rate: 48_000,
         channels: 2,
+        float: false,
         one_file: false,
         paths: vec![first.join("s ch01.wav"), first.join("s ch02.wav")],
     };
@@ -749,14 +904,33 @@ fn names_from_the_network_are_safe_as_files() {
 #[test]
 fn a_header_of_many_channels_reads_as_pcm() {
     static HEADER: OnceLock<Vec<u8>> = OnceLock::new();
-    let shape = Shape::new(8, 96_000).unwrap();
+    let shape = Shape::new(8, 96_000, false).unwrap();
     let b = HEADER.get_or_init(|| shape.header(10, 0));
     assert_eq!(b.len() as u64, shape.samples_at());
     assert_eq!(number(&b[4..8]) as usize, b.len() - 8 + 240);
     assert_eq!(&b[b.len() - 8..b.len() - 4], b"data");
     assert_eq!(number(&b[b.len() - 4..]), 240);
-    assert!(Shape::new(0, 48_000).is_none());
-    assert!(Shape::new(30_000, 48_000).is_none());
+    assert!(Shape::new(0, 48_000, false).is_none());
+    assert!(Shape::new(30_000, 48_000, false).is_none());
+}
+
+#[test]
+fn a_float_file_over_4_gib_says_so_in_every_place() {
+    let shape = Shape::new(1, 48_000, true).unwrap();
+    let frames = 1u64 << 31;
+    let b = shape.header(frames, 0);
+    assert_eq!(b.len() as u64, shape.samples_at());
+    assert_eq!((&b[..4], &b[12..16]), (&b"RF64"[..], &b"ds64"[..]));
+    assert_eq!(number(&b[20..28]), b.len() as u64 - 8 + frames * 4);
+    assert_eq!(number(&b[28..36]), frames * 4);
+    assert_eq!(number(&b[36..44]), frames);
+    assert_eq!(
+        (number(&b[48 + 8..48 + 10]), number(&b[48 + 22..48 + 24])),
+        (3, 32)
+    );
+    assert_eq!(&b[74..78], b"fact");
+    assert_eq!(number(&b[82..86]), u64::from(u32::MAX));
+    assert_eq!(number(&b[90..94]), u64::from(u32::MAX));
 }
 
 #[test]

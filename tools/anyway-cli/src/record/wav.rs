@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! The header and the markers of a track: 24-bit PCM, as a WAV file up to
-//! 4 GiB and as RF64 (EBU Tech 3306) above.
+//! The header and the markers of a track: 24-bit PCM or 32-bit IEEE float,
+//! as a WAV file up to 4 GiB and as RF64 (EBU Tech 3306) above.
 //!
 //! The header has the same length in both: a WAV file carries a `JUNK`
 //! chunk where RF64 has its `ds64`, so the file changes over by one write
@@ -14,6 +14,8 @@
 pub(super) struct Shape {
     pub channels: u16,
     pub rate: u32,
+    /// 32-bit IEEE float; else 24-bit PCM.
+    pub float: bool,
 }
 
 /// One gap, for the markers.
@@ -24,20 +26,36 @@ pub(super) struct Marker {
     pub text: String,
 }
 
-/// The sub-format GUID of PCM after its first two octets (RFC 2361, 4).
-const PCM_GUID_TAIL: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+/// The sub-format GUID after its first two octets, the format's tag (RFC
+/// 2361, 4).
+const GUID_TAIL: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
 
 impl Shape {
     /// `None` for what a WAV header cannot say.
-    pub fn new(channels: u16, rate: u32) -> Option<Shape> {
-        let frame = channels.checked_mul(3).filter(|frame| *frame > 0)?;
+    pub fn new(channels: u16, rate: u32, float: bool) -> Option<Shape> {
+        let shape = Shape {
+            channels,
+            rate,
+            float,
+        };
+        let frame = u16::try_from(shape.frame())
+            .ok()
+            .filter(|frame| *frame > 0)?;
         rate.checked_mul(u32::from(frame))?;
-        Some(Shape { channels, rate })
+        Some(shape)
+    }
+
+    fn bits(&self) -> u16 {
+        if self.float {
+            32
+        } else {
+            24
+        }
     }
 
     /// Octets of one frame.
     pub fn frame(&self) -> u64 {
-        u64::from(self.channels) * 3
+        u64::from(self.channels) * u64::from(self.bits() / 8)
     }
 
     pub fn octets_a_second(&self) -> u64 {
@@ -46,13 +64,16 @@ impl Shape {
 
     /// Where the samples begin.
     pub fn samples_at(&self) -> u64 {
-        // RIFF, JUNK or ds64, fmt, and the data chunk's own header.
-        12 + 36 + 8 + self.fmt_len() + 8
+        // RIFF, JUNK or ds64, fmt, fact, and the data chunk's own header.
+        let fact = if self.float { 12 } else { 0 };
+        12 + 36 + 8 + self.fmt_len() + fact + 8
     }
 
     fn fmt_len(&self) -> u64 {
         if self.channels > 2 {
             40
+        } else if self.float {
+            18
         } else {
             16
         }
@@ -81,18 +102,27 @@ impl Shape {
         h.extend(b"fmt ");
         h.extend((self.fmt_len() as u32).to_le_bytes());
         let extensible = self.channels > 2;
-        h.extend(if extensible { 0xFFFEu16 } else { 1 }.to_le_bytes());
+        let tag: u16 = if self.float { 3 } else { 1 };
+        h.extend(if extensible { 0xFFFE } else { tag }.to_le_bytes());
         h.extend(self.channels.to_le_bytes());
         h.extend(self.rate.to_le_bytes());
         h.extend((self.rate * self.frame() as u32).to_le_bytes());
         h.extend((self.frame() as u16).to_le_bytes());
-        h.extend(24u16.to_le_bytes());
+        h.extend(self.bits().to_le_bytes());
         if extensible {
             h.extend(22u16.to_le_bytes());
-            h.extend(24u16.to_le_bytes()); // valid bits
+            h.extend(self.bits().to_le_bytes()); // all of them valid
             h.extend(0u32.to_le_bytes()); // no speaker positions
-            h.extend(1u16.to_le_bytes());
-            h.extend(PCM_GUID_TAIL);
+            h.extend(tag.to_le_bytes());
+            h.extend(GUID_TAIL);
+        } else if self.float {
+            h.extend(0u16.to_le_bytes()); // nothing more of the format
+        }
+        if self.float {
+            // Every format but PCM says its length in frames too.
+            h.extend(b"fact");
+            h.extend(4u32.to_le_bytes());
+            h.extend(small.map_or(u32::MAX, |_| frames as u32).to_le_bytes());
         }
         h.extend(b"data");
         h.extend(small.map_or(u32::MAX, |_| data as u32).to_le_bytes());
@@ -149,8 +179,18 @@ pub(super) fn tail(data: u64, markers: &[Marker]) -> Vec<u8> {
     out
 }
 
-/// `sample` as 24-bit PCM, clipped at full scale and rounded, as L24 is.
-pub(super) fn pcm24(sample: f32) -> [u8; 3] {
+/// Appends `sample` as the file has it: a float with every bit it has.
+pub(super) fn put(sample: f32, float: bool, out: &mut Vec<u8>) {
+    if float {
+        out.extend(sample.to_bits().to_le_bytes());
+    } else {
+        out.extend(pcm24(sample));
+    }
+}
+
+/// `sample` as 24-bit PCM: exactly what it was, if it came as 24 bits or
+/// fewer.
+fn pcm24(sample: f32) -> [u8; 3] {
     let value = (sample * 8_388_608.0)
         .round()
         .clamp(-8_388_608.0, 8_388_607.0) as i32;

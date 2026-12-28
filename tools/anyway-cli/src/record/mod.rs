@@ -281,10 +281,9 @@ fn open(
     let stream = plan.primary.as_ref().unwrap_or(&found.stream);
     say!("Recording {stream}");
     let options = {
-        let mut options = ReceiveOptions::default();
+        let mut options = receive_options(stream.sample_rate);
         options.stream_clock = args.stream_clock;
         options.no_reports = args.rtcp == OnOff::Off;
-        options.read_behind_frames = Some(behind(stream.sample_rate));
         if !crate::SYNC_FALLBACK.load(Ordering::Relaxed) {
             options.on_sync_failure = OnSyncFailure::Report;
         }
@@ -330,10 +329,14 @@ fn open(
     .map_err(|error| format!("\"{name}\" cannot be received: {error}").into())
 }
 
-/// What a session is told of how far behind it is read, so that it keeps
-/// what is waited for.
-fn behind(rate: u32) -> u32 {
-    (track::BEHIND_NS as u64 * u64::from(rate) / 1_000_000_000) as u32
+/// What a session is told for a recording.
+fn receive_options(rate: u32) -> ReceiveOptions {
+    let mut options = ReceiveOptions::default();
+    // So far behind it is read: it keeps what is waited for.
+    let behind = track::BEHIND_NS as u64 * u64::from(rate) / 1_000_000_000;
+    options.read_behind_frames = Some(behind as u32);
+    options.keep_float_bits = true;
+    options
 }
 
 /// The folder to record into: `dir` if it is new or empty, else a new one in
@@ -401,6 +404,7 @@ fn record(
             name: track.name.clone(),
             rate: track.rate,
             channels: track.channels(),
+            float: track.float,
             one_file,
             paths: names::track_files(name, track.channels(), one_file)
                 .iter()
@@ -410,7 +414,7 @@ fn record(
         .collect();
     let shapes: Vec<Shape> = files
         .iter()
-        .filter_map(|file| Shape::new(file.channels, file.rate))
+        .filter_map(|file| Shape::new(file.channels, file.rate, file.float))
         .collect();
     let count: usize = files.iter().map(|file| file.paths.len()).sum();
     let a_second: u64 = shapes.iter().map(Shape::octets_a_second).sum();
@@ -433,10 +437,15 @@ fn record(
     for track in &mut tracks {
         track.begin(&mut say);
         disk.give(Message::Note(format!(
-            "\"{}\": {} channel(s), {} Hz, {}",
+            "\"{}\": {} channel(s), {} Hz, {}, {}",
             track.name,
             track.channels(),
             track.rate,
+            if track.float {
+                "32 bit float"
+            } else {
+                "24 bit"
+            },
             if track.common() {
                 "on the common clock"
             } else {
@@ -562,6 +571,12 @@ fn record(
             track.missing,
             names::long_text(track.missing, track.rate)
         ),
+    }));
+    summary.extend(tracks.iter().filter(|t| t.not_numbers > 0).map(|track| {
+        format!(
+            "\"{}\": {} samples are not numbers (NaN or infinity), kept as they came",
+            track.name, track.not_numbers
+        )
     }));
     let (failed, refused) = (disk.failed(), disk.refused());
     let mut failed = failed || refused > 0;
