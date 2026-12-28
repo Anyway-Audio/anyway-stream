@@ -93,6 +93,15 @@ under them and stay as written.
   microseconds, where it never was, and false while another leader's time is
   being measured or slewed to.
 
+- **Fixed** a sender that pauses for a second or more and comes back with new sequence numbers and the next
+  timestamp: a feed that played it repeated some 60 ms of what it sent before the pause. (With the next
+  sequence number too: since beta.16.)
+
+- **Fixed** a feed whose stream brings next to nothing, a packet now and then, took its output from a whole
+  stream after 2 s and was almost silent. It takes it now once half of its audio of about the last second has
+  come. A whole stream begins as fast as before, and so does one with less loss than that. A feed with more
+  loss waits for as long as another is heard on its output.
+
 ## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
