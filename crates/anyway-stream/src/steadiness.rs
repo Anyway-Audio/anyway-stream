@@ -6,12 +6,12 @@
 //!
 //! IEEE 1588-2019 7.6.3.5 asks a clock to state how much its own time
 //! varies when not synchronized, measured against a suitable reference.
-//! A follower has one: the master's Syncs. Each one gives a time residual,
-//! the master's time less this machine's raw clock at arrival (the same
+//! A follower has one: the leader's Syncs. Each one gives a time residual,
+//! the leader's time less this machine's raw clock at arrival (the same
 //! `y` the follower fits). Its second differences over an observation
 //! interval τ cancel the constant offset (path delay included) and the
 //! constant rate difference, and leave what the local oscillator, the
-//! master and the timestamps add between them: 7.6.3.2's PTP variance,
+//! leader and the timestamps add between them: 7.6.3.2's PTP variance,
 //! `σ²(τ) = (1/(6(N−2))) Σ (x[k+2] − 2x[k+1] + x[k])²`, here with one
 //! sampling interval per observation interval (n = 1).
 //!
@@ -48,9 +48,9 @@
 //! offset by 0x8000 into a UInteger16 no larger than 0xFFFE. Until a value
 //! is reported the clock states 0xFFFF, not computed.
 //!
-//! The residuals include the master's own noise, so what is measured is an
+//! The residuals include the leader's own noise, so what is measured is an
 //! upper bound on this clock's variation, and says as much about the
-//! master. Measured against a peer (a clock that ranks equal to this one
+//! leader. Measured against a peer (a clock that ranks equal to this one
 //! on everything before the variance), it is no evidence that either is
 //! the steadier, and is not reported ([`OrdinaryClock`] decides). Against a
 //! better clock (one ahead on priority1, clockClass or clockAccuracy: a
@@ -125,7 +125,7 @@ pub(crate) struct Residuals {
 
 impl Residuals {
     /// Notes a Sync taken while locked that arrived at local time `rx_ns`
-    /// with residual `y_ns` (master's time less local time), `off_ns` from
+    /// with residual `y_ns` (leader's time less local time), `off_ns` from
     /// the follower's fit. Every one counts towards the scatter term,
     /// outliers too; its residual is kept for the second differences if
     /// [`TAU_NS`] or more after the last one kept.
@@ -151,7 +151,7 @@ impl Residuals {
         self.variance = self.estimate();
     }
 
-    /// Forgets them all: a new master, or the master's time moved.
+    /// Forgets them all: a new leader, or the leader's time moved.
     pub(crate) fn clear(&mut self) {
         self.points.clear();
         self.offsets.clear();

@@ -31,7 +31,7 @@
 //! follower's offset). A stamp taken before a step of the card's clock is
 //! never converted after it.
 //!
-//! **One-step and two-step.** A one-step master has the card write the
+//! **One-step and two-step.** A one-step leader has the card write the
 //! Sync's departure into the Sync itself (9.5.9.4); a two-step one sends
 //! it in a Follow_Up (9.5.9.5, 9.5.10). Receiving, both are handled, with
 //! or without hardware stamps. Sending, this library is two-step always:
@@ -752,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_only_filter_serves_a_follower_but_not_a_master() {
+    fn a_sync_only_filter_serves_a_follower_but_not_a_leader() {
         let syncs_only = Capabilities {
             rx_filters: 1 << FILTER_PTP_V2_L4_SYNC,
             ..i210()
@@ -808,7 +808,7 @@ mod tests {
 
     #[test]
     fn a_setting_in_place_is_only_widened_to_a_filter_that_includes_it() {
-        // Syncs only, for a master: widened to every PTPv2 event message.
+        // Syncs only, for a leader: widened to every PTPv2 event message.
         let syncs = setting(TX_ON, FILTER_PTP_V2_L4_SYNC);
         assert_eq!(
             plan(full(), Some(syncs), true).unwrap().set,

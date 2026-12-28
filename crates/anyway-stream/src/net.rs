@@ -478,7 +478,7 @@ pub fn local_now_ns() -> i64 {
 pub use crate::windows::clock::local_now_ns;
 
 /// The system clock expressed on the PTP timescale. Only as good as the
-/// system clock; for use when no PTP master is present.
+/// system clock; for use when no PTP leader is present.
 pub fn system_tai_ns() -> i64 {
     let utc = SystemTime::now()
         .duration_since(UNIX_EPOCH)

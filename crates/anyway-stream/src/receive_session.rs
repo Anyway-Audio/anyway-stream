@@ -2135,7 +2135,7 @@ impl ReceiveSession {
         let names_ptp = match stream.ref_clock {
             // PTP in another domain than the service's is another clock
             // (AES67 clause 8.2). The grandmaster it names is not compared:
-            // within a domain the service follows whichever master the
+            // within a domain the service follows whichever leader the
             // network elects, and 8.2 lets a receiver take the stream.
             RefClock::Ptp { domain, .. } => ptp.as_ref().is_none_or(|ptp| ptp.domain() == domain),
             // Accepted whatever the grandmaster followed announces. 8.2

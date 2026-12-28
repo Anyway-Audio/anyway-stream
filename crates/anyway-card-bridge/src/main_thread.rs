@@ -263,12 +263,12 @@ pub(crate) fn lock_wait(policy: ClockPolicy, lock_wait_secs: u64) -> Option<u64>
 }
 
 /// The clock the card starts on under `policy`, given whether PTP was
-/// locked at the end of the wait: [`BridgeError::NoMaster`] under
+/// locked at the end of the wait: [`BridgeError::NoLeader`] under
 /// [`ClockPolicy::Ptp`] without a lock.
 pub(crate) fn start_clock(policy: ClockPolicy, locked: bool) -> Result<CardClock, BridgeError> {
     match policy {
         ClockPolicy::Ptp { .. } if locked => Ok(CardClock::Ptp),
-        ClockPolicy::Ptp { .. } => Err(BridgeError::NoMaster),
+        ClockPolicy::Ptp { .. } => Err(BridgeError::NoLeader),
         ClockPolicy::PtpOrStream { .. } if locked => Ok(CardClock::Ptp),
         ClockPolicy::PtpOrStream { .. } | ClockPolicy::StreamClock => Ok(CardClock::Waiting),
         ClockPolicy::PtpOrMac { .. } | ClockPolicy::Mac => Ok(CardClock::Mac),
@@ -2571,7 +2571,7 @@ mod tests {
         assert_eq!(lock_wait(ClockPolicy::StreamClock, 15), None);
         // The clock the card starts on, locked or not.
         assert_eq!(start_clock(ptp, true), Ok(CardClock::Ptp));
-        assert_eq!(start_clock(ptp, false), Err(BridgeError::NoMaster));
+        assert_eq!(start_clock(ptp, false), Err(BridgeError::NoLeader));
         assert_eq!(start_clock(or_stream, true), Ok(CardClock::Ptp));
         assert_eq!(start_clock(or_stream, false), Ok(CardClock::Waiting));
         for locked in [false, true] {

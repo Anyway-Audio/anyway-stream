@@ -207,7 +207,7 @@ fn server(last: u8, priority1: u8, listed: &[Ipv4Addr]) -> ClockConfig {
 fn client(last: u8, of: &[Ipv4Addr]) -> ClockConfig {
     let of: Vec<IpAddr> = of.iter().copied().map(IpAddr::V4).collect();
     ClockConfig {
-        unicast_masters: UnicastTable::new(&of).unwrap(),
+        unicast_leaders: UnicastTable::new(&of).unwrap(),
         sequence_seed: u64::from(last),
         ..config(last, false, 0)
     }
@@ -275,7 +275,7 @@ fn leading(listed: &[Ipv4Addr], others: Vec<(Ipv4Addr, ClockConfig, i64)>) -> Ro
     nodes.extend(others);
     let mut net = Routed::new(nodes);
     net.run(8.0);
-    assert_eq!(net.nodes[0].clock.status().role, Role::Master);
+    assert_eq!(net.nodes[0].clock.status().role, Role::Leader);
     net
 }
 
@@ -302,7 +302,7 @@ fn a_clock_beyond_the_router_follows_when_it_is_listed() {
     assert_eq!(net.sent_to(FAR), 0);
     assert_eq!(net.to_one.len(), 0);
     assert!(net.serving().ignored_not_listed > 20);
-    let state = net.nodes[1].clock.unicast_status(net.now).unwrap().masters[0]
+    let state = net.nodes[1].clock.unicast_status(net.now).unwrap().leaders[0]
         .unwrap()
         .state;
     assert!(matches!(state, UnicastState::NoAnswer { for_s: 100.. }));
@@ -464,7 +464,7 @@ fn a_withdrawal_is_sent_three_times_at_most_and_no_more_time_with_it() {
             .handle_message_from(&bytes, net.now, Some(near(4)));
         net.run(1.0);
     }
-    assert_ne!(net.nodes[0].clock.status().role, Role::Master);
+    assert_ne!(net.nodes[0].clock.status().role, Role::Leader);
     let mut cancels = Vec::new();
     for _ in 0..1_000 {
         for transmit in net.nodes[0].clock.poll(net.now) {
@@ -1072,7 +1072,7 @@ fn leaving_withdraws_everything_once() {
     net.send(0, last, net.now);
     net.nodes[0].up = false;
     net.run(0.1);
-    let state = net.nodes[1].clock.unicast_status(net.now).unwrap().masters[0]
+    let state = net.nodes[1].clock.unicast_status(net.now).unwrap().leaders[0]
         .unwrap()
         .state;
     assert_eq!(state, UnicastState::Withdrew);
@@ -1152,7 +1152,7 @@ fn random_run(run: u64) {
         }
         net.run(1.0);
         let leader =
-            (0..2).find(|&n| net.nodes[n].up && net.nodes[n].clock.status().role == Role::Master);
+            (0..2).find(|&n| net.nodes[n].up && net.nodes[n].clock.status().role == Role::Leader);
         for n in 2..5 {
             let locked = net.nodes[n].clock.status().locked();
             if let (true, Some(leader)) = (locked, leader) {

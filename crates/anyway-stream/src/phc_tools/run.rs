@@ -579,12 +579,12 @@ fn followed(service: &PtpService) -> Followed {
     let st = service.status();
     let leader = match (
         st.follower.grandmaster,
-        st.follower.master,
+        st.follower.leader,
         st.grandmaster_quality,
     ) {
-        (Some(grandmaster), Some(master), Some(quality)) => Some(Leader {
+        (Some(grandmaster), Some(port), Some(quality)) => Some(Leader {
             grandmaster,
-            master,
+            port,
             quality,
             path_delay_ns: st.follower.path_delay_ns,
         }),
@@ -595,7 +595,7 @@ fn followed(service: &PtpService) -> Followed {
         state: if st.role == Role::Follower {
             st.follower.state
         } else {
-            LockState::NoMaster
+            LockState::NoLeader
         },
         leader,
     }
@@ -1133,7 +1133,7 @@ mod tests {
         assert!(said.contains("00-1D-C1-FF-FE-12-34-56"), "{said}");
         assert!(said.contains("allow-list"), "{said}");
         assert!(said.contains("not followed"), "{said}");
-        assert_eq!(refused_note(&PtpEvent::MasterLost { grandmaster }), None);
+        assert_eq!(refused_note(&PtpEvent::LeaderLost { grandmaster }), None);
     }
 
     /// Review of #161, 4. A panic in the loop must not leave the kernel

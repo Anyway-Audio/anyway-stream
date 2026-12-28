@@ -105,7 +105,7 @@ stop() { kill -"${2:-TERM}" "${pid[$1]}" 2>/dev/null || true; wait "${pid[$1]}" 
 # `anyway ptp` on c, following the addresses given.
 follow() {
   local args=()
-  for address in "$@"; do args+=(--ptp-unicast-master "$address"); done
+  for address in "$@"; do args+=(--ptp-unicast-leader "$address"); done
   in_ns c "$anyway" --interface 192.0.2.1 --domain 110 "${args[@]}" ptp --measure \
     >c.log 2>c.err &
   pid[c]=$!
@@ -230,7 +230,7 @@ ask() {
   } >"$ns.conf"
   start_server "$ns"
 }
-leads() { tail -n 1 "$1.log" 2>/dev/null | grep -q '^Master'; }
+leads() { tail -n 1 "$1.log" 2>/dev/null | grep -q '^Leader'; }
 # ptp4l's own account of its last N seconds: offset and path delay.
 ptp4l_says() { grep 'master offset\|rms' "$1.log" | tail -n 1; }
 measures() { [ "$(grep -c 'master offset\|rms' "$1.log")" -ge "$2" ]; }

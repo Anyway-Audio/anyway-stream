@@ -77,7 +77,7 @@ fn made(what: u8, from: u8, body: &[u8]) -> Option<Vec<u8>> {
 fuzz_target!(|data: &[u8]| {
     let given = GIVEN.map(IpAddr::V4);
     let mut following = ClockConfig::follow_only(0, port(9));
-    following.unicast_masters = UnicastTable::new(&given).unwrap();
+    following.unicast_leaders = UnicastTable::new(&given).unwrap();
     let mut serving = ClockConfig::preferred(0, port(8), 100, 128);
     serving.unicast_serve = true;
     serving.unicast_clients = UnicastClients::new(&given).unwrap();
@@ -120,9 +120,9 @@ fuzz_target!(|data: &[u8]| {
         }
         let serving = server.unicast_serving(now).expect("it serves");
         assert!(serving.clients <= 4.min(MAX_CLIENTS));
-        assert!(server.status().role == Role::Master || serving.clients <= 4);
+        assert!(server.status().role == Role::Leader || serving.clients <= 4);
         assert!(follower.unicast_status(now).is_some());
-        assert_ne!(follower.status().role, Role::Master);
+        assert_ne!(follower.status().role, Role::Leader);
     }
     check(&follower.leave(now), false);
     check(&server.leave(now), true);

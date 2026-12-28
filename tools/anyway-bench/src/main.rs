@@ -56,7 +56,7 @@ enum Command {
         #[arg(long, value_parser = parse_token)]
         token: Option<String>,
         /// Let this machine serve PTP as a clock of last resort (255/255)
-        /// when no master is heard, on a wired link only. Without it, it
+        /// when no leader is heard, on a wired link only. Without it, it
         /// only ever follows
         #[arg(long)]
         allow_serve: bool,
@@ -96,7 +96,7 @@ enum Command {
         #[arg(long, value_parser = parse_token)]
         token: Option<String>,
         /// Let this machine serve PTP as a clock of last resort (255/255)
-        /// when no master is heard, on a wired link only
+        /// when no leader is heard, on a wired link only
         #[arg(long)]
         allow_serve: bool,
         /// Run each stream of the quick and standard steps this long instead

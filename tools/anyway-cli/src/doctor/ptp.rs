@@ -7,7 +7,7 @@
 //! whether their event messages arrive marked for priority (DSCP).
 //!
 //! Nothing is sent: no Delay_Req, so no path delay is measured, and the
-//! offset given is the master's time against this machine's clock with
+//! offset given is the leader's time against this machine's clock with
 //! the path delay still in it (a LAN's is well under a millisecond).
 //!
 //! The leader named is the one Anyway's own follower would follow: every
@@ -15,8 +15,8 @@
 //! per domain, which is only listened to (never asked for a Delay_Req).
 //! So the doctor applies the same rules as the engine: a clock is
 //! followed once qualified (two Announces within four of its intervals),
-//! messages of another majorSdoId or from an alternate master are not
-//! used, and a better master waiting takes over at its first Sync.
+//! messages of another majorSdoId or from an alternate timeTransmitter are not
+//! used, and a better leader waiting takes over at its first Sync.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -35,7 +35,7 @@ const FLAG_UTC_OFFSET_VALID: u16 = 0x0004;
 const FLAG_PTP_TIMESCALE: u16 = 0x0008;
 const FLAG_TIME_TRACEABLE: u16 = 0x0010;
 
-/// The most samples of the master's time kept per clock.
+/// The most samples of the leader's time kept per clock.
 const MAX_OFFSETS: usize = 64;
 /// The most two-step Syncs waiting for their Follow_Up.
 const MAX_PENDING: usize = 64;
@@ -60,7 +60,7 @@ pub(crate) struct Clock {
     pub(crate) minor_versions: BTreeSet<u8>,
     /// The DSCP of its event messages (Sync, Delay_Req), where readable.
     pub(crate) event_dscp: BTreeSet<u8>,
-    /// The master's time minus this machine's clock (as TAI) at arrival,
+    /// The leader's time minus this machine's clock (as TAI) at arrival,
     /// in nanoseconds, path delay included.
     pub(crate) offsets_ns: Vec<i64>,
     /// When it last sent an Announce, and when it first did, in this
@@ -78,7 +78,7 @@ const OBSERVER: PortIdentity = PortIdentity {
 };
 
 /// One follower per domain heard, only listened to: the engine's own
-/// choice of master ([`Heard::leader`]).
+/// choice of leader ([`Heard::leader`]).
 #[derive(Default)]
 pub(crate) struct Selection(BTreeMap<u8, Follower>);
 
@@ -188,8 +188,8 @@ impl Heard {
     /// within reach (stepsRemoved under 255), best first by the
     /// comparison of IEEE 1588-2019 9.3.4 between grandmasters. For the
     /// list only: the leader is [`Heard::leader`], the follower's choice,
-    /// which also asks that a master qualify.
-    pub(crate) fn masters(&self, domain: u8) -> Vec<(ClockIdentity, &Clock, Announce, u16)> {
+    /// which also asks that a leader qualify.
+    pub(crate) fn leaders(&self, domain: u8) -> Vec<(ClockIdentity, &Clock, Announce, u16)> {
         let mut out: Vec<_> = self
             .clocks
             .iter()
@@ -203,7 +203,7 @@ impl Heard {
         out
     }
 
-    fn domains_with_masters(&self) -> BTreeSet<u8> {
+    fn domains_with_leaders(&self) -> BTreeSet<u8> {
         self.clocks
             .iter()
             .filter(|(_, c)| c.announce.is_some())
@@ -217,7 +217,7 @@ impl Heard {
     /// qualified.
     pub(crate) fn leader(&self, domain: u8) -> Option<(ClockIdentity, Announce)> {
         let status = self.selection.0.get(&domain)?.status();
-        Some((status.master?.clock, status.announce?))
+        Some((status.leader?.clock, status.announce?))
     }
 }
 
@@ -349,11 +349,11 @@ fn clock_line(id: ClockIdentity, clock: &Clock) -> String {
 
 fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
     let others: Vec<u8> = heard
-        .domains_with_masters()
+        .domains_with_leaders()
         .into_iter()
         .filter(|d| *d != domain)
         .collect();
-    let masters = heard.masters(domain);
+    let leaders = heard.leaders(domain);
     let mut details: Vec<String> = Vec::new();
     for ((d, id), clock) in &heard.clocks {
         details.push(format!("domain {d}: {}", clock_line(*id, clock)));
@@ -362,28 +362,28 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
         .leader(domain)
         .and_then(|(id, announce)| Some((id, heard.clocks.get(&(domain, id))?, announce)));
     let Some((leader_id, leader, announce)) = leader else {
-        if !masters.is_empty() {
+        if !leaders.is_empty() {
             return Check::new(
                 "ptp",
                 Status::Warn,
                 format!(
                     "domain {domain}: {} clock(s) announced, but none as a follower takes a \
-                     master in {seconds} s",
-                    masters.len()
+                     leader in {seconds} s",
+                    leaders.len()
                 ),
             )
             .details(details)
             .fix(
-                "a follower takes a master once two of its Announces arrive within four of its \
-                 announce intervals, and not from an alternate master or another majorSdoId: \
-                 listen longer (--seconds), or check that the master announces steadily",
+                "a follower takes a leader once two of its Announces arrive within four of its \
+                 announce intervals, and not from an alternate timeTransmitter or another majorSdoId: \
+                 listen longer (--seconds), or check that the leader announces steadily",
             );
         }
         if others.is_empty() {
             return Check::new(
                 "ptp",
                 Status::Warn,
-                format!("no PTP master heard on any domain in {seconds} s"),
+                format!("no PTP leader heard on any domain in {seconds} s"),
             )
             .details(details)
             .fix(
@@ -398,7 +398,7 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
             "ptp",
             Status::Fail,
             format!(
-                "no PTP master on domain {domain}, but masters on domain {}",
+                "no PTP leader on domain {domain}, but leaders on domain {}",
                 list.join(", ")
             ),
         )
@@ -429,7 +429,7 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
     }
     // Two clocks each announcing itself as grandmaster through the whole
     // listen: they do not hear each other, or one ignores the other.
-    let selfish: Vec<&(ClockIdentity, &Clock, Announce, u16)> = masters
+    let selfish: Vec<&(ClockIdentity, &Clock, Announce, u16)> = leaders
         .iter()
         .filter(|(id, c, a, _)| a.grandmaster == *id && a.steps_removed == 0 && c.announces >= 2)
         .collect();
@@ -445,7 +445,7 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
             announce.grandmaster
         );
         fix = Some(
-            "masters that keep announcing do not hear each other (another VLAN, a firewall, a \
+            "leaders that keep announcing do not hear each other (another VLAN, a firewall, a \
              switch that drops PTP) or ignore each other (PTP version or profile); see \
              TROUBLESHOOTING.md, \"PTP does not lock\""
                 .to_string(),
@@ -453,7 +453,7 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
     }
     if !others.is_empty() {
         let list: Vec<String> = others.iter().map(|d| d.to_string()).collect();
-        details.push(format!("masters also on domain {}", list.join(", ")));
+        details.push(format!("leaders also on domain {}", list.join(", ")));
     }
     let mut check = Check::new("ptp", status, summary).details(details);
     check.fix = fix;
@@ -540,7 +540,7 @@ fn dscp_check(heard: &Heard, domain: u8, dscp_readable: bool) -> Check {
         return Check::new(
             "dscp",
             Status::Skip,
-            format!("not checked from PTP: no master heard on domain {domain}"),
+            format!("not checked from PTP: no leader heard on domain {domain}"),
         );
     };
     let clock = &heard.clocks[&(domain, id)];
@@ -720,7 +720,7 @@ mod tests {
     fn the_leader_is_the_one_the_follower_would_follow() {
         // The drift D12 of the one-base audit: the doctor ranked every
         // Announce heard, where the follower takes only a qualified one,
-        // of majorSdoId 0, not from an alternate master.
+        // of majorSdoId 0, not from an alternate timeTransmitter.
         let mut heard = Heard::default();
         twice(
             &mut heard,
@@ -743,7 +743,7 @@ mod tests {
             other_sdo[0] |= 0x10;
             heard.record(from(3), &other_sdo, 0, i64::from(k) * 1_000_000_000, None);
         }
-        // Better, twice, but an alternate master.
+        // Better, twice, but an alternate timeTransmitter.
         twice(
             &mut heard,
             from(4),
@@ -753,7 +753,7 @@ mod tests {
         );
         assert_eq!(heard.leader(0).map(|(id, _)| id), Some(id(1)));
         // The list still ranks every Announce heard.
-        assert_eq!(heard.masters(0)[0].2.priority1, 100);
+        assert_eq!(heard.leaders(0)[0].2.priority1, 100);
         // Each announced twice as grandmaster: the warning names the one
         // the follower takes.
         let checks = checks(Ok(&heard), 0, 5, true);
@@ -791,7 +791,7 @@ mod tests {
         assert!(
             checks[0]
                 .summary
-                .contains("none as a follower takes a master"),
+                .contains("none as a follower takes a leader"),
             "{:?}",
             checks[0]
         );
@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn two_masters_announcing_throughout_is_a_warning() {
+    fn two_leaders_announcing_throughout_is_a_warning() {
         let mut heard = Heard::default();
         for seq in 0..2 {
             heard.record(
@@ -853,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn masters_only_on_another_domain_fail_and_name_it() {
+    fn leaders_only_on_another_domain_fail_and_name_it() {
         let mut heard = Heard::default();
         twice(
             &mut heard,
@@ -864,7 +864,7 @@ mod tests {
         );
         let checks = checks(Ok(&heard), 0, 5, true);
         assert_eq!(checks[0].status, Status::Fail);
-        assert!(checks[0].summary.contains("masters on domain 1"));
+        assert!(checks[0].summary.contains("leaders on domain 1"));
         assert!(checks[0].fix.as_deref().unwrap().contains("--domain 1"));
     }
 
@@ -953,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn the_masters_time_is_compared_one_step_and_two_step() {
+    fn the_leaders_time_is_compared_one_step_and_two_step() {
         let mut heard = Heard::default();
         let flags = FLAG_PTP_TIMESCALE | FLAG_UTC_OFFSET_VALID;
         twice(
@@ -963,7 +963,7 @@ mod tests {
             announce(id(1), 249),
             1,
         );
-        // One-step: origin 10 s, arrival 9.999 s: the master is 1 ms ahead.
+        // One-step: origin 10 s, arrival 9.999 s: the leader is 1 ms ahead.
         let mut sync = header(0, id(1), 2, 0);
         sync.message_type = ptp::SYNC;
         heard.record(
@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn a_traceable_master_a_second_off_a_synchronised_clock_warns() {
+    fn a_traceable_leader_a_second_off_a_synchronised_clock_warns() {
         let mut heard = Heard::default();
         let flags = FLAG_PTP_TIMESCALE | FLAG_TIME_TRACEABLE;
         twice(

@@ -27,17 +27,17 @@ What Anyway Stream bounds:
 - A sample rate above 384 kHz is refused, and a stream's receive ring is
   capped at 64 MiB; every table the network fills is bounded.
 - Names from the network are escaped before they are printed.
-- A master that announces but sends no Sync is dropped and barred.
+- A leader that announces but sends no Sync is dropped and barred.
 - PTP is heard only from the interface it runs on (Linux and macOS; not
   checked on Windows), and with `--ptp-on-link-only` only from that
   interface's subnets or link-local addresses; at most 512 Syncs and 512
-  exact copies a second from the master are measured, from a steadily
+  exact copies a second from the leader are measured, from a steadily
   refilled bucket; a path delay is bounded, and
   a large change of it is said and relocked on; a grandmaster change is
   taken at most once in 10 s; Delay_Reqs are answered at a bounded rate.
   PTP is unauthenticated: a host on the network that sends Syncs under
   the grandmaster's identity can pull the time given. Anyway Stream does not
-  prevent this; it says when the master looks contested.
+  prevent this; it says when the leader looks contested.
 - A clock that serves by address (`--ptp-unicast-serve`, off by default)
   sends beyond its own link only to addresses you listed. PTP has no proof
   of address, so somebody can ask in another machine's name:
@@ -82,16 +82,16 @@ What Anyway Stream bounds:
   `--ptp-on-link-only` is given. Its Delay_Resps are limited as a serving
   clock's are, on a count of its own. The computer itself then stands in both
   networks: what else on it listens on every interface can be reached from both.
-- A clock that may serve takes the role from the master it follows,
-  when that master announces worse, only at its second worse Announce in
+- A clock that may serve takes the role from the leader it follows,
+  when that leader announces worse, only at its second worse Announce in
   a row: one stray or forged worse Announce changes nothing (SMPTE ER 1009
   5.11).
 - Counters a host can watch for the attacks SMPTE ER 1009 5.4 to 5.7
   describe (`ClockStatus`): Delay_Reqs sent and those left unanswered
   for 1 s (`delay_reqs_sent`, `delay_resps_missing`), Syncs and
-  Announces from the master followed (`master_syncs`, `master_announces`)
-  beside the intervals it states (`master_sync_log_interval`,
-  `master_announce_log_interval`). A Sync rate well over the stated one
+  Announces from the leader followed (`leader_syncs`, `leader_announces`)
+  beside the intervals it states (`leader_sync_log_interval`,
+  `leader_announce_log_interval`). A Sync rate well over the stated one
   is a sign of forged Syncs; nothing here acts on it.
 
 Two opt-in controls, off by default because each can stop a real
@@ -104,22 +104,22 @@ clock leads by default):
   ER 1009 5.2 and 5.11). An Announce naming any other grandmaster is
   refused: that clock never qualifies, is not followed, and does not keep
   this clock from serving. This clock's own identity always counts as
-  listed. A master followed that names an unlisted grandmaster twice in a
+  listed. A leader followed that names an unlisted grandmaster twice in a
   row, or that a new list leaves out, is left. Refusals are said
   (`PtpEvent::GrandmasterRefused`, at most once a minute per identity and
   8 a minute in all) and listed (`ClockStatus::refused_grandmasters`, up
   to 8 heard in the last minute), so the tables stay bounded. What it
   does not do: an Announce is not authenticated, so a host that forges
   Announces naming a listed grandmaster (or sends Syncs under its
-  master's identity) is not stopped by the list. A better clock added
+  leader's identity) is not stopped by the list. A better clock added
   later is not followed until it is listed.
 - **A step guard** (`PtpConfig::max_step_ns`, `PtpService::set_max_step`,
   `anyway --ptp-max-step <MS>`; against delay and replay, SMPTE ER 1009
   5.12). While the grandmaster's identity stays the same, a change in its
   time beyond the limit is held, not followed: the time given before runs
-  on at the master's rate (holdover), `PtpEvent::StepHeld` is said once,
+  on at the leader's rate (holdover), `PtpEvent::StepHeld` is said once,
   and `ClockStatus::step_held` stands until the host accepts the step
-  (`PtpService::accept_step`), the master's time comes back within the
+  (`PtpService::accept_step`), the leader's time comes back within the
   limit, the guard is turned off, or the grandmaster changes (a new
   grandmaster is followed as ever). What it does not do: a forger who
   moves the time by less than the limit, or slowly, is followed, and a
@@ -171,7 +171,7 @@ signs that nobody signs. What a stranger can do with it:
   description names no source and nothing came yet, it answers whoever sends it
   a report, a datagram no longer for each, one a second at most.
 
-What it does not stop: a forged Announce of a better master will be
+What it does not stop: a forged Announce of a better leader will be
 followed, and forged audio sent to a stream's address will be played. Do
 not run it on an untrusted or public network. The readers, the limits and
 what a hostile host can still do are in

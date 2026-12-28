@@ -271,7 +271,7 @@ fn two_ways_to_one_clock_and_the_first_is_half_dead() {
             assert!(seen.wrong_s < 3.0, "{how}: {seen:?}");
             // The two do not take turns.
             assert_eq!(net.see(600.0).without_s, 0.0, "{how}");
-            assert_eq!(net.client.status().master_contested, 0);
+            assert_eq!(net.client.status().leader_contested, 0);
         }
     }
 }

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! The subset of MIKEY (RFC 3830) that carries a protected stream's
-//! master key to its receivers: the pre-shared key method (3.1), one way
+//! root key to its receivers: the pre-shared key method (3.1), one way
 //! (no verification message), one message shape, built and read with no
 //! I/O and no clock of its own (the caller gives the time).
 //!
@@ -21,12 +21,12 @@
 //!   derivation rate 0: `AEAD_AES_128_GCM`, the transform of the parent
 //!   module.
 //! * KEMAC (6.2): one key data sub-payload (6.13) of type TEK+SALT, KV
-//!   Null, holding the master key and master salt, encrypted with AES-CM
+//!   Null, holding the root key and root salt, encrypted with AES-CM
 //!   (4.2.3) under keys derived from the pre-shared key (4.1.4), then
 //!   HMAC-SHA-1-160 over the whole message (4.2.4, 5.2).
 //!
 //! A sender builds a new message, with a new CSB ID, RAND and T, for each
-//! announcement, carrying the same master key: a receiver that missed the
+//! announcement, carrying the same root key: a receiver that missed the
 //! first can read any later one. (An update message, 4.5, could not be
 //! read by such a late joiner.)
 //!
@@ -65,7 +65,7 @@ use zeroize::Zeroize;
 
 use super::base64;
 use super::keyfile::{valid_name, Psk, MAX_NAME_LEN};
-use super::{aes_cm_keystream, MasterKey, MASTER_KEY_LEN, MASTER_SALT_LEN};
+use super::{aes_cm_keystream, RootKey, ROOT_KEY_LEN, ROOT_SALT_LEN};
 
 /// The longest message built or read, in bytes: the message built with
 /// the longest key name is 197.
@@ -113,7 +113,7 @@ const SALT_KEY: u32 = 0x29B8_8916;
 /// HMAC-SHA-1-160's length (RFC 3830 4.2.4, Table 6.2.b).
 const MAC_LEN: usize = 20;
 /// The key data sub-payload's length: head, key, salt length, salt.
-const KEY_DATA_LEN: usize = 4 + MASTER_KEY_LEN + 2 + MASTER_SALT_LEN;
+const KEY_DATA_LEN: usize = 4 + ROOT_KEY_LEN + 2 + ROOT_SALT_LEN;
 
 /// The SRTP policy this build sends: (type, length, value) of RFC 3830
 /// 6.10.1, with RFC 7714 14.3's AES-GCM (6) and AEAD tag length (20).
@@ -301,12 +301,12 @@ impl Message {
 #[derive(Debug)]
 pub(crate) struct RandomError;
 
-/// Builds a message carrying `master` for the stream `ssrc`, whose
+/// Builds a message carrying `root` for the stream `ssrc`, whose
 /// rollover counter is now `roc`, at NTP time `now`, with a fresh CSB ID
 /// and RAND from the system's random source.
 pub(crate) fn build(
     psk: &Psk,
-    master: &MasterKey,
+    root: &RootKey,
     ssrc: u32,
     roc: u32,
     now: u64,
@@ -317,7 +317,7 @@ pub(crate) fn build(
     getrandom::fill(&mut rand).map_err(|_| RandomError)?;
     Ok(build_with(
         psk,
-        master,
+        root,
         ssrc,
         roc,
         now,
@@ -344,7 +344,7 @@ impl Writer {
 #[allow(clippy::too_many_arguments)]
 fn build_with(
     psk: &Psk,
-    master: &MasterKey,
+    root: &RootKey,
     ssrc: u32,
     roc: u32,
     t: u64,
@@ -383,10 +383,10 @@ fn build_with(
     w.put(&[LAST, 1]);
     w.put(&(KEY_DATA_LEN as u16).to_be_bytes());
     let at = w.len;
-    w.put(&[LAST, 3 << 4, 0, MASTER_KEY_LEN as u8]);
-    w.put(master.key());
-    w.put(&[0, MASTER_SALT_LEN as u8]);
-    w.put(master.salt());
+    w.put(&[LAST, 3 << 4, 0, ROOT_KEY_LEN as u8]);
+    w.put(root.key());
+    w.put(&[0, ROOT_SALT_LEN as u8]);
+    w.put(root.salt());
     let sealed = kemac_cipher(psk, csb_id, rand, t, &mut w.bytes[at..at + KEY_DATA_LEN]);
     debug_assert!(sealed, "KEY_DATA_LEN is within MAX_KEY_DATA");
     w.put(&[1]);
@@ -778,8 +778,8 @@ fn check_policy(params: &[u8]) -> Result<(), Refused> {
                 algorithm = true;
                 Some(6)
             }
-            1 => Some(MASTER_KEY_LEN as u64),
-            4 => Some(MASTER_SALT_LEN as u64),
+            1 => Some(ROOT_KEY_LEN as u64),
+            4 => Some(ROOT_SALT_LEN as u64),
             5 | 6 => Some(0),
             7 | 10 => Some(1),
             20 => Some(super::TAG_LEN as u64),
@@ -803,8 +803,8 @@ pub(crate) struct Keyed {
     pub(crate) ssrc: u32,
     /// The stream's rollover counter when the message was built.
     pub(crate) roc: u32,
-    /// The stream's master key and salt.
-    pub(crate) master: MasterKey,
+    /// The stream's root key and salt.
+    pub(crate) root: RootKey,
     /// The message's CSB ID.
     pub(crate) csb_id: u32,
     /// The message's timestamp.
@@ -1018,14 +1018,14 @@ impl MikeyReceiver {
         }
         let shape = data[0] == LAST
             && data[1] == 3 << 4
-            && data[2..4] == (MASTER_KEY_LEN as u16).to_be_bytes()
-            && data[20..22] == (MASTER_SALT_LEN as u16).to_be_bytes();
-        let mut key_bytes = [0u8; MASTER_KEY_LEN];
-        let mut salt = [0u8; MASTER_SALT_LEN];
+            && data[2..4] == (ROOT_KEY_LEN as u16).to_be_bytes()
+            && data[20..22] == (ROOT_SALT_LEN as u16).to_be_bytes();
+        let mut key_bytes = [0u8; ROOT_KEY_LEN];
+        let mut salt = [0u8; ROOT_SALT_LEN];
         key_bytes.copy_from_slice(&data[4..20]);
         salt.copy_from_slice(&data[22..34]);
         data.zeroize();
-        let master = MasterKey::from_bytes(&key_bytes, &salt);
+        let root = RootKey::from_bytes(&key_bytes, &salt);
         key_bytes.zeroize();
         salt.zeroize();
         if !shape {
@@ -1043,7 +1043,7 @@ impl MikeyReceiver {
             key,
             ssrc,
             roc,
-            master,
+            root,
             csb_id: p.csb_id,
             t: p.t,
         })

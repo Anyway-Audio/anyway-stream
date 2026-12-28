@@ -13,6 +13,61 @@ under them and stay as written.
 
 ## Unreleased
 
+### Changed: clocks are leader and follower
+
+The old pair of words is gone from every name and text of ours; IEEE 1588's
+own roles are timeTransmitter and timeReceiver, as IEEE 1588g has them.
+Nothing changes on the wire, nor in what a clock does.
+
+- `--ptp-unicast-leader` is the option to follow a clock by address.
+  `--ptp-unicast-master` is still taken; the help no longer shows it.
+- `anyway ptp query`, its JSON too, writes `timeReceiverOnly`,
+  `offsetFromTimeTransmitter` and the port states `TIME_TRANSMITTER`,
+  `PRE_TIME_TRANSMITTER` and `TIME_RECEIVER` for `slaveOnly`,
+  `offsetFromMaster`, `MASTER`, `PRE_MASTER` and `SLAVE`. A script that reads
+  them has to be changed.
+- The status line of `anyway ptp sys` has `leader_port=` for `master=`, and
+  other status lines and messages say "leader" (`PTP no leader`).
+- The report of `anyway-bench` has `ptp_follower_leader` for
+  `ptp_follower_master`. Between two machines it still sends the names that
+  0.1.0-beta.17 and before read, and reads both, so versions can be mixed.
+  The lock state it reports is `noleader` where it said `nomaster`; a report
+  about a peer of 0.1.0-beta.17 or before shows the new word too.
+
+**Breaking** in the library, with no alias. `anyway-stream`:
+
+- `ordinary_clock::Role::Master` is `Role::Leader`.
+- `ordinary_clock::PtpEvent::MasterLost` is `LeaderLost`.
+- `ordinary_clock::PtpEvent::MasterContested { master }` is
+  `LeaderContested { leader }`.
+- `ordinary_clock::PtpEvent::AnnounceIntervalDiffers { master, .. }` is `{ leader, .. }`.
+- `ordinary_clock::PtpEvent::UtcOffsetDisputed { masters_s, .. }` is
+  `{ leaders_s, .. }`.
+- `ordinary_clock::ClockConfig::master_capable` is `leader_capable`.
+- `ordinary_clock::ClockConfig::unicast_masters` is `unicast_leaders`.
+- `ordinary_clock::ClockStatus::master_minor_version` is
+  `leader_minor_version`.
+- `ordinary_clock::ClockStatus::master_contested` is `leader_contested`.
+- `ordinary_clock::ClockStatus::master_syncs` is `leader_syncs`.
+- `ordinary_clock::ClockStatus::master_announces` is `leader_announces`.
+- `ordinary_clock::ClockStatus::master_sync_log_interval` is
+  `leader_sync_log_interval`.
+- `ordinary_clock::ClockStatus::master_announce_log_interval` is
+  `leader_announce_log_interval`.
+- `follower::LockState::NoMaster` is `NoLeader`.
+- `follower::Status::master` is `leader`.
+- `follower::Follower::master_contested` is `leader_contested`.
+- `ptp_service::ClockProperty::master` is `leader_port`.
+- `ptp_unicast::MAX_MASTERS` is `MAX_LEADERS`.
+- `ptp_unicast::UnicastMaster` is `UnicastLeader`.
+- `ptp_unicast::UnicastConfig::masters` is `leaders`.
+- `ptp_unicast::UnicastStatus::masters` is `leaders`.
+- `phc_tools::ptp_sys::Leader::master` is `port`.
+
+`anyway-card-bridge`:
+
+- `BridgeError::NoMaster` is `BridgeError::NoLeader`.
+
 ### Added: one clock for two networks
 
 For a computer that stands in two networks (`anyway-stream`, `anyway-cli`).

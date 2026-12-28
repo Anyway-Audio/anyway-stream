@@ -396,7 +396,7 @@ impl Routed {
     fn states(&self) -> Vec<String> {
         let status = self.client.unicast_status(self.now).unwrap();
         status
-            .masters
+            .leaders
             .into_iter()
             .flatten()
             .map(|m| m.to_string())
@@ -404,7 +404,7 @@ impl Routed {
     }
 
     fn state(&self, n: usize) -> UnicastState {
-        self.client.unicast_status(self.now).unwrap().masters[n]
+        self.client.unicast_status(self.now).unwrap().leaders[n]
             .unwrap()
             .state
     }
@@ -417,7 +417,7 @@ impl Routed {
 
 fn config_for(table: &[IpAddr]) -> ClockConfig {
     ClockConfig {
-        unicast_masters: UnicastTable::new(table).unwrap(),
+        unicast_leaders: UnicastTable::new(table).unwrap(),
         ..config(9, false, 0)
     }
 }
@@ -676,9 +676,9 @@ fn time_is_taken_from_the_address_given_only() {
     assert!(moved.abs() < 10_000, "{moved}");
     let status = net.client.unicast_status(net.now).unwrap();
     assert!(status.from_strangers > 80);
-    let master = status.masters[0].unwrap();
-    assert_eq!(master.elsewhere, Some(IpAddr::V4(STRANGER)));
-    assert!(master.to_string().contains("203.0.113.5"), "{master}");
+    let leader = status.leaders[0].unwrap();
+    assert_eq!(leader.elsewhere, Some(IpAddr::V4(STRANGER)));
+    assert!(leader.to_string().contains("203.0.113.5"), "{leader}");
 
     // The whole way masked, as by a router that puts its own address in:
     // no lock, and it says why.
@@ -687,8 +687,8 @@ fn time_is_taken_from_the_address_given_only() {
     net.masked = Some(STRANGER);
     net.run(20.0);
     assert!(!net.client.status().locked());
-    let master = net.client.unicast_status(net.now).unwrap().masters[0].unwrap();
-    assert_eq!(master.elsewhere, Some(IpAddr::V4(STRANGER)));
+    let leader = net.client.unicast_status(net.now).unwrap().leaders[0].unwrap();
+    assert_eq!(leader.elsewhere, Some(IpAddr::V4(STRANGER)));
 }
 
 #[test]
@@ -918,7 +918,7 @@ fn management_is_answered_to_the_table_and_the_own_subnet_only() {
 fn a_clock_given_addresses_never_leads_and_never_hears_a_group() {
     let clock = OrdinaryClock::new(
         ClockConfig {
-            unicast_masters: UnicastTable::new(&[IpAddr::V4(FIRST)]).unwrap(),
+            unicast_leaders: UnicastTable::new(&[IpAddr::V4(FIRST)]).unwrap(),
             ..config(9, true, 1)
         },
         ClockModel::fixed(0, 0),
@@ -950,7 +950,7 @@ fn two_addresses_of_one_clock_are_one_clock() {
     net.locks_to(0, 6.0);
     net.run(30.0);
     assert_eq!(net.state(1), UnicastState::SameClockAs(IpAddr::V4(FIRST)));
-    assert_eq!(net.client.status().master_contested, 0);
+    assert_eq!(net.client.status().leader_contested, 0);
     assert!(net.servers[1].requests.iter().all(|r| r.1 == ptp::ANNOUNCE));
     // The first way fails: the other is used, and the lock is kept or
     // soon won back.
@@ -1036,7 +1036,7 @@ fn the_st_2059_2_profile_is_followed_by_address() {
 
 #[test]
 fn a_table_takes_one_machine_an_entry() {
-    use crate::ptp_unicast::{UnicastAddressError as E, MAX_MASTERS};
+    use crate::ptp_unicast::{UnicastAddressError as E, MAX_LEADERS};
     let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
     let six: IpAddr = "2001:db8::1".parse().unwrap();
     assert_eq!(UnicastTable::new(&[six]), Err(E::Ipv6(six)));
@@ -1046,7 +1046,7 @@ fn a_table_takes_one_machine_an_entry() {
     let same = v4(192, 0, 2, 1);
     assert_eq!(UnicastTable::new(&[same, same]), Err(E::Twice(same)));
     let many: Vec<IpAddr> = (1..=9).map(|n| v4(192, 0, 2, n)).collect();
-    assert!(UnicastTable::new(&many[..MAX_MASTERS]).is_ok());
+    assert!(UnicastTable::new(&many[..MAX_LEADERS]).is_ok());
     assert!(matches!(UnicastTable::new(&many), Err(E::TooMany { .. })));
     assert!(UnicastTable::default().is_empty());
 }

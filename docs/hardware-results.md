@@ -28,7 +28,7 @@ computers running Anyway Stream (a Linux laptop and two Raspberry Pi 5)
 handed the clock between them in a PTP domain of their own on a shared
 switch: one served and the other two followed it; when it stopped,
 another took over carrying the time on, and the third followed the new
-master with one slew of about 10 µs and locked again. The same run with
+leader with one slew of about 10 µs and locked again. The same run with
 the three at a mix of PTP 2.0 and 2.1 passed too. Not yet: an hour of the adapter playing
 our stream, any other device, a
 RAVENNA device, a stream sent from macOS played by the adapter. A stream

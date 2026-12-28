@@ -120,12 +120,12 @@ impl VirtualClock {
 pub struct Leader {
     /// The grandmaster's identity.
     pub grandmaster: ClockIdentity,
-    /// The port of the master followed (the grandmaster's, or a boundary
+    /// The port of the leader followed (the grandmaster's, or a boundary
     /// clock's).
-    pub master: PortIdentity,
+    pub port: PortIdentity,
     /// What its Announce says of its time.
     pub quality: GrandmasterQuality,
-    /// The path delay to the master, ns.
+    /// The path delay to the leader, ns.
     pub path_delay_ns: Option<i64>,
 }
 
@@ -345,7 +345,7 @@ pub struct PtpSysStatus {
     pub actions: Vec<Action>,
     /// Why the last tick had no reading, if it had none.
     pub no_reading: Option<NoReading>,
-    /// Times the leader (grandmaster or master port) changed, each
+    /// Times the leader (grandmaster or leader port) changed, each
     /// restarting the servo.
     pub leader_changes: u64,
 }
@@ -398,7 +398,7 @@ impl PtpSys {
             sync: SysSync::new(cfg, freq),
             trust,
             copy: observe.then(VirtualClock::default),
-            follower: LockState::NoMaster,
+            follower: LockState::NoLeader,
             leader: None,
             system_offset_ns: None,
             actions: Vec::new(),
@@ -488,7 +488,7 @@ impl PtpSys {
     /// The reading to hand to [`PtpSys::take`] at `clocks`, from what the
     /// follower gives (`followed`, which is remembered for the status), or
     /// why there is none. Also measures the real system clock's offset
-    /// from the leader. A new leader (another grandmaster or master port)
+    /// from the leader. A new leader (another grandmaster or leader port)
     /// restarts the servo, so that its first decision may step
     /// ([`SysSync::restart`]). The same rules hold observing, for what
     /// the servo would do; the real offset is measured whatever they say.
@@ -499,7 +499,7 @@ impl PtpSys {
     ) -> Result<Reading, NoReading> {
         self.follower = followed.state;
         if let (Some(was), Some(now)) = (self.leader, followed.leader) {
-            if (was.grandmaster, was.master) != (now.grandmaster, now.master) {
+            if (was.grandmaster, was.port) != (now.grandmaster, now.port) {
                 self.sync.restart();
                 self.leader_changes += 1;
             }
@@ -689,7 +689,7 @@ mod tests {
         let clock = ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, 0, 1]);
         Leader {
             grandmaster: clock,
-            master: PortIdentity { clock, port: 1 },
+            port: PortIdentity { clock, port: 1 },
             quality: quality(ptp_timescale),
             path_delay_ns: Some(40_000),
         }
@@ -936,7 +936,7 @@ mod tests {
         assert_eq!(ptp.reading(&unlocked, &at(S, S)), Err(NoReading::NotLocked));
         let none = Followed {
             model: None,
-            state: LockState::NoMaster,
+            state: LockState::NoLeader,
             leader: None,
         };
         assert_eq!(ptp.reading(&none, &at(S, S)), Err(NoReading::NotLocked));
@@ -1097,7 +1097,7 @@ mod tests {
         let other = |f: &mut Followed| {
             let l = f.leader.as_mut().unwrap();
             l.grandmaster = ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, 0, 2]);
-            l.master.clock = l.grandmaster;
+            l.port.clock = l.grandmaster;
         };
         assert_eq!(Trust::default().max_step_ns, 1e9);
         for rogue in [false, true] {
@@ -1216,7 +1216,7 @@ mod tests {
             let (steps, why) = follow(&mut p, &mut err, (2, 30), years, |f| {
                 let l = f.leader.as_mut().unwrap();
                 l.grandmaster = ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, 0, 2]);
-                l.master.clock = l.grandmaster;
+                l.port.clock = l.grandmaster;
             });
             assert_eq!(why, Some(NoReading::StepRefused), "{servo:?}");
             assert!(steps.iter().all(|s| s.abs() < S), "{servo:?}: {steps:?}");
@@ -1343,7 +1343,7 @@ mod tests {
         // The leader lost: unsynchronised from the first failed reading.
         let none = Followed {
             model: None,
-            state: LockState::NoMaster,
+            state: LockState::NoLeader,
             leader: None,
         };
         tick(&mut p, &none, &at(4_000 * S, 4_000 * S), 4_000 * S);
@@ -1393,7 +1393,7 @@ mod tests {
             if other {
                 let l = f.leader.as_mut().unwrap();
                 l.grandmaster = ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, 0, 2]);
-                l.master.clock = l.grandmaster;
+                l.port.clock = l.grandmaster;
             }
             for a in tick(&mut p, &f, &at(local, local + err.round() as i64), local) {
                 match a {

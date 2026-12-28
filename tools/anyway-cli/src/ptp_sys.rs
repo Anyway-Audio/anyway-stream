@@ -296,7 +296,7 @@ mod linux {
 
     fn follower(state: LockState) -> &'static str {
         match state {
-            LockState::NoMaster => "no-leader",
+            LockState::NoLeader => "no-leader",
             LockState::Locking => "locking",
             LockState::Locked => "locked",
             _ => "other",
@@ -322,11 +322,11 @@ mod linux {
     /// `system_offset_ns` the real system clock's, however steered.
     pub fn line(t: f64, s: &PtpSysStatus) -> String {
         let sys = &s.sys;
-        let (leader, master, class, accuracy, timescale, leader_utc, delay, traceable) =
+        let (leader, leader_port, class, accuracy, timescale, leader_utc, delay, traceable) =
             match &s.leader {
                 Some(l) => (
                     l.grandmaster.to_string(),
-                    format!("{}/{}", l.master.clock, l.master.port),
+                    format!("{}/{}", l.port.clock, l.port.port),
                     l.quality.clock_class.to_string(),
                     format!("0x{:02x}", l.quality.clock_accuracy),
                     if l.quality.ptp_timescale {
@@ -360,7 +360,7 @@ mod linux {
             };
         format!(
             "t={t:.3} mode={} state={} follower={} offset_ns={} system_offset_ns={} mean_ns={} \
-             std_ns={} freq_ppb={:.3} {}={} delay_ns={delay} leader={leader} master={master} \
+             std_ns={} freq_ppb={:.3} {}={} delay_ns={delay} leader={leader} leader_port={leader_port} \
              class={class} accuracy={accuracy} traceable={traceable} timescale={timescale} \
              leader_utc_offset={leader_utc} utc_offset={} utc_offset_source={} readings={} \
              steps={} failures={} passed_over={} leader_changes={} no_reading={}",

@@ -51,8 +51,8 @@ checks are those under "The checks, in order".
 | 3.2 The AVIO plays our stream | Pass on the wire. With the laptop sending from the wired adapter and real-time permission, the AVIO played the tone for 302 s, recorded from its USB side: 1000.0000 Hz, -20.00 dBFS, THD+N -129.5 dB on both channels, with no silences or steps. The sender followed the AVIO's clock with 6 to 9 µs of jitter; in those five minutes six packets left 0.26 to 0.46 ms late and the rest within 0.25 ms. Dante Controller was not watching (it needs the one wired adapter), so its latency figures and warnings were not read; the AVIO took the stream up by itself because it was sent to the address it had subscribed to over Wi-Fi (`--dest`). Not over Wi-Fi: with the laptop sending over Wi-Fi, the AVIO played the tone on both channels, recorded from its USB side, but in pieces: about a quarter to a half of the recording was silence, most of it holes of 1 to 5 ms and a few of over 100 ms. The AVIO allowed 2 ms; Dante Controller showed the packets taking 19.8 ms on average and 174 ms at most. So a stream sent over Wi-Fi does not suit a Dante receiver. |
 | 3.3 An hour of 3.2 | Not passed. A run was stopped at 20 minutes: the AVIO played the tone but dropped 1 or 2 ms of it 286 times (about 450 ms in all), because the sender now and then sent two packets about 2 ms late and the AVIO allows 2 ms. The cause is outside Anyway Stream, in this laptop's display driver; see "Known problems". |
 | 4.1 Grandmaster-capable at the default priority | Pass. Stays a follower of the AVIO. |
-| 4.2 Grandmaster at priority 100 | The AVIO follows an outside PTPv2 master: once Anyway Stream took over, the AVIO's own announcement named Anyway Stream's clock, and its stream, received for 30 s on that clock, lost nothing (29,977 packets). Anyway Stream's identity was the same in three runs. When Anyway Stream stopped, the AVIO was grandmaster again within about 20 s. |
-| 4.3 Pull the AVIO's cable | Pass. With the cable out for 10 s the sender said "PTP no master" for 19 s, was locking for 2 s, then locked again (jitter 4 to 5 µs); it kept sending throughout, with no resync and no restart. The AVIO's output was silent for 21.1 s and then played the tone again by itself, clean for the 66 s recorded after. |
+| 4.2 Grandmaster at priority 100 | The AVIO follows an outside PTPv2 leader: once Anyway Stream took over, the AVIO's own announcement named Anyway Stream's clock, and its stream, received for 30 s on that clock, lost nothing (29,977 packets). Anyway Stream's identity was the same in three runs. When Anyway Stream stopped, the AVIO was grandmaster again within about 20 s. |
+| 4.3 Pull the AVIO's cable | Pass. With the cable out for 10 s the sender said that it heard no leader for 19 s, was locking for 2 s, then locked again (jitter 4 to 5 µs); it kept sending throughout, with no resync and no restart. The AVIO's output was silent for 21.1 s and then played the tone again by itself, clean for the 66 s recorded after. |
 | The PipeWire sound card (`send --card`) on the AVIO's clock | Pass; see `linux-sound-card.md`. The AVIO plays what a program plays into the card: clean for 2 minutes, and for 5 minutes but for one 5 ms silence, cause not known. |
 
 ## Known problems
@@ -138,7 +138,7 @@ session, on the wired interface's zone:
     sudo firewall-cmd --add-protocol=igmp        # or a stream stops after about a minute
 
 (Without `--permanent` these last until the firewall reloads or the
-computer restarts; after a restart `send` says there is no PTP master.) If a step
+computer restarts; after a restart `send` says there is no PTP leader.) If a step
 below hears nothing, check this first, then IGMP snooping on the switch.
 
 The IGMP line is needed even where the ports are open, Fedora
@@ -208,7 +208,7 @@ capture of both announcements for comparison:
 | # | Do | What we learn |
 |---|---|---|
 | 4.1 | `anyway ptp --grandmaster --interface A` | Anyway Stream should stay a follower: the AVIO (priority 249) outranks the default 254. |
-| 4.2 | `anyway ptp --grandmaster --priority1 100 --interface A` | Whether the AVIO follows an outside PTPv2 master (watch Clock Status in Dante Controller). Either answer is a result. Anyway Stream's identity should come from the adapter's hardware address and be the same every run. |
+| 4.2 | `anyway ptp --grandmaster --priority1 100 --interface A` | Whether the AVIO follows an outside PTPv2 leader (watch Clock Status in Dante Controller). Either answer is a result. Anyway Stream's identity should come from the adapter's hardware address and be the same every run. |
 | 4.3 | With 3.2 running, pull the AVIO's network cable for 10 s. | Anyway Stream reports it, relocks, and carries on without a restart. |
 | 4.4 | 4.2 with the default `--ptp-minor-version 1` (IEEE 1588-2019 headers) | Whether the AVIO still follows when every message says PTP 2.1. Then 3.2 at the default (Anyway Stream following the AVIO): the status line should read `(v2.0)` for the AVIO's version, and the AVIO should answer Anyway Stream's Delay_Req. If either fails, 2.1 goes back off by default. Both checks done and met (record: Linux, Anyway Stream sent 600 s and a Pi running Anyway Stream received it, 0 lost, and Anyway Stream received an AVIO stream 600 s at 2.1, 0 lost, 0 late, the AVIO's grandmaster answering its 2.1 Delay_Reqs; macOS 27.3, receive and send 600 s each at 2.1, 0 lost, one lock, path delay measured; Dante AVIOs followed Anyway Stream serving at 2.1). Other makers' gear at 2.1 is untested. |
 

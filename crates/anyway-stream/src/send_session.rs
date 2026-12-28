@@ -840,7 +840,7 @@ impl fmt::Display for SendError {
                 "{why}. In fragments it would not keep to SMPTE ST 2110-10 clause 6.3"
             ),
             SendError::Io(error) => error.fmt(f),
-            SendError::NoLock => f.write_str("the clock is not locked to a PTP master"),
+            SendError::NoLock => f.write_str("the clock is not locked to a PTP leader"),
             SendError::Domain { asked, service } => write!(
                 f,
                 "the stream asks for PTP domain {asked}, and the clock service follows domain {service}"
@@ -2963,7 +2963,7 @@ impl SendSession {
     ///   are counted by [SendSession::held]. Nothing else ends the hold:
     ///   a service locked but not yet acting on the sleep has run no pass
     ///   since the wake and still has the time from before it. If the
-    ///   service never has a time again (its master is gone and it
+    ///   service never has a time again (its leader is gone and it
     ///   may not serve), it holds for good: better than sending a stream
     ///   stamped minutes off;
     /// * free-running, its time moves on by the sleep and the stream is
@@ -4778,7 +4778,7 @@ pub(crate) mod tests {
         );
         assert!(describe_traceable(Some(quality), false));
         assert!(!describe_traceable(Some(quality), true), "named when asked");
-        assert!(!describe_traceable(None, false), "no master followed");
+        assert!(!describe_traceable(None, false), "no leader followed");
         quality.clock_accuracy = 0xfe;
         assert!(!describe_traceable(Some(quality), false));
     }
@@ -5487,7 +5487,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(
             SendError::NoLock.to_string(),
-            "the clock is not locked to a PTP master"
+            "the clock is not locked to a PTP leader"
         );
         assert_eq!(
             SendError::Domain {
