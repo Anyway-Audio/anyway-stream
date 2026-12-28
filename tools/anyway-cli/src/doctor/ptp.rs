@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 use anyway_stream::follower::Follower;
-use anyway_stream::proto::ptp::{self, Announce, ClockIdentity, Message, PortIdentity};
+use anyway_stream::proto::ptp::{self, Announce, ClockIdentity, Message, PortIdentity, PtpError};
+use anyway_stream::ptp_condition::{wrong_date, EthernetHeard, EthernetLook, Reason};
 
 use super::report::{Check, Status};
 
@@ -98,6 +99,11 @@ pub(crate) struct Heard {
     /// their correction.
     pending: Vec<((u8, ClockIdentity, u16), i64, i64)>,
     pub(crate) unreadable: u32,
+    /// Messages of PTP version 1, which Dante devices use among themselves.
+    pub(crate) version_1: u32,
+    /// What came straight over Ethernet, and whether that was looked for.
+    pub(crate) ethernet: EthernetHeard,
+    pub(crate) ethernet_look: EthernetLook,
     pub(crate) not_kept: u32,
 }
 
@@ -113,9 +119,16 @@ impl Heard {
         run_ns: i64,
         dscp: Option<u8>,
     ) {
-        let Ok((header, message)) = ptp::parse(buf) else {
-            self.unreadable += 1;
-            return;
+        let (header, message) = match ptp::parse(buf) {
+            Ok(parsed) => parsed,
+            Err(PtpError::UnsupportedVersion(1)) => {
+                self.version_1 += 1;
+                return;
+            }
+            Err(_) => {
+                self.unreadable += 1;
+                return;
+            }
         };
         let minor = buf[1] >> 4;
         // The follower is given every message, kept or not, at this
@@ -218,6 +231,28 @@ impl Heard {
     pub(crate) fn leader(&self, domain: u8) -> Option<(ClockIdentity, Announce)> {
         let status = self.selection.0.get(&domain)?.status();
         Some((status.leader?.clock, status.announce?))
+    }
+}
+
+impl Heard {
+    /// Why nobody leads although something is heard: what a running clock
+    /// says of the same (`anyway ptp status`).
+    fn beside(&self, domain: u8, seconds: u64) -> Option<Reason> {
+        let mut clocks = self.clocks.iter();
+        let sends = clocks.find(|((d, _), c)| *d == domain && c.syncs > 2 && c.announces == 0);
+        if let Some(((_, clock), _)) = sends {
+            return Some(Reason::SyncNoAnnounce {
+                clock: *clock,
+                seconds: seconds as u32,
+            });
+        }
+        if self.version_1 > 0 {
+            Some(Reason::OnlyVersion1)
+        } else if self.ethernet.ptp_ns.is_some() {
+            Some(Reason::OnlyEthernet)
+        } else {
+            self.ethernet.gptp_ns.map(|_| Reason::OnlyGptp)
+        }
     }
 }
 
@@ -380,6 +415,15 @@ fn leader_check(heard: &Heard, domain: u8, seconds: u64) -> Check {
             );
         }
         if others.is_empty() {
+            if let Some(reason) = heard.beside(domain, seconds) {
+                return Check::new("ptp", Status::Warn, reason.sentence())
+                    .details(details)
+                    .fix(reason.next_step());
+            }
+            if heard.ethernet_look == EthernetLook::NotPermitted {
+                let reason = Reason::EthernetNotLooked;
+                details.push(format!("{} {}", reason.sentence(), reason.next_step()));
+            }
             return Check::new(
                 "ptp",
                 Status::Warn,
@@ -637,6 +681,11 @@ pub(crate) fn time_lines(
             ""
         }
     ));
+    let by_ns = (system_synchronised == Some(true)).then_some(offset);
+    let theirs = super::tai_now_ns().saturating_add(offset);
+    let date = wrong_date(theirs, by_ns, traceable);
+    let date = date.filter(|reason| !matches!(reason, Reason::LeaderOff { .. }));
+    lines.extend(date.as_ref().map(Reason::sentence));
     if traceable
         && flags & FLAG_PTP_TIMESCALE != 0
         && system_synchronised == Some(true)
@@ -648,11 +697,14 @@ pub(crate) fn time_lines(
              is wrong"
                 .into(),
         );
-        fix = Some(
-            "check the grandmaster's time source, and this machine's time service; audio does \
-             not need the two to agree, but recordings' timestamps and ST 2059 alignment do"
-                .into(),
-        );
+        fix = Some(date.map_or_else(
+            || {
+                "check the grandmaster's time source, and this machine's time service; audio does \
+                 not need the two to agree, but recordings' timestamps and ST 2059 alignment do"
+                    .into()
+            },
+            |reason| reason.next_step(),
+        ));
     }
     (status, lines, fix)
 }
@@ -714,6 +766,48 @@ mod tests {
             let run_ns = i64::from(k) * 1_000_000_000;
             heard.record(from, &bytes(header, message, minor), 0, run_ns, None);
         }
+    }
+
+    /// Something is heard and nobody leads: said as a running clock says it.
+    #[test]
+    fn what_cannot_be_followed_is_named_as_a_running_clock_names_it() {
+        let checked = |heard: &Heard| {
+            let check = leader_check(heard, 0, 12);
+            assert_eq!(check.status, Status::Warn);
+            (check.summary, check.fix.unwrap(), check.details)
+        };
+        let said = |reason: Reason| (reason.sentence(), reason.next_step());
+        let mut heard = Heard::default();
+        // PTP version 1: the first two octets are 0 and 1.
+        let old = [&[0u8, 1, 0, 1][..], &[0; 120]].concat();
+        heard.record(from(1), &old, 0, 0, None);
+        assert_eq!((heard.version_1, heard.unreadable), (1, 0));
+        let (summary, fix, _) = checked(&heard);
+        assert_eq!((summary, fix), said(Reason::OnlyVersion1));
+        heard.version_1 = 0;
+        heard.ethernet.gptp_ns = Some(1);
+        let (summary, fix, _) = checked(&heard);
+        assert_eq!((summary, fix), said(Reason::OnlyGptp));
+        heard.ethernet.ptp_ns = Some(1);
+        assert_eq!(checked(&heard).0, Reason::OnlyEthernet.sentence());
+        // Not looked for: known to be not known.
+        heard.ethernet = EthernetHeard::default();
+        heard.ethernet_look = EthernetLook::NotPermitted;
+        let (summary, _, details) = checked(&heard);
+        assert!(summary.contains("no PTP leader heard"));
+        assert!(details[0].starts_with(&Reason::EthernetNotLooked.sentence()));
+        // Syncs of a clock that never announces.
+        for k in 0..5u16 {
+            let mut sync = header(0, id(1), k, 0);
+            sync.message_type = ptp::SYNC;
+            let sync = bytes(sync, Message::Sync { origin_ns: 0 }, 0);
+            heard.record(from(1), &sync, 0, i64::from(k) * 125_000_000, None);
+        }
+        let reason = Reason::SyncNoAnnounce {
+            clock: id(1),
+            seconds: 12,
+        };
+        assert_eq!(checked(&heard).0, reason.sentence());
     }
 
     #[test]

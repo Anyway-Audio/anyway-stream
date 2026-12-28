@@ -1175,24 +1175,37 @@ fn of_the_date(facts: &Facts, state: State, found: &mut Found) {
             found.add(Reason::UtcOffsetWrong { said, here });
         }
     }
-    let seconds = facts.leaders_time_ns.map(|ns| ns.div_euclid(S));
-    if let Some(seconds) = seconds.filter(|seconds| *seconds < YEAR_2000_S) {
-        found.add(Reason::Leader1970 {
+    let by_ns = facts.difference.map(|(ns, _)| ns);
+    let date = facts
+        .leaders_time_ns
+        .and_then(|ns| wrong_date(ns, by_ns, quality.time_traceable));
+    match date {
+        Some(reason) => found.add(reason),
+        None if by_ns.is_none() => found.add(Reason::TimeNotCompared),
+        None => {}
+    }
+}
+
+/// What is wrong with a leader's date, if that can be said: `leaders_time_ns`
+/// is its time (ns since 1970, TAI), `by_ns` that less this computer's, where
+/// the computer's clock is known to be kept to UTC, and `traceable` whether
+/// the leader calls its time true.
+pub fn wrong_date(leaders_time_ns: i64, by_ns: Option<i64>, traceable: bool) -> Option<Reason> {
+    let seconds = leaders_time_ns.div_euclid(S);
+    if seconds < YEAR_2000_S {
+        return Some(Reason::Leader1970 {
             year: 1970 + seconds.div_euclid(31_556_952),
         });
-        return;
     }
-    let Some((by_ns, _)) = facts.difference else {
-        found.add(Reason::TimeNotCompared);
-        return;
-    };
-    let near = |seconds: i64| (by_ns + seconds * S).abs() < S / 2;
+    let by_ns = by_ns?;
+    let near = |seconds: i64| by_ns.saturating_add(seconds * S).saturating_abs() < S / 2;
     if near(37) {
-        found.add(Reason::Leader37 { seconds: 37 });
+        Some(Reason::Leader37 { seconds: 37 })
     } else if near(36) {
-        found.add(Reason::Leader36 { seconds: 36 });
-    } else if by_ns.abs() >= TIME_OFF_NS && quality.time_traceable {
-        found.add(Reason::LeaderOff { by_ns });
+        Some(Reason::Leader36 { seconds: 36 })
+    } else {
+        let off = traceable && by_ns.saturating_abs() >= TIME_OFF_NS;
+        off.then_some(Reason::LeaderOff { by_ns })
     }
 }
 

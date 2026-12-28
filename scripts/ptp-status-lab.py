@@ -338,25 +338,39 @@ def good_with_ptp4l(rig):
     check(rig.status("--leader", "00-00-00-FF-FE-00-00-01")[0] == 3, "another leader asked for")
     check(rig.status("--for", "time-of-day")[0] == 3, "the time of day is not set here")
     check('state="locked"} 1' in text_of(rig, "--metrics"), "metrics")
+    time.sleep(1)
     log = open("/tmp/anyway.log").read()
     check("Ready for audio." in log and "Locked. It follows" in log, log)
     return f"ready {took:.1f} s after the start\n" + text_of(rig)
 
 
+def cpu_ms(pid):
+    """The processor time each thread of `pid` has used, ms."""
+    used = {}
+    for task in os.listdir(f"/proc/{pid}/task"):
+        with open(f"/proc/{pid}/task/{task}/comm") as f:
+            name = f.read().strip()
+        with open(f"/proc/{pid}/task/{task}/schedstat") as f:
+            used[name] = used.get(name, 0) + int(f.read().split()[0]) // 10**6
+    return used
+
+
 @case
 def steady_and_nothing_comes_and_goes(rig):
     rig.ptp4l()
-    rig.anyway("--no-serve")
+    clock_program = rig.anyway("--no-serve")
     check(rig.status("--wait", "40")[0] == 0, "not ready")
     _, clock = rig.look()
     last = clock["changes"][-1]["n"]
+    used = cpu_ms(clock_program.pid)
     end = time.monotonic() + 120
     while time.monotonic() < end:
         code, clock = rig.look()
         new = [c for c in clock["changes"] if c["n"] > last]
         check(code == 0 and not new, f"{new} {clock['reasons']}")
         time.sleep(0.5)
-    return "120 s without a change"
+    used = {name: ms - used.get(name, 0) for name, ms in cpu_ms(clock_program.pid).items()}
+    return f"120 s without a change; processor time of each thread meanwhile, ms: {used}"
 
 
 @case
@@ -511,8 +525,9 @@ def peer_unanswered(rig):
 @case
 def way_too_long(rig):
     rig.leader()
-    sh("tc qdisc add dev net root netem delay 12ms; tc qdisc add dev d2 root netem delay 0ms")
-    sh("tc qdisc add dev net-sw root netem delay 12ms")
+    # In the switch, both ways: what a computer holds back itself is stamped
+    # after it.
+    sh("tc qdisc add dev d2 root netem delay 12ms; tc qdisc add dev net-sw root netem delay 12ms")
     rig.anyway("--no-serve")
     until(rig, "way_too_long")
     return text_of(rig)
@@ -603,6 +618,8 @@ def step_held(rig):
     rig.anyway("--no-serve", "--ptp-max-step", "100")
     clock, _ = until(rig, "step_held", 40, after_lock=True)
     check(clock["state"] == "holding", clock["state"])
+    # It is measured against a leader that is not followed.
+    check(clock["offset_ns"] is None and "agreement" not in text_of(rig), clock)
     return text_of(rig)
 
 
@@ -749,7 +766,7 @@ def watch_tells_the_changes(rig):
     rig.children.append(watch)
     check(rig.status("--wait", "30")[0] == 0, "not ready")
     leader.kill()
-    time.sleep(12)
+    time.sleep(17)
     watch.send_signal(signal.SIGINT)
     code = watch.wait(5)
     out = open("/tmp/watch").read()

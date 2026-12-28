@@ -72,7 +72,9 @@ fn state(clock: &Written) -> Option<State> {
 /// way to it.
 fn facts(clock: &Written) -> Vec<String> {
     let mut facts = Vec::new();
-    if let Some(offset_ns) = clock.offset_ns {
+    // Beside a trouble with the time given it would be false comfort.
+    let locked = state(clock) == Some(State::Locked);
+    if let Some(offset_ns) = clock.offset_ns.filter(|_| locked) {
         facts.push(format!(
             "The last time message was {} from the time followed. This is agreement with the \
              leader, not accuracy.",

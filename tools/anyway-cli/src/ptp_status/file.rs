@@ -199,13 +199,10 @@ impl Written {
         let status = &condition.status;
         let following = condition.following();
         let follower = &status.follower;
-        let gives_time = [
-            State::Locked,
-            State::Unsure,
-            State::Adjusting,
-            State::Holding,
-        ]
-        .contains(&condition.state);
+        // Of a clock that runs on alone this would say nothing: it is measured
+        // against the leader that is not followed.
+        let gives_time =
+            [State::Locked, State::Unsure, State::Adjusting].contains(&condition.state);
         let quality = status.grandmaster_quality;
         let id = std::process::id();
         Written {
