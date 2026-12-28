@@ -55,6 +55,7 @@
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod check;
 pub(crate) mod departures;
+pub(crate) mod gate;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 pub(crate) mod service;
@@ -62,7 +63,7 @@ pub mod servo;
 
 pub use departures::DepartureStamps;
 
-pub use service::HardwareStatus;
+pub use service::{CardStep, HardwareStatus};
 
 // The Linux interface's numbers (include/uapi/linux/net_tstamp.h), kept
 // here so that the decisions below build and are tested everywhere.

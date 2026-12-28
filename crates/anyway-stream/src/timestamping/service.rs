@@ -10,6 +10,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use super::gate::Gate;
 use super::servo::{PiConfig, PiServo, Servo, Steer};
 use super::{Capabilities, CardSetting, HardwareTimestamps, PhcMap, Refusal, StampClock, TxKeys};
 use crate::clock::ClockModel;
@@ -144,6 +145,22 @@ pub struct HardwareStatus {
     pub media_from_card: bool,
 }
 
+/// One step of the card's clock ([`crate::ptp_service::PtpService::card_steps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CardStep {
+    /// Its number, from 1: steps in a row have numbers in a row.
+    pub number: u64,
+    /// By how much it moved the clock, ns.
+    pub by_ns: i64,
+    /// The clock's time after it, ns since 1970 as the leader counts them;
+    /// `None` when it could not be read then.
+    pub to_ns: Option<i64>,
+}
+
+/// Steps remembered for whoever asks late.
+const STEPS_KEPT: usize = 32;
+
 fn recover<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -261,6 +278,10 @@ pub(crate) struct Hardware {
     #[cfg(test)]
     between: Between,
     servo: Option<Mutex<Box<dyn Servo>>>,
+    /// Which measurements the servo is given. Locked after it.
+    gate: Mutex<Gate>,
+    /// The last steps, the oldest first.
+    last_steps: Mutex<VecDeque<CardStep>>,
     phc_index: u32,
     rx_filter: AtomicU32,
     one_step_capable: bool,
@@ -345,6 +366,8 @@ impl Hardware {
             #[cfg(test)]
             between: Mutex::new(None),
             servo,
+            gate: Mutex::default(),
+            last_steps: Mutex::default(),
             phc_index: setup.phc_index,
             rx_filter: AtomicU32::new(setup.rx_filter),
             one_step_capable: setup.one_step_capable,
@@ -436,17 +459,35 @@ impl Hardware {
             .clock
             .step_ns(by_ns)
             .and_then(|()| self.clock.set_frequency_ppb(frequency_ppb));
-        self.steps.fetch_add(1, Ordering::Relaxed);
+        let number = self.steps.fetch_add(1, Ordering::Relaxed) + 1;
         self.last_step_ns.store(by_ns, Ordering::Relaxed);
         recover(&self.map).restart();
         recover(&self.arrivals).clear();
-        let ended = self
-            .read_card()
-            .and_then(|map| map.last())
-            .map_or_else(crate::net::local_now_ns, |reading| reading.local_ns);
+        let reading = self.read_card().and_then(|map| map.last());
+        {
+            let mut last = recover(&self.last_steps);
+            if last.len() >= STEPS_KEPT {
+                last.pop_front();
+            }
+            let to_ns = reading.map(|reading| reading.phc_ns);
+            last.push_back(CardStep {
+                number,
+                by_ns,
+                to_ns,
+            });
+        }
+        let ended = reading.map_or_else(crate::net::local_now_ns, |reading| reading.local_ns);
         self.step_ended_ns.store(ended, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         stepped
+    }
+
+    /// The steps numbered above `after`, the oldest first: the last
+    /// [`STEPS_KEPT`] at most.
+    pub(crate) fn steps_after(&self, after: u64) -> Vec<CardStep> {
+        let last = recover(&self.last_steps);
+        let new = last.iter().filter(|step| step.number > after);
+        new.copied().collect()
     }
 
     /// The card clock's generation: steps made so far.
@@ -738,11 +779,19 @@ impl Hardware {
         // The card's clock less the leader's time at the arrival.
         let offset = raw
             .saturating_sub(measurement.origin_ns)
-            .saturating_sub(delay);
+            .saturating_sub(delay)
+            .max(-i64::MAX);
+        let mut servo = recover(servo);
+        let held = self.held.load(Ordering::Relaxed);
+        if !recover(&self.gate).takes(offset, measurement.rx_local_ns, held) {
+            // Far off, and alone with it so far. It says nothing of how the
+            // clock stands; many of them say that it is not held.
+            self.judge_held(offset, false);
+            return;
+        }
         self.offset_ns.store(offset, Ordering::Relaxed);
         self.measured_ns
             .store(measurement.rx_local_ns, Ordering::Relaxed);
-        let mut servo = recover(servo);
         let steer = servo.sample(offset, measurement.rx_local_ns);
         self.judge_held(offset, matches!(steer, Steer::Step { .. }));
         let applied = match steer {
@@ -992,6 +1041,7 @@ pub(crate) fn start(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::gate::AGREEING;
     use super::*;
     use crate::timestamping::CrossStamp;
     use std::sync::Arc;
@@ -1286,11 +1336,78 @@ pub(crate) mod tests {
         for n in 0..20 {
             assert!(sync(scatter(n)).held, "{n}");
         }
+        for _ in 1..AGREEING {
+            assert!(sync(5_000_000).held);
+        }
         let status = sync(5_000_000);
         assert!(!status.held, "{status:?}");
         assert_eq!(status.last_step_ns.map(|by| by / 1_000_000), Some(5));
         let again = (0..40).position(|n| sync(5_000_000 + scatter(n)).held);
         assert!(again.is_some_and(|n| n < 20), "{again:?}");
+    }
+
+    /// The reviewer's attacks of 2026-12-28: one Sync under the leader's name,
+    /// 5 s ahead, set the card's clock there and back; one a second, 2 ms
+    /// ahead, twice a second. Single ones, forged or late, move it by nothing.
+    #[test]
+    fn one_forged_or_late_sync_moves_the_card_by_nothing() {
+        let (hardware, state) = card(1e15, 5e-6, true);
+        let mut t = 0;
+        let mut sync = |extra: i64| {
+            t += 125_000_000;
+            if let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) {
+                hardware.measured(SyncMeasurement {
+                    rx_local_ns: local,
+                    origin_ns: 1_000_000_000_000_000 + t + extra,
+                    path_delay_ns: Some(0),
+                });
+            }
+            hardware.status_at(t)
+        };
+        // The very first may be the forged one: it does not set the clock, nor
+        // its rate.
+        sync(5_000_000_000);
+        for _ in 0..80 {
+            sync(0);
+        }
+        let status = sync(0);
+        assert!(status.held && status.servo_locked, "{status:?}");
+        assert!(status.steps <= 1, "{status:?}");
+        assert!((status.frequency_ppb + 5_000.0).abs() < 100.0, "{status:?}");
+        let before = (status.steps, status.frequency_ppb);
+        for extra in [5_000_000_000, 2_000_000, -2_000_000, 900_000, i64::MIN / 2] {
+            for _ in 0..15 {
+                let status = sync(extra);
+                assert!(status.held && status.servo_locked, "{extra}: {status:?}");
+                for _ in 0..7 {
+                    let status = sync(0);
+                    assert!(status.held && status.servo_locked, "{extra}: {status:?}");
+                    assert!(status.offset_ns.unwrap().abs() < 100, "{status:?}");
+                    let rate = (status.frequency_ppb - before.1).abs();
+                    assert!(rate < 100.0, "{extra}: {status:?}");
+                }
+            }
+        }
+        assert_eq!(hardware.status().steps, before.0);
+    }
+
+    /// Each step is there to be told, also when several came between two looks.
+    #[test]
+    fn every_step_is_told_with_where_it_went() {
+        let (hardware, _) = card(1e15, 0.0, true);
+        assert_eq!(hardware.steps_after(0), []);
+        for by in 1..=3 {
+            hardware.step(by * 1_000, 0.0).unwrap();
+        }
+        let steps = hardware.steps_after(1);
+        let told: Vec<_> = steps.iter().map(|s| (s.number, s.by_ns)).collect();
+        assert_eq!(told, [(2, 2_000), (3, 3_000)]);
+        assert_eq!(steps[1].to_ns, Some(1_000_000_000_006_000));
+        for _ in 0..100 {
+            hardware.step(1, 0.0).unwrap();
+        }
+        assert_eq!(hardware.steps_after(3).len(), STEPS_KEPT);
+        assert_eq!(hardware.steps_after(103), []);
     }
 
     #[test]
@@ -1535,8 +1652,18 @@ pub(crate) mod tests {
         }
         assert!(hardware.status_at(t).servo_locked);
         let epoch = hardware.epoch();
-        // The leader steps 5 ms.
+        // The leader steps 5 ms, and several Syncs say so.
         let jump = 5_000_000;
+        for _ in 1..AGREEING {
+            t += 125_000_000;
+            arrive(&hardware, &state, t, true, OTHER);
+            hardware.measured(SyncMeasurement {
+                rx_local_ns: t,
+                origin_ns: leader(t) + jump,
+                path_delay_ns: Some(0),
+            });
+            assert_eq!(hardware.epoch(), epoch);
+        }
         t += 125_000_000;
         let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) else {
             panic!()
@@ -1716,7 +1843,7 @@ pub(crate) mod tests {
         // Each reading a microsecond after the one before, as on a card.
         recover(&state).tick_ns = 1_000;
         let mut t = 0;
-        while t < 1_500_000_000 {
+        while t < 2_000_000_000 {
             t += 125_000_000;
             if let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) {
                 hardware.measured(SyncMeasurement {

@@ -135,7 +135,9 @@ use crate::sleep::{self, SleepCursor, SleepMonitor};
 use crate::timestamping::departures::{Departure, Departures};
 use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
 pub use crate::timestamping::DepartureStamps;
-pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
+pub use crate::timestamping::{
+    CardStep, HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal,
+};
 
 mod by_address;
 mod leading;
@@ -3071,6 +3073,15 @@ impl PtpService {
             .map(|hardware| hardware.status())
     }
 
+    /// The steps of the network card's clock numbered above `after`, the
+    /// oldest first, where this clock steers it: the last 32 at most. With the
+    /// last number it gave, each is told once ([`HardwareStatus::steps`] counts
+    /// them all).
+    pub fn card_steps(&self, after: u64) -> Vec<CardStep> {
+        let hardware = self.clock.hardware.as_ref();
+        hardware.map_or_else(Vec::new, |hardware| hardware.steps_after(after))
+    }
+
     /// Whether the network card's clock runs on the leader's time now: this
     /// clock steers it ([`PtpConfig::steer_card_clock`]), follows a leader
     /// that is not on this computer, and holds the card's clock to it. Not so
@@ -4678,6 +4689,48 @@ mod tests {
     /// A record of sleeps of a test's own, which only it fakes.
     fn private_monitor() -> &'static SleepMonitor {
         Box::leak(Box::new(SleepMonitor::new()))
+    }
+
+    /// The card's clock is on the leader's time only while each of these is
+    /// so: whoever reads it is told a leader's name by it.
+    #[test]
+    fn the_card_is_held_only_while_nothing_speaks_against_it() {
+        use crate::follower::LockState;
+        let (hardware, _) = crate::timestamping::service::tests::card(0.0, 0.0, true);
+        let card = HardwareStatus {
+            held: true,
+            ..hardware.status()
+        };
+        let plan = Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+            TAI,
+        );
+        let mut status = by_hand(plan).status();
+        status.role = Role::Follower;
+        status.follower.state = LockState::Locked;
+        assert!(holds_card_clock(&card, &status));
+        for change in [
+            (|card: &mut HardwareStatus| card.steering = false) as fn(&mut HardwareStatus),
+            |card| card.held = false,
+            |card| card.fallen_back = true,
+            |card| card.failing = true,
+        ] {
+            let mut card = card;
+            change(&mut card);
+            assert!(!holds_card_clock(&card, &status), "{card:?}");
+        }
+        for change in [
+            (|status: &mut ClockStatus| status.role = Role::Leader) as fn(&mut ClockStatus),
+            |status| status.follower.state = LockState::Locking,
+            |status| status.step_held = Some(5_000_000_000),
+        ] {
+            let mut status = status.clone();
+            change(&mut status);
+            assert!(!holds_card_clock(&card, &status), "{status:?}");
+        }
     }
 
     fn by_hand(plan: Plan) -> PtpService {
