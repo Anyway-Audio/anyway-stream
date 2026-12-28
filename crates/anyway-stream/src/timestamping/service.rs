@@ -7,9 +7,10 @@
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use super::keep::Keep;
 use super::servo::{PiConfig, PiServo, Servo, Steer};
 use super::{Capabilities, CardSetting, HardwareTimestamps, PhcMap, Refusal, StampClock, TxKeys};
 use crate::clock::ClockModel;
@@ -35,9 +36,11 @@ pub(crate) const AGREE_NS: i64 = 10_000;
 const ARRIVALS_KEPT: usize = 32;
 
 /// Unstamped arrivals, or departures whose stamps did not come, in a row
-/// before the card's setting is read again and set again if another
-/// program changed it; as many again, and in `auto` the service falls
-/// back to software stamps ([`HardwareStatus::fallen_back`]).
+/// before something is done: the card's setting is read again, and set again
+/// if another program changed it, or widened to every packet if the card
+/// passes over what its filter names. Nothing to set, or as many again, and
+/// `auto` falls back to software stamps ([`HardwareStatus::fallen_back`]).
+/// Readings of the card's clock that failed, in a row, before it does too.
 pub(crate) const HEAL_AFTER: u32 = 8;
 
 /// While fallen back: arrivals in a row with the card's stamp that put
@@ -46,6 +49,8 @@ pub(crate) const REARM_AFTER: u32 = 8;
 
 /// While fallen back, how often the card's setting is read again (and
 /// set, as [`super::plan`] allows) and a departure's stamp waited for: 30 s.
+/// Also how long a version of PTP that the card passes over is not to be
+/// heard before the card's stamps are used again for the others.
 pub(crate) const RETRY_NS: i64 = 30_000_000_000;
 
 /// A stamp of a message whose (software) arrival or send came within this
@@ -102,6 +107,8 @@ pub struct HardwareStatus {
     /// With `required`: the card stopped stamping and the service cannot
     /// fall back. Timing has stopped; say so loudly.
     pub failing: bool,
+    /// Why it has fallen back, or is failing.
+    pub why: Option<Refusal>,
     /// Whether this service steers the card's clock.
     pub steering: bool,
     /// Whether the servo holds it to the time followed.
@@ -195,9 +202,9 @@ fn gather(
     found
 }
 
-/// One direction's run of failures: heals tried in it (0: none yet), and
-/// whether `required` says it is failing. Arrivals and departures keep
-/// their own, so that stamped Syncs never hide Delay_Reqs whose stamps
+/// A run of departures whose stamps did not come: heals tried in it (0: none
+/// yet), and whether `required` says it is failing. Arrivals keep their own
+/// ([`Streak`]), so that stamped Syncs never hide Delay_Reqs whose stamps
 /// never come (two PTP programs on one card, for one).
 #[derive(Default)]
 struct Run {
@@ -212,12 +219,47 @@ impl Run {
     }
 }
 
+/// What an arrival is like for the card: a Sync by its sender, for one
+/// leader is followed; any other by its PTP minor version, for many ask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Kind {
+    sync: bool,
+    from: [u8; 10],
+    minor: u8,
+}
+
+impl Kind {
+    fn of(message: &[u8]) -> Kind {
+        let minor = message.get(1).map_or(0, |b| b >> 4);
+        let sync = message.first().is_some_and(|b| b & 0x0f == 0);
+        let from = message.get(20..30).filter(|_| sync);
+        Kind {
+            sync,
+            from: from.map_or([0; 10], |id| id.try_into().expect("ten octets")),
+            minor: if sync { 0 } else { minor },
+        }
+    }
+}
+
+/// A run of arrivals that must be timed and came without the card's stamp,
+/// Syncs and the others apart. Only a stamped one of the last one's kind ends
+/// it: a card may stamp another clock's PTP 2.0 and pass over a leader's 2.1.
+#[derive(Debug, Default)]
+struct Streak {
+    unstamped: u32,
+    last: Kind,
+    last_ns: i64,
+    /// Heals tried in it.
+    tries: u32,
+    failing: bool,
+}
+
 #[cfg(test)]
 type Between = Mutex<Option<Box<dyn FnMut(&Hardware) + Send>>>;
 
 pub(crate) struct Hardware {
     clock: Box<dyn StampClock>,
-    card: Box<dyn CardControl>,
+    card: Keep,
     caps: Capabilities,
     serving: bool,
     required: bool,
@@ -237,6 +279,9 @@ pub(crate) struct Hardware {
     /// generation.
     #[cfg(test)]
     between: Between,
+    /// Tests: a card that is not there ([`super::pretend`]).
+    #[cfg(all(feature = "test-hooks", target_os = "linux"))]
+    pub(super) pretend: Option<std::sync::Arc<super::pretend::Pretend>>,
     servo: Option<Mutex<Box<dyn Servo>>>,
     phc_index: u32,
     rx_filter: AtomicU32,
@@ -254,9 +299,15 @@ pub(crate) struct Hardware {
     across_step: AtomicU64,
     heals: AtomicU64,
     fallbacks: AtomicU64,
-    rx_in_a_row: AtomicU32,
+    /// Of Syncs, and of the others.
+    streaks: [Mutex<Streak>; 2],
+    /// Readings of the card's clock that failed, in a row; the last one's
+    /// error number (0: none); whether `required` says it is failing.
+    clock_misses: AtomicU32,
+    clock_errno: AtomicI32,
+    clock_failing: AtomicBool,
+    why: Mutex<Option<Refusal>>,
     tx_in_a_row: AtomicU32,
-    rx_run: Run,
     tx_run: Run,
     /// Heals that found the card's setting unreadable, and so left it.
     setting_unreadable: AtomicU64,
@@ -279,7 +330,7 @@ pub(crate) struct Hardware {
 
 /// What [`Hardware::new`] is given beyond the card's clock.
 pub(crate) struct Setup {
-    pub card: Box<dyn CardControl>,
+    pub card: Keep,
     pub caps: Capabilities,
     pub phc_index: u32,
     pub rx_filter: u32,
@@ -315,6 +366,8 @@ impl Hardware {
             stepping: Mutex::new(()),
             #[cfg(test)]
             between: Mutex::new(None),
+            #[cfg(all(feature = "test-hooks", target_os = "linux"))]
+            pretend: None,
             servo,
             phc_index: setup.phc_index,
             rx_filter: AtomicU32::new(setup.rx_filter),
@@ -329,9 +382,12 @@ impl Hardware {
             across_step: AtomicU64::new(0),
             heals: AtomicU64::new(0),
             fallbacks: AtomicU64::new(0),
-            rx_in_a_row: AtomicU32::new(0),
+            streaks: Default::default(),
+            clock_misses: AtomicU32::new(0),
+            clock_errno: AtomicI32::new(0),
+            clock_failing: AtomicBool::new(false),
+            why: Mutex::new(None),
             tx_in_a_row: AtomicU32::new(0),
-            rx_run: Run::default(),
             tx_run: Run::default(),
             setting_unreadable: AtomicU64::new(0),
             fallen_back: AtomicBool::new(false),
@@ -353,7 +409,14 @@ impl Hardware {
 
     /// Reads the card's clock against the local clock into the map.
     fn read_card(&self) -> Option<PhcMap> {
-        let stamp = self.clock.cross_stamp().ok()?;
+        let stamp = match self.clock.cross_stamp() {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                let errno = error.raw_os_error().unwrap_or(0);
+                self.clock_errno.store(errno, Ordering::Relaxed);
+                return None;
+            }
+        };
         self.cross_window_ns
             .store(stamp.window_ns, Ordering::Relaxed);
         let mut map = recover(&self.map);
@@ -389,7 +452,42 @@ impl Hardware {
             self.across_step.fetch_add(1, Ordering::Relaxed);
             return Err(());
         }
+        match local {
+            Some(_) => {
+                self.clock_misses.store(0, Ordering::Relaxed);
+                self.clock_failing.store(false, Ordering::Relaxed);
+            }
+            None => self.clock_unread(),
+        }
         Ok(local)
+    }
+
+    /// The card's clock could not be read, so a stamp came to nothing: after
+    /// [`HEAL_AFTER`] in a row its stamps are of no use.
+    fn clock_unread(&self) {
+        if self.clock_misses.fetch_add(1, Ordering::Relaxed) + 1 < HEAL_AFTER {
+            return;
+        }
+        self.clock_misses.store(0, Ordering::Relaxed);
+        let errno = Some(self.clock_errno.load(Ordering::Relaxed)).filter(|&errno| errno != 0);
+        let why = Refusal::ClockUnreadable(errno);
+        if self.required {
+            self.clock_failing.store(true, Ordering::Relaxed);
+            *recover(&self.why) = Some(why);
+        } else {
+            self.fall_back(why);
+        }
+    }
+
+    /// Software stamps from now on, until the card's can be had again.
+    fn fall_back(&self, why: Refusal) {
+        *recover(&self.why) = Some(why);
+        self.rearm_in_a_row.store(0, Ordering::Relaxed);
+        self.tx_probe_ok
+            .store(why != Refusal::DeparturesUnstamped, Ordering::Relaxed);
+        if !self.fallen_back.swap(true, Ordering::Relaxed) {
+            self.fallbacks.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Steps the card's clock by `by_ns` and sets its frequency: the
@@ -480,14 +578,16 @@ impl Hardware {
     /// How to time an event `message` that arrived at `software_ns` (the
     /// kernel's software stamp, or the read), from `source`, with the
     /// card's stamp `hardware_ns` if it gave one; `own`: one of this
-    /// clock's own, heard back.
+    /// clock's own, heard back. `timed` says whether this clock times it (a
+    /// Sync of the leader it follows, a request it answers); it is asked
+    /// only when that matters.
     ///
     /// The card's stamp when there is one and no step came between. A
     /// message from another PTP program on this machine (heard back over
     /// loopback, which no card stamps) or this clock's own is timed in
     /// software, counted apart. So is one the card's filter does not
     /// stamp. Any other without the card's stamp is not used, and counts
-    /// towards [`HEAL_AFTER`].
+    /// towards [`HEAL_AFTER`] if this clock times it.
     pub(crate) fn arrival_time(
         &self,
         message: &[u8],
@@ -495,19 +595,20 @@ impl Hardware {
         software_ns: i64,
         source: Option<Ipv4Addr>,
         own: bool,
+        timed: impl Fn() -> bool,
     ) -> ArrivalTime {
+        #[cfg(all(feature = "test-hooks", target_os = "linux"))]
+        let hardware_ns = match &self.pretend {
+            Some(pretend) => pretend.arrival(message, software_ns),
+            None => hardware_ns,
+        };
         let fallen = self.fallen_back.load(Ordering::Relaxed);
+        let kind = Kind::of(message);
         if let Some(raw) = hardware_ns {
-            if fallen {
-                let rearm = self.rearm_in_a_row.fetch_add(1, Ordering::Relaxed) + 1;
-                if rearm >= REARM_AFTER && self.tx_probe_ok.load(Ordering::Relaxed) {
-                    self.rearm();
-                } else {
-                    return ArrivalTime::At(software_ns);
-                }
+            self.stamped(kind, software_ns, &timed);
+            if fallen && !(timed() && self.rearms(software_ns)) {
+                return ArrivalTime::At(software_ns);
             }
-            self.rx_in_a_row.store(0, Ordering::Relaxed);
-            self.rx_run.clear();
             let Ok(Some(local)) = self.convert(raw, software_ns) else {
                 return ArrivalTime::Drop;
             };
@@ -518,10 +619,6 @@ impl Hardware {
             arrivals.push_back((local, raw));
             return ArrivalTime::At(local);
         }
-        if fallen {
-            self.rearm_in_a_row.store(0, Ordering::Relaxed);
-            return ArrivalTime::At(software_ns);
-        }
         if own {
             return ArrivalTime::At(software_ns);
         }
@@ -530,77 +627,166 @@ impl Hardware {
             self.note_local_source(message, software_ns);
             return ArrivalTime::At(software_ns);
         }
-        let kind = message.first().map_or(0xff, |b| b & 0x0f);
-        if !super::filter_stamps(self.rx_filter.load(Ordering::Relaxed), kind) {
+        let filter = self.rx_filter.load(Ordering::Relaxed);
+        if !super::filter_stamps(filter, message.first().map_or(0xff, |b| b & 0x0f)) {
+            return ArrivalTime::At(software_ns);
+        }
+        let timed = timed();
+        if fallen {
+            if timed {
+                self.rearm_in_a_row.store(0, Ordering::Relaxed);
+                let mut streak = self.streak(kind);
+                (streak.last, streak.last_ns) = (kind, software_ns);
+                streak.unstamped = streak.unstamped.saturating_add(1);
+            }
             return ArrivalTime::At(software_ns);
         }
         self.rx_unstamped.fetch_add(1, Ordering::Relaxed);
-        if self.rx_in_a_row.fetch_add(1, Ordering::Relaxed) + 1 >= HEAL_AFTER {
-            self.rx_in_a_row.store(0, Ordering::Relaxed);
-            self.failed(false);
+        if timed {
+            let minor = message.get(1).map_or(0, |b| b >> 4);
+            self.unstamped(kind, minor, software_ns);
         }
         ArrivalTime::Drop
     }
 
-    /// A run of [`HEAL_AFTER`] failures (departures when `tx`): the first
-    /// time, the card's setting is read and set again as
-    /// [`super::plan`] allows; the next, `auto` falls back to software
-    /// stamps and `required` says it is failing.
-    fn failed(&self, tx: bool) {
-        let run = if tx { &self.tx_run } else { &self.rx_run };
-        let tries = run.tries.fetch_add(1, Ordering::Relaxed) + 1;
-        if tries == 1 || self.required {
-            self.heal();
-            if tries > 1 {
-                run.failing.store(true, Ordering::Relaxed);
+    fn streak(&self, kind: Kind) -> MutexGuard<'_, Streak> {
+        recover(&self.streaks[usize::from(!kind.sync)])
+    }
+
+    /// An arrival of `kind` was stamped: ends the run of unstamped ones of
+    /// its kind. So does a new leader's Sync, and of the others any once
+    /// those the card passes over have not been heard for [`RETRY_NS`].
+    fn stamped(&self, kind: Kind, now_ns: i64, timed: impl Fn() -> bool) {
+        let (last, last_ns) = {
+            let streak = self.streak(kind);
+            if streak.unstamped == 0 && streak.tries == 0 {
+                return;
             }
+            (streak.last, streak.last_ns)
+        };
+        // (Asked with no lock held: it takes the clock's.)
+        let ends =
+            kind == last || (kind.sync && timed()) || now_ns.saturating_sub(last_ns) >= RETRY_NS;
+        if ends {
+            *self.streak(kind) = Streak::default();
+        }
+    }
+
+    /// An arrival of `kind` that this clock times came unstamped. After
+    /// [`HEAL_AFTER`] in a row the card is set again as far as may be; when
+    /// there was nothing to set, or that was in vain, `auto` falls back to
+    /// software stamps and `required` says it is failing.
+    fn unstamped(&self, kind: Kind, minor: u8, now_ns: i64) {
+        let tries = {
+            let mut streak = self.streak(kind);
+            (streak.last, streak.last_ns) = (kind, now_ns);
+            streak.unstamped += 1;
+            if streak.unstamped < HEAL_AFTER {
+                return;
+            }
+            streak.unstamped = 0;
+            streak.tries += 1;
+            streak.tries
+        };
+        let set = (tries == 1 || self.required) && self.heal(true);
+        if set && tries == 1 {
             return;
         }
-        self.fallen_back.store(true, Ordering::Relaxed);
-        self.fallbacks.fetch_add(1, Ordering::Relaxed);
-        self.rearm_in_a_row.store(0, Ordering::Relaxed);
-        self.tx_probe_ok.store(!tx, Ordering::Relaxed);
+        let why = Refusal::ArrivalsUnstamped { minor };
+        if self.required {
+            self.streak(kind).failing = true;
+            *recover(&self.why) = Some(why);
+        } else {
+            self.fall_back(why);
+        }
+    }
+
+    /// [`HEAL_AFTER`] departures in a row without the card's stamp: the
+    /// first time, the card is set again as far as may be; the next, `auto`
+    /// falls back to software stamps and `required` says it is failing.
+    fn departures_failed(&self) {
+        let tries = self.tx_run.tries.fetch_add(1, Ordering::Relaxed) + 1;
+        if tries == 1 || self.required {
+            self.heal(false);
+        }
+        if tries == 1 {
+            return;
+        }
+        if self.required {
+            self.tx_run.failing.store(true, Ordering::Relaxed);
+            *recover(&self.why) = Some(Refusal::DeparturesUnstamped);
+        } else {
+            self.fall_back(Refusal::DeparturesUnstamped);
+        }
     }
 
     /// Reads the card's setting again and sets it again if another program
-    /// changed it (only as [`super::plan`] allows); whether it covers what
-    /// is timed now. A setting that cannot be read is left alone, counted:
-    /// it may be another program's, which is never overwritten unseen.
-    fn heal(&self) -> bool {
+    /// changed it (only as [`super::plan`] allows); with `passed_over`, a
+    /// setting in place that names what is timed is widened to every packet.
+    /// Whether the card is set otherwise than it was. A setting that cannot
+    /// be read is left alone, counted: it may be another program's, which is
+    /// never overwritten unseen.
+    fn heal(&self, passed_over: bool) -> bool {
         self.heals.fetch_add(1, Ordering::Relaxed);
         let Ok(current) = self.card.setting() else {
             self.setting_unreadable.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        match super::plan(self.caps, Some(current), self.serving) {
-            Ok(plan) => match plan.set {
-                None => {
-                    self.rx_filter.store(plan.rx_filter, Ordering::Relaxed);
-                    true
-                }
-                Some(setting) => match self
-                    .card
-                    .set(setting)
-                    .ok()
-                    .and_then(|given| super::accept_reply(given, self.serving).ok())
-                {
-                    Some(filter) => {
-                        self.rx_filter.store(filter, Ordering::Relaxed);
-                        true
-                    }
-                    None => false,
-                },
-            },
-            Err(_) => false,
+        let Ok(plan) = super::plan(self.caps, Some(current), self.serving) else {
+            return false;
+        };
+        if plan.set.is_none() {
+            self.rx_filter.store(plan.rx_filter, Ordering::Relaxed);
         }
+        let wider = || passed_over.then(|| super::widened(self.caps, current))?;
+        let Some(setting) = plan.set.or_else(wider) else {
+            return false;
+        };
+        let given = self.card.set(current, setting).ok();
+        match given.and_then(|given| super::accept_reply(given, self.serving).ok()) {
+            Some(filter) => {
+                self.rx_filter.store(filter, Ordering::Relaxed);
+                (current.tx_type, current.rx_filter) != (super::TX_ON, filter)
+            }
+            None => false,
+        }
+    }
+
+    /// Lets go of the card as the service ends: its setting is put back as
+    /// it was, unless another clock or program uses it, and not set again.
+    pub(crate) fn leave(&self) {
+        self.card.leave();
+    }
+
+    /// While fallen back: one more arrival this clock times has the card's
+    /// stamp. Whether the card's stamps are used again from this one on.
+    fn rearms(&self, now_ns: i64) -> bool {
+        if self.rearm_in_a_row.fetch_add(1, Ordering::Relaxed) + 1 < REARM_AFTER
+            || !self.tx_probe_ok.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        let passes_over = self.streaks.iter().any(|streak| {
+            let streak = recover(streak);
+            let any = streak.unstamped > 0 || streak.tries > 0;
+            any && now_ns.saturating_sub(streak.last_ns) < RETRY_NS
+        });
+        if passes_over || self.read_card().is_none() {
+            self.rearm_in_a_row.store(0, Ordering::Relaxed);
+            return false;
+        }
+        self.rearm();
+        true
     }
 
     fn rearm(&self) {
         self.fallen_back.store(false, Ordering::Relaxed);
         self.rearm_in_a_row.store(0, Ordering::Relaxed);
-        self.rx_in_a_row.store(0, Ordering::Relaxed);
+        for streak in &self.streaks {
+            *recover(streak) = Streak::default();
+        }
+        self.clock_misses.store(0, Ordering::Relaxed);
         self.tx_in_a_row.store(0, Ordering::Relaxed);
-        self.rx_run.clear();
         self.tx_run.clear();
     }
 
@@ -637,7 +823,7 @@ impl Hardware {
             self.tx_missed.fetch_add(1, Ordering::Relaxed);
             if self.tx_in_a_row.fetch_add(1, Ordering::Relaxed) + 1 >= HEAL_AFTER {
                 self.tx_in_a_row.store(0, Ordering::Relaxed);
-                self.failed(true);
+                self.departures_failed();
             }
             return DepartureTime::Missed(stamps.software_ns);
         };
@@ -662,6 +848,19 @@ impl Hardware {
             KERNEL_STAMP_TIMEOUT
         };
         let deadline = std::time::Instant::now() + timeout;
+        #[cfg(all(feature = "test-hooks", target_os = "linux"))]
+        if let Some(pretend) = &self.pretend {
+            // The kernel's stamp waited for, so that none is left behind.
+            let stamps = gather(keys, key, false, || {
+                super::linux::tx_stamp(socket, KERNEL_STAMP_TIMEOUT)
+                    .ok()
+                    .flatten()
+            });
+            return Stamps {
+                hardware_ns: card.then(|| pretend.now()),
+                ..stamps
+            };
+        }
         gather(keys, key, card, || {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             super::linux::tx_stamp(socket, left).ok().flatten()
@@ -763,13 +962,17 @@ impl Hardware {
             && now_ns.saturating_sub(self.last_retry_ns.load(Ordering::Relaxed)) >= RETRY_NS
         {
             self.last_retry_ns.store(now_ns, Ordering::Relaxed);
-            self.heal();
+            self.heal(false);
             self.probe_due.store(true, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn status(&self) -> HardwareStatus {
         let offset = self.offset_ns.load(Ordering::Relaxed);
+        let fallen_back = self.fallen_back.load(Ordering::Relaxed);
+        let failing = self.clock_failing.load(Ordering::Relaxed)
+            || self.tx_run.failing.load(Ordering::Relaxed)
+            || self.streaks.iter().any(|streak| recover(streak).failing);
         HardwareStatus {
             phc_index: self.phc_index,
             rx_filter: self.rx_filter.load(Ordering::Relaxed),
@@ -781,10 +984,10 @@ impl Hardware {
             tx_local_software: self.tx_local_software.load(Ordering::Relaxed),
             across_step: self.across_step.load(Ordering::Relaxed),
             heals: self.heals.load(Ordering::Relaxed),
-            fallen_back: self.fallen_back.load(Ordering::Relaxed),
+            fallen_back,
             fallbacks: self.fallbacks.load(Ordering::Relaxed),
-            failing: self.rx_run.failing.load(Ordering::Relaxed)
-                || self.tx_run.failing.load(Ordering::Relaxed),
+            failing,
+            why: recover(&self.why).filter(|_| fallen_back || failing),
             setting_unreadable: self.setting_unreadable.load(Ordering::Relaxed),
             steering: self.servo.is_some(),
             servo_locked: self.servo_locked.load(Ordering::Relaxed),
@@ -835,11 +1038,19 @@ pub(crate) fn start(
         return Err(Refusal::Off);
     }
     let errno = |error: std::io::Error| error.raw_os_error();
+    #[cfg(all(feature = "test-hooks", target_os = "linux"))]
+    if let Some(card) = super::pretend::card() {
+        return card.start(event, request, serving, steer);
+    }
     let name = linux::interface_name(interface).ok_or(Refusal::NoCapabilities(None))?;
     let caps = linux::capabilities(&name).map_err(|e| Refusal::NoCapabilities(errno(e)))?;
+    // (A card without a clock is refused before anything is set.)
+    let phc_index = caps.phc_index.unwrap_or(u32::MAX);
+    let control = std::sync::Arc::new(LinuxCard(name.clone()));
+    let cards = super::keep::OURS.clone();
     set_up(
         caps,
-        Box::new(LinuxCard(name)),
+        Keep::on(cards, &name, phc_index, control, super::keep::users),
         request,
         serving,
         steer,
@@ -852,11 +1063,12 @@ pub(crate) fn start(
 /// first (the plan from the card's capabilities and setting, its clock
 /// opened and read, the socket's option); the card's setting, which is the
 /// whole card's, is changed last, so that a refusal never leaves the card
-/// changed.
+/// changed. A filter that the driver refuses, or answers with one that does
+/// not cover what is timed, is passed over for the next.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn set_up(
-    caps: Capabilities,
-    card: Box<dyn CardControl>,
+    mut caps: Capabilities,
+    card: Keep,
     request: HardwareTimestamps,
     serving: bool,
     steer: bool,
@@ -870,21 +1082,34 @@ pub(crate) fn set_up(
     }
     // A setting that cannot be read may be another program's: never
     // written over unseen.
-    let current = card
-        .setting()
-        .map_err(|e| Refusal::SettingUnreadable(errno(e)))?;
-    let plan = super::plan(caps, Some(current), serving)?;
+    let read = || {
+        card.setting()
+            .map_err(|e| Refusal::SettingUnreadable(errno(e)))
+    };
+    let mut current = read()?;
+    let mut plan = super::plan(caps, Some(current), serving)?;
     let clock = open_clock(plan.phc_index).map_err(|e| Refusal::ClockUnreadable(errno(e)))?;
     enable_socket().map_err(|e| Refusal::DriverRefused(errno(e)))?;
-    let rx_filter = match plan.set {
-        None => plan.rx_filter,
-        Some(setting) => match card.set(setting) {
-            Ok(given) => super::accept_reply(given, serving)?,
+    let rx_filter = loop {
+        let Some(setting) = plan.set else {
+            break plan.rx_filter;
+        };
+        let refused = match card.set(current, setting) {
+            Ok(given) => match super::accept_reply(given, serving) {
+                Ok(filter) => break filter,
+                Err(why) => why,
+            },
             Err(error) if error.raw_os_error() == Some(libc_eperm()) => {
                 return Err(Refusal::NotPermitted)
             }
-            Err(error) => return Err(Refusal::DriverRefused(errno(error))),
-        },
+            Err(error) => Refusal::DriverRefused(errno(error)),
+        };
+        if !caps.supports_filter(setting.rx_filter) {
+            return Err(refused);
+        }
+        caps.rx_filters &= !(1 << setting.rx_filter);
+        current = read()?;
+        plan = super::plan(caps, Some(current), serving).map_err(|_| refused)?;
     };
     Ok(Hardware::new(
         clock,
@@ -1000,6 +1225,8 @@ pub(crate) mod tests {
         pub setting: Arc<Mutex<Option<CardSetting>>>,
         pub sets: Arc<Mutex<Vec<CardSetting>>>,
         pub refuse: bool,
+        /// A filter the driver does not take (ERANGE).
+        pub refuses: Option<u32>,
         /// What the driver sets whatever it is asked, but for "off".
         pub gives: Option<CardSetting>,
         /// What the driver answers a setting with, where that is not what it
@@ -1028,12 +1255,21 @@ pub(crate) mod tests {
             if self.refuse {
                 return Err(std::io::Error::from_raw_os_error(1));
             }
+            if self.refuses == Some(setting.rx_filter) {
+                return Err(std::io::Error::from_raw_os_error(34));
+            }
             recover(&self.sets).push(setting);
             let off = setting.tx_type == super::super::TX_OFF;
             let setting = self.gives.filter(|_| !off).unwrap_or(setting);
             *recover(&self.setting) = Some(setting);
             Ok(self.replies.filter(|_| !off).unwrap_or(setting))
         }
+    }
+
+    /// A hold on the fake card, which nobody else uses.
+    pub(crate) fn hold(control: &FakeControl) -> Keep {
+        let nobody = || Some(std::collections::BTreeSet::new());
+        Keep::on(Arc::default(), "fake", 0, Arc::new(control.clone()), nobody)
     }
 
     pub(crate) fn caps() -> Capabilities {
@@ -1064,7 +1300,7 @@ pub(crate) mod tests {
                 state: state.clone(),
             }),
             Setup {
-                card: Box::new(control),
+                card: hold(&control),
                 caps: caps(),
                 phc_index: 0,
                 rx_filter,
@@ -1122,6 +1358,7 @@ pub(crate) mod tests {
             at + 50_000,
             source,
             false,
+            || true,
         )
     }
 
@@ -1134,7 +1371,7 @@ pub(crate) mod tests {
             // Read 200 µs after the arrival.
             recover(&state).now_local = arrival + 200_000;
             let ArrivalTime::At(local) =
-                hardware.arrival_time(&message(0, 1), Some(raw), arrival, OTHER, false)
+                hardware.arrival_time(&message(0, 1), Some(raw), arrival, OTHER, false, || true)
             else {
                 panic!("dropped");
             };
@@ -1157,9 +1394,14 @@ pub(crate) mod tests {
             let arrival = n * 125_000_000;
             let raw = recover(&state).phc(arrival);
             recover(&state).now_local = arrival + 100_000;
-            let ArrivalTime::At(local) =
-                hardware.arrival_time(&message(0, 1), Some(raw), arrival + 50_000, OTHER, false)
-            else {
+            let ArrivalTime::At(local) = hardware.arrival_time(
+                &message(0, 1),
+                Some(raw),
+                arrival + 50_000,
+                OTHER,
+                false,
+                || true,
+            ) else {
                 continue;
             };
             hardware.measured(SyncMeasurement {
@@ -1227,7 +1469,7 @@ pub(crate) mod tests {
         );
         // This clock's own, heard back: in software, not counted.
         assert_eq!(
-            hardware.arrival_time(&message(0, 1), None, 7, OTHER, true),
+            hardware.arrival_time(&message(0, 1), None, 7, OTHER, true, || true),
             ArrivalTime::At(7)
         );
         let status = hardware.status();
@@ -1259,7 +1501,7 @@ pub(crate) mod tests {
             // Delay_Reqs of other followers, which a Sync-only filter does
             // not stamp: in software (a follower does not use them).
             assert_eq!(
-                hardware.arrival_time(&message(1, 2), None, n, OTHER, false),
+                hardware.arrival_time(&message(1, 2), None, n, OTHER, false, || true),
                 ArrivalTime::At(n)
             );
         }
@@ -1305,7 +1547,7 @@ pub(crate) mod tests {
             recover(&control.sets).last(),
             Some(&CardSetting {
                 tx_type: TX_ON,
-                rx_filter: FILTER_PTP_V2_L4_EVENT
+                rx_filter: super::super::FILTER_ALL
             })
         );
         // Stamped again: all well.
@@ -1325,7 +1567,7 @@ pub(crate) mod tests {
         let at = t.get() + 125_000_000;
         recover(&state).now_local = at + 100_000;
         assert_eq!(
-            hardware.arrival_time(&message(0, 1), None, at, OTHER, false),
+            hardware.arrival_time(&message(0, 1), None, at, OTHER, false, || true),
             ArrivalTime::At(at)
         );
         // The card stamps again: after eight in a row, back to its stamps.
@@ -1397,7 +1639,7 @@ pub(crate) mod tests {
         // hardware path back until a probe of a departure succeeds.
         hardware.tx_probe_ok.store(false, Ordering::Relaxed);
         for _ in 0..2 * REARM_AFTER {
-            hardware.arrival_time(&message(0, 1), Some(1_000), 1_000, OTHER, false);
+            hardware.arrival_time(&message(0, 1), Some(1_000), 1_000, OTHER, false, || true);
         }
         assert!(hardware.status().fallen_back);
         // A Delay_Req to a leader on this machine: software, counted apart.
@@ -1448,7 +1690,7 @@ pub(crate) mod tests {
         assert!(status.frequency_ppb.abs() < 100.0);
         // Its software arrival (before the step's end): dropped.
         assert_eq!(
-            hardware.arrival_time(&message(0, 1), Some(early), t, OTHER, false),
+            hardware.arrival_time(&message(0, 1), Some(early), t, OTHER, false, || true),
             ArrivalTime::Drop
         );
         assert_eq!(hardware.status().across_step, 1);
@@ -1461,7 +1703,7 @@ pub(crate) mod tests {
         let control = FakeControl::off();
         let refused = set_up(
             caps(),
-            Box::new(control.clone()),
+            hold(&control),
             HardwareTimestamps::Auto,
             true,
             false,
@@ -1471,7 +1713,7 @@ pub(crate) mod tests {
         assert_eq!(refused.err(), Some(Refusal::ClockUnreadable(Some(13))));
         let refused = set_up(
             caps(),
-            Box::new(control.clone()),
+            hold(&control),
             HardwareTimestamps::Auto,
             true,
             false,
@@ -1486,7 +1728,7 @@ pub(crate) mod tests {
         // All well: then, and only then, the card is set.
         let hardware = set_up(
             caps(),
-            Box::new(control.clone()),
+            hold(&control),
             HardwareTimestamps::Required,
             true,
             false,
@@ -1498,10 +1740,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(recover(&control.sets).len(), 1);
-        assert_eq!(
-            hardware.status().rx_filter,
-            super::super::FILTER_PTP_V2_L4_EVENT
-        );
+        assert_eq!(hardware.status().rx_filter, super::super::FILTER_ALL);
     }
 
     #[cfg(target_os = "linux")]
@@ -1552,7 +1791,7 @@ pub(crate) mod tests {
         let control = FakeControl::default();
         let refused = set_up(
             caps(),
-            Box::new(control.clone()),
+            hold(&control),
             HardwareTimestamps::Auto,
             true,
             false,
@@ -1570,7 +1809,7 @@ pub(crate) mod tests {
         };
         let refused = set_up(
             none,
-            Box::new(control.clone()),
+            hold(&control),
             HardwareTimestamps::Auto,
             true,
             false,
@@ -1720,7 +1959,7 @@ pub(crate) mod tests {
         };
         let hardware = set_up(
             caps,
-            Box::new(control.clone()),
+            hold(&control),
             match required {
                 true => HardwareTimestamps::Required,
                 false => HardwareTimestamps::Auto,
@@ -1757,6 +1996,8 @@ pub(crate) mod tests {
                 self.now + 50_000,
                 OTHER,
                 false,
+                // The leader followed is 1.
+                || from == 1,
             )
         }
     }
@@ -1831,5 +2072,106 @@ pub(crate) mod tests {
             assert!(!status.fallen_back && !status.failing, "{status:?}");
             assert_eq!(card.sync(1, 1), ArrivalTime::At(card.now));
         }
+    }
+
+    /// Leading: the Delay_Reqs of a PTP 2.1 follower come unstamped among
+    /// the stamped ones of a 2.0 one. Where the card cannot do better, both
+    /// are answered in software, and the card's stamps come back only when
+    /// the 2.1 follower has gone.
+    #[test]
+    fn a_follower_of_ptp_2_1_is_answered_too() {
+        let mut card = passing(super::super::FILTER_PTP_V2_EVENT, false, false);
+        let ask = |card: &mut Passing, minor: u8, after_ns: i64| {
+            card.now += after_ns;
+            recover(&card.state).now_local = card.now;
+            let raw = recover(&card.state).phc(card.now);
+            let mut message = message(1, 7);
+            message[1] = minor << 4 | 2;
+            let stamp = (minor == 0).then_some(raw);
+            card.hardware
+                .arrival_time(&message, stamp, card.now, OTHER, false, || true)
+        };
+        for _ in 0..HEAL_AFTER {
+            ask(&mut card, 0, 500_000_000);
+            ask(&mut card, 1, 500_000_000);
+        }
+        for _ in 0..100 {
+            for minor in [0, 0, 1] {
+                let time = ask(&mut card, minor, 100_000_000);
+                assert_eq!(time, ArrivalTime::At(card.now));
+            }
+        }
+        let status = card.hardware.status();
+        assert_eq!((status.fallen_back, status.fallbacks), (true, 1));
+        assert_eq!(status.why, Some(Refusal::ArrivalsUnstamped { minor: 1 }));
+        for _ in 0..REARM_AFTER {
+            assert!(card.hardware.status().fallen_back);
+            ask(&mut card, 0, RETRY_NS);
+        }
+        let status = card.hardware.status();
+        assert_eq!((status.fallen_back, status.why), (false, None));
+    }
+
+    /// What this clock does not time changes nothing: another domain's
+    /// leader, or other followers' requests.
+    #[test]
+    fn unstamped_messages_that_this_clock_does_not_time_change_nothing() {
+        let mut card = passing(super::super::FILTER_PTP_V2_EVENT, true, false);
+        for _ in 0..100 {
+            card.sync(1, 2);
+        }
+        let status = card.hardware.status();
+        assert_eq!((status.heals, status.fallen_back), (0, false));
+        // A leader of PTP 2.0 followed after one of 2.1: well again.
+        let mut card = passing(super::super::FILTER_PTP_V2_EVENT, false, true);
+        for _ in 0..HEAL_AFTER {
+            card.sync(1, 1);
+        }
+        assert!(card.hardware.status().failing);
+        card.sync(0, 1);
+        assert!(!card.hardware.status().failing);
+    }
+
+    /// A driver that refuses "all" is asked for the next filter; one that
+    /// gives too little has its card put back.
+    #[test]
+    fn a_filter_the_driver_does_not_take_is_passed_over_for_the_next() {
+        use super::super::{FILTER_ALL, FILTER_PTP_V2_L4_EVENT, FILTER_PTP_V2_L4_SYNC, TX_ON};
+        let begin = |control: &FakeControl| {
+            set_up(
+                caps(),
+                hold(control),
+                HardwareTimestamps::Auto,
+                true,
+                false,
+                |_| {
+                    let state = Arc::new(Mutex::new(FakeState::default()));
+                    Ok(Box::new(FakeCard { state }) as Box<dyn StampClock>)
+                },
+                || Ok(()),
+            )
+        };
+        let control = FakeControl {
+            refuses: Some(FILTER_ALL),
+            ..FakeControl::off()
+        };
+        let off = recover(&control.setting).unwrap();
+        let hardware = begin(&control).unwrap();
+        assert_eq!(hardware.status().rx_filter, FILTER_PTP_V2_L4_EVENT);
+        // As the service ends, the card is as it was, and stays so.
+        hardware.leave();
+        assert_eq!(*recover(&control.setting), Some(off));
+        assert!(!hardware.heal(false));
+        assert_eq!(*recover(&control.setting), Some(off));
+
+        let control = FakeControl {
+            gives: Some(CardSetting {
+                tx_type: TX_ON,
+                rx_filter: FILTER_PTP_V2_L4_SYNC,
+            }),
+            ..FakeControl::off()
+        };
+        assert_eq!(begin(&control).err(), Some(Refusal::DriverRefused(None)));
+        assert_eq!(*recover(&control.setting), Some(off));
     }
 }

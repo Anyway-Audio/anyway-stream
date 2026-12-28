@@ -580,8 +580,8 @@ fn of_the_card(
         fixes.push(
             if card.can_stamp_every_packet() && filter != Some(FILTER_ALL) {
                 format!(
-                "let the card stamp every packet: sudo hwstamp_ctl -i {name} -t 1 -r 1; or have \
-                 the leader send PTP 2.0"
+                "nothing for Anyway, which has the card stamp every packet when it follows a PTP \
+                 2.1 leader; for another program: sudo hwstamp_ctl -i {name} -t 1 -r 1"
             )
             } else {
                 "have the leader send PTP 2.0, or stamp in software: --ptp-hardware-timestamps off"

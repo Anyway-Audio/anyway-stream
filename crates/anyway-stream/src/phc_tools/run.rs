@@ -714,6 +714,7 @@ fn run_ptp_sys_with(
     let mut said = None;
     let mut why_said = None;
     let mut changes_said = 0;
+    let mut card_said = None;
     let mut events = 0;
     if let Some(why) = service.allow_list_warning() {
         note(&why);
@@ -730,6 +731,17 @@ fn run_ptp_sys_with(
                 if let Some(said) = refused_note(&timed.event) {
                     note(&said);
                 }
+            }
+            // The card's stamps, when they are given up and when they are back.
+            let card = service.hardware_status().and_then(|card| card.why);
+            if card != card_said {
+                card_said = card;
+                note(&match card {
+                    Some(why) => {
+                        format!("the network card's stamps are not used: {}", why.explain())
+                    }
+                    None => "the network card's stamps are used again".into(),
+                });
             }
             // After the two were read: a sleep before them is seen here.
             if let Some(slept) = gate.hold(service.status().resumes) {

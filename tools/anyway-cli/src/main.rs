@@ -2770,21 +2770,18 @@ fn ptp(
         if let Some(card) = service.hardware_status() {
             let now = (card.fallen_back, card.failing);
             if now != card_said {
+                let why = card.why.map(HardwareRefusal::explain).unwrap_or_default();
                 if card.failing {
                     say!(
-                        "PTP: ERROR: the network card stopped stamping PTP messages and \
-                         --ptp-hardware-timestamps required forbids software stamps: not timing \
-                         (setting read and set again {} times)",
-                        card.heals
+                        "PTP: ERROR: not timing: {why}, and --ptp-hardware-timestamps required \
+                         forbids software stamps"
                     );
                 } else if card.fallen_back {
                     say!(
-                        "PTP: the network card stopped stamping PTP messages: software \
-                         timestamps until it stamps again (fallback {})",
-                        card.fallbacks
+                        "PTP: software timestamps until the network card can be used again: {why}"
                     );
                 } else if card_said.0 {
-                    say!("PTP: the network card stamps again: hardware timestamps");
+                    say!("PTP: the network card can be used again: hardware timestamps");
                 }
                 card_said = now;
             }

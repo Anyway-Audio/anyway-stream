@@ -25,6 +25,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use super::keep::Keep;
 use super::service::{set_up, CardControl, TX_STAMP_TIMEOUT};
 use super::{
     filter_stamps, Capabilities, CardSetting, HardwareTimestamps, Plan, Refusal, StampClock,
@@ -401,7 +402,7 @@ fn measure(
 /// what was read back after this program set it (`None`: that could not be
 /// read, and it is put back). A PTP program that runs by now (`program`) and
 /// found the card set would lose its stamps, so then it is left on.
-fn put_back(
+pub(super) fn put_back(
     card: &dyn CardControl,
     before: CardSetting,
     given: Option<CardSetting>,
@@ -450,7 +451,7 @@ fn with_the_card_set<T>(
     }
     let hardware = set_up(
         caps,
-        card(),
+        Keep::without_putting_back(card().into()),
         HardwareTimestamps::Required,
         true,
         false,
@@ -463,9 +464,9 @@ fn with_the_card_set<T>(
         Ok(hardware) => hardware.status().rx_filter,
         Err(why) => {
             // Set, and what the driver gave was not enough: the one refusal
-            // that leaves the card changed.
+            // that may leave the card changed.
             let restored = match (why, before) {
-                (Refusal::DriverRefused(None), Ok(before)) => {
+                (Refusal::DriverRefused(_), Ok(before)) => {
                     put_back(&*own, before, given, program())
                 }
                 _ => Restored::Untouched,
@@ -506,7 +507,7 @@ const PTP_PROCESSES: [&str; 6] = ["ptp4l", "ptpd", "ptpd2", "gptp", "daemon_cl",
 const LISTENER: &str = "anyway-doctor-listens-";
 
 /// The numbers of the sockets on PTP's port that only listen for `doctor`.
-fn listeners(unix: &str) -> Vec<&str> {
+pub(super) fn listeners(unix: &str) -> Vec<&str> {
     unix.lines()
         .filter_map(|line| line.split_whitespace().last()?.strip_prefix('@'))
         .filter_map(|name| name.strip_prefix(LISTENER))
@@ -523,15 +524,31 @@ fn listed_v4(hex: &str) -> Option<Ipv4Addr> {
 /// The local addresses, still in hexadecimal, of the sockets on PTP's event
 /// port in `/proc/net/udp` or `udp6`, but for those numbered in `listeners`.
 fn on_the_event_port<'a>(list: &'a str, listeners: &[&str]) -> Vec<&'a str> {
-    list.lines()
-        .filter(|line| {
-            let number = line.split_whitespace().nth(9);
-            number.is_none_or(|number| !listeners.contains(&number))
-        })
-        .filter_map(|line| line.split_whitespace().nth(1)?.split_once(':'))
-        .filter(|(_, port)| u16::from_str_radix(port, 16) == Ok(ptp::EVENT_PORT))
+    event_port_lines(list, listeners)
+        .into_iter()
         .map(|(address, _)| address)
         .collect()
+}
+
+/// The numbers of those sockets.
+#[cfg(target_os = "linux")]
+pub(super) fn sockets_on_the_event_port(list: &str, listeners: &[&str]) -> Vec<u64> {
+    event_port_lines(list, listeners)
+        .into_iter()
+        .filter_map(|(_, number)| number.parse().ok())
+        .collect()
+}
+
+/// The local address and the number of each.
+fn event_port_lines<'a>(list: &'a str, listeners: &[&str]) -> Vec<(&'a str, &'a str)> {
+    let of = |line: &'a str| {
+        let mut words = line.split_whitespace();
+        let (address, port) = words.nth(1)?.split_once(':')?;
+        let number = words.nth(7).unwrap_or("");
+        let ptp = u16::from_str_radix(port, 16) == Ok(ptp::EVENT_PORT);
+        (ptp && !listeners.contains(&number)).then_some((address, number))
+    };
+    list.lines().filter_map(of).collect()
 }
 
 /// The interfaces that `/proc/net/igmp` shows in one of PTP's groups
@@ -647,16 +664,35 @@ fn same_card(name: &str, other: &str, clock: &dyn Fn(&str) -> Option<u32>) -> bo
 /// one that this program may not look at.
 #[cfg(target_os = "linux")]
 fn ptp_process() -> bool {
-    let own = std::fs::read_link("/proc/self/ns/net").ok();
+    !named(&PTP_PROCESSES).is_empty()
+}
+
+/// The processes that may use a card's stamps: those that keep PTP, and
+/// chronyd (`hwtimestamp`), by number.
+#[cfg(target_os = "linux")]
+pub(super) fn processes() -> Vec<u64> {
+    let mut found = named(&PTP_PROCESSES);
+    found.extend(named(&["chronyd"]));
+    found
+}
+
+/// The processes of these names in this network namespace, or in one that
+/// this program may not look at, by number.
+#[cfg(target_os = "linux")]
+fn named(names: &[&str]) -> Vec<u64> {
+    let own = std::fs::read_link("/proc/thread-self/ns/net").ok();
     let Ok(all) = std::fs::read_dir("/proc") else {
-        return false;
+        return Vec::new();
     };
-    all.flatten().any(|entry| {
-        std::fs::read_to_string(entry.path().join("comm"))
-            .is_ok_and(|comm| PTP_PROCESSES.contains(&comm.trim()))
-            && std::fs::read_link(entry.path().join("ns/net"))
-                .map_or(true, |theirs| Some(theirs) == own)
-    })
+    all.flatten()
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|comm| names.contains(&comm.trim()))
+                && std::fs::read_link(entry.path().join("ns/net"))
+                    .map_or(true, |theirs| Some(theirs) == own)
+        })
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
 }
 
 /// A socket that only listens to PTP's event port for `doctor`, made known

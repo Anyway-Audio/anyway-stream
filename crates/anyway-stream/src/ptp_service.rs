@@ -33,13 +33,19 @@
 //! this machine (heard back over loopback, which no card stamps) is timed
 //! in software, and so is a Delay_Req to such a leader, counted apart;
 //! one the card's filter is not meant to stamp is timed in software and
-//! not counted. When the card stops stamping (8 in a row), its setting is
-//! read and set again if another program changed it; if it still does
-//! not, `auto` falls back to software stamps until it stamps again
-//! (`required` keeps refusing and says it is failing). The card's setting
-//! is the whole card's: one in place is only kept or widened, a one-step
-//! one never replaced, and it is changed only after every other check has
-//! passed ([`crate::timestamping::plan`]). A departure whose stamp does not come within 20 ms is
+//! not counted. The card is asked to stamp every packet where it can, as
+//! some cards pass over PTP 2.1 under a filter of "PTP version 2". When 8
+//! in a row of the messages this clock times come unstamped, the card's
+//! setting is read, and set again if another program changed it or widened
+//! to every packet; if there is nothing to set or that is in vain, `auto`
+//! falls back to software stamps until the card stamps again (`required`
+//! keeps refusing and says it is failing), and so it does when the card's
+//! clock cannot be read any more. The card's setting is the whole card's:
+//! one in place is only kept or widened, a one-step one never replaced; it
+//! is changed only after every other check has passed
+//! ([`crate::timestamping::plan`]), and put back as it was when the last
+//! clock of this program on the card ends, unless another program changed it
+//! or may use it. A departure whose stamp does not come within 20 ms is
 //! counted ([`PtpService::hardware_status`]), and a Sync's Follow_Up then
 //! carries its software stamp, as without (IEEE 1588-2019 7.3.8.3 asks
 //! for the Follow_Up; mixing the two clocks for that one Sync departs
@@ -3104,6 +3110,10 @@ impl Drop for PtpService {
             let last = self.clock.with(|clock| clock.leave(local_now_ns()));
             sockets.send(&self.clock, last, None);
         }
+        // Now, not when the threads let go: the program may end before.
+        if let Some(hardware) = &self.clock.hardware {
+            hardware.leave();
+        }
     }
 }
 
@@ -3214,6 +3224,7 @@ fn spawn_receiver(
                                 received.arrival_ns,
                                 addressing.source.map(|from| *from.ip()),
                                 clock.is_own(message),
+                                || clock.with(|clock| clock.times(message)),
                             ) {
                                 ArrivalTime::At(local) => Some(local),
                                 ArrivalTime::Drop => None,

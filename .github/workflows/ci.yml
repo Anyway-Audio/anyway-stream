@@ -259,6 +259,11 @@ jobs:
           cargo test -p anyway-stream --lib a_veth_pair_stamps_in_software_both_ways -- --ignored --nocapture
           cargo test -p anyway-stream --test hardware_timestamps -- --ignored --nocapture
           ip link del anyway-va
+      # A PTP 2.1 leader (ptp4l) followed on a card that passes over PTP 2.1:
+      # the card is made up by the test, the leader is in a network namespace
+      # of its own. Under a minute.
+      - name: PTP 2.1 on a card that passes over it
+        run: scripts/card-stamps-lab.sh --root
       # Every published crate that builds here, each with the features it
       # documents (the command with the PipeWire card). The card bridge has its own step below.
       - name: Docs

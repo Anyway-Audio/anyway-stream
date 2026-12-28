@@ -3795,6 +3795,22 @@ impl OrdinaryClock {
         }
     }
 
+    /// Whether this clock times `message`, an event message: a Sync of the
+    /// leader it follows, a Delay_Req while it leads, or a peer delay
+    /// message on a port that uses them.
+    pub(crate) fn times(&self, message: &[u8]) -> bool {
+        if message.len() < ptp::HEADER_LEN || message[4] != self.config.domain {
+            return false;
+        }
+        match message[0] & 0x0f {
+            ptp::SYNC => self.counterpart(Sent::DelayReq(0)).is_some_and(|leader| {
+                message[20..28] == leader.clock.0 && message[28..30] == leader.port.to_be_bytes()
+            }),
+            ptp::DELAY_REQ => self.serves(),
+            _ => self.config.delay_mechanism() == DelayMechanism::P2P,
+        }
+    }
+
     fn update_role(&mut self, now_ns: i64) {
         let before = self.role;
         // The listening period runs from the first look, whether or not a

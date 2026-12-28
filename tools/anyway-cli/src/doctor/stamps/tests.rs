@@ -184,7 +184,7 @@ fn before_the_test_it_says_what_is_sent_and_how_to_put_the_card_back() {
     assert!(text.contains("sending 160 PTP Delay_Req messages"));
     assert!(text.contains("on domain 101"));
     assert!(text.contains("in 10 s"));
-    assert!(text.contains("from off to (transmit 1, receive filter 6)"));
+    assert!(text.contains("from off to (transmit 1, receive filter 1)"));
     assert!(text.ends_with("sudo hwstamp_ctl -i eth0 -t 0 -r 0"));
 }
 
