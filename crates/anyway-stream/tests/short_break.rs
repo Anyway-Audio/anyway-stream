@@ -269,12 +269,13 @@ fn breaks(what: &str, listens_beside: bool) {
         );
         worst = worst.max(took[times - 1]);
     }
-    // Noticed within 0.15 s, silent for 0.2 s, away for 0.25 s, and room for
-    // a busy machine. Where the switch listens first: at the next try.
+    // At once, or 1 s later where the link was out for less than a second:
+    // the bridge may take nothing for that long after it is up. And room for a
+    // busy machine. Where the switch listens first: at the next try.
     let most = if listens > 0.0 {
         2_000.0 * listens + 16_000.0
     } else {
-        1_500.0
+        2_000.0
     };
     assert!(worst < most, "{what}: back only after {worst:.0} ms");
 }

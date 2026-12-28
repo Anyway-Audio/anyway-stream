@@ -40,8 +40,9 @@
 //! notes when its link returned, and if nothing has been heard on the
 //! group for 200 ms it leaves the group and joins it again 250 ms later,
 //! which makes the system report it. Tried at once and, while the group
-//! stays silent, again 2, 6, 14, 30 and 36 s on: a switch with a spanning
-//! tree hears nothing on a port for up to 30 s after its link came up. A
+//! stays silent, again 1, 2, 6, 14, 30 and 36 s on: a Linux bridge may take
+//! nothing on a port for up to 1 s after its link came up, a switch with a
+//! spanning tree for 30 s. A
 //! group that is heard is left alone, and one
 //! whose packets come seconds apart ([`Membership::seldom`]) after the
 //! first time, once any has come since the return. All of the process's memberships of one group do
@@ -117,12 +118,13 @@ const QUIET_NS: i64 = 200_000_000;
 /// 100 ms or so by a host's own loop) has left it too.
 const APART_NS: i64 = 250_000_000;
 
-/// When it is, after the return: at once, and while nothing is heard 2, 6,
-/// 14, 30 and 36 s on. A port of a spanning tree (IEEE 802.1D) listens and
+/// When it is, after the return: at once, and while nothing is heard 1, 2,
+/// 6, 14, 30 and 36 s on. A port of a spanning tree (IEEE 802.1D) listens and
 /// learns for 30 s before it passes anything on: the last is for a switch
 /// that begins to count a little after this end does.
-const RENEW_AFTER_NS: [i64; 6] = [
+const RENEW_AFTER_NS: [i64; 7] = [
     0,
+    1_000_000_000,
     2_000_000_000,
     6_000_000_000,
     14_000_000_000,
@@ -1954,7 +1956,7 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_group_is_joined_again_six_times_and_a_heard_one_never() {
+    fn a_silent_group_is_joined_again_seven_times_and_a_heard_one_never() {
         const S: i64 = 1_000_000_000;
         let group = Ipv4Addr::new(239, 1, 2, 3);
         // When it leaves, in tenths of a second, the link back at 10 s.
@@ -1976,20 +1978,29 @@ mod tests {
             }
             at
         };
-        assert_eq!(leaves(false, &|t| t < 80), [100, 120, 160, 240, 400, 460]);
-        assert_eq!(leaves(false, &|t| !(80..=130).contains(&t)), [100, 120]);
+        assert_eq!(
+            leaves(false, &|t| t < 80),
+            [100, 110, 120, 160, 240, 400, 460]
+        );
+        assert_eq!(
+            leaves(false, &|t| !(80..=130).contains(&t)),
+            [100, 110, 120]
+        );
         assert_eq!(leaves(false, &|_| true), []);
         // Heard at first, by a switch that floods until it is asked: no try
         // is lost by that.
-        assert_eq!(leaves(false, &|t| t < 105), [106, 120, 160, 240, 400, 460]);
+        assert_eq!(
+            leaves(false, &|t| t < 105),
+            [106, 110, 120, 160, 240, 400, 460]
+        );
         assert_eq!(leaves(false, &|t| t < 150), [151, 160, 240, 400, 460]);
         // Silent only when the half minute is over: for its own reasons.
         assert_eq!(leaves(false, &|t| t < 480), []);
         // A packet every 5 s: enough, once one came after the return.
-        assert_eq!(leaves(true, &|t| t % 50 == 30), [100, 120]);
+        assert_eq!(leaves(true, &|t| t % 50 == 30), [100, 110, 120]);
         assert_eq!(
             leaves(false, &|t| t % 50 == 30),
-            [100, 120, 160, 240, 400, 460]
+            [100, 110, 120, 160, 240, 400, 460]
         );
         assert_eq!(leaves(true, &|_| true), [100]);
         // Never said: once.
@@ -2022,10 +2033,10 @@ mod tests {
         };
         const NEVER: i64 = 10_000;
         // Its own first look finds the return, or finds it just found.
-        assert_eq!(leaves(0, NEVER), [0, 200, 600, 1_400, 3_000, 3_600]);
-        assert_eq!(leaves(24, NEVER), [24, 200, 600, 1_400, 3_000, 3_600]);
+        assert_eq!(leaves(0, NEVER), [0, 100, 200, 600, 1_400, 3_000, 3_600]);
+        assert_eq!(leaves(24, NEVER), [24, 100, 200, 600, 1_400, 3_000, 3_600]);
         // The others are back already.
-        assert_eq!(leaves(25, NEVER), [200, 600, 1_400, 3_000, 3_600]);
+        assert_eq!(leaves(25, NEVER), [100, 200, 600, 1_400, 3_000, 3_600]);
         assert_eq!(leaves(700, NEVER), [1_400, 3_000, 3_600]);
         // Heard: nothing to do. Long after: a return like any before it.
         assert_eq!(leaves(25, 26), []);
