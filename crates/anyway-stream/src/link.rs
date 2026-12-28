@@ -170,6 +170,10 @@ struct Holder {
     #[cfg_attr(not(windows), allow(dead_code))]
     index: Option<u32>,
     found_ns: Option<i64>,
+    /// The index of the last that held it, and whether that was another
+    /// than the one before: its count says nothing of this one's.
+    last: Option<Option<u32>>,
+    another: bool,
     /// How often its link had come up when that was last judged: while the
     /// count stays so, nothing else is read.
     judged: Option<u64>,
@@ -182,7 +186,12 @@ impl Holder {
     fn refresh(&mut self, now_ns: i64, find: impl FnOnce() -> Option<(String, Option<u32>)>) {
         let known = |at: i64| now_ns.saturating_sub(at) < CHECK_NS;
         if !self.found_ns.is_some_and(known) {
-            (self.name, self.index) = find().unwrap_or_default();
+            let found = find();
+            if let Some((_, index)) = found {
+                let before = self.last.replace(index);
+                self.another |= before.is_some_and(|before| before != index);
+            }
+            (self.name, self.index) = found.unwrap_or_default();
             self.found_ns = Some(now_ns);
         }
     }
@@ -298,6 +307,11 @@ impl Returns {
         // One that returned too soon is judged again, with the same count.
         last.holder.judged = last.ups.filter(|_| !last.again);
         let (ups, up) = read(&mut last.holder);
+        if std::mem::take(&mut last.holder.another) {
+            // Known from now on, as at the first reading. Who has joined on the
+            // one before joins on this one for that ([`Membership::moves`]).
+            (last.ups, last.up, last.again) = (None, None, false);
+        }
         let returned = match (last.ups, ups) {
             (Some(before), Some(now)) => now != before,
             _ => (last.up, up) == (Some(false), Some(true)),
@@ -1976,6 +1990,30 @@ mod tests {
         assert_eq!(is(&holder), (String::new(), None));
         holder.refresh(4 * CHECK_NS, || named("eth1", 8));
         assert_eq!(is(&holder), ("eth1".into(), Some(8)));
+    }
+
+    /// Another interface that has the address now has a count of its own: that
+    /// it differs is no return, for which a stream just begun would lose 250 ms.
+    /// A rename changes nothing.
+    #[test]
+    fn another_interface_with_the_address_is_no_return_of_the_link() {
+        let at = Ipv4Addr::new(192, 0, 2, 15);
+        let mut returns = Returns([const { None }; RETURNS_KEPT]);
+        for (second, name, index, ups, returned) in [
+            (0, "eth0", 2, 5, false),
+            (1, "beside", 9, 1, false),
+            (2, "beside", 9, 2, true),
+            (4, "eth0", 2, 5, false),
+            (5, "lan0", 2, 5, false),
+            (6, "lan0", 2, 6, true),
+        ] {
+            let now_ns = second * CHECK_NS;
+            let found = returns.look(at, now_ns, true, |on| {
+                on.refresh(now_ns, || Some((name.to_string(), Some(index))));
+                on.reading(Some(ups), || Some(true))
+            });
+            assert_eq!(found.1, returned, "{second} s");
+        }
     }
 
     /// How many hold groups on the interface is counted by the second: the one
