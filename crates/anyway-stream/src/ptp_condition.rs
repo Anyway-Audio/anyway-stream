@@ -1292,6 +1292,8 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
                 leader: port.to_string(),
             },
         });
+    } else if seen.way_changed_ns.is_some() && held_s.is_some_and(|age| age <= DELAY_KEPT_S) {
+        // Not good to go on with, however young: said below.
     } else if let Some(seconds) = held_s.filter(|_| seen.unanswered || unsent) {
         found.add(Reason::DelayOld {
             leader: port.to_string(),

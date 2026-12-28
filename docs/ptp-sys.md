@@ -306,7 +306,10 @@ a reading (the follower lost its lock or its leader).
 running `ptp sys` does, and why it is not ready. A service that needs the time of
 day can wait for it:
 
-    anyway ptp status --for time-of-day --wait 120
+    anyway ptp status --for time-of-day --wait 300
+
+With software stamps it can take some minutes until the computer's clock is held
+closely enough: 70 to 120 s and more in our network namespaces.
 
 It answers **ready for the time of day** only while all of this holds:
 
@@ -320,10 +323,17 @@ It answers **ready for the time of day** only while all of this holds:
 * the leader was not 37 s, 36 s or decades off when this program started. That is
   compared once, before the first step, and only if the kernel said then that the
   computer's clock was kept to UTC: afterwards the leader would be compared with
-  itself. **A leader that calls itself traceable and is 37 s off is still followed
+  itself. Each new leader is compared again, before it first sets the clock, if
+  the ones before it were right. **A leader that calls itself traceable and is 37 s off is still followed
   at the start**, as the first step has no limit; it is said, and `ready` stays
-  no. If nothing could be compared, that is said on request (`time_not_compared`
-  in `--json`) and does not stop it.
+  no.
+
+If the computer did not know the time itself, as after a start without NTP, the
+date is not checked, and that is said: "yes, on the leader's word alone", with how
+far its clock was from the leader's time before it was set (`date_not_checked`).
+The exit status is 0 then. It is not ready only if the leader was 37 s or 36 s
+behind, within half a second: that is no chance, but which of the two is wrong is
+not known.
 
 "Ready" says that nothing known speaks against the time. It does not say that it
 is right.

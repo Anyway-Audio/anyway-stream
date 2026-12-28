@@ -878,6 +878,8 @@ def cannot_send_and_the_way_changes(rig):
         code, clock = rig.look()
         check(code == 3, f"ready, {clock['leader_minus_computer_s']} s from this computer: {clock['reasons']}")
         time.sleep(0.1)
+    codes = [r["code"] for r in rig.look()[1]["reasons"]]
+    check("way_not_measured_since" in codes and "delay_old" not in codes, codes)
     return text_of(rig)
 
 

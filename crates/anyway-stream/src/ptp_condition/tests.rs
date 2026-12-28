@@ -639,9 +639,16 @@ fn a_way_measured_before_it_changed_is_not_ready() {
         now.delay_age_ns = Some(look * S / 4);
         now.status.generation = u64::from(look >= 20);
         unready += u32::from(look > 20 && judge(&now, &mut memory).audio == Ready::Yes);
-        judge(&now, &mut memory);
     }
     assert_eq!(unready, 0);
+    // Nor is it said at the same time that the old figure is good enough.
+    let condition = run(&locked(), &mut Memory::default(), 20, |now, look| {
+        now.delay_age_ns = Some(look as i64 * S / 4);
+        now.unsent = [9, 0];
+        now.status.generation = u64::from(look >= 20);
+    });
+    assert_eq!(stops(&condition), ["way_not_measured_since"]);
+    assert_eq!(notes(&condition), ["cannot_send"]);
 }
 
 /// By the interval the Syncs come at, and not by what the leader states.

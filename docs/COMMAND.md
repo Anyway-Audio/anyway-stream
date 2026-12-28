@@ -306,21 +306,31 @@ are ready, and why not: the clock of `ptp`, `ptp sys`, `receive`, `send` and
 `link --ptp`. It asks nothing on the network and needs no special rights.
 
 ```
-Locked. It follows the clock 00-1D-C1-FF-FE-00-00-01 in domain 0.
-The last time message was 3 µs from the time followed. This is agreement with the leader, not accuracy.
-The way to the leader takes 48 µs. Times are stamped by the network card.
+Locked. It follows the clock 00-1D-C1-FF-FE-00-00-01, its leader, in PTP domain 0.
+The leader's last time message was 3 µs off this clock. That is agreement with the leader, not accuracy: whether the leader is right does not show here.
+A message takes about 48 µs from the leader to here.
+The network card notes when messages come and go: the most exact way.
 Ready for audio: yes. Time of day: this command does not set the computer's clock.
 ```
 
 ```
-This computer gives the time itself in domain 0.
+This computer gives the time itself in PTP domain 0.
 Ready for audio: no. Time of day: this command does not set the computer's clock.
-! PTP clocks are heard in domain 1, and this clock listens in domain 0.
-  Start it with --domain 1, or set the devices to domain 0.
+! The clock 00-1D-C1-FF-FE-00-00-01 gives the time in domain 1, and this computer gives it in domain 0. Devices in the two domains do not run in step.
+  Start this clock again with --domain 1, and leave the devices as they are. Only if this computer is meant to give the time to others in its own domain, start it with --grandmaster instead.
 ```
 
 A line that begins with `!` says what stops it, one with `-` what is good to
 know; the line below each says what to do.
+
+| Word | Means |
+|---|---|
+| Leader | The clock that gives the time (also: grandmaster). All others follow it. |
+| Follows | This computer has chosen a leader and listens to it. |
+| Locked | It has measured enough of the leader's messages to give its time. |
+| Domain | A number from 0 to 127. Only clocks with the same number hear each other. |
+| Sync, Follow_Up, Announce | The leader's messages: when it is (the first two), and that it leads. |
+| PTP time (TAI) | The time PTP counts in: without leap seconds, 37 s ahead of UTC. |
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -339,14 +349,20 @@ is the worst one.
 
 **Ready for audio** asks for all of this, for `--steady` seconds: the clock is
 locked, with at least 8 Syncs measured since; they scatter by 1 ms at most; the
-way to the leader was measured in the last 128 s; Syncs still come; and nobody
-else was heard sending in the leader's name in the last 60 s. **Ready for the
-time of day** only `ptp sys` can be: see [ptp-sys.md](ptp-sys.md#is-it-ready).
+way to the leader was measured in the last 128 s, and since the time or the way
+last changed; no more than three Syncs in a row are missing (2 s at least; by the
+rate they come at, if that is faster than the one stated); the interface has a
+link, where the system says; and nobody else was heard sending in the leader's
+name in the last 60 s. A clock that leads is ready only while the system takes
+what it sends. **Ready for the time of day** only `ptp sys` can be: see
+[ptp-sys.md](ptp-sys.md#is-it-ready).
 
 **Ready is not "accurate".** It says that the clock agrees with its leader and
 that nothing known speaks against it. A way that takes longer in one direction
 than in the other shows in no message. "Was not heard" is not "there is none"
-either: a shut firewall and an empty network look the same from here.
+either: a shut firewall and an empty network look the same from here. And what
+leaves this computer may still be held back behind it: a clock that leads cannot
+see whether anybody hears it.
 
 **How it works.** Each clock writes its state to a small file in memory on every
 change and once a second, and the command reads it: nothing listens. A clock
@@ -354,9 +370,13 @@ that root runs writes to `/run/anyway` (Mac: `/var/run/anyway`), which everybody
 on the computer may read: the identities and addresses of clocks, no audio. One
 of a person's writes to their own `$XDG_RUNTIME_DIR/anyway` (Mac:
 `~/Library/Caches/anyway`, Windows: `%LOCALAPPDATA%\anyway`). In a unit of systemd
-use `RuntimeDirectory=anyway`. Where there is no such folder the clock says so
-once and runs as ever. So you see your own clocks and root's, not a container's
-or another user's.
+use a folder of its own in there, `RuntimeDirectory=anyway/NAME`: systemd gives
+the folder to the unit's user and removes it when the unit stops, so
+`RuntimeDirectory=anyway` would take it from all the others. A clock that cannot
+write says so once, tries again, and runs as ever. So you see your own clocks and
+root's, not a container's or another user's. On Linux and a Mac a clock whose
+process has ended is gone from the answer at once; one that hangs is found out
+after 3 s, and until then the last answer stands.
 
 **PTP straight over Ethernet and gPTP** cannot be followed, and are named when
 they are heard and no leader is. The clock looks for them only if it may
@@ -377,17 +397,19 @@ by 1 ms at most), `holding` (it runs on alone), `locking`, `listening`,
 
 | Code | When |
 |---|---|
-| `interface_away`, `stamps_gone`, `stamps_soft` | The interface is not there; the network card stopped stamping. |
-| `no_leader`, `leads_alone`, `may_not_lead`, `not_allowed`, `other_domain` | Nobody to follow, and what is known of why. |
+| `interface_away`, `no_link`, `cannot_send` | The interface is not there, or the cable is out; the system refuses what the clock sends (a firewall, for what goes out). |
+| `stamps_gone`, `stamps_soft` | The network card stopped stamping. |
+| `no_leader`, `leads_alone`, `may_not_lead`, `not_allowed`, `other_domain`, `heard_not_followed` | Nobody to follow, and what is known of why. |
 | `only_version_1`, `only_ethernet`, `only_gptp`, `ethernet_not_looked` | PTP is heard that this clock cannot follow, or that was not looked for. |
-| `announce_no_sync`, `sync_no_announce`, `leader_silent` | A part of the leader's messages, or all of them, do not arrive. |
-| `delay_unanswered`, `delay_old`, `peer_unanswered`, `delay_way_differs_we_e2e`, `delay_way_differs_we_p2p`, `way_too_long` | The way to the leader cannot be measured, or is over 10 ms. |
+| `announce_no_sync`, `sync_no_announce`, `sync_no_follow_up`, `leader_silent` | A part of the leader's messages, or all of them, do not arrive. |
+| `delay_unanswered`, `delay_old`, `way_not_measured_since`, `peer_unanswered`, `delay_way_differs_we_e2e`, `delay_way_may_differ`, `delay_way_differs_we_p2p`, `way_too_long` | The way to the leader cannot be measured, or not any more, or is over 10 ms. |
 | `leader_copied`, `own_identity_used`, `two_leaders`, `another_program` | Two of something there should be one of. |
 | `noisy`, `leader_moves`, `step_held` | The leader's time messages are uneven, or its time moved. |
 | `leader_1970`, `leader_37`, `leader_36`, `leader_off`, `utc_offset_wrong`, `time_not_compared` | The leader's date. Compared with this computer's clock only while that is kept to UTC by somebody else. |
-| `time_not_vouched`, `time_scale_own`, `accuracy_not_said`, `utc_offset_not_known`, `step_refused`, `shared_clock` | `ptp sys` only. |
+| `time_not_vouched`, `time_scale_own`, `accuracy_not_said`, `utc_offset_not_known`, `step_refused`, `shared_clock`, `date_not_checked`, `time_not_settled` | `ptp sys` only. |
 | `asked_no_answer`, `asked_refused`, `asked_withdrawn`, `asked_wrong_rate` | PTP by address (`--ptp-unicast-leader`). |
 | `still_listening`, `gathering`, `adjusting`, `time_settling` | It has just begun: wait. |
+| `not_known_why` | It is not ready after 15 s (longer with a leader that sends slowly), and nothing is found to be wrong. |
 
 ## `anyway ptp query [WHAT]...`
 
