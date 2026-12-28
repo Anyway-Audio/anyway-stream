@@ -193,7 +193,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --lib a_manager_on_any_port_gets_its_answer_on_that_port
           # Optimised: without, reading 60 subframes of AES3 takes longer
           # (188 µs measured) than the 125 µs between two packets.
-          cargo test -p anyway-stream --features test-hooks --release --test ptp_master -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --release --test ptp_leader -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture two_clocks_on_p2p_ports_lock_on_loopback
           cargo test -p anyway-stream --features test-hooks --test conformance_wire -- --ignored --nocapture --test-threads=1
           cargo test -p anyway-stream --features test-hooks --test ptp_sys -- --ignored --nocapture
@@ -257,7 +257,7 @@ jobs:
           ip link set anyway-va up
           ip link set anyway-vb up
           cargo test -p anyway-stream --lib a_veth_pair_stamps_in_software_both_ways -- --ignored --nocapture
-          cargo test -p anyway-stream --test hardware_timestamps -- --ignored --nocapture
+          cargo test -p anyway-stream --test hardware_timestamps -- --ignored --nocapture --test-threads=1
           ip link del anyway-va
       # Every published crate that builds here, each with the features it
       # documents (the command with the PipeWire card). The card bridge has its own step below.
@@ -456,7 +456,7 @@ jobs:
       # 224.0.0.251 or 5353), and anyway-bench's two roles in one
       # process. Without ANYWAY_STREAM_EXPECT_REALTIME: whether MMCSS is
       # granted on the runner is printed above, not required.
-      # About 3 min of tests there (ptp_master 35 s, the bench's loopback
+      # About 3 min of tests there (ptp_leader 35 s, the bench's loopback
       # 107 s).
       - name: PTP between two processes, on loopback
         if: ${{ !cancelled() }}
@@ -469,7 +469,7 @@ jobs:
           cargo test -p anyway-stream --features test-hooks --lib a_packet_dropped_for_a_test_is_counted_as_sent_and_never_arrives
           cargo test -p anyway-stream --features test-hooks --lib a_session_started_from_one_source_ignores_every_other_and_counts_them
           cargo test -p anyway-stream --features test-hooks --lib a_manager_on_any_port_gets_its_answer_on_that_port
-          cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture
+          cargo test -p anyway-stream --features test-hooks --test ptp_leader -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test peer_delay -- --ignored --nocapture two_clocks_on_p2p_ports_lock_on_loopback
           cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture
           cargo test -p anyway-stream --features test-hooks --test send_two_legs -- --ignored --nocapture
@@ -521,7 +521,7 @@ jobs:
           FUZZ_TOOLCHAIN: nightly-2026-12-01
         run: |
           failed=0
-          for target in ptp_management ptp_peer_delay ptp_unicast describe_request am824_reader receiver nmea; do
+          for target in ptp_management ptp_peer_delay ptp_unicast ptp_path describe_request am824_reader receiver nmea; do
             scripts/fuzz-quiet.sh "$target" "$SECONDS_EACH" "$RUNNER_TEMP/corpus/$target" || failed=1
           done
           exit "$failed"
@@ -648,6 +648,10 @@ jobs:
         run: scripts/check-env-alias-copies.sh
       - name: Every deprecation names its replacement
         run: scripts/check-deprecations.sh
+      - name: The words check's own test
+        run: scripts/check-words.sh --self-test
+      - name: Clocks are leader and follower
+        run: scripts/check-words.sh
 
   # Each published crate builds on the rust-version it declares: 1.95 for
   # the workspace (`rust-version` in Cargo.toml's [workspace.package]).
@@ -765,6 +769,11 @@ jobs:
       # group in both networks. About 6 minutes.
       - name: Only the network it listens in
         run: scripts/two-networks.sh --sudo
+      # A PTP 2.1 leader followed on a card that passes over PTP 2.1: the
+      # card is made up by the test, the leader in a namespace of its own.
+      # Under a minute.
+      - name: PTP 2.1 on a card that passes over it
+        run: scripts/card-stamps-lab.sh --sudo
       # A computer that starts before its network: the DNS server's way
       # comes up while the browser is asking. About 15 s.
       - name: RAVENNA through a DNS server, the network up after the start

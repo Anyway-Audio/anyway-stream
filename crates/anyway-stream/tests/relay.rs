@@ -112,7 +112,7 @@ fn a_received_stream_is_sent_on_with_its_samples_and_its_timestamps_shifted() {
             .expect("a clock on loopback");
     let ptp = Arc::new(ptp);
     until("the clock never served", 30, || {
-        ptp.status().role == Role::Master && ptp.clock().is_some()
+        ptp.status().role == Role::Leader && ptp.clock().is_some()
     });
     let stop = Arc::new(AtomicBool::new(false));
     let receive = |stream: &StreamInfo, ptp: Option<Arc<PtpService>>| {

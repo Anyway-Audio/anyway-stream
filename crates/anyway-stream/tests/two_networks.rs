@@ -31,11 +31,14 @@ use anyway_dns::driver::{InterfaceChoice, Mdns, MdnsConfig};
 use anyway_dns::responder::ServiceSpec;
 use anyway_dns::sd::ServiceType;
 use anyway_stream::browse::{Browser, Lookup, StreamEvent};
+use anyway_stream::foot::Foot;
 use anyway_stream::net;
 use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::sap;
 use anyway_stream::proto::sdp::{RefClock, StreamInfo};
+use anyway_stream::ptp_look::{LeaderSeen, PtpLook, Winner};
 use anyway_stream::ptp_service::{PtpConfig, PtpOptions, PtpService};
+use anyway_stream::ravenna;
 use anyway_stream::receive_session::{
     Leg, LegState, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget, ReceiverClass,
     RedundancyOptions, StreamDescription,
@@ -1175,5 +1178,527 @@ fn z_a_stream_goes_on_when_its_address_moves_to_another_interface() {
         ));
         assert!(after > 2000, "{after} of 4000 heard");
         drop(heard);
+    }
+}
+
+// ------------------------------------------------------- feet and the look
+
+/// A PTP clock in the namespace of `pid`: Announces, and one-step Syncs that
+/// are `ahead_ns` ahead of this computer's local clock, until dropped.
+struct PtpSender {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PtpSender {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn ptp_sender(pid: u32, from: Ipv4Addr, id: u8, priority1: u8, ahead_ns: i64) -> PtpSender {
+    use anyway_stream::proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
+    let socket = inside(pid, || net::open_sender(from, 1, 0).unwrap());
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    std::thread::spawn(move || {
+        let clock = ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, id]);
+        let header = |message_type, sequence_id, log_interval| Header {
+            message_type,
+            domain: 110,
+            flags: 8,
+            correction: 0,
+            source: PortIdentity { clock, port: 1 },
+            sequence_id,
+            log_interval,
+        };
+        let announce = Announce {
+            origin_ns: 0,
+            utc_offset: 37,
+            priority1,
+            clock_class: 6,
+            clock_accuracy: 0x21,
+            variance: 0x4e5d,
+            priority2: 128,
+            grandmaster: clock,
+            steps_removed: 0,
+            time_source: 0x20,
+        };
+        for n in 0u16.. {
+            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let to = |port| SocketAddrV4::new(ptp::MULTICAST, port);
+            if n % 8 == 0 {
+                let said = header(ptp::ANNOUNCE, n / 8, 0);
+                let bytes = ptp::write(&said, &Message::Announce(announce)).unwrap();
+                let _ = socket.send_to(&bytes, to(ptp::GENERAL_PORT));
+            }
+            let origin_ns = net::local_now_ns() + ahead_ns;
+            let sync = ptp::write(&header(ptp::SYNC, n, -3), &Message::Sync { origin_ns });
+            let _ = socket.send_to(&sync.unwrap(), to(ptp::EVENT_PORT));
+            std::thread::sleep(Duration::from_millis(125));
+        }
+    });
+    PtpSender { stop }
+}
+
+fn looked_at(look: &PtpLook) -> Vec<LeaderSeen> {
+    let until = Instant::now() + Duration::from_secs(12);
+    while !look.done() {
+        assert!(Instant::now() < until, "the look does not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    look.leaders()
+}
+
+const AHEAD: i64 = 1_800_000_000_000_000_000;
+
+/// The look on each foot sees its own network's leader and its time, sends no
+/// PTP message, and takes nothing from a clock that serves beside it.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn the_look_tells_the_two_networks_leaders_and_sends_nothing() {
+    let Some(n) = networks() else { return };
+    let feet = [HERE_A, HERE_B].map(|address| Foot::at(address).unwrap());
+    // Whatever this computer sends to PTP's group, heard in both networks.
+    let heard = [(n.a, SENDER_A), (n.b, SENDER_B)].map(|(pid, address)| {
+        [319, 320].map(|port| {
+            inside(pid, || {
+                net::open_receiver(anyway_stream::proto::ptp::MULTICAST, port, address, true)
+                    .unwrap()
+            })
+        })
+    });
+    let _site = ptp_sender(n.a, SENDER_A, 1, 128, AHEAD);
+    let _device = ptp_sender(n.b, SENDER_B, 2, 249, AHEAD - 3_200_000_000);
+    let looks = feet.each_ref().map(|foot| PtpLook::start(foot).unwrap());
+    let seen = looks.each_ref().map(looked_at);
+    println!("measured: {seen:?}");
+    let [home, there] = seen.map(|mut leaders| {
+        assert_eq!(leaders.len(), 1);
+        leaders.remove(0)
+    });
+    assert_eq!((home.port.clock.0[7], there.port.clock.0[7]), (1, 2));
+    let jump = home.ahead_of(&there).unwrap();
+    println!("measured: the jump is {} ns off", jump - 3_200_000_000);
+    assert!((jump - 3_200_000_000).abs() < 1_000_000, "{jump}");
+    let joiner = anyway_stream::proto::ptp::ClockIdentity([2; 8]);
+    assert_eq!(home.against(joiner, &there), Winner::Home);
+    let mut ours = 0;
+    for socket in heard.iter().flatten() {
+        let mut buf = [0; 200];
+        while let Ok((_, from)) = socket.recv_from(&mut buf) {
+            let own = [HERE_A, HERE_B].map(std::net::IpAddr::V4);
+            ours += usize::from(own.contains(&from.ip()));
+        }
+    }
+    assert_eq!(ours, 0, "the look sent PTP messages");
+}
+
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn the_look_takes_nothing_from_a_clock_that_serves_beside_it() {
+    let Some(n) = networks() else { return };
+    let ours = serving(HERE_A);
+    let _look = PtpLook::start(&Foot::at(HERE_A).unwrap()).unwrap();
+    let _other = PtpLook::start(&Foot::at(HERE_B).unwrap()).unwrap();
+    assert_eq!(answers(Some(n.a), SECOND_IN_A, HERE_A), 10);
+    drop(ours);
+}
+
+/// A device in each network with one address: each is reached through its own
+/// foot, whatever the routing table says.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn a_description_is_fetched_from_the_device_of_the_networks_own() {
+    let Some(n) = networks() else { return };
+    // `rtsp://SENDER_A` is in both; the system's own way leads to the first.
+    let [mut a, mut b] = [(n.a, "first"), (n.b, "second")].map(|(pid, name)| {
+        let listener = inside(pid, || {
+            std::net::TcpListener::bind((SENDER_A, 8554)).unwrap()
+        });
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut times = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 1000]);
+                let answer = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n{name}",
+                    name.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                times += 1;
+                if times == 2 {
+                    break;
+                }
+            }
+        });
+        name
+    });
+    let url = format!("rtsp://{SENDER_A}:8554/by-id/1");
+    let wait = Duration::from_secs(2);
+    let through = |address| {
+        let foot = Foot::at(address).unwrap();
+        ravenna::describe_url_through(&foot, &url, wait)
+    };
+    let plain = ravenna::describe_url(&url, wait).unwrap();
+    let fetched = [through(HERE_A).unwrap(), through(HERE_B).unwrap()];
+    println!("measured: no foot named {plain:?}, through each {fetched:?}");
+    assert_eq!(plain, a);
+    assert_eq!(fetched, [std::mem::take(&mut a), std::mem::take(&mut b)]);
+    let foot = Foot::at(HERE_B).unwrap();
+    let error = ravenna::describe_url_through(&foot, "rtsp://desk/x", wait).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+/// Its interface taken away and made again under the same address, the look
+/// begins anew and hears it.
+#[test]
+#[ignore = "needs namespaces: scripts/two-networks.sh"]
+fn z_the_look_goes_on_when_its_interface_is_made_again() {
+    let Some(n) = networks() else { return };
+    let address = Ipv4Addr::new(192, 0, 2, 2);
+    let far = Ipv4Addr::new(192, 0, 2, 1);
+    let make = || {
+        let peer = n.a;
+        ip(&format!(
+            "link add look type veth peer name look-far netns {peer}\n\
+             addr add {address}/24 dev look\nlink set look up"
+        ));
+        inside(peer, || {
+            ip(&format!(
+                "addr add {far}/24 dev look-far\nlink set look-far up"
+            ))
+        });
+    };
+    make();
+    let first = ptp_sender(n.a, far, 7, 128, AHEAD);
+    let look = PtpLook::start(&Foot::at(address).unwrap()).unwrap();
+    assert_eq!(looked_at(&look).len(), 1);
+    drop(first);
+    ip("link del look");
+    make();
+    let _second = ptp_sender(n.a, far, 8, 128, AHEAD);
+    std::thread::sleep(Duration::from_secs(1));
+    let leaders = looked_at(&look);
+    ip("link del look");
+    assert_eq!(leaders.len(), 1);
+    assert_eq!(leaders[0].port.clock.0[7], 8);
+}
+
+// ------------------------------------------------- a port that leads there
+
+#[cfg(feature = "test-hooks")]
+mod leads {
+    use super::*;
+    use anyway_stream::clock::ClockModel;
+    use anyway_stream::leading_port::{LeadConfig, LeadState, LeadWhy};
+    use anyway_stream::ptp_service::LeadingPort;
+
+    /// Home's grandmaster, in the first network.
+    fn site(n: &Networks) -> PtpService {
+        inside(n.a, || {
+            let mut config = PtpOptions::follow(110);
+            config.grandmaster = true;
+            config.priority1 = 90;
+            PtpService::start(SENDER_A, config).unwrap()
+        })
+    }
+
+    fn until(what: &str, seconds: u64, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        while !done() {
+            assert!(Instant::now() < end, "waited for: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn lead(home: &PtpService) -> LeadingPort {
+        let foot = Foot::at(HERE_B).unwrap();
+        home.lead_on_for_test(&foot, LeadConfig::default()).unwrap()
+    }
+
+    fn apart(a: ClockModel, b: ClockModel) -> i64 {
+        let now = net::local_now_ns();
+        a.ptp_ns(now) - b.ptp_ns(now)
+    }
+
+    /// A clock in the second network follows home's grandmaster through this
+    /// computer, one step further, and has its time; one that leads there
+    /// does not move the time here.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn the_second_network_gets_the_firsts_time() {
+        let Some(n) = networks() else { return };
+        let site = site(&n);
+        let home = PtpService::start_with(HERE_A, PtpConfig::follow(110)).unwrap();
+        let port = lead(&home);
+        let there = inside(n.b, || {
+            PtpService::start_with(SENDER_B, PtpConfig::follow(110)).unwrap()
+        });
+        until("home's lock", 20, || home.status().locked());
+        // Nothing before the lock has stood for 16 s.
+        let from = Instant::now();
+        while from.elapsed() < Duration::from_secs(15) {
+            assert_eq!(there.receive_counts().received, 0);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        until("a lock there", 20, || there.status().locked());
+        let followed = there.status().follower.announce.unwrap();
+        assert_eq!(followed.grandmaster, site.status().identity);
+        assert_eq!((followed.steps_removed, followed.clock_accuracy), (1, 0xfe));
+        std::thread::sleep(Duration::from_secs(5));
+        let off = apart(there.clock().unwrap(), site.clock().unwrap());
+        println!("measured: {off} ns from the first network's clock");
+        assert!(off.abs() < 1_000_000, "{off}");
+
+        // A better clock there, with another time: quiet, and home stays.
+        let before = apart(home.clock().unwrap(), site.clock().unwrap());
+        let better = ptp_sender(n.b, SENDER_B, 7, 1, 1_000_000_000);
+        until("quiet", 10, || port.status().state == LeadState::Quiet);
+        std::thread::sleep(Duration::from_secs(3));
+        let after = apart(home.clock().unwrap(), site.clock().unwrap());
+        println!("measured: home {before} ns off, and {after} with it");
+        assert!((after - before).abs() < 200_000, "{before} {after}");
+        assert_eq!(home.status().grandmaster(), Some(site.status().identity));
+        drop(better);
+        until("giving again", 15, || {
+            port.status().state == LeadState::Giving
+        });
+        // Its last packet leaves within a moment of the end.
+        port.end();
+        std::thread::sleep(Duration::from_millis(100));
+        // Its own Delay_Reqs, heard back, are not counted.
+        let heard = || {
+            let counts = there.receive_counts();
+            counts.announces_heard + counts.syncs_heard + counts.follow_ups_heard
+        };
+        let before = heard();
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(heard(), before);
+    }
+
+    /// Who asks by unicast is answered by the port of its own network, though
+    /// both have one UDP port.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn each_of_the_two_ports_answers_its_own_network() {
+        let Some(n) = networks() else { return };
+        let ours = serving(HERE_A);
+        let port = lead(&ours);
+        until("giving", 40, || port.status().state == LeadState::Giving);
+        assert_eq!(port.status().why, LeadWhy::OwnTime);
+        // Longer than the service takes to see whether it is alone.
+        std::thread::sleep(Duration::from_secs(11));
+        let told = [
+            answers(Some(n.a), SECOND_IN_A, HERE_A),
+            answers(Some(n.b), SENDER_B, HERE_B),
+        ];
+        println!("measured: {told:?} of 10 answered in each");
+        assert_eq!(told, [10, 10]);
+        assert!(!ours.status().another_program);
+        assert_eq!(port.from_elsewhere(), 0);
+        // Without the service there is no clock to give the time of.
+        drop(ours);
+        until("off", 1, || port.status().state == LeadState::Off);
+        assert_eq!(answers(Some(n.b), SENDER_B, HERE_B), 0);
+    }
+
+    /// As long as it gives no time, what is asked by unicast reaches the
+    /// clock beside it on that interface, as it does without the port.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn while_it_gives_nothing_it_takes_no_unicast_from_a_clock_beside_it() {
+        let Some(n) = networks() else { return };
+        let beside = serving(HERE_B);
+        // Nobody leads home: there is no time to give.
+        let home = PtpService::start_with(HERE_A, PtpConfig::follow(110)).unwrap();
+        let ask = || answers(Some(n.b), SENDER_B, HERE_B);
+        let mut told = vec![ask()];
+        let port = lead(&home);
+        told.push(ask());
+        until("the look's end", 10, || {
+            port.status().state != LeadState::Looking
+        });
+        assert_ne!(port.status().state, LeadState::Giving);
+        told.push(ask());
+        drop(port);
+        println!("measured: answered, of 10: before, looking, after the look {told:?}");
+        assert_eq!(told, [10, 10, 10]);
+        drop(beside);
+    }
+
+    /// `on_link_only` holds in the second network too: a better clock from
+    /// beyond its subnets is not heard, and with the flag off it is.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn on_link_only_is_kept_in_the_second_network() {
+        let Some(n) = networks() else { return };
+        let _site = site(&n);
+        for on_link_only in [true, false] {
+            let mut config = PtpConfig::follow(110);
+            config.on_link_only = on_link_only;
+            let home = PtpService::start_with(HERE_A, config).unwrap();
+            let port = lead(&home);
+            until("giving", 60, || port.status().state == LeadState::Giving);
+            // That address is in the second network too, in no subnet of ours
+            // there.
+            let _far = ptp_sender(n.b, SENDER_A, 7, 1, 1_000_000_000);
+            std::thread::sleep(Duration::from_secs(6));
+            let state = port.status().state;
+            println!(
+                "measured: on_link_only {on_link_only}: {state:?}, {} not heard",
+                port.from_elsewhere()
+            );
+            let want = if on_link_only {
+                LeadState::Giving
+            } else {
+                LeadState::Quiet
+            };
+            assert_eq!(state, want);
+            assert_eq!(port.from_elsewhere() > 0, on_link_only);
+        }
+    }
+
+    /// Its interface taken away and made again, it looks and gives again.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn z_it_goes_on_when_its_interface_is_made_again() {
+        let Some(n) = networks() else { return };
+        let (address, far) = (Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 1));
+        let make = || {
+            let peer = n.b;
+            ip(&format!(
+                "link add lead type veth peer name lead-far netns {peer}\n\
+                 addr add {address}/24 dev lead\nlink set lead up"
+            ));
+            inside(peer, || {
+                ip(&format!(
+                    "addr add {far}/24 dev lead-far\nlink set lead-far up"
+                ))
+            });
+        };
+        make();
+        let ours = serving(HERE_A);
+        let foot = Foot::at(address).unwrap();
+        let port = ours.lead_on_for_test(&foot, LeadConfig::default()).unwrap();
+        until("giving", 40, || port.status().state == LeadState::Giving);
+        ip("link del lead");
+        until("no cable", 5, || port.status().why == LeadWhy::NoCable);
+        make();
+        until("giving again", 15, || {
+            port.status().state == LeadState::Giving
+        });
+        assert_ne!(port.foot().index, foot.index);
+        let answered = answers(Some(n.b), far, address);
+        // Another address in its subnet, as from a DHCP server: it goes on.
+        let moved = Ipv4Addr::new(192, 0, 2, 77);
+        ip(&format!(
+            "addr add {moved}/24 dev lead\naddr del {address}/24 dev lead\n\
+             addr replace {moved}/24 dev lead"
+        ));
+        until("the new address", 5, || port.foot().address == moved);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(port.status().state, LeadState::Giving);
+        assert_eq!(answers(Some(n.b), far, moved), 10);
+        ip(&format!(
+            "addr replace {address}/24 dev lead\naddr del {moved}/24 dev lead"
+        ));
+        until("its own address", 5, || port.foot().address == address);
+        // In another subnet it is off, and back in its own it looks again.
+        ip(&format!(
+            "addr del {address}/24 dev lead\naddr add 192.0.2.130/25 dev lead"
+        ));
+        until("off", 5, || port.status().state == LeadState::Off);
+        ip(&format!(
+            "addr del 192.0.2.130/25 dev lead\naddr add {address}/24 dev lead"
+        ));
+        until("giving a third time", 20, || {
+            port.status().state == LeadState::Giving
+        });
+        ip("link del lead");
+        assert_eq!(answered, 10);
+    }
+
+    /// Two networks led have one time. One whose sending hangs, and one that
+    /// is given up, change nothing in the other.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn z_several_networks_get_one_time_and_one_that_hangs_holds_up_none() {
+        let Some(n) = networks() else { return };
+        let (address, far) = (Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 1));
+        let peer = n.b;
+        ip(&format!(
+            "link add lead type veth peer name lead-far netns {peer}\n\
+             addr add {address}/24 dev lead\nlink set lead up"
+        ));
+        let _site = site(&n);
+        let home = PtpService::start_with(HERE_A, PtpConfig::follow(110)).unwrap();
+        let [second, third] = inside(peer, || {
+            ip(&format!(
+                "addr add {far}/24 dev lead-far\nlink set lead-far up"
+            ));
+            [SENDER_B, far].map(|at| PtpService::start_with(at, PtpConfig::follow(110)).unwrap())
+        });
+        let port = lead(&home);
+        let foot = Foot::at(address).unwrap();
+        let other = home.lead_on_for_test(&foot, LeadConfig::default()).unwrap();
+        assert_eq!([&port, &other].map(|p| p.status().port.port), [2, 3]);
+        until("locks in both", 60, || {
+            second.status().locked() && third.status().locked()
+        });
+        std::thread::sleep(Duration::from_secs(5));
+        let off = apart(second.clock().unwrap(), third.clock().unwrap());
+        println!("measured: the two networks led are {off} ns apart");
+        assert!(off.abs() < 500_000, "{off}");
+        let leads = home.leads();
+        assert_eq!((leads.ports.len(), leads.asked.len()), (2, 0));
+
+        // Each send in the third network takes 3 s.
+        let syncs = |service: &PtpService| service.receive_counts().syncs_heard;
+        other.end_sends_late_for_test(3_000_000_000);
+        std::thread::sleep(Duration::from_secs(3));
+        let before = [syncs(&second), syncs(&third)];
+        std::thread::sleep(Duration::from_secs(10));
+        let heard = [syncs(&second) - before[0], syncs(&third) - before[1]];
+        println!("measured: Syncs in 10 s, the other one's sending hangs: {heard:?}");
+        assert!((78..=82).contains(&heard[0]) && heard[1] < 10, "{heard:?}");
+        assert!(second.status().locked());
+
+        drop(other);
+        assert_eq!(home.leads().ports.len(), 1);
+        assert!(home.keeps_paths_for_test());
+        let before = syncs(&second);
+        std::thread::sleep(Duration::from_secs(5));
+        assert!((38..=42).contains(&(syncs(&second) - before)));
+        // Led again, it has its number again.
+        let again = home.lead_on_for_test(&foot, LeadConfig::default()).unwrap();
+        assert_eq!(again.status().port.port, 3);
+        // With another setting it is refused: what is asked once has one.
+        drop(again);
+        let mut asks = LeadConfig::default();
+        asks.comes_back = anyway_stream::leading_port::ComesBack::Ask;
+        assert!(home.lead_on_for_test(&foot, asks).is_err());
+        drop(port);
+        assert!(!home.keeps_paths_for_test());
+        ip("link del lead");
+    }
+
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn where_it_cannot_lead_it_says_so() {
+        let Some(_n) = networks() else { return };
+        let home = PtpService::start_with(HERE_A, PtpConfig::follow(110)).unwrap();
+        let config = LeadConfig::default;
+        // Its own interface; a link not known to be wired; twice.
+        let own = Foot::at(HERE_A).unwrap();
+        assert!(home.lead_on_for_test(&own, config()).is_err());
+        let foot = Foot::at(HERE_B).unwrap();
+        assert!(home.lead_on(&foot, config()).is_err());
+        let first = home.lead_on_for_test(&foot, config()).unwrap();
+        assert!(home.lead_on_for_test(&foot, config()).is_err());
+        drop(first);
+        assert!(home.lead_on_for_test(&foot, config()).is_ok());
     }
 }

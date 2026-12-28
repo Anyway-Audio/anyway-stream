@@ -11,7 +11,7 @@ issue with the bug report form, and say which section you tried.
 This page describes 0.1.0-alpha.5 and later. 0.1.0-alpha.4 lacks
 `--no-serve`, serving as a clock of last resort by default, the
 `Counted:` and `Played:` lines, the `!` lines, `NAME@ADDRESS`, and the
-messages about sleep and about a master sending no Sync: install
+messages about sleep and about a leader sending no Sync: install
 0.1.0-beta.9 (see [HELP-WANTED.md](HELP-WANTED.md), "What to run").
 
 Before anything else: which interface is in use? Without `--interface`
@@ -35,7 +35,7 @@ the firewall's settings, the `setcap` step and real-time scheduling. Each
 line is OK, WARN, FAIL or SKIP with a fix; some name the section here
 to read. It only listens, apart from a test group it joins
 and a small packet a second to it; it sends no PTP and changes no
-setting. Every check and what it can see on each system is in
+setting (unless you add `--stamp-test`). Every check and what it can see on each system is in
 [COMMAND.md](COMMAND.md#anyway-doctor).
 
 ## Linux: permission for PTP's ports
@@ -52,6 +52,24 @@ once:
 rather than adding to it: build, then run `setcap` once with both. After
 `cargo install`, the binary is `~/.cargo/bin/anyway`. macOS does not
 ask for this.
+
+## Linux: is it the network card's time stamps?
+
+When the clock falls back to software stamps, or another PTP program says it
+timed out waiting for a transmit timestamp, ask `anyway doctor`: its `stamps`
+line says whether the card can stamp PTP packets both ways, whether its
+setting is on, and which right is missing, with the command that gives it. Then stop
+any PTP program on that card and run `sudo anyway doctor --interface ADDRESS
+--stamp-test`: it sends PTP on a domain nobody uses and says how late the
+slowest stamp came and how many did not. Late or missing stamps are the
+driver's: try a newer kernel, or use `--ptp-hardware-timestamps off`; raising
+another program's waiting time only hides them. A card that stamps PTP 2.0
+and not 2.1, as the Raspberry Pi 5's under a filter of "PTP version 2", is set
+to stamp every packet by Anyway itself; for another program, do so with
+`sudo hwstamp_ctl -i IFACE -t 1 -r 1`. The card's
+clock, `/dev/ptpN`, is often readable by root alone; to let every user read it
+after each restart too, put `SUBSYSTEM=="ptp", MODE="0644"` in
+`/etc/udev/rules.d/60-ptp.rules` (not tried).
 
 ## Real-time scheduling refused
 
@@ -77,13 +95,17 @@ is busy.`
 
 ## PTP does not lock
 
+`anyway ptp status`, in another window, says what the clock does, whether it is
+ready, what stops it and what to do ([COMMAND.md](COMMAND.md#anyway-ptp-status)).
+
 The once-a-second line says where the clock is:
 
 | Line | Means |
 |---|---|
-| `PTP no master` | No master heard on this domain. |
-| `PTP locking to {grandmaster} ({n} syncs)` | A master is heard; not yet enough measurements. Locking takes about 1.4 s at 8 Syncs a second and about 9 s at one a second: 6 of the last 8 Syncs must agree within 1 ms, then a path delay is measured. A noisier link (Wi-Fi) waits 32 Syncs (4 s, or 32 s at one a second) and then locks within 4 times its scatter, at most 10 ms, with its jitter shown (not yet checked on real Wi-Fi). |
+| `PTP no leader` | No leader heard on this domain. |
+| `PTP locking to {grandmaster} ({n} syncs)` | A leader is heard; not yet enough measurements. Locking takes about 1.4 s at 8 Syncs a second and about 9 s at one a second: 6 of the last 8 Syncs must agree within 1 ms, then a path delay is measured. A noisier link (Wi-Fi) waits 32 Syncs (4 s, or 32 s at one a second) and then locks within 4 times its scatter, at most 10 ms, with its jitter shown (not yet checked on real Wi-Fi). |
 | `PTP locked {grandmaster}  delay {d} µs  jitter {j} µs  drift {p} ppm` | Locked. |
+| `PTP unsure (its time may be {t} µs off, and by half of what one direction always takes longer) {grandmaster}  delay ...` | Locked, and streams go on, but the time may be off: the leader's own clock is being corrected, or the way to it has become longer. After a correction it is `locked` again a few seconds after the Syncs agree; after a longer way, when that is over, or two minutes later if it stays. Seen all the time, look at what sets the leader's clock and at what loads the network. What one direction always takes longer than the other shows in no message, and is never in the figure. |
 | `PTP grandmaster (this machine) {id} (v2.1)` | This machine is serving time, sending PTP 2.1 (`(v2.0)` with `--ptp-minor-version 0`). |
 
 Each line ends with whether this machine serves, and why not, such as
@@ -91,7 +113,7 @@ Each line ends with whether this machine serves, and why not, such as
 interface is on Wi-Fi)`; under `--ptp-profile st2059-2` the reason is
 `--ptp-profile st2059-2 follows only`.
 
-**No master heard.** In order:
+**No leader heard.** In order:
 
 1. **The domain.** PTP has numbered domains and the command listens on
    domain 0 unless given `--domain` (domain 127 under `--ptp-profile
@@ -111,9 +133,9 @@ announcing priority1 249 or less (simulated), and says so:
 
     PTP: took over as grandmaster, serving its own time
 
-A device should have been the master but was not heard (see the list
+A device should have been the leader but was not heard (see the list
 above), or it announces priority1 251 or more, or 250 with a quality or
-priority2 no better than this machine's (the best master clock algorithm
+priority2 no better than this machine's (the best timeTransmitter clock algorithm
 compares priority1 first, then quality, then priority2; a Dante AVIO in
 AES67 mode announced 249 on our bench, and is followed in simulation).
 Add `--no-serve` to only follow: then it never serves. When a better
@@ -122,15 +144,15 @@ priority1, such as a Dante unit or a GPS-locked grandmaster, or better
 quality at the same priority1) it is followed and this machine yields:
 `PTP: yielded to {grandmaster}`.
 
-**A master is heard but sends no Sync.** A master that announces itself
+**A leader is heard but sends no Sync.** A leader that announces itself
 and sends no time:
 
     PTP: grandmaster {grandmaster} announces but sends no Sync; still followed, no lock, until its Syncs return
-    PTP: grandmaster {grandmaster} announces but sends no Sync; another master is followed, and it is not for {s} s
+    PTP: grandmaster {grandmaster} announces but sends no Sync; another leader is followed, and it is not for {s} s
 
-The first when it is the only master: no time is given and no lock
+The first when it is the only leader: no time is given and no lock
 claimed until its Sync messages come back. The second when another
-master is there: that one is followed, and the silent one is left out
+leader is there: that one is followed, and the silent one is left out
 for the seconds given (10, doubling on each repeat, at most 60). Look at
 the device named: a misconfigured device, one starting up, or a switch
 dropping part of its traffic. The identities printed are PTP clock
@@ -139,37 +161,37 @@ own, to compare.
 
 **The lock comes and goes.** `PTP: lost grandmaster {grandmaster}`,
 `PTP: lock lost`, `PTP: lock regained`, `PTP: time stepped by {t}`. A
-master is taken as lost four of its announce intervals after its last
+leader is taken as lost four of its announce intervals after its last
 Announce, never sooner than 6 s, plus a random part of up to one
 interval (IEEE 1588-2019 9.2.6.12): 6 to 7 s at one Announce a second,
 8 to 10 s at one every 2 s, and longer if its Announces were seen to
 come further apart (the largest of its last four gaps counts; the
-interval is held to AES67's 1 to 16 s). A SMPTE ST 2059-2 master
+interval is held to AES67's 1 to 16 s). A SMPTE ST 2059-2 leader
 announcing 4 times a second is therefore taken as lost 6 to 7 s after
 its last Announce (measured against ptp4l on 2026-12-15, before the
-random part: 6.04 s). With `--aes67-defaults` a master is taken as lost
+random part: 6.04 s). With `--aes67-defaults` a leader is taken as lost
 three of the intervals it states after its last Announce, plus the
 random part, with no 6 s floor: 6 to 8 s at one every 2 s. With `--ptp-profile st2059-2` a
-master is taken as lost three of the announce intervals it states after
+leader is taken as lost three of the announce intervals it states after
 its last Announce, as ST 2059-2 asks, and a random part of up to one
 interval more (IEEE 1588-2019 9.2.6.12): 375 to 500 ms at 8 a second, 3
 to 4 s at one a second, 6 to 8 s at one every 2 s, with no 6 s floor; an
 interval stated outside the profile's 125 ms to 2 s is held to that range
 and lengthened by the gaps seen. A longer interval stated is taken at
-once; a shorter one only once every Announce from the master has stated
-it for a whole time-out, and a master newly followed is timed by no less
+once; a shorter one only once every Announce from the leader has stated
+it for a whole time-out, and a leader newly followed is timed by no less
 than the profile's default of 1 s until then (3 to 4 s), so a forged
-Announce stating a short interval cannot drop the master between two of
+Announce stating a short interval cannot drop the leader between two of
 its own Announces. That is tested in simulation and on
 loopback against this program's own clock only.
 
-A master that states a shorter Announce interval than it keeps is not
+A leader that states a shorter Announce interval than it keeps is not
 followed at all under `--ptp-profile st2059-2`: it qualifies only with two
 Announces within four of the intervals it states (500 ms at 8 a second),
 so one stating 8 a second and announcing less often than every 500 ms
-never qualifies, and `PTP no master` stays. The AES67 profile waits at
-least 4 s and learns the gaps it sees, so it follows such a master. Set
-the master's Announce interval to what it sends, or follow it under
+never qualifies, and `PTP no leader` stays. The AES67 profile waits at
+least 4 s and learns the gaps it sees, so it follows such a leader. Set
+the leader's Announce interval to what it sends, or follow it under
 `--ptp-profile aes67`. The lock is also withdrawn when more than half of
 the Syncs in two windows of eight in a row lie beyond the bound it was
 claimed with (1 ms on a wired link). Check cabling
@@ -183,9 +205,9 @@ row 50 ms or more off the time just given withdraw it at once:
 
 then the clock measures afresh and says `PTP: time stepped by {t}` and
 `PTP: locked to {grandmaster}` when it has the time again. Seen when the
-master's own time moves just after it starts (a device restarting).
+leader's own time moves just after it starts (a device restarting).
 
-**The path delay changed.** When the measured delay to the master moves
+**The path delay changed.** When the measured delay to the leader moves
 by more than the lock bound (1 ms unless set):
 
     PTP: the path delay to {grandmaster} went from {t} to {t}; no time until relocked
@@ -194,16 +216,17 @@ the lock is withdrawn and taken again on the next Syncs, with a step or
 slew said as usual. A path through another switch, or a link renegotiated
 at another speed, does this; so does a host on the LAN sending forged
 Delay_Resps. A delay over 10 ms, or under -1 ms, is never used (it is
-not a LAN's), nor an answer more than 1 s after its request:
+not a LAN's: by multicast the one from before is kept, and the time is called
+`unsure` if the Syncs moved too), nor an answer more than 1 s after its request:
 `ClockStatus::delay_resps_refused` counts them.
 
-**Another host sending as the master.** `PTP: another host seems to be
-sending Syncs as master {identity} port {n}` means messages came under
-one master's identity that no single master sends: one sequence number
+**Another host sending as the leader.** `PTP: another host seems to be
+sending Syncs as leader {identity} port {n}` means messages came under
+one leader's identity that no single leader sends: one sequence number
 with two different contents, two numberings advancing at once, or many
 numberings begun. A misconfigured device cloned from another does this,
 or a host sending PTP in its name. PTP is unauthenticated: Anyway Stream
-cannot tell which is the master's, and the time given can be pulled by
+cannot tell which is the leader's, and the time given can be pulled by
 the other (`docs/robustness.md`). Find the second sender (a capture of
 port 319 shows the Syncs of one clock identity from two addresses).
 
@@ -226,16 +249,16 @@ messages heard without the interface check while the interface could
 not be found (`arrivals_unchecked`), changes of path delay that withdrew
 the lock (`path_delay_changes`: a path delay that wanders, as on some
 Wi-Fi), Delay_Reqs unanswered while serving (`delay_reqs_refused`), and
-times the master was contested. A climbing
-count of dropped Syncs or off-link messages with a master behaving
+times the leader was contested. A climbing
+count of dropped Syncs or off-link messages with a leader behaving
 normally means another host is sending PTP into the domain. On Linux an
 event message sent by unicast that came in on another interface is not
 in `off_link_discarded` while this clock serves: the system keeps it
-away. If a master
+away. If a leader
 you expect is not heard with `--ptp-on-link-only`, it is on another
 subnet: leave the flag off.
 
-**A clock followed by address.** With `--ptp-unicast-master`, `anyway ptp`
+**A clock followed by address.** With `--ptp-unicast-leader`, `anyway ptp`
 prints a line for each address when its state changes:
 
 | It says | Look at |
@@ -260,13 +283,13 @@ messages sent to this machine.
 
 The stream's description says which clock its sender follows. If the
 two differ, sender and receiver are not on one clock: there are two
-masters, or the sender was started before the master changed and has
-not announced again. Find out which device is the master (`anyway ptp
+leaders, or the sender was started before the leader changed and has
+not announced again. Find out which device is the leader (`anyway ptp
 --no-serve --seconds 30`).
 
 **A device ignores Anyway Stream's PTP.** Anyway Stream writes PTP version 2.1
 (IEEE 1588-2019) by default. A device that does not answer it, or never
-shows Anyway Stream as a master or follower, may refuse 2.1: try
+shows Anyway Stream as a leader or follower, may refuse 2.1: try
 `--ptp-minor-version 0` (PTP 2.0, IEEE 1588-2008) on `ptp`, `receive`,
 `send` or `card`. Each says which version it sends as it starts.
 
@@ -532,7 +555,7 @@ waking and says so:
     Holding after the machine slept: waiting for PTP.
     Sending again: PTP has a time after the sleep (held {n} packets, {t} s).
 
-and if it waits long, `Still holding after {t} s: no PTP master heard
+and if it waits long, `Still holding after {t} s: no PTP leader heard
 since the machine slept, and this machine does not serve ({why}).`
 `receive` counts the silence as `the machine slept` and the packets
 missed as `slept`, not lost. After the wake nothing measured before it

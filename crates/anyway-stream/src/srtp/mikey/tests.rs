@@ -29,12 +29,12 @@ fn psk(name: &str, byte: u8) -> Psk {
     Psk::from_bytes(name, &[byte; 32]).unwrap()
 }
 
-fn master() -> MasterKey {
-    MasterKey::from_bytes(&[0x11; MASTER_KEY_LEN], &[0x22; MASTER_SALT_LEN])
+fn root() -> RootKey {
+    RootKey::from_bytes(&[0x11; ROOT_KEY_LEN], &[0x22; ROOT_SALT_LEN])
 }
 
 fn message(key: &Psk, t: u64, csb: u32) -> Message {
-    build_with(key, &master(), SSRC, ROC, t, csb, &RAND, POLICY)
+    build_with(key, &root(), SSRC, ROC, t, csb, &RAND, POLICY)
 }
 
 /// A seeded generator (xorshift64*), so failures repeat.
@@ -223,14 +223,14 @@ fn a_message_round_trips() {
     assert_eq!(keyed.roc, ROC);
     assert_eq!(keyed.csb_id, CSB);
     assert_eq!(keyed.t, NOW);
-    assert_eq!(keyed.master.key(), master().key());
-    assert_eq!(keyed.master.salt(), master().salt());
+    assert_eq!(keyed.root.key(), root().key());
+    assert_eq!(keyed.root.salt(), root().salt());
 }
 
 #[test]
 fn a_fresh_message_round_trips_through_base64() {
     let keys = keys();
-    let sender_key = MasterKey::from_bytes(&[3; 16], &[4; 12]);
+    let sender_key = RootKey::from_bytes(&[3; 16], &[4; 12]);
     let a = build(&keys[2], &sender_key, 77, 0, NOW).unwrap();
     let b = build(&keys[2], &sender_key, 77, 0, NOW).unwrap();
     // A fresh CSB ID and RAND each time (RFC 3830 6.1, 6.11).
@@ -241,8 +241,8 @@ fn a_fresh_message_round_trips_through_base64() {
     let mut receiver = MikeyReceiver::new();
     let keyed = receiver.receive_base64(&keys, &text, NOW).unwrap();
     assert_eq!((keyed.key, keyed.ssrc, keyed.roc), (2, 77, 0));
-    assert_eq!(keyed.master.key(), &[3; 16]);
-    assert_eq!(keyed.master.salt(), &[4; 12]);
+    assert_eq!(keyed.root.key(), &[3; 16]);
+    assert_eq!(keyed.root.salt(), &[4; 12]);
     // And the second, with its own CSB ID, is not a replay.
     assert!(receiver.receive_base64(&keys, &b.base64(), NOW).is_ok());
 }
@@ -405,7 +405,7 @@ fn a_replayed_message_is_refused_once_seen() {
 
 /// A message of the stream `ssrc` under `key`.
 fn of_stream(key: &Psk, ssrc: u32, t: u64, csb: u32) -> Message {
-    build_with(key, &master(), ssrc, ROC, t, csb, &RAND, POLICY)
+    build_with(key, &root(), ssrc, ROC, t, csb, &RAND, POLICY)
 }
 
 #[test]
@@ -542,7 +542,7 @@ fn fuzz_the_structure_reader_with_any_bytes() {
 fn with_policy(params: &[u8]) -> Message {
     build_with(
         &psk("studio-a", 1),
-        &master(),
+        &root(),
         SSRC,
         ROC,
         NOW,

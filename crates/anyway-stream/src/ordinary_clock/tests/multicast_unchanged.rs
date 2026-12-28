@@ -125,7 +125,7 @@ impl Segment {
             self.hash.bytes(&[
                 match status.role {
                     Role::Listening => 0,
-                    Role::Master => 1,
+                    Role::Leader => 1,
                     Role::Follower => 2,
                 },
                 u8::from(status.locked()),

@@ -81,10 +81,10 @@ states are not evidence of which network a packet came from there.
 | RAVENNA host addresses, DNS-server browse | `ravenna::MAX_HOSTS` = 1024; only hosts a session is at, forgotten with the last | dropped and counted | never more hosts than sessions |
 | mDNS browse state | `BrowseLimits` (3.46 MB at the defaults) | see `anyway-dns` README | stated there |
 | mDNS responder state | `ResponderLimits` (428 432 bytes at the defaults) | see `anyway-dns` README | stated there |
-| PTP foreign masters | 16 | an unqualified one heard longest ago goes first; a qualified one only if all are | a LAN has a few masters |
+| PTP foreign leaders | 16 | an unqualified one heard longest ago goes first; a qualified one only if all are | a LAN has a few leaders |
 | PTP records kept | 64 s after the last Announce | forgotten | four of the profile's longest intervals |
-| PTP clocks waited for before serving | 16 | the one heard fewest times goes | as foreign masters |
-| PTP masters barred for sending no Sync | 16, remembered 10 min after a bar ends; 10 s, doubling on a repeat, at most 60 s | the bar ending (or ended) soonest gives way | rarely more than one |
+| PTP clocks waited for before serving | 16 | the one heard fewest times goes | as foreign leaders |
+| PTP leaders barred for sending no Sync | 16, remembered 10 min after a bar ends; 10 s, doubling on a repeat, at most 60 s | the bar ending (or ended) soonest gives way | rarely more than one |
 | Late Sync stamps said | one `PtpEvent::LateSyncStamps` per 10 s at most | the ones between are counted into the next; `ClockStatus::late_sync_stamps` counts every one | a loaded machine would otherwise say it 8 times a second |
 | PTP signs of an identity twin | 2 (`CLASH_EVIDENCE`) | oldest dropped | only "two within 4 s" is asked |
 | PTP Sync samples, delays, gaps | 2048 (and 16 s: 16 s of Syncs at 128 a second, ST 2059-2's fastest), 16, 4 | oldest dropped | the fit's window |
@@ -92,14 +92,14 @@ states are not evidence of which network a packet came from there.
 | PTP grandmaster allow-list | `MAX_ALLOWED_GRANDMASTERS` = 64 identities, a fixed array (off by default) | `TooManyGrandmasters`, nothing changed | a network has a few grandmasters; fixed so `PtpConfig` stays `Copy` |
 | PTP grandmasters refused, shown | 8 (`REFUSED_KEPT`), each forgotten 60 s after it was last heard; `PtpEvent::GrandmasterRefused` at most once a minute per identity and 8 a minute in all | the one heard longest ago goes; events beyond the 8 a minute not said (still listed) | a flood of made-up identities fills neither the table nor the events |
 | PTP Delay_Reqs awaiting an answer, for `delay_resps_missing` | 32, each counted missing 1 s after it left unanswered | the oldest counted missing and dropped | the fastest rate asked (8 a second, waits up to twice that) sends fewer in 1 s |
-| PTP worse Announces from the master followed | 2 in a row (distinct sequenceIds, no better one between) before a clock that may serve takes the role over; the same for Announces naming an unlisted grandmaster before the master is left | one is counted, nothing changes | one stray or forged Announce changes nothing (SMPTE ER 1009 5.11) |
-| PTP Syncs measured | from the master followed: a token bucket of 512 a second (refilled steadily, holding a second's worth) for new Syncs and another for exact copies of Syncs already heard, spent when a measurement is made (a one-step Sync, or a two-step one once its Follow_Up pairs with it); up to 64 two-step Syncs held for their Follow_Ups at once, and 64 Follow_Ups read before their Syncs, paired by sequenceId (each list made once at its full size) | dropped and counted (`syncs_refused`) | a bound on the work a flood causes only: four times ST 2059-2's fastest rate, so a forger at 256 measurable Syncs a second, in a burst or spread out, leaves room for every Sync of an honest master at up to 128 a second; two-step Syncs that no Follow_Up completes spend nothing; it bounds measurements, not packets: each Sync or Follow_Up still costs a fixed amount of work to read and watch (a scan of at most 64 messages and 64 held); which Syncs are measured is otherwise as in 0.1.0-beta.1 |
+| PTP worse Announces from the leader followed | 2 in a row (distinct sequenceIds, no better one between) before a clock that may serve takes the role over; the same for Announces naming an unlisted grandmaster before the leader is left | one is counted, nothing changes | one stray or forged Announce changes nothing (SMPTE ER 1009 5.11) |
+| PTP Syncs measured | from the leader followed: a token bucket of 512 a second (refilled steadily, holding a second's worth) for new Syncs and another for exact copies of Syncs already heard, spent when a measurement is made (a one-step Sync, or a two-step one once its Follow_Up pairs with it); up to 64 two-step Syncs held for their Follow_Ups at once, and 64 Follow_Ups read before their Syncs, paired by sequenceId (each list made once at its full size) | dropped and counted (`syncs_refused`) | a bound on the work a flood causes only: four times ST 2059-2's fastest rate, so a forger at 256 measurable Syncs a second, in a burst or spread out, leaves room for every Sync of an honest leader at up to 128 a second; two-step Syncs that no Follow_Up completes spend nothing; it bounds measurements, not packets: each Sync or Follow_Up still costs a fixed amount of work to read and watch (a scan of at most 64 messages and 64 held); which Syncs are measured is otherwise as in 0.1.0-beta.1 |
 | PTP contest detection | 64 messages and 4 numberings remembered; contested on 4 conflicts (one sequenceId, two contents, within 100 ms), two numberings each advancing 8 times since the later began, or 16 numberings begun, within 2 s | the oldest forgotten | detection only: what is measured does not change |
-| PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`) | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
+| PTP path delay | -1 ms to 10 ms, answer within 1 s of its request | not used, counted (`delay_resps_refused`); by multicast the one held is kept, and how far off the time may be with it is said | one way across a LAN is under a ms to a few; 10 ms is the widest lock bound |
 | PTP path delay change | the lock bound (1 ms by default) from the delay the lock stands on; at most one in 10 s | lock withdrawn, `PtpEvent::PathDelayChanged`, relocked; within 10 s of one, the delay the lock stands on is kept | the time given never moves by it unannounced |
-| PTP grandmaster changes of one master | reported when named in 2 Announces in a row, at most once in 10 s | the report waits: the old grandmaster is reported one announce interval more, and a second change within 10 s up to 10 s late; the master's Syncs are measured all along, so its time is followed at once | each report is a new session version of every stream sent |
+| PTP grandmaster changes of one leader | reported when named in 2 Announces in a row, at most once in 10 s | the report waits: the old grandmaster is reported one announce interval more, and a second change within 10 s up to 10 s late; the leader's Syncs are measured all along, so its time is followed at once | each report is a new session version of every stream sent |
 | PTP Delay_Reqs answered when serving | 128 a second and 32 at once per requester (a port identity from one address); 256 a second and 64 at once per address; then either 2 a second and 4 at once reserved to each established requester (answered twice, the first at least 500 ms before), which needs no token of the address, or 1024 a second and 256 at once shared by all (with the address's token); at most 1536 a second in all; 256 requesters' (at most 8 from one address, its idle or not-established records giving way to a new one, so at most 8 x 2 a second paid from reserves towards one address beside its 256) and 64 addresses' rates kept, in tables made once (an address being spent is never pushed out, so its 256 a second holds); an established requester is never pushed out by a new one, only forgotten 64 s after its last answered request (a refused one does not count); a new requester while all 256 are established is answered from the shared total alone, untracked | unanswered, counted (`delay_reqs_refused`) | ST 2059-2's fastest Delay_Req rate is 128 a second; the reserve keeps a follower already answered answered through a flood from spoofed addresses and identities |
-| PTP arrivals | the service's interface, by index (Linux and macOS; Windows does not say, and there it is not checked), with `IP_MULTICAST_ALL` off on Linux; with `PtpConfig::on_link_only` (`--ptp-on-link-only`, off by default) also a source on a subnet of the interface's addresses as they are now, or link-local (only link-local while the interface holds no address; not checked where the system does not list the interface); the interface looked up again by its address when it comes back and, at most once a second, when a message comes in on another index (an adapter plugged in again, a bridge rebuilt), and a new index taken | not heard, counted (`off_link_discarded`); while the interface cannot be found, heard unchecked and counted (`arrivals_unchecked`) | off by default because AES67 lets a master be routed from another subnet, and a device on a link-local address beside a host with a DHCP one is common |
+| PTP arrivals | the service's interface, by index (Linux and macOS; Windows does not say, and there it is not checked), with `IP_MULTICAST_ALL` off on Linux; with `PtpConfig::on_link_only` (`--ptp-on-link-only`, off by default) also a source on a subnet of the interface's addresses as they are now, or link-local (only link-local while the interface holds no address; not checked where the system does not list the interface); the interface looked up again by its address when it comes back and, at most once a second, when a message comes in on another index (an adapter plugged in again, a bridge rebuilt), and a new index taken. The same for the port of `--lead-on` on its own interface, whose sockets are held to it and which hears nothing of which the system does not say the interface | not heard, counted (`off_link_discarded`; at that port `LeadingPort::from_elsewhere`); while the interface cannot be found, heard unchecked and counted (`arrivals_unchecked`) | off by default because AES67 lets a leader be routed from another subnet, and a device on a link-local address beside a host with a DHCP one is common |
 | RTP sequence numbers remembered | 1024 | overwritten | duplicate or late |
 | Bench control line | 4096 bytes, 96 fields, 400-byte texts | line refused | stated in `wire.rs` |
 
@@ -154,7 +154,7 @@ as they are.
 
 Where a table is full, the entries already proven are kept: SAP sessions
 already held still refresh, a RAVENNA session held keeps its place, a
-qualified PTP master is not pushed out by masters heard once, and the
+qualified PTP leader is not pushed out by leaders heard once, and the
 mDNS browser displaces only instances that hold nothing but their PTR.
 What cannot be avoided on a network where the origin of a packet is not
 known:
@@ -190,15 +190,15 @@ known:
   receiver's `only_from`) refuses other senders.
 - PTP has no authentication: a forged Announce of a better clock is
   followed once it qualifies (two Announces within four of its
-  intervals) and, while the master followed is healthy, only once its
+  intervals) and, while the leader followed is healthy, only once its
   first Sync is measured (make before break, below). A better identity
   heard once displaces nobody, and one that announces without Syncs
-  displaces nobody either: it waits, the master's lock kept, until its
+  displaces nobody either: it waits, the leader's lock kept, until its
   Syncs are found missing (below), and is barred. A stray better clock
   announcing every 7 s and never syncing costs a follower nothing in 600 s
   (it was 136 s unlocked with switching at qualification, 570 s before
   the Sync rule). A forged better clock that also sends Syncs is
-  followed. With no master followed, the first heard is followed. The only master
+  followed. With no leader followed, the first heard is followed. The only leader
   heard that sends no Sync keeps every follower unlocked for as long as
   it announces: a forged one, alone, stops the network's time. One that
   sends forged Syncs is followed.
@@ -229,9 +229,9 @@ known:
 - PTP is unauthenticated. A host on the same network that sends Syncs
   (or Follow_Ups or Delay_Resps) under the grandmaster's identity can
   pull the time given, by as much as it likes; Anyway Stream does not prevent
-  this. What it does: it says when the master looks contested
-  (`PtpEvent::MasterContested`, once a minute;
-  `ClockStatus::master_contested`), which changes nothing measured;
+  this. What it does: it says when the leader looks contested
+  (`PtpEvent::LeaderContested`, once a minute;
+  `ClockStatus::leader_contested`), which changes nothing measured;
   it bounds the measurements Syncs can cause (512 and 512 exact copies
   a second, from a steadily refilled bucket; each packet still costs a
   fixed, small amount of work to read and watch, whatever the rate); it bounds the path
@@ -244,23 +244,23 @@ known:
   the bucket in proportion to their rate; two-step forgeries with no
   Follow_Up spend none of it. They are held, though: up to 64 two-step
   Syncs wait for their Follow_Ups, the oldest giving way, so a forger
-  that lands 64 of them between each of the master's Syncs and its
+  that lands 64 of them between each of the leader's Syncs and its
   Follow_Up (512 a second at 8 Syncs a second, timed to a gap of tens to
   hundreds of microseconds; blind, about 64 per gap length a second,
-  over 100 000 a second for gaps under 640 us) still loses the master's
+  over 100 000 a second for gaps under 640 us) still loses the leader's
   measurements; the same holds for 64 forged Follow_Ups between a
   Follow_Up read first and its Sync. A forged two-step Sync carrying the
-  master's next sequenceId, read before the master's own, is paired
-  with the master's Follow_Up (the oldest held is paired first): F-17's
-  steering, which `MasterContested` may show as a conflict. One-step
-  forgeries far from the fit, three between two of the master's Syncs,
+  leader's next sequenceId, read before the leader's own, is paired
+  with the leader's Follow_Up (the oldest held is paired first): F-17's
+  steering, which `LeaderContested` may show as a conflict. One-step
+  forgeries far from the fit, three between two of the leader's Syncs,
   restart the fit (F-17): measured is not the same as locked. The contest is found from the messages alone, so it
-  can be missed (a host that sends in place of the master rather than
+  can be missed (a host that sends in place of the leader rather than
   beside it is not seen). Exact copies of a message, loss, reordering
   and a wrap are not taken as one; a restart of the numbering rarely
   is, and a false report changes nothing but the report. A known false
   report: Syncs delivered twice through two transparent clocks, whose
-  correction fields differ. A host that stops the master's own Syncs
+  correction fields differ. A host that stops the leader's own Syncs
   reaching this machine is followed.
 - New since 0.1.0-beta.1: on a link whose filtered path delay wanders by
   more than the lock bound (some Wi-Fi), the lock is withdrawn and
@@ -268,8 +268,8 @@ known:
   count to watch is `ClockStatus::path_delay_changes`).
 - The grandmaster's quality (`GrandmasterQuality`: the traceability and
   timescale flags, the UTC offset, clockClass, clockAccuracy, timeSource)
-  is what the master's Announces say. A forged Announce under the
-  master's identity can set all of it, the traceability flags included:
+  is what the leader's Announces say. A forged Announce under the
+  leader's identity can set all of it, the traceability flags included:
   PTP is unauthenticated. "Traceable" in a sender's description is only
   as trustworthy as the PTP domain it was learned from.
 - Messages that came in on another interface are not heard (Linux and
@@ -323,67 +323,67 @@ known:
   otherwise (after 64 s of refusals the follower's record and reserve
   are forgotten, and it must be answered twice over 500 ms again to
   regain them); followers beyond the first 256 established (a
-  master with more than 256 followers, or records a forger has
+  leader with more than 256 followers, or records a forger has
   established and keeps answered at any time), which are answered from
   the shared total alone and starve in such a flood; and an established
   follower whose address changes (a new DHCP lease), which starts afresh
   as a new requester.
-- Under ST 2059-2 a master is timed out by the announce interval it
+- Under ST 2059-2 a leader is timed out by the announce interval it
   states, but a shorter one is taken only once every Announce under its
   identity has stated it for a whole time-out (a longer one at once),
-  and a master newly followed is timed by no less than the profile's
+  and a leader newly followed is timed by no less than the profile's
   default of 1 s until then. So forged Announces stating a short
-  interval cannot drop a master between two of its own Announces; its
+  interval cannot drop a leader between two of its own Announces; its
   own Announces, stating its real interval, keep the longer time-out.
-  A forger can still state a longer interval, which only makes a master
+  A forger can still state a longer interval, which only makes a leader
   that really goes slower to be dropped.
 
-## Changing master: make before break
+## Changing leader: make before break
 
-A better master that qualifies while the master followed is healthy
+A better leader that qualifies while the leader followed is healthy
 (its Syncs measured, none overdue) is not followed at once. It waits,
-and the master followed stays the parent (`Status::master`,
+and the leader followed stays the parent (`Status::leader`,
 `grandmaster`) and keeps its lock, until the better one's first Sync is
-measured (for a two-step master, its first Sync with its Follow_Up).
+measured (for a two-step leader, its first Sync with its Follow_Up).
 Then the better one is followed, measured afresh from that Sync (one
 resync, as before), and locked after 8 Syncs and a delay exchange: at
 the media profile's 8 Syncs a second about 1 s after its first Sync, at
 1 a second about 8 s. Only the best one waits; a better still replaces
 it. If its Syncs do not come by the rule below (8 intervals after it
 qualified, at least 2 s, then an Announce and a window: 9 to 11 s at
-1 s Announces) it is barred as below, the lock on the master followed
-never dropped. If the master followed goes meanwhile (its Announces
+1 s Announces) it is barred as below, the lock on the leader followed
+never dropped. If the leader followed goes meanwhile (its Announces
 stop, or its Syncs are found missing), the one waiting is followed at
-once. A master that is not healthy, or none, is replaced as before, at
+once. A leader that is not healthy, or none, is replaced as before, at
 qualification.
 
-IEEE 1588-2008 makes the new master the parent at the state decision
-(the port goes UNCALIBRATED, then SLAVE once it has synchronised;
+IEEE 1588-2008 makes the new leader the parent at the state decision
+(the port goes UNCALIBRATED, then TIME_RECEIVER once it has synchronised;
 9.2.5, 9.3.5, TO VERIFY): the parent data set changes at once and the
 port claims no lock meanwhile. Here the parent reported stays the old
-master until the switch, a deliberate difference: a clock reported as
+leader until the switch, a deliberate difference: a clock reported as
 parent that has sent no Sync gives no time, and the old one still does.
 
-## A master that announces but sends no Sync
+## A leader that announces but sends no Sync
 
-A master is followed on its Announces. If its Syncs (or the Follow_Ups
+A leader is followed on its Announces. If its Syncs (or the Follow_Ups
 that give their times) never come, or stop while it goes on announcing,
 it gives no time: before, the follower kept it, and kept saying it was
 locked on its last fit, for as long as the Announces came.
 
 A Sync is overdue 8 Sync intervals after the last one measured: the
-interval the master states (held to the media profile's 62.5 ms to 2 s),
+interval the leader states (held to the media profile's 62.5 ms to 2 s),
 or the longest of its last four gaps up to 2 s; 1 s before its first
 Sync; and at least 2 s. If an Announce of it comes after that, and still
 no Sync two intervals (at least 1 s) later, its Syncs are said not to
 come: `PtpEvent::NoSync`, counted in `ClockStatus::no_sync`. From then
 on no time is given from it and no lock is claimed, until a Sync is
 measured. At the profile's 8 Syncs a second and Announces once a second
-that is 3 to 4 s after the last Sync; for a master that never sends
+that is 3 to 4 s after the last Sync; for a leader that never sends
 one, 9 to 11 s after it was first followed. What happens next depends
-on whether another master is there:
+on whether another leader is there:
 
-- No other qualified master is known (`NoSync { barred_ns: None }`):
+- No other qualified leader is known (`NoSync { barred_ns: None }`):
   it is not barred and is still followed, its last fit held. Nothing
   serves in its place while it announces, not even a clock of last
   resort: barring the only grandmaster would be worse than the gap. The
@@ -392,14 +392,14 @@ on whether another master is there:
   before by the usual rule (a slew of up to 1 ms, no new generation).
   After a longer gap the fit starts afresh and locks after eight Syncs,
   as on first following it.
-- Another qualified master is known (`NoSync { barred_ns: Some(..) }`):
+- Another qualified leader is known (`NoSync { barred_ns: Some(..) }`):
   that one is followed at once, and this one barred: 10 s, doubling each
   time it is barred again within 10 minutes of its last bar ending, up
   to 60 s. While barred its Announces are not followed, do not count
   towards qualifying, and do not hold back a clock that could serve;
   then it is heard afresh, and must qualify before it displaces anyone.
 
-A master whose Syncs and Announces stop together has gone, and is lost
+A leader whose Syncs and Announces stop together has gone, and is lost
 at the Announce receipt time-out exactly as before (6 s at 1 s); one
 back from an outage sends its Sync soon after its first Announce and is
 kept.
@@ -433,14 +433,14 @@ says what they guard against and what they do not.
 **The allow-list** (`PtpConfig::allowed_grandmasters`) is checked on
 every Announce before anything else reads it: an Announce naming an
 unlisted grandmaster is not given to the follower (so it never
-qualifies, is never a master waiting to take over, and is never
+qualifies, is never a leader waiting to take over, and is never
 followed), not recorded by the guard that holds a clock back from
 serving, and not shown as a lesser clock. This clock's own identity
-always counts as listed. A master followed that names an unlisted
+always counts as listed. A leader followed that names an unlisted
 grandmaster is left at its second such Announce in a row; one forged
 Announce changes nothing. When the list changes, the follower's records
-and the guard's that it refuses are forgotten, and a master followed that
-it refuses is left at once: the best other listed master already
+and the guard's that it refuses are forgotten, and a leader followed that
+it refuses is left at once: the best other listed leader already
 qualified is followed at once (measured afresh), or, with none, this
 clock serves carrying on the time it followed (if it was locked), once
 the guard lets it.
@@ -456,7 +456,7 @@ the one given before, the same place that decides between a slew and a
   way the time given stops, and the next lock is joined to the old time.
   With the guard on, that join holds a change beyond the limit while
   the grandmaster's identity is unchanged: `PtpEvent::StepHeld`, and the
-  old time is given on at the master's rate. So a step must first pass
+  old time is given on at the leader's rate. So a step must first pass
   the three strikes, then the guard.
 - A false lock (`PtpEvent::LockFailed`: two Syncs 50 ms or more off a
   lock claimed within 16 s) withdraws the time in the same way; the next
@@ -464,14 +464,14 @@ the one given before, the same place that decides between a slew and a
   be the false lock's own. A false lock that was itself a jump beyond the
   limit was held when it was claimed, so it is never given.
 - While a step is held the follower keeps measuring. The hold ends
-  without a step if the master's time comes back within the limit (the
+  without a step if the leader's time comes back within the limit (the
   usual slew joins them); it ends with a `TimeStepped` when the host
   accepts it (`PtpService::accept_step`), or when the guard is turned off
   or raised past it. It ends, and the time is joined as usual, when the
   grandmaster changes (a new grandmaster is followed as ever) or this
   clock stops following (it then carries on the held time if it serves).
 - After a sleep the first time given is always a step (the local clock
-  stopped, not the master's), and the guard does not hold it; a step
+  stopped, not the leader's), and the guard does not hold it; a step
   held when the machine slept is let go, since the time held stopped
   with the local clock.
 - Between the step and the hold, the time given stops as it always has
@@ -480,5 +480,5 @@ the one given before, the same place that decides between a slew and a
 - Differences under 1 ms are slewed, never stepped, and the guard's
   limit is taken as at least 1 ms.
 - `ClockStatus::locked` stays true while a step is held: the follower is
-  locked to its master; the time given is the held one.
+  locked to its leader; the time given is the held one.
 

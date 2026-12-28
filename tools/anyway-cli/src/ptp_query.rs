@@ -554,11 +554,11 @@ fn port_state(v: u8) -> Value {
         FAULTY => Some("FAULTY"),
         DISABLED => Some("DISABLED"),
         LISTENING => Some("LISTENING"),
-        PRE_MASTER => Some("PRE_MASTER"),
-        MASTER => Some("MASTER"),
+        PRE_MASTER => Some("PRE_TIME_TRANSMITTER"),
+        MASTER => Some("TIME_TRANSMITTER"),
         PASSIVE => Some("PASSIVE"),
         UNCALIBRATED => Some("UNCALIBRATED"),
-        SLAVE => Some("SLAVE"),
+        SLAVE => Some("TIME_RECEIVER"),
         _ => None,
     };
     Value::Code(v.into(), 2, name)
@@ -626,7 +626,7 @@ pub(crate) fn fields(asked: u16, data: &[u8]) -> Option<Vec<(&'static str, Value
             let d = DefaultDs::parse(data)?;
             vec![
                 ("twoStepFlag", Bool(d.two_step)),
-                ("slaveOnly", Bool(d.slave_only)),
+                ("timeReceiverOnly", Bool(d.slave_only)),
                 ("numberPorts", Int(d.number_ports.into())),
                 ("priority1", Int(d.priority1.into())),
                 ("clockClass", Int(d.clock_class.into())),
@@ -641,7 +641,7 @@ pub(crate) fn fields(asked: u16, data: &[u8]) -> Option<Vec<(&'static str, Value
             let d = CurrentDs::parse(data)?;
             vec![
                 ("stepsRemoved", Int(d.steps_removed.into())),
-                ("offsetFromMaster", Interval(d.offset_from_master)),
+                ("offsetFromTimeTransmitter", Interval(d.offset_from_master)),
                 ("meanPathDelay", Interval(d.mean_path_delay)),
             ]
         }
@@ -958,7 +958,7 @@ mod tests {
         let now = 60_000_000_000;
         let _ = clock.poll(0);
         let _ = clock.poll(now);
-        assert_eq!(clock.status().role, Role::Master);
+        assert_eq!(clock.status().role, Role::Leader);
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(20)))
@@ -1060,7 +1060,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("portState                0x06 (MASTER)"),
+            text.contains("portState                0x06 (TIME_TRANSMITTER)"),
             "{text}"
         );
         assert!(

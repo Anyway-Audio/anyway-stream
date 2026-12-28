@@ -95,10 +95,10 @@ run the same build on both machines.
 Both sides start a PTP clock on domain 0 and wait up to 30 s for it to
 lock. PASS when both are locked to the same grandmaster on the same
 domain; FAIL when they follow different grandmasters; STOPPED when either
-heard no master (or its clock could not start), and then nothing after it
+heard no leader (or its clock could not start), and then nothing after it
 runs.
 
-For each side: locked, role (follower, master, listening), grandmaster
+For each side: locked, role (follower, leader, listening), grandmaster
 identity, domain, path delay (us), jitter (us), drift (ppm), time to lock
 (s, measured to about 0.1 s from the clock's start: the runner polls), and
 whether arrivals are stamped by the kernel.
@@ -110,7 +110,7 @@ set aside during a sleep, unreadable, for another domain, not for this kind
 of clock, and accepted); accepted Announces of other clocks, Syncs,
 Follow_Ups and Delay_Resps; own Announces heard back; the interface index
 of the last arrival beside the one expected; the follower's lock state,
-Syncs measured, and whether it holds a master and its Announce; and the
+Syncs measured, and whether it holds a leader and its Announce; and the
 last refusal's reason. The listener logs a line when its PTP starts (address,
 interface index and name, bind and join) and prints its own figures at the
 session's end. The wire protocol is version 5: run the same build on both
@@ -134,9 +134,9 @@ bound itself is over 1 ms (the exchange too coarse to tell).
 **PTP events.** Each step that runs with the clocks (ptp, and every
 stream) reports what each side's clock did meanwhile, from the library's
 `PtpService::events`: how many times it took over (served), followed a
-master, locked (more than once: the lock was regained), lost its master,
+leader, locked (more than once: the lock was regained), lost its leader,
 slewed, stepped (with the largest step, in us), or stopped serving, and
-any events it could not read in time. During a stream, a lost master, a
+any events it could not read in time. During a stream, a lost leader, a
 step, a slew, or a change of who serves is also a warning. In the ptp
 step, following and locking are what is expected.
 
@@ -295,8 +295,8 @@ a report written under another name is not ignored.
   `--allow-serve`, on each side that should be allowed, lets the library
   serve as a clock of last resort (priority 255/255, which every
   configured clock outranks), on a wired link only, for a LAN with no
-  master. There is no option to make it a preferred grandmaster. With no
-  master heard in 30 s and serving not allowed, the plan stops at the ptp
+  leader. There is no option to make it a preferred grandmaster. With no
+  leader heard in 30 s and serving not allowed, the plan stops at the ptp
   step and says so.
 - **What a peer can make the listener do is fixed**: start its PTP clock
   (as its own flags say), stamp its PTP time, receive and check a stream,

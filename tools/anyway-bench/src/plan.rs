@@ -331,8 +331,8 @@ fn opt_us(ns: Option<i64>) -> String {
 pub const AGREEMENT_LIMIT_NS: i64 = 1_000_000;
 
 /// Adds each side's PTP events over a step to its figures: the counts,
-/// and the largest step and slew if any. During a stream, a lost master,
-/// a step or a slew is also a warning (in the ptp step, finding a master
+/// and the largest step and slew if any. During a stream, a lost leader,
+/// a step or a slew is also a warning (in the ptp step, finding a leader
 /// and locking are what is expected).
 pub fn add_events(step: &mut StepReport, a: &EventFigures, b: &EventFigures, stream: bool) {
     for (who, key, events) in [("A", "a", a), ("B", "b", b)] {
@@ -378,10 +378,10 @@ pub fn add_events(step: &mut StepReport, a: &EventFigures, b: &EventFigures, str
         if !stream {
             continue;
         }
-        if events.master_lost > 0 {
+        if events.leader_lost > 0 {
             step.warnings.push(format!(
-                "{who}'s PTP clock lost its master {} time(s) during the stream",
-                events.master_lost
+                "{who}'s PTP clock lost its leader {} time(s) during the stream",
+                events.leader_lost
             ));
         }
         if events.stepped > 0 {
@@ -421,7 +421,7 @@ fn slept_text(ns: i64) -> String {
 }
 
 /// The ptp step: PASS when both are locked to the same grandmaster;
-/// STOPPED when either has no master (nothing after it can run).
+/// STOPPED when either has no leader (nothing after it can run).
 pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) -> StepReport {
     let mut step = StepReport::new("ptp", "ptp");
     step.outcome = Outcome::Pass;
@@ -433,11 +433,11 @@ pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) ->
         } else if !side.locked {
             step.outcome = Outcome::Stopped;
             step.reasons.push(format!(
-                "{who} heard no PTP master in {PTP_LOCK_S} s{}",
+                "{who} heard no PTP leader in {PTP_LOCK_S} s{}",
                 match (&side.not_serving, side.role.as_str()) {
                     (_, "follower") => " (it found one but did not lock)".to_string(),
                     (Some(why), _) => format!(
-                        ", and does not serve itself: {why}. On a network with no master, \
+                        ", and does not serve itself: {why}. On a network with no leader, \
                          --allow-serve on both sides lets one serve as a clock of last resort"
                     ),
                     (None, _) => String::new(),
@@ -487,10 +487,10 @@ pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) ->
         }
     }
     for (who, side) in [("A", a), ("B", b)] {
-        if side.role == "master" {
+        if side.role == "leader" {
             step.warnings.push(format!(
                 "{who} serves the clock itself, as a clock of last resort (--allow-serve): \
-                 no other master was heard"
+                 no other leader was heard"
             ));
         }
     }
@@ -630,14 +630,14 @@ pub fn ptp_step(a: &PtpFigures, b: &PtpFigures, agreement: Option<Agreement>) ->
                 "",
             ),
             Figure::new(
-                &f("ptp_follower_master"),
-                &format!("{who}'s follower holds a master"),
-                yes(side.has_master),
+                &f("ptp_follower_leader"),
+                &format!("{who}'s follower holds a leader"),
+                yes(side.has_leader),
                 "",
             ),
             Figure::new(
                 &f("ptp_follower_announce"),
-                &format!("{who}'s follower holds a master's announce"),
+                &format!("{who}'s follower holds a leader's announce"),
                 yes(side.has_announce),
                 "",
             ),
@@ -1565,11 +1565,11 @@ mod tests {
         };
         let step = ptp_step(&locked(1, "follower"), &alone, None);
         assert_eq!(step.outcome, Outcome::Stopped);
-        assert!(step.reasons[0].starts_with("B heard no PTP master in 30 s"));
+        assert!(step.reasons[0].starts_with("B heard no PTP leader in 30 s"));
         assert!(step.reasons[0].contains("--allow-serve on both sides"));
 
         alone.error = Some("PTP needs UDP ports 319 and 320".into());
-        let step = ptp_step(&alone, &locked(1, "master"), None);
+        let step = ptp_step(&alone, &locked(1, "leader"), None);
         assert_eq!(step.outcome, Outcome::Stopped);
         assert!(step.reasons[0].contains("could not start"));
         assert!(step.warnings[0].contains("B serves the clock itself"));
@@ -1577,7 +1577,7 @@ mod tests {
 
     #[test]
     fn clocks_that_provably_disagree_by_over_1_ms_fail_and_a_coarse_bound_warns() {
-        let gm = |a: Agreement| ptp_step(&locked(1, "follower"), &locked(1, "master"), Some(a));
+        let gm = |a: Agreement| ptp_step(&locked(1, "follower"), &locked(1, "leader"), Some(a));
         let agreement = |offset_ns, bound_ns| Agreement {
             offset_ns,
             bound_ns,
@@ -1611,7 +1611,7 @@ mod tests {
         let mut step = StepReport::new("stream", "stream");
         let quiet = EventFigures::default();
         let troubled = EventFigures {
-            master_lost: 1,
+            leader_lost: 1,
             locked: 1,
             stepped: 1,
             largest_step_ns: Some(-2_500_000),
@@ -1619,10 +1619,10 @@ mod tests {
         };
         add_events(&mut step, &quiet, &troubled, true);
         assert!(step.text_has("A's PTP events: none"));
-        assert!(step.text_has("B's PTP events: 1 locked, 1 lost its master, 1 stepped"));
+        assert!(step.text_has("B's PTP events: 1 locked, 1 lost its leader, 1 stepped"));
         assert!(step.text_has("B's largest step: -2500.0 us"));
         assert_eq!(step.warnings.len(), 2, "{:?}", step.warnings);
-        assert!(step.warnings[0].contains("B's PTP clock lost its master 1 time(s)"));
+        assert!(step.warnings[0].contains("B's PTP clock lost its leader 1 time(s)"));
         assert!(step.warnings[1].contains("B's PTP time stepped 1 time(s)"));
         // In the ptp step, following and locking are what is expected.
         let mut step = StepReport::new("ptp", "ptp");

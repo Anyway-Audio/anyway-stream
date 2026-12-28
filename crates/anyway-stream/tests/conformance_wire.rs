@@ -164,7 +164,7 @@ fn strict_announces_the_annex_a_values() {
         let service = start(config);
         assert!(
             until(Duration::from_secs(30), || service.status().role
-                == Role::Master),
+                == Role::Leader),
             "{mode}: serves within 30 s"
         );
         let heard = announces(&socket, identity(0x01), 9);
@@ -205,7 +205,7 @@ fn a_follow_up_is_sent_before_the_next_sync() {
     let service = start(config);
     assert!(
         until(Duration::from_secs(30), || service.status().role
-            == Role::Master),
+            == Role::Leader),
         "serves within 30 s"
     );
     let ours = |buf: &[u8], kind| {
@@ -260,7 +260,7 @@ fn announces_and_syncs_keep_the_stated_interval() {
     let service = start(config);
     assert!(
         until(Duration::from_secs(30), || service.status().role
-            == Role::Master),
+            == Role::Leader),
         "serves within 30 s"
     );
     // Each kind on a thread of its own, so that neither waits for the other.
@@ -306,7 +306,7 @@ fn announces_and_syncs_keep_the_stated_interval() {
 }
 
 /// The standard election between two strict clocks: a better clock that
-/// starts while another serves is master as soon as it qualifies (no
+/// starts while another serves is leader as soon as it qualifies (no
 /// follow-first, no serve hold), and the other follows it.
 #[test]
 #[ignore = "two clocks serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
@@ -317,14 +317,14 @@ fn under_strict_a_better_clock_takes_over_at_once() {
     let worse = start(strict(PtpConfig::serve_by_quality(DOMAIN), 0x20));
     assert!(
         until(Duration::from_secs(30), || worse.status().role
-            == Role::Master),
+            == Role::Leader),
         "the first serves within 30 s"
     );
     let started = Instant::now();
     let better = start(strict(PtpConfig::prefer(DOMAIN, 100), 0x10));
     assert!(
         until(Duration::from_secs(30), || better.status().role
-            == Role::Master
+            == Role::Leader
             && worse.status().role == Role::Follower),
         "the better takes over within 30 s: {:?} / {:?}",
         better.status().role,
@@ -334,12 +334,12 @@ fn under_strict_a_better_clock_takes_over_at_once() {
     // No serve hold: once the better is gone the other serves at its
     // receipt time-out (3 Announce intervals of 2 s) and listening,
     // well within 20 s; this program's election waits 48 to 64 s for a
-    // better master heard lately to come back.
+    // better leader heard lately to come back.
     drop(better);
     let gone = Instant::now();
     assert!(
         until(Duration::from_secs(20), || worse.status().role
-            == Role::Master),
+            == Role::Leader),
         "serves again within 20 s: {:?}",
         worse.status().role
     );
@@ -361,7 +361,7 @@ fn under_strict_a_better_clock_takes_over_at_once() {
     std::thread::sleep(Duration::from_secs(20));
     assert_ne!(
         held.status().role,
-        Role::Master,
+        Role::Leader,
         "this program's election holds off serving for longer than 20 s"
     );
 }

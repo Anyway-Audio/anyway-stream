@@ -129,7 +129,7 @@ PipeWire using the card.
 From the above, and to be checked against questions 2 and 3:
 
 1. Be a card whose clock *is* the PTP media clock, so that programs are
-   slaved to the network and nothing is resampled. This is the one thing
+   held to the network and nothing is resampled. This is the one thing
    the PipeWire route cannot give as it stands. (Whether PipeWire can give
    it without a driver is answered below: on paper, yes.)
 2. Lower latency: a few milliseconds each way rather than 25.
@@ -195,7 +195,7 @@ was handed. PipeWire 1.6.12, pipewire-devel installed, no privileges.
 | -150 ppm | 128 | 47,990.7 (-194 ppm, over 12.6 s) | 999.966 Hz, -20.00 dBFS, THD+N -126.3 dB |
 | -150 ppm | 48 (1 ms) | 47,992.8 (-150.0 ppm, over 12.6 s) | 1000.005 Hz, -20.00 dBFS, THD+N -129.3 dB |
 
-So the player was slaved to the pretend clock and its samples arrived
+So the player was held to the pretend clock and its samples arrived
 untouched: no resampling on the program's path, which is what a card at
 the network's rate means. Every trigger produced a cycle of exactly the
 block asked for, down to 1 ms. (The rate figures are from callback times

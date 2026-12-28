@@ -406,7 +406,7 @@ pub(crate) struct Comparison {
     /// one is offset 0, as at the start).
     pub(crate) offset: Option<(u32, u32)>,
     /// The grandmaster the stream now names, if it names another PTP
-    /// clock in the same domain: the PTP service follows whichever master
+    /// clock in the same domain: the PTP service follows whichever leader
     /// the network has, so this is only said.
     pub(crate) grandmaster: Option<ClockIdentity>,
     /// The reference clock it now names, if it is of another kind than

@@ -129,7 +129,7 @@ impl Clock {
         PtpFigures {
             locked,
             role: match status.role {
-                Role::Master => "master",
+                Role::Leader => "leader",
                 Role::Follower => "follower",
                 _ => "listening",
             }
@@ -158,7 +158,7 @@ impl Clock {
             expected_ifindex: rx.expected_index,
             sync_count: follower.sync_count,
             lock_state: format!("{:?}", follower.state).to_lowercase(),
-            has_master: follower.master.is_some(),
+            has_leader: follower.leader.is_some(),
             has_announce: follower.announce.is_some(),
             rx_malformed: rx.malformed,
             rx_other_domain: rx.other_domain,

@@ -16,17 +16,17 @@ most useful thing you can send. Use the
 | **A hardware receiver playing our stream**, from macOS in particular | Done from Linux only (five minutes); never from a Mac | 5, recorded at the device's output |
 | **Managed switches with IGMP snooping**, with and without a querier | Streams that stop after a minute are the commonest failure | 3 for at least five minutes |
 | **PTP-aware switches and boundary clocks** | Anyway Stream has only followed a device's clock through an ordinary switch | 1, for ten minutes |
-| **Other grandmasters**: a dedicated PTP grandmaster, `ptp4l`, another vendor's device as master | Only one real master has been followed | 1 |
+| **Other grandmasters**: a dedicated PTP grandmaster, `ptp4l`, another vendor's device as leader | Only one real leader has been followed | 1 |
 | **Sample rates other than 48 kHz** (44.1, 96 kHz and up) and more than 2 channels from hardware | All hardware streams so far were 48 kHz, 2 channels | 2, 3 |
 | **SMPTE ST 2110-30 devices**, and an **ST 2059-2 grandmaster** (one that says its time is traceable, in particular) | Levels AX to CX (96 kHz, 125 µs, up to 64 channels) and the ST 2059-2 profile are shown on loopback only ([st2110-30.md](st2110-30.md)) | 1 with `--ptp-profile st2059-2`, then 2 and 3 at the device's level |
 | **Linux distributions** other than Fedora 44 and 45, other kernels and PipeWire versions, ARM machines | One distribution and kernel tried | 1, 3, and the PipeWire sound card if built |
 | **macOS** versions other than 27.2.1, **Intel Macs** (never run) | One Mac, Apple silicon | 1, 2, 3 |
 | **Windows machines** | Windows is planned, not yet supported: CI builds and tests it, and its tests pass on one Windows 11 machine on loopback; it has never run on a real network (#25) | 1 and 2, as a first sign of life; expect problems |
 | **Two machines running Anyway Stream**, other systems and switches | The bench tool's standard plan has passed between one Linux laptop and one Mac over a wired link; nowhere else | 4 |
-| **Take-over and hand-back between Anyway Stream clocks** on a network with no other master | Shown on one wired bench only, in a PTP domain of its own on a shared switch: between a Linux laptop and a Mac, and among three computers (a Linux laptop and two Raspberry Pi 5, 2026-12-16). Never on other switches or systems, nor beside other makers' clocks | `anyway ptp --seconds 600` on both, stop one after a minute, start it again |
+| **Take-over and hand-back between Anyway Stream clocks** on a network with no other leader | Shown on one wired bench only, in a PTP domain of its own on a shared switch: between a Linux laptop and a Mac, and among three computers (a Linux laptop and two Raspberry Pi 5, 2026-12-16). Never on other switches or systems, nor beside other makers' clocks | `anyway ptp --seconds 600` on both, stop one after a minute, start it again |
 | **Long runs**: more than an hour each way between two machines, a device's stream for hours | Eight-hour receives of one device's stream (a Dante AVIO USB-C adapter): once on Linux (2026-12-14) and twice on macOS (2026-12-17; 2026-12-20 on the 0.1.0-beta.5 code), none losing a packet. Between two machines, an hour each way | 3 with `--seconds 3600` or more; 4 with the soak plan, as shown under 4 |
 | **Wi-Fi**, any access point, 5 and 6 GHz | One network tried; receive only, timed from the stream | 3 with `--stream-clock` |
-| **IPv6, unicast streams, unicast PTP** | IPv6 not built. Following a PTP clock by address (`--ptp-unicast-master`) and serving by address (`--ptp-unicast-serve`) are built and tried against linuxptp only, never with a grandmaster or a device you can buy. Sending a stream to a unicast address is built, with a watch on the receiver ([COMMAND.md](COMMAND.md#is-the-receiver-still-there-unicast---dest)), and tried between Anyway Stream programs only; asking a device to send one is not built. A report that your device needs one of them helps us choose | Say what the device offers |
+| **IPv6, unicast streams, unicast PTP** | IPv6 not built. Following a PTP clock by address (`--ptp-unicast-leader`) and serving by address (`--ptp-unicast-serve`) are built and tried against linuxptp only, never with a grandmaster or a device you can buy. Sending a stream to a unicast address is built, with a watch on the receiver ([COMMAND.md](COMMAND.md#is-the-receiver-still-there-unicast---dest)), and tried between Anyway Stream programs only; asking a device to send one is not built. A report that your device needs one of them helps us choose | Say what the device offers |
 
 Machine sleep and an unplugged network adapter are handled in the code
 and tested by simulation only; a report of either happening during a
@@ -34,10 +34,10 @@ run (the lines the command printed) is welcome too.
 
 ## What to run
 
-**Use 0.1.0-beta.17 (the current release) or later.** 0.1.0-alpha.4 does not have
+**Use 0.1.0-beta.18 (the current release) or later.** 0.1.0-alpha.4 does not have
 `--no-serve` and prints no `Counted:` line, so the commands below would
 be refused by it. Install the command with
-`cargo install anyway-cli@0.1.0-beta.17`; the bench tool is not
+`cargo install anyway-cli@0.1.0-beta.18`; the bench tool is not
 published, so build it (and, if you like, the command) from a checkout:
 
     git clone https://github.com/Anyway-Audio/anyway-stream && cd anyway-stream
@@ -111,7 +111,7 @@ measured).
    The quick plan checks that both follow the same clock, then sends 30 s
    each way at 2 channels and checks every sample. The bench tool only
    follows the clock unless given `--allow-serve`, so on a network with
-   no master it stops at its PTP step and says so. Send the whole text
+   no leader it stops at its PTP step and says so. Send the whole text
    report it prints (each step's PASS, FAIL, INVALID, STOPPED or NOT
    RUN, the reasons and the figures). `run` exits 0 only if every step
    passed.
@@ -153,7 +153,7 @@ most of the questions below. It holds addresses and clock identities:
 see the next section. Then say: the version (`anyway --version`) or commit; the
 system and its version, the machine (Apple silicon or Intel, x86-64 or
 ARM) and its network adapter; the devices (maker, model, firmware, mode),
-which one is the PTP master, and the switch (maker, model, IGMP
+which one is the PTP leader, and the switch (maker, model, IGMP
 snooping, querier, PTP-aware); wired or Wi-Fi.
 
 ## What not to paste

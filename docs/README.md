@@ -18,6 +18,8 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): when something does not work.
 - [linking-sites.md](linking-sites.md): audio between two sites: `anyway link` over a VPN, and SRT or RIST gateways.
 
+- [ptp-audio.md](ptp-audio.md): the network card's clock on the audio leader, for PipeWire's AES67 and Inferno (`anyway ptp audio`).
+
 ## What it supports
 
 - [platforms.md](platforms.md): Linux, macOS and Windows, what has run where, and Windows' state.

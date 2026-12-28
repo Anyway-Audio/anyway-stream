@@ -34,7 +34,7 @@ checksum = "63c7dbd2ca96d5d7aa049b5cc8b43e7061be541389f0be61b83bcd10e273ef0f"
 
 [[package]]
 name = "anyway-stream"
-version = "0.1.0-beta.17"
+version = "0.1.0-beta.18"
 dependencies = [
  "anyway-conformance",
  "anyway-dns",

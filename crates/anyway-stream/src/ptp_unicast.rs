@@ -40,7 +40,7 @@ pub(crate) use serve::{Due, Grantor};
 pub use serve::{UnicastClients, UnicastServing, MAX_CLIENTS, MAX_LISTED};
 
 /// The most clock addresses a [`UnicastTable`] holds.
-pub const MAX_MASTERS: usize = 8;
+pub const MAX_LEADERS: usize = 8;
 
 /// Seconds asked for in a request unless configured: 300, as IEEE
 /// 1588-2019 A.9.4.2 suggests.
@@ -195,11 +195,11 @@ impl Destination {
     }
 }
 
-/// The clocks to follow by address, up to [`MAX_MASTERS`]
-/// (`unicastMasterTable`, IEEE 1588-2019 17.4). Empty, the default, leaves
+/// The clocks to follow by address, up to [`MAX_LEADERS`]
+/// (`unicastTimeTransmitterTable`, IEEE 1588-2019 17.4). Empty, the default, leaves
 /// the clock on the PTP groups.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub struct UnicastTable([Option<UnicastAddress>; MAX_MASTERS]);
+pub struct UnicastTable([Option<UnicastAddress>; MAX_LEADERS]);
 
 impl UnicastTable {
     /// These clocks. Their order means nothing: the best clock is followed,
@@ -263,14 +263,14 @@ pub struct UnicastConfig {
     /// service refuses a `serve` other than
     /// [`crate::ptp_service::Serve::Never`]): machines that took their time
     /// from this one by multicast get none from it any more.
-    pub masters: UnicastTable,
+    pub leaders: UnicastTable,
     /// For how many seconds messages are asked for at a time
     /// ([`DURATION_RANGE_S`]); asked again at half of it.
     pub duration_s: u32,
     /// Serve by address too: while this clock leads, machines that ask for
     /// its messages get them ([`serve`]). Its multicast messages go on
     /// beside them, unchanged. Not together with
-    /// [`UnicastConfig::masters`].
+    /// [`UnicastConfig::leaders`].
     pub serve: bool,
     /// Machines beyond the interface's own subnets that are served too.
     /// Others there get no answer.
@@ -280,7 +280,7 @@ pub struct UnicastConfig {
 impl Default for UnicastConfig {
     fn default() -> Self {
         UnicastConfig {
-            masters: UnicastTable::default(),
+            leaders: UnicastTable::default(),
             duration_s: DEFAULT_DURATION_S,
             serve: false,
             clients: UnicastClients::default(),
@@ -288,7 +288,7 @@ impl Default for UnicastConfig {
     }
 }
 
-/// What one address is doing for this clock now ([`UnicastMaster`]).
+/// What one address is doing for this clock now ([`UnicastLeader`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UnicastState {
@@ -378,7 +378,7 @@ impl Service {
 /// (`Display`) is one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct UnicastMaster {
+pub struct UnicastLeader {
     /// The address, as given.
     pub address: UnicastAddress,
     /// The port that answered from it last.
@@ -394,7 +394,7 @@ pub struct UnicastMaster {
 
 const TOO_FAR: &str = "the way to it takes over 10 ms, too long to take its time over";
 
-impl std::fmt::Display for UnicastMaster {
+impl std::fmt::Display for UnicastLeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: ", self.address.0)?;
         match self.state {
@@ -459,7 +459,7 @@ impl std::fmt::Display for UnicastMaster {
 #[non_exhaustive]
 pub struct UnicastStatus {
     /// Each address of the table, in its order.
-    pub masters: [Option<UnicastMaster>; MAX_MASTERS],
+    pub leaders: [Option<UnicastLeader>; MAX_LEADERS],
     /// Messages from an address not in the table, not heard.
     pub from_strangers: u64,
     /// Messages from an address in the table that it had not granted, or
@@ -646,7 +646,7 @@ pub(crate) struct Asker {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Followed {
     /// The port followed.
-    pub(crate) master: Option<PortIdentity>,
+    pub(crate) leader: Option<PortIdentity>,
     /// The port waiting to take over.
     pub(crate) waiting: Option<PortIdentity>,
     /// Whether its time is given.
@@ -1074,7 +1074,7 @@ impl Asker {
                 entry.failure = Some((Some(service), state, now_ns));
             }
         }
-        let followed = now.master.and_then(|port| self.entry_for(port));
+        let followed = now.leader.and_then(|port| self.entry_for(port));
         let waiting = now.waiting.and_then(|port| self.entry_for(port));
         if let Some(n) = followed.filter(|_| now.delay_age_ns.is_some()) {
             let entry = &mut self.entries[n];
@@ -1122,7 +1122,7 @@ impl Asker {
             entry.speaks = speaks;
         }
         let followed = now
-            .master
+            .leader
             .and_then(|port| Some((port, self.entry_for(port)?)));
         if let (Some((before, from)), Some((port, n))) = (self.followed, followed) {
             due.other_way = before == port && from != n;
@@ -1169,7 +1169,7 @@ impl Asker {
     /// Announce is wanted of every clock; Sync and Delay_Resp of the one
     /// followed and the one waiting to take over.
     fn want(&mut self, n: usize, now_ns: i64, now: Followed) {
-        let chosen = [now.master, now.waiting]
+        let chosen = [now.leader, now.waiting]
             .into_iter()
             .flatten()
             .any(|port| self.entry_for(port) == Some(n));
@@ -1370,31 +1370,31 @@ impl Asker {
         out
     }
 
-    /// The interval at which `master` answers Delay_Reqs, while it has
+    /// The interval at which `leader` answers Delay_Reqs, while it has
     /// granted to: without that none is sent (IEEE 1588-2019 16.1.1).
-    pub(crate) fn delay_req_log(&self, master: PortIdentity, now_ns: i64) -> Option<i8> {
-        let entry = &self.entries[self.entry_for(master)?];
+    pub(crate) fn delay_req_log(&self, leader: PortIdentity, now_ns: i64) -> Option<i8> {
+        let entry = &self.entries[self.entry_for(leader)?];
         entry.contracts[Service::DelayResp as usize]
             .grant
             .filter(|grant| now_ns < grant.until_ns)
             .map(|grant| grant.log)
     }
 
-    /// Where a Delay_Req to `master` goes, once sent: noted as waiting for
+    /// Where a Delay_Req to `leader` goes, once sent: noted as waiting for
     /// its answer.
-    pub(crate) fn delay_req_goes(&mut self, master: PortIdentity) -> Option<UnicastAddress> {
-        let n = self.entry_for(master)?;
+    pub(crate) fn delay_req_goes(&mut self, leader: PortIdentity) -> Option<UnicastAddress> {
+        let n = self.entry_for(leader)?;
         let contract = &mut self.entries[n].contracts[Service::DelayResp as usize];
         contract.grant?;
         contract.delay_reqs += 1;
         Some(self.entries[n].address)
     }
 
-    /// Before a Delay_Req to `master`, `last` being the sequenceId of the
+    /// Before a Delay_Req to `leader`, `last` being the sequenceId of the
     /// follower's last: the one to go on from, when it was to another
     /// address (7.3.7).
-    pub(crate) fn delay_sequence(&mut self, master: PortIdentity, last: u16) -> Option<u16> {
-        let n = self.entry_for(master)?;
+    pub(crate) fn delay_sequence(&mut self, leader: PortIdentity, last: u16) -> Option<u16> {
+        let n = self.entry_for(leader)?;
         if self.asking == Some(n) {
             return None;
         }
@@ -1417,8 +1417,8 @@ impl Asker {
     pub(crate) fn status(&self, now_ns: i64, now: Followed) -> UnicastStatus {
         let mut status = self.counts;
         let entries = self.entries.iter().enumerate();
-        for (slot, (n, entry)) in status.masters.iter_mut().zip(entries) {
-            *slot = Some(UnicastMaster {
+        for (slot, (n, entry)) in status.leaders.iter_mut().zip(entries) {
+            *slot = Some(UnicastLeader {
                 address: entry.address,
                 identity: entry.identity,
                 state: self.state(n, now_ns, now),
@@ -1435,8 +1435,8 @@ impl Asker {
         let entry = &self.entries[n];
         let [announce, sync, delay] = &entry.contracts;
         let followed = now
-            .master
-            .is_some_and(|master| self.entry_for(master) == Some(n));
+            .leader
+            .is_some_and(|leader| self.entry_for(leader) == Some(n));
         // What keeps it from being used comes first.
         for (service, contract) in SERVICES.into_iter().zip([announce, sync, delay]) {
             if !contract.wanted {
@@ -1476,7 +1476,7 @@ impl Asker {
         }
         if entry.announces() {
             return UnicastState::Announces {
-                second_choice: now.master.is_some(),
+                second_choice: now.leader.is_some(),
             };
         }
         UnicastState::NoAnswer { for_s: 0 }

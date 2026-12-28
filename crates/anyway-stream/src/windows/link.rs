@@ -140,6 +140,22 @@ pub(crate) fn link_up(address: Ipv4Addr) -> Option<bool> {
     }
 }
 
+/// As [`link_up`], of the adapter with the system's index `index`, asked
+/// alone: the adapters are not listed.
+pub(crate) fn link_up_by_index(index: u32) -> Option<bool> {
+    // SAFETY: the row is a plain struct of numbers, for which zero is valid;
+    // the call reads its index and fills in the rest.
+    unsafe {
+        let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+        row.InterfaceIndex = index;
+        if GetIfEntry2(&mut row) != NO_ERROR {
+            return None;
+        }
+        let hardware = row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+        windows_link_up(row.OperStatus, Some(hardware))
+    }
+}
+
 /// The hardware (MAC) address of the adapter holding `address`
 /// (`PhysicalAddress` of `GetAdaptersAddresses`), when it has a usable
 /// one ([`crate::net::usable_hardware_address`]). Reads only.

@@ -8,14 +8,14 @@
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and each
 //! test does nothing unless `ANYWAY_STREAM_PTP_TESTS=1`, as the library's
-//! `tests/ptp_master.rs`:
+//! `tests/ptp_leader.rs`:
 //!
 //! `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-bench --features test-hooks --test loopback -- --ignored --nocapture`
 //!
 //! PTP runs through the library's test hook: loopback only (it refuses
 //! any other interface), high ports and a group of the test's own, and a
 //! multicast time to live of 0. The listener is allowed to serve, as on a
-//! LAN with no master, and becomes the clock of last resort; the runner
+//! LAN with no leader, and becomes the clock of last resort; the runner
 //! follows only, and follows it. (With both allowed, the one that served
 //! first and then yielded was seen, under heavy load, not to lock again
 //! within 30 s: a matter for the library's PTP, not this tool.) The streams are sent with the multicast
@@ -289,7 +289,7 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
     assert_eq!(figure(ptp, "a_grandmaster"), figure(ptp, "b_grandmaster"));
     // B took over as the clock of last resort; A followed it.
     assert!(figure(ptp, "b_ptp_events").contains("took over"));
-    assert!(figure(ptp, "a_ptp_events").contains("followed a master"));
+    assert!(figure(ptp, "a_ptp_events").contains("followed a leader"));
     assert!(figure(ptp, "a_ptp_events").contains("locked"));
     // Each side's receiver counters are in the report: A followed B, so it
     // received and heard announces; B received A's delay requests (and its
@@ -344,7 +344,7 @@ fn a_quick_plan_on_loopback_passes_with_every_sample_exact() {
     assert!(number(ptp, "a_ptp_syncs") > 0);
     assert!(number(ptp, "a_ptp_follower_syncs") > 0);
     assert_eq!(figure(ptp, "a_ptp_follower_state"), "locked");
-    assert_eq!(figure(ptp, "a_ptp_follower_master"), "yes");
+    assert_eq!(figure(ptp, "a_ptp_follower_leader"), "yes");
     assert!(number(ptp, "b_ptp_own_announces") > 0);
     assert_eq!(number(ptp, "b_ptp_announces"), 0);
     // The listener's own PTP figures carry the same counters.

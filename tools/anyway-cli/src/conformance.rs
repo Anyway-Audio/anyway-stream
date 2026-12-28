@@ -13,7 +13,7 @@ use anyway_stream::conformance::{
 use anyway_stream::ptp_service::{Election, PtpProfile};
 
 /// What `--aes67-defaults` stands for, now deprecated: the three rows of
-/// AES67's Annex A defaults, and the foreign-master window, off.
+/// AES67's Annex A defaults, and the foreign-leader window, off.
 pub(crate) const AES67_DEFAULTS_SPEC: &str = "anyway,aes67.priority1=off,\
     aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off";
 
@@ -100,6 +100,8 @@ pub(crate) struct Flags {
     pub allow_list: bool,
     /// `receive --sync-failure retime`, given.
     pub sync_failure_retime: bool,
+    /// `ptp --lead-on`: a port that leads another network.
+    pub lead_on: bool,
     /// `send --keep-alive watch` or `off`.
     pub never_stops: bool,
 }
@@ -356,6 +358,16 @@ pub(crate) fn choose(setting: &Setting, flags: Flags, given: bool) -> Result<Cho
              To allow it: --conformance {fix}"
         )));
     }
+    if flags.lead_on && !on("ptp.sync-required") {
+        let mut fix = *resolved.spec();
+        let _ = fix.set_departure(id("ptp.sync-required"), Some(true));
+        return Err(Refused(format!(
+            "error: --lead-on departs from IEEE 1588-2019 9.3.3 and 9.3.5\n  \
+             (as departure ptp.sync-required does).\n  \
+             It is off here (from --conformance).\n  \
+             To allow it: --conformance {fix}"
+        )));
+    }
     if flags.sync_failure_retime && !on("aes67.sync-fallback") {
         let mut fix = *resolved.spec();
         let _ = fix.set_departure(id("aes67.sync-fallback"), Some(true));
@@ -544,7 +556,7 @@ mod tests {
 
     /// PTP is strict too when a standard that builds on it is.
     #[test]
-    fn a_better_master_needs_no_syncs_while_ptp_is_strict() {
+    fn a_better_leader_needs_no_syncs_while_ptp_is_strict() {
         for (text, needed) in [
             ("anyway", true),
             ("strict", false),
@@ -609,7 +621,7 @@ mod tests {
         }
     }
 
-    /// The floor on the foreign-master window is IEEE 1588's, and goes with
+    /// The floor on the foreign-leader window is IEEE 1588's, and goes with
     /// `ptp`, not with AES67's Annex A.
     #[test]
     fn the_foreign_window_floor_switches_by_itself() {
@@ -760,6 +772,13 @@ mod tests {
         };
         let e = chosen(Some("strict"), false, retime).unwrap_err();
         assert!(e.0.contains("aes67.sync-fallback=on"), "{e}");
+        let leads = Flags {
+            lead_on: true,
+            ..Flags::default()
+        };
+        let e = chosen(Some("strict"), false, leads).unwrap_err();
+        assert!(e.0.contains("ptp.sync-required=on"), "{e}");
+        assert!(chosen(None, false, leads).is_ok());
     }
 
     #[test]

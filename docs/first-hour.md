@@ -48,7 +48,7 @@ script prints. More, and what the binaries leave out: [install.md](install.md).
    (`cargo install` skips pre-releases otherwise) (the current one is at
    the top of the [README](../README.md)):
 
-       cargo install anyway-cli@0.1.0-beta.17
+       cargo install anyway-cli@0.1.0-beta.18
 
    The first install takes minutes: it downloads the crates and the
    crates.io index. The program is `~/.cargo/bin/anyway`.
@@ -171,13 +171,13 @@ loopback only, against Anyway Stream only, and never on hardware: see
 PTP is the network's clock; AES67 needs everyone on the same one. Normally
 a device on the network is the clock and Anyway Stream only follows it. With
 `--no-serve`, Anyway Stream only ever follows: it never offers time, which makes
-it a slave-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1). It
+it a follow-only ordinary clock in IEEE 1588's terms (2019, 9.2.2.1). It
 sends no Announce, and PTP management reads its clockClass as 255, the
-slave-only class. The same holds without `--no-serve` on a link that is
+follow-only class. The same holds without `--no-serve` on a link that is
 Wi-Fi, of a kind not known, or absent, where it never serves.
 
 Without `--no-serve`, Anyway Stream serves time on a wired link whenever its
-clock is the best on the network, as PTP's best master clock algorithm
+clock is the best on the network, as PTP's best timeTransmitter clock algorithm
 decides: it announces priority1 250 and its true quality (clockClass
 248: no outside time reference; accuracy unknown). That ranks it behind
 any clock announcing priority1 249 or less, such as the Dante device in
@@ -187,7 +187,7 @@ been measured). A device announcing 251 or more would follow the
 computer, and one at 250 would unless its quality is better. It never
 serves on Wi-Fi. On this page only following is needed, so `--no-serve`
 keeps it simple. If the commands above say `PTP no
-master` for more than a few seconds, drop `--no-serve` and try again.
+leader` for more than a few seconds, drop `--no-serve` and try again.
 
 ## Five likely problems
 
@@ -200,7 +200,7 @@ most of these at once, and says what to do for each one it finds
    [Linux: permission for PTP's ports](TROUBLESHOOTING.md#linux-permission-for-ptps-ports)
 2. **`discover` finds nothing, or `receive` says no stream was found.**
    [Nothing is found](TROUBLESHOOTING.md#nothing-is-found)
-3. **The status line says `PTP unlocked` or `PTP no master`.**
+3. **The status line says `PTP unlocked` or `PTP no leader`.**
    [PTP does not lock](TROUBLESHOOTING.md#ptp-does-not-lock)
 4. **The stream plays, then stops after about a minute.** The firewall is
    dropping IGMP.

@@ -21,7 +21,8 @@ libfuzzer-sys = "0.4"
 anyway-stream-proto = "0.1.0-beta.16"
 # For the AM824 reader and the receiver, which interpret what the parsers
 # read (no I/O is used).
-anyway-stream = { path = "../crates/anyway-stream" }
+# The path list of an Announce is read by private code: `test-hooks` shows it.
+anyway-stream = { path = "../crates/anyway-stream", features = ["test-hooks"] }
 
 [workspace]
 
@@ -70,6 +71,13 @@ bench = false
 [[bin]]
 name = "ptp_unicast"
 path = "fuzz_targets/ptp_unicast.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ptp_path"
+path = "fuzz_targets/ptp_path.rs"
 test = false
 doc = false
 bench = false
