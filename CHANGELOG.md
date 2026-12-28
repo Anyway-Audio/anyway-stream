@@ -64,6 +64,66 @@ under them and stay as written.
   `HardwareRefusal::ArrivalsUnstamped`, `ArrivalsNotPermitted` and
   `DeparturesUnstamped`. Additive.
 
+### Added: `anyway ptp audio`: the network card's clock follows the audio leader
+
+(`anyway-stream`, `anyway-cli`.) For programs that read the clock in the network
+card: PipeWire's own AES67, and Inferno. Anyway Route, `send` and `receive` do not
+need it. Linux with systemd, and a card with a clock. See `docs/ptp-audio.md`.
+
+- `anyway ptp audio` looks, says what it would do and changes nothing. `sudo
+  anyway ptp audio on` asks and sets up a service that follows from every start,
+  `status` says how it stands in the words of `anyway ptp status`, and `off`
+  takes back exactly what `on` did, also when that was broken off.
+- NTP keeps the time of day: the service has no right to set the computer's clock.
+- It refuses beside chrony where that uses the card, beside another PTP program,
+  and on a card without a clock.
+- A local socket, `/run/anyway-ptp-audio/management`, answers PipeWire's question
+  whom the clock follows (its `ptp.management-socket`), in every PTP domain and at
+  once. It names the leader only while the card's clock is held to it.
+- Tried in virtual machines with a simulated network card (Fedora 45, Debian 12
+  and 13), with PipeWire 1.6.12's AES67 on it. Not tried: a real card, a Raspberry Pi, a
+  Dante device, Inferno, a real sleep.
+- `--interface` takes an interface's name, such as `eth0`, as well as its address,
+  for every command.
+- `anyway ptp status` says how the card's clock stands where one is set, with the
+  reasons `leader_here`, `card_settling`, `card_apart` and `card_refuses`; its JSON
+  has `card`. With `--ptp-steer-card-clock` a clock is ready for audio only once
+  the card's clock is held too.
+
+- After an attack on it in a virtual machine: other users of the computer cannot stop
+  the service or keep PipeWire waiting; an update that does not work leaves the
+  set-up that did; the program is refused where others than root could change it;
+  `off` puts the clock's old rate back, finds a card that was renamed and never waits;
+  a leader's date that cannot be right is said. See `docs/ptp-audio.md`.
+
+### Fixed: one time message alone moved a card's clock
+
+- With `--ptp-steer-card-clock` and in `anyway ptp audio` a single Sync, forged or late,
+  set the network card's clock by seconds, and the next one back. Now 4 in a row have
+  to say the same before the clock is stepped, at the start too; while it is held to
+  the leader, one that is over 0.1 ms off alone is not used.
+- The programs that may set a clock (`anyway phc`, `ptp sys`, `ptp audio`,
+  `--ptp-steer-card-clock`) are looked for among root's, those of the user a program is
+  known to change to, and one's own. Anybody could stop a start by calling a program
+  `ptp4l`, or hold it up for ever.
+- In the library: `PtpService::card_steps` and `CardStep`; `phc_tools::linux::may_run`,
+  `arguments` and `runs_by_name`; `timestamping::check::clock_time`, `clock_rate` and
+  `set_clock_rate`; `net::system_clock_synchronised` is public.
+
+### Fixed: a card's clock was called held after its leader was gone
+
+- `HardwareStatus::servo_locked` (`card_locked` of `anyway ptp --measure`) kept its
+  last value when the Syncs stopped. It is false once none has measured the card's
+  clock for 5 s. New beside it: `measured_age_ns`, `last_step_ns` and `held`, which
+  asks for 8 Syncs within 20 µs.
+- `--ptp-steer-card-clock` says which other programs run that may set the card's
+  clock too.
+- `anyway phc gnss` refuses beside an `anyway` that sets a card's clock by PTP too.
+- In the library: `PtpService::holds_card_clock`, `answer_management_here` and
+  `ptp_service::Standby`; `ptp_condition::CardClock`;
+  `timestamping::check::inspect_named`, `clock_of` and `put_setting_back`;
+  `ptp_service::run_identity` is public.
+
 ### Added: `anyway ptp status`: is the clock ready, and why not
 
 (`anyway-stream`, `anyway-cli`.) What a clock does on the wire, whom it follows

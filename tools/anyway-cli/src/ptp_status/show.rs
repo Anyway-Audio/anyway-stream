@@ -103,7 +103,35 @@ fn facts(clock: &Written) -> Vec<String> {
         });
         facts.push(stamps.into());
     }
+    // (With a leader, why it does not follow stands among the reasons.)
+    if let Some(card) = &clock.card {
+        if card.held || (clock.leader.is_none() && card.steps > 0) {
+            facts.extend(of_the_card(clock));
+        }
+    }
     facts
+}
+
+/// How the network card's clock stands, where this clock sets it.
+fn of_the_card(clock: &Written) -> Option<String> {
+    let card = clock.card.as_ref()?;
+    let device = &card.device;
+    Some(match (card.held, card.offset_ns) {
+        (true, Some(offset_ns)) => format!(
+            "The network card's clock ({device}) follows the leader. When last measured it was \
+             {} off.",
+            span(offset_ns)
+        ),
+        (true, None) => format!("The network card's clock ({device}) follows the leader."),
+        _ if clock.leader.is_some() => {
+            format!("The network card's clock ({device}) is not on its leader's time now.")
+        }
+        _ if card.steps > 0 => format!(
+            "The network card's clock ({device}) follows no leader now. It runs on alone, at the \
+             rate it had, and drifts."
+        ),
+        _ => format!("The network card's clock ({device}) follows no leader yet."),
+    })
 }
 
 /// The two answers in one line.
@@ -162,6 +190,26 @@ pub(super) fn text(clock: &Found, ready: (Purpose, bool), asked: Option<&str>) -
         lines.push(trouble(reason, stops));
     }
     lines.join("\n")
+}
+
+/// [`text`] for whoever asks after the card's clock: that comes first.
+pub(super) fn text_of_the_card(
+    clock: &Found,
+    ready: (Purpose, bool),
+    asked: Option<&str>,
+) -> String {
+    let all = text(clock, ready, asked);
+    if clock.silent() {
+        return all;
+    }
+    let Some(first) = of_the_card(&clock.written) else {
+        return all;
+    };
+    let rest = all.lines().filter(|line| *line != first);
+    std::iter::once(first.as_str())
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Which clock it is, for when there are several.
@@ -296,6 +344,15 @@ fn clock_json(clock: &Found) -> Json {
             ("utc_offset_source", words(&clock.utc_offset_source)),
         ])
     };
+    let card = |card: &super::file::WrittenCard| {
+        object([
+            ("clock", words(&card.device)),
+            ("follows", Json::Bool(card.held)),
+            ("offset_ns", or_null(card.offset_ns, Json::Int)),
+            ("steps", Json::Int(card.steps as i64)),
+            ("last_step_ns", or_null(card.last_step_ns, Json::Int)),
+        ])
+    };
     let change = |change: &super::file::WrittenChange| {
         object([
             ("n", Json::Int(change.number as i64)),
@@ -351,6 +408,7 @@ fn clock_json(clock: &Found) -> Json {
             "system_clock",
             or_null(written.system_clock.as_ref(), system),
         ),
+        ("card", or_null(written.card.as_ref(), card)),
         (
             "changes",
             Json::List(written.changes.iter().map(change).collect()),

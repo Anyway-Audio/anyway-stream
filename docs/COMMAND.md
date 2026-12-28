@@ -227,7 +227,7 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `anyway interfaces` lists them. |
+| `--interface <ADDR\|NAME>` | the first interface with an IPv4 address; the command says which | The interface to use, by its IPv4 address or by its name such as `eth0` (then its first IPv4 address). `anyway interfaces` lists them. |
 | `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain, 0 to 127 (128 to 255 are reserved by IEEE 1588-2019 7.1.4 and refused). Domain 0 is where AES67 devices usually are. **By default, without `--no-serve`, a wired machine serves whenever its clock is the best on the network** (priority1 250, its true quality: see above). `receive` uses the domain in the stream's description instead, and stops with the reason if that domain is 128 or more. |
 | `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). With `--priority1` 249 or less, taking over from any clock already serving steps the network's time to this machine's own. Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no leader is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
@@ -409,7 +409,24 @@ by 1 ms at most), `holding` (it runs on alone), `locking`, `listening`,
 | `time_not_vouched`, `time_scale_own`, `accuracy_not_said`, `utc_offset_not_known`, `step_refused`, `shared_clock`, `date_not_checked`, `time_not_settled` | `ptp sys` only. |
 | `asked_no_answer`, `asked_refused`, `asked_withdrawn`, `asked_wrong_rate` | PTP by address (`--ptp-unicast-leader`). |
 | `still_listening`, `gathering`, `adjusting`, `time_settling` | It has just begun: wait. |
+| `leader_here`, `card_settling`, `card_apart`, `card_refuses` | Only where the card's clock is set (`ptp audio`, `--ptp-steer-card-clock`): the leader is a program on this computer, whose messages no card stamps; the card's clock is not on the leader's time yet; it has not been for 15 s (longer with slow Syncs); the card refuses to be set. |
 | `not_known_why` | It is not ready after 15 s (longer with a leader that sends slowly), and nothing is found to be wrong. |
+
+## `anyway ptp audio`
+
+Lets the clock in the network card follow the audio leader from every start of
+the computer, for programs that read that clock: PipeWire's own AES67, and
+Inferno. NTP keeps the time of day. Linux with systemd, and a wired card with a
+clock, as in a Raspberry Pi 5. In full: [ptp-audio.md](ptp-audio.md).
+
+| | |
+|---|---|
+| `anyway ptp audio` | Looks at the card, the leader and what is in the way, says what `on` would do, and changes nothing. With root it also listens for the leader (6 s or more; it sends nothing). Exit status 0, or 3 when something is in the way. |
+| `sudo anyway ptp audio on` | Says the same, asks, sets it up, and waits up to a minute until the card's clock follows. `--yes` does not ask. Exit status 0 when it follows, 3 when it is set up and does not follow yet or something is in the way, 1 when it was not set up. Over a set-up that works, one that does not work leaves that as it was. |
+| `anyway ptp audio status` | How it stands: the card's clock first, then in the words of `anyway ptp status`. Exit status 0 the card's clock follows, 3 not, 1 not set up or the service does not run. |
+| `sudo anyway ptp audio off` | Takes back everything that `on` set up, also after an `on` that was broken off; one that hangs is ended. Exit status 0 when all is back. |
+
+It takes `--interface` and `--domain`, and no other PTP option.
 
 ## `anyway ptp query [WHAT]...`
 

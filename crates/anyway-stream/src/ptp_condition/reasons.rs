@@ -217,6 +217,13 @@ pub enum Reason {
     AnotherProgram,
     StampsSoft,
     TimeNotCompared,
+    LeaderHere,
+    CardSettling,
+    CardApart {
+        seconds: u32,
+        off_ns: Option<i64>,
+    },
+    CardRefuses,
 }
 
 /// A length of time in the unit that reads best, without its sign.
@@ -312,6 +319,10 @@ impl Reason {
             Reason::AnotherProgram => "another_program",
             Reason::StampsSoft => "stamps_soft",
             Reason::TimeNotCompared => "time_not_compared",
+            Reason::LeaderHere => "leader_here",
+            Reason::CardSettling => "card_settling",
+            Reason::CardApart { .. } => "card_apart",
+            Reason::CardRefuses => "card_refuses",
         }
     }
 
@@ -361,6 +372,7 @@ impl Reason {
             Reason::Gathering { .. }
                 | Reason::StillListening { .. }
                 | Reason::Adjusting
+                | Reason::CardSettling
                 | Reason::TimeSettling
         )
     }
@@ -650,6 +662,25 @@ impl Reason {
             Reason::TimeNotCompared => "Whether the leader's time of day is right was not \
                  checked: this computer's own clock is not known to be right."
                 .into(),
+            Reason::LeaderHere => "The leader is another program on this computer. The network \
+                 card does not stamp its messages, so the card's clock does not follow it."
+                .into(),
+            Reason::CardSettling => {
+                "The network card's clock is still being set to the leader's time.".into()
+            }
+            Reason::CardApart {
+                seconds,
+                off_ns: Some(off_ns),
+            } => format!(
+                "The network card's clock has not followed the leader for {seconds} s. It was \
+                 last {} off. Why is not known here.",
+                span(*off_ns)
+            ),
+            Reason::CardApart { seconds, .. } => format!(
+                "The network card's clock has not followed the leader for {seconds} s: no time \
+                 message came with the card's stamp."
+            ),
+            Reason::CardRefuses => "The network card refuses to have its clock set.".into(),
         }
     }
 
@@ -861,6 +892,18 @@ impl Reason {
             Reason::TimeNotCompared => {
                 "Nothing for audio. For the time of day, compare with NTP.".into()
             }
+            Reason::LeaderHere => "Let a device in the network lead (on Dante devices: AES67 \
+                 mode), or start that program so that it only follows, with --no-serve."
+                .into(),
+            Reason::CardSettling => "Wait. It usually takes a few seconds.".into(),
+            Reason::CardApart { .. } => "Look whether another program sets the card's clock, for \
+                 example ptp4l or phc2sys, and whether the network is very busy. If neither is \
+                 so, start this clock again."
+                .into(),
+            Reason::CardRefuses => "Look whether the system uses the card's clock for something \
+                 else, for example virtual clocks. This program needs the right to write to the \
+                 card's file in /dev."
+                .into(),
         }
     }
 
@@ -933,6 +976,10 @@ impl Reason {
             Reason::Gathering { count } => vec![("count", number(*count as f64))],
             Reason::StillListening { seconds } => vec![("seconds", number((*seconds).into()))],
             Reason::TimeNotSettled { seconds, off_ns } => vec![
+                ("seconds", number((*seconds).into())),
+                ("us", Field::Number(off_ns.map(|ns| ns as f64 / 1e3))),
+            ],
+            Reason::CardApart { seconds, off_ns } => vec![
                 ("seconds", number((*seconds).into())),
                 ("us", Field::Number(off_ns.map(|ns| ns as f64 / 1e3))),
             ],
@@ -1135,6 +1182,17 @@ impl Reason {
             Reason::AnotherProgram,
             Reason::StampsSoft,
             Reason::TimeNotCompared,
+            Reason::LeaderHere,
+            Reason::CardSettling,
+            Reason::CardApart {
+                seconds: 20,
+                off_ns: Some(-40_000),
+            },
+            Reason::CardApart {
+                seconds: 20,
+                off_ns: None,
+            },
+            Reason::CardRefuses,
         ]
     }
 }

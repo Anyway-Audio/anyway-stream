@@ -86,6 +86,20 @@ pub(super) struct WrittenSystemClock {
     pub(super) utc_offset_source: String,
 }
 
+/// The network card's clock, where this clock sets it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct WrittenCard {
+    /// `/dev/ptpN`.
+    pub(super) device: String,
+    /// Whether it runs on the leader's time.
+    pub(super) held: bool,
+    #[serde(default)]
+    pub(super) offset_ns: Option<i64>,
+    pub(super) steps: u64,
+    #[serde(default)]
+    pub(super) last_step_ns: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct WrittenChange {
     pub(super) number: u64,
@@ -143,6 +157,8 @@ pub(super) struct Written {
     pub(super) leader: Option<WrittenLeader>,
     #[serde(default)]
     pub(super) system_clock: Option<WrittenSystemClock>,
+    #[serde(default)]
+    pub(super) card: Option<WrittenCard>,
     #[serde(default)]
     pub(super) reasons: Vec<WrittenReason>,
     #[serde(default)]
@@ -274,6 +290,13 @@ impl Written {
                 },
                 utc_offset: sys.utc_offset.seconds,
                 utc_offset_source: sys.utc_offset.source.name(),
+            }),
+            card: condition.card.map(|card| WrittenCard {
+                device: format!("/dev/ptp{}", card.phc_index),
+                held: card.held,
+                offset_ns: card.offset_ns.filter(|_| card.held),
+                steps: card.steps,
+                last_step_ns: card.last_step_ns,
             }),
             reasons: condition
                 .reasons

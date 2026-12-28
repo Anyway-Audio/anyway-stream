@@ -720,8 +720,28 @@ pub fn announce_listener(socket: &std::net::UdpSocket) -> Option<Listener> {
     }
 }
 
+/// [`program_on`], for whoever goes by the answer and not only shows it: a
+/// process counts by its user too, and nobody's socket is passed over because
+/// something says that it only listens.
+#[cfg(target_os = "linux")]
+fn system_program_on(name: &str) -> PtpProgram {
+    let own = std::fs::read_link("/proc/self/ns/net").ok();
+    let here = |found: &crate::phc_tools::linux::Steerer| {
+        std::fs::read_link(format!("/proc/{}/ns/net", found.pid))
+            .map_or(true, |theirs| Some(theirs) == own)
+    };
+    let found = crate::phc_tools::linux::steerers(&PTP_PROCESSES);
+    program_among(name, found.iter().any(here), None)
+}
+
 #[cfg(target_os = "linux")]
 fn program_on(name: &str) -> PtpProgram {
+    let unix = std::fs::read_to_string("/proc/net/unix").ok();
+    program_among(name, ptp_process(), unix)
+}
+
+#[cfg(target_os = "linux")]
+fn program_among(name: &str, process: bool, unix: Option<String>) -> PtpProgram {
     use super::linux;
     let read = |file: &str| std::fs::read_to_string(format!("/proc/net/{file}")).ok();
     let lists = Lists {
@@ -730,8 +750,8 @@ fn program_on(name: &str) -> PtpProgram {
         igmp: read("igmp"),
         igmp6: read("igmp6"),
         packet: read("packet"),
-        unix: read("unix"),
-        process: ptp_process(),
+        unix,
+        process,
     };
     let clock = |name: &str| linux::capabilities(name).ok().and_then(|c| c.phc_index);
     let on_card = |other: &str| same_card(name, other, &clock);
@@ -774,9 +794,27 @@ fn watch(look: impl Fn() -> PtpProgram, pause: Duration, done: &dyn Fn() -> bool
 pub fn inspect(interface: Ipv4Addr) -> io::Result<CardReport> {
     #[cfg(target_os = "linux")]
     {
-        use super::linux;
-        let name = linux::interface_name(interface)
+        let name = super::linux::interface_name(interface)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        Ok(CardReport {
+            link_up: crate::net::interface_link_up(&name, interface),
+            ..inspect_named(&name)?
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = interface;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// [`inspect`] of the interface called `name`, which may have no address.
+/// Whether it has a link is not looked at.
+pub fn inspect_named(name: &str) -> io::Result<CardReport> {
+    #[cfg(target_os = "linux")]
+    {
+        use super::linux;
+        let name = name.to_string();
         let errno = |error: io::Error| error.raw_os_error();
         let capabilities = linux::capabilities(&name).map_err(errno);
         let clock = capabilities.ok().and_then(|caps| caps.phc_index);
@@ -789,16 +827,101 @@ pub fn inspect(interface: Ipv4Addr) -> io::Result<CardReport> {
             setting: linux::card_setting(&name).map_err(errno),
             clock: clock.map(|n| linux::Phc::open(n, false).map(|_| ()).map_err(errno)),
             ptp_program: program_on(&name),
-            link_up: crate::net::interface_link_up(&name, interface),
+            link_up: None,
             interface: name,
         })
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = interface;
+        let _ = name;
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
+
+/// The number of the clock (`/dev/ptpN`) that the card of the interface
+/// called `name` has, if it has one. Linux only; elsewhere `None`.
+pub fn clock_of(name: &str) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::capabilities(name).ok()?.phc_index
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Puts the stamp setting of the card of the interface called `name` back to
+/// `before`, once the clock that set it has ended: as long as it is still
+/// `given`, what was read after that clock set it (`None`: not known), and no
+/// PTP program runs on the card now that may use it. Needs `cap_net_admin`.
+/// Linux only; elsewhere nothing is touched.
+pub fn put_setting_back(name: &str, before: CardSetting, given: Option<CardSetting>) -> Restored {
+    #[cfg(target_os = "linux")]
+    {
+        put_back(
+            &*super::service::linux_card(name),
+            before,
+            given,
+            surely(|| system_program_on(name), Duration::from_millis(200)),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (name, before, given);
+        Restored::Untouched
+    }
+}
+
+/// The time of the clock `/dev/ptp<clock>`, ns since 1970 as it counts them.
+/// Linux only; elsewhere an error of kind [`io::ErrorKind::Unsupported`].
+pub fn clock_time(clock: u32) -> io::Result<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(super::linux::Phc::open(clock, false)?.cross_stamp()?.phc_ns)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = clock;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// The rate that the clock `/dev/ptp<clock>` is set to run at, as the kernel
+/// counts it (2^-16 parts per million), so that it can be put back to the same
+/// with [`set_clock_rate`]. Linux only; elsewhere an error of kind
+/// [`io::ErrorKind::Unsupported`].
+pub fn clock_rate(clock: u32) -> io::Result<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        let ppb = super::linux::Phc::open(clock, false)?.frequency_ppb()?;
+        Ok((ppb * KERNEL_RATE_PER_PPB).round() as i64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = clock;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Sets the rate of `/dev/ptp<clock>`, as [`clock_rate`] gives it. Its time
+/// goes on from where it is.
+pub fn set_clock_rate(clock: u32, rate: i64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::Phc::open(clock, true)?.set_frequency_ppb(rate as f64 / KERNEL_RATE_PER_PPB)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (clock, rate);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// The kernel counts a rate in parts per million with a 16-bit fraction.
+#[cfg(target_os = "linux")]
+const KERNEL_RATE_PER_PPB: f64 = 65.536;
 
 /// Listens to PTP's group on `interface` until `stop`, and counts the event
 /// messages of other machines that a card set to `filter` is meant to

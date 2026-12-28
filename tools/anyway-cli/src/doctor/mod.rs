@@ -12,7 +12,7 @@
 //! nothing, unless `--stamp-test` asks for the test of the card's stamps
 //! ([`stamps`]).
 
-mod host;
+pub(crate) mod host;
 mod igmp;
 mod link;
 mod loopback;

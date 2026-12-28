@@ -132,6 +132,15 @@ clock leads by default):
   on macOS an Android phone tethering over USB probably reads as wired
   (not verified), as a tether on `cdc_ether` does on Linux.
 - What was dropped or left out is counted.
+- `anyway ptp audio on` (Linux; see [ptp-audio.md](ptp-audio.md)) opens two things
+  to every program on the same computer, and nothing to the network: reading the
+  card's clock, and a local socket that says whom it follows. Neither can change
+  anything. Reading a card's clock can disturb others that use it a little. What other
+  users of the computer name, own or ask cannot stop the service or keep others from an
+  answer: see [ptp-audio.md](ptp-audio.md), "What is in the way" and "The socket". The
+  service follows any leader the network elects, so a forged one can move the
+  card's clock; a single forged time message cannot. It has no right to set the
+  computer's.
 - `send --serve-sdp` listens on one TCP port of one interface, for
   loopback, that interface's subnet and `--sdp-allow` only, with bounded
   connections, request size and time; it serves descriptions only, with

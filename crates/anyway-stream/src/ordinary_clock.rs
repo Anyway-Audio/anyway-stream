@@ -2942,6 +2942,16 @@ impl OrdinaryClock {
             .collect()
     }
 
+    /// The answer to a management message `buf` of a program on this computer
+    /// ([`crate::ptp_management::answer_here`]). It is not counted in the
+    /// status, which tells of the network.
+    pub(crate) fn answer_here(&self, buf: &[u8], held: bool, now_ns: i64) -> Option<Vec<u8>> {
+        crate::ptp_management::answer_here(buf, self.config.identity, held, || {
+            self.data_sets(now_ns)
+        })
+        .map(|bytes| with_minor_version(bytes, self.config.ptp_minor_version))
+    }
+
     /// This clock's data sets as management gives them (IEEE 1588-2019
     /// clause 8; 15.5.3).
     fn data_sets(&self, now_ns: i64) -> crate::ptp_management::DataSets {

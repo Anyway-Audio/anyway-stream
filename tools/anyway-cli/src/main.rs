@@ -21,6 +21,7 @@ mod mac_card;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mapping;
 mod phc;
+mod ptp_audio;
 mod ptp_query;
 mod ptp_status;
 mod ptp_sys;
@@ -264,6 +265,57 @@ impl From<RateMismatchArg> for RateMismatch {
     }
 }
 
+/// A network interface as `--interface` takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InterfaceArg {
+    Address(Ipv4Addr),
+    Name(String),
+}
+
+impl std::str::FromStr for InterfaceArg {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<InterfaceArg, String> {
+        if let Ok(address) = text.parse() {
+            return Ok(InterfaceArg::Address(address));
+        }
+        // A mistyped address is no name, nor is one of IPv6.
+        let like_an_address =
+            text.contains(':') || text.bytes().all(|b| b == b'.' || b.is_ascii_digit());
+        if like_an_address || text.contains('/') {
+            return Err("give the interface's IPv4 address, or its name such as eth0".into());
+        }
+        Ok(InterfaceArg::Name(text.into()))
+    }
+}
+
+impl InterfaceArg {
+    /// Its first IPv4 address now.
+    fn address(&self) -> Result<Ipv4Addr> {
+        match self {
+            InterfaceArg::Address(address) => Ok(*address),
+            InterfaceArg::Name(name) => net::interfaces()
+                .into_iter()
+                .find_map(|(known, address)| (known == *name).then_some(address))
+                .ok_or_else(|| {
+                    format!(
+                        "no network interface {name} with an IPv4 address (see anyway interfaces)"
+                    )
+                    .into()
+                }),
+        }
+    }
+
+    /// Its name, whether it is there or not where a name was given.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn name(&self) -> Result<String> {
+        match self {
+            InterfaceArg::Address(address) => Ok(anyway_stream::foot::Foot::at(*address)?.name),
+            InterfaceArg::Name(name) => Ok(name.clone()),
+        }
+    }
+}
+
 fn stopped() -> bool {
     STOP.load(Ordering::Relaxed)
 }
@@ -271,9 +323,10 @@ fn stopped() -> bool {
 #[derive(Parser)]
 #[command(name = "anyway", version, about = "AES67 audio over IP tools")]
 struct Cli {
-    /// Address of the network interface to use (see `anyway interfaces`)
-    #[arg(long, global = true)]
-    interface: Option<Ipv4Addr>,
+    /// The network interface to use: its address, or its name such as eth0
+    /// (see `anyway interfaces`)
+    #[arg(long, global = true, value_name = "ADDR|NAME")]
+    interface: Option<InterfaceArg>,
     /// PTP domain [default: 0; 127 with --ptp-profile st2059-2, which
     /// takes 0 to 127]
     #[arg(long, global = true)]
@@ -932,6 +985,13 @@ enum PtpCommand {
     /// `link --ptp`. Exit status 0 when ready, 3 when not, 1 when no clock runs
     /// or one does not answer. --interface and --domain choose among several
     Status(ptp_status::StatusArgs),
+    /// Let the network card's clock follow the audio leader, from every start
+    /// of the computer, for programs that read that clock: PipeWire's AES67,
+    /// Inferno. NTP keeps the time of day. Linux with systemd, and a card
+    /// with a clock, as in a Raspberry Pi 5. Without a word after it, it
+    /// looks, says what it would do and changes nothing. See
+    /// docs/ptp-audio.md
+    Audio(ptp_audio::AudioArgs),
     /// Ask PTP clocks for their data sets with PTP management GETs, as a
     /// management node does (IEEE 1588 clause 15), and print each clock's
     /// answers. Read-only: GET only, never SET or COMMAND; serves no time.
@@ -1209,7 +1269,10 @@ fn run(mut cli: Cli) -> Result<()> {
             interface,
             domain,
             ..
-        } => return link::run(command, interface, domain),
+        } => {
+            let interface = interface.map(|i| i.address()).transpose()?;
+            return link::run(command, interface, domain);
+        }
         other => other,
     };
     if let Command::Phc { command } = &cli.command {
@@ -1220,7 +1283,23 @@ fn run(mut cli: Cli) -> Result<()> {
         ..
     } = &cli.command
     {
-        let code = ptp_status::run(args, cli.interface, cli.domain, stopped)?;
+        let interface = cli.interface.as_ref().map(InterfaceArg::address);
+        let code = ptp_status::run(args, interface.transpose()?, cli.domain, stopped)?;
+        if code != 0 {
+            lines::finish_said();
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    if let Command::Ptp {
+        query: Some(PtpCommand::Audio(args)),
+        ..
+    } = &cli.command
+    {
+        if let Some(why) = ptp_audio_flags_refused(&cli) {
+            return Err(why.into());
+        }
+        let code = ptp_audio::run(args, cli.interface.as_ref(), cli.domain)?;
         if code != 0 {
             lines::finish_said();
             std::process::exit(code);
@@ -1232,8 +1311,8 @@ fn run(mut cli: Cli) -> Result<()> {
     if let Some(why) = profile_flags_refused(&cli, profile, domain) {
         return Err(why.into());
     }
-    let interface = match cli.interface {
-        Some(address) => address,
+    let interface = match &cli.interface {
+        Some(given) => given.address()?,
         None => {
             let (name, address) = net::interfaces()
                 .into_iter()
@@ -1399,7 +1478,7 @@ fn run(mut cli: Cli) -> Result<()> {
         ),
         // Answered above, before an interface is chosen.
         Command::Ptp {
-            query: Some(PtpCommand::Status(_)),
+            query: Some(PtpCommand::Status(_) | PtpCommand::Audio(_)),
             ..
         } => Ok(()),
         Command::PtpLook { lead_on } => join::look(interface, lead_on, domain, stopped),
@@ -1921,6 +2000,34 @@ fn unicast_flags_refused(cli: &Cli) -> Option<&'static str> {
     None
 }
 
+/// Why `anyway ptp audio` refuses the flags given, if it does: it takes
+/// --interface and --domain, and settles the rest itself.
+fn ptp_audio_flags_refused(cli: &Cli) -> Option<&'static str> {
+    if !cli.ptp_unicast_leader.is_empty() {
+        return Some(
+            "`anyway ptp audio` cannot follow a clock by its address: that way messages are \
+             stamped by the system so far, and the card's clock needs the card's stamps",
+        );
+    }
+    if cli.grandmaster || cli.priority1.is_some() || cli.ptp_unicast_serve {
+        return Some("`anyway ptp audio` only follows: it never gives time to others");
+    }
+    let intervals = cli_intervals(cli) != PortIntervals::default();
+    let others = cli.priority2.is_some()
+        || cli.ptp_minor_version.is_some()
+        || cli.ptp_profile != ProfileArg::Aes67
+        || cli.ptp_management != OnOff::On
+        || cli.ptp_on_link_only
+        || cli.ptp_max_step.is_some()
+        || cli.ptp_hardware_timestamps != HardwareArg::Auto
+        || cli.ptp_steer_card_clock
+        || cli.ptp_delay_mechanism.is_some()
+        || cli.ptp_pdelay_interval.is_some()
+        || cli.clock_id.is_some()
+        || intervals;
+    others.then_some("`anyway ptp audio` takes --interface and --domain, and no other PTP option")
+}
+
 /// Why `domain` is refused under `profile`: 128 to 255 are reserved.
 fn domain_refused(profile: PtpProfile, domain: u8) -> Option<String> {
     (!profile.allows_domain(domain)).then(|| {
@@ -2040,8 +2147,37 @@ impl UnicastNarration {
     }
 }
 
+/// With --ptp-steer-card-clock: the programs that may set the card's clock
+/// already. Which card is theirs is not known, so it is said, not refused.
+fn steers_beside() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use anyway_stream::phc_tools::linux::{look_for_steerers, PHC_STEERERS};
+        if !PTP_STEER_CARD.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (found, _) = look_for_steerers(PHC_STEERERS);
+        let names: Vec<String> = found
+            .into_iter()
+            .map(|found| format!("{} (process {})", found.name, found.pid))
+            .collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "PTP: also running here: {}. If one of them sets this card's clock too, the two \
+                 work against each other: stop one",
+                names.join(", ")
+            )
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// Starts the PTP service the flags ask for (see [`ptp_config`]).
 fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
+    if let Some(line) = steers_beside() {
+        say!("{line}");
+    }
     let profile = stored_profile();
     let ptp = PtpService::start_with(
         interface,
@@ -7483,11 +7619,47 @@ mod tests {
 
     #[test]
     fn the_interface_flag_is_taken_before_or_after_the_subcommand() {
-        let want = Some(Ipv4Addr::new(192, 0, 2, 10));
+        let want = Some(InterfaceArg::Address(Ipv4Addr::new(192, 0, 2, 10)));
         let before = Cli::try_parse_from(["anyway", "--interface", "192.0.2.10", "discover"]);
         let after = Cli::try_parse_from(["anyway", "discover", "--interface", "192.0.2.10"]);
         assert_eq!(before.expect("before the subcommand").interface, want);
         assert_eq!(after.expect("after the subcommand").interface, want);
+    }
+
+    #[test]
+    fn an_interface_is_given_by_address_or_by_name() {
+        let of = |text: &str| text.parse::<InterfaceArg>();
+        for name in ["eth0", "enp1s0", "end0", "br-lan", "eth0.10"] {
+            assert_eq!(of(name), Ok(InterfaceArg::Name(name.into())));
+        }
+        for bad in ["192.0.2", "192.0.2.300", "", "2001:db8::1", "a/b"] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
+        let nowhere = InterfaceArg::Name("nowhere0".into()).address();
+        assert!(nowhere.unwrap_err().to_string().contains("nowhere0"));
+    }
+
+    #[test]
+    fn ptp_audio_settles_the_clocks_options_itself() {
+        let refused = |given: &[&str]| {
+            let all = ["anyway", "ptp", "audio"].iter().chain(given);
+            let cli = Cli::try_parse_from(all).expect("known options");
+            ptp_audio_flags_refused(&cli)
+        };
+        assert_eq!(
+            refused(&["on", "--yes", "--interface", "eth0", "--domain", "3"]),
+            None
+        );
+        assert_eq!(refused(&["run", "--interface", "eth0"]), None);
+        for (given, word) in [
+            (&["--grandmaster"][..], "only follows"),
+            (&["--ptp-unicast-leader", "192.0.2.1"], "by its address"),
+            (&["--ptp-hardware-timestamps", "off"], "no other"),
+            (&["on", "--ptp-sync-interval", "0"], "no other"),
+        ] {
+            let why = refused(given).unwrap_or_else(|| panic!("{given:?}"));
+            assert!(why.contains(word), "{why}");
+        }
     }
 
     #[test]

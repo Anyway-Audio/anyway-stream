@@ -179,6 +179,7 @@ dependencies = [
  "libc",
  "pipewire",
  "serde",
+ "sha2",
  "socket2",
  "toml",
 ]

@@ -211,6 +211,50 @@ pub(crate) fn answer(
     reply.and_then(|(bytes, _)| bytes)
 }
 
+/// The answer to a question a program on this computer asks on a local
+/// socket, for a clock whose port identity is `own`. Unlike [`answer`] it goes
+/// by no domain (PipeWire 1.6 always asks in 0, whatever is followed), and by
+/// no limit: whoever asks may wait for ever. The answer carries the domain
+/// asked. GET only: everything else is refused as on the network.
+///
+/// `held`: whether the network card's clock is held to the leader. While it
+/// is not, this clock names itself as its own parent, which is how a program
+/// that reads the card knows that it follows nobody.
+pub(crate) fn answer_here(
+    request: &[u8],
+    own: PortIdentity,
+    held: bool,
+    sets: impl FnOnce() -> DataSets,
+) -> Option<Vec<u8>> {
+    let sets = || {
+        let mut sets = sets();
+        if !held {
+            let own_ds = sets.default;
+            sets.current = CurrentDs {
+                steps_removed: 0,
+                offset_from_master: 0,
+                mean_path_delay: 0,
+            };
+            sets.parent = ParentDs {
+                parent: own,
+                parent_stats: false,
+                observed_variance: 0xffff,
+                observed_rate: 0x7fff_ffff,
+                grandmaster_priority1: own_ds.priority1,
+                grandmaster_class: own_ds.clock_class,
+                grandmaster_accuracy: own_ds.clock_accuracy,
+                grandmaster_variance: own_ds.variance,
+                grandmaster_priority2: own_ds.priority2,
+                grandmaster: own.clock,
+            };
+        }
+        sets
+    };
+    // One question, one limit: never a silent refusal.
+    let mut unlimited = ManagementLimit::default();
+    answer(request, own, &mut unlimited, None, 0, sets)
+}
+
 /// [`answer`]'s work: the answer (if writing it worked), and whether it
 /// gives data rather than NOT_SUPPORTED; `None` (counted ignored or rate
 /// limited) when none is due.
@@ -435,6 +479,48 @@ mod tests {
         assert_eq!(m.header.log_interval, 0x7f);
         let ds = DefaultDs::parse(&data_of(&reply, id::DEFAULT_DATA_SET)).unwrap();
         assert_eq!(ds, sets().default);
+    }
+
+    /// On the local socket: every domain, as often as asked, and the leader
+    /// is named only while the card's clock is held to it.
+    #[test]
+    fn a_program_here_is_always_answered_and_told_a_leader_only_while_held() {
+        let leader = PortIdentity {
+            clock: ClockIdentity([0, 0x1d, 0xc1, 0xff, 0xfe, 0, 0, 5]),
+            port: 1,
+        };
+        let following = || {
+            let mut sets = sets();
+            sets.parent.parent = leader;
+            sets.parent.grandmaster = leader.clock;
+            sets.parent.grandmaster_priority1 = 1;
+            sets
+        };
+        for domain in [0, 127] {
+            for held in [true, false] {
+                let mut asked =
+                    request(action::GET, id::PARENT_DATA_SET, PortIdentity::ALL, (1, 0));
+                asked[4] = domain;
+                for _ in 0..100 {
+                    let reply = answer_here(&asked, OWN, held, following).expect("an answer");
+                    let m = management::parse(&reply).unwrap();
+                    assert_eq!(m.header.domain, domain);
+                    assert_eq!(m.header.source, OWN);
+                    let parent = ParentDs::parse(&data_of(&reply, id::PARENT_DATA_SET)).unwrap();
+                    let of = if held { leader } else { OWN };
+                    assert_eq!((parent.parent, parent.grandmaster), (of, of.clock));
+                    assert_eq!(parent.grandmaster_priority1, if held { 1 } else { 250 });
+                }
+            }
+        }
+        // Nothing can be changed, and that is said each time.
+        let set = request(action::SET, id::PRIORITY1, PortIdentity::ALL, (0, 0));
+        for _ in 0..10 {
+            let reply = answer_here(&set, OWN, true, following).expect("a refusal");
+            let m = management::parse(&reply).unwrap();
+            assert!(matches!(m.tlv, Tlv::Error { .. }));
+        }
+        assert_eq!(answer_here(&[0; 3], OWN, true, following), None);
     }
 
     /// 15.5.3.3.1, 15.5.3.4.1, 15.5.3.5.1, 15.5.3.6.1, 15.5.3.7.1 and
