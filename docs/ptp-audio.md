@@ -124,7 +124,7 @@ belong to root or to chrony and that nobody else may write, up to 1 MiB each.
 |---|---|
 | The leader is lost | The card's clock runs on at the rate it had, and drifts. `status` says so; the socket stops naming the leader within 5 s of its last message. |
 | Another leader takes over | It is followed. If its time is within 1 ms the card's clock is moved there gently; if not, it is set in one step, which breaks the sound of programs that run on it. The journal names the leader, and of each step the size and the date it went to. |
-| One time message is far off: late on its way, or forged | It does nothing. The clock is set in a step only by one that agrees with the time followed, which many messages made, or when 4 in a row say the same; while it is held, one that is over 0.1 ms off alone is not used. PTP has no signature here: who can send more messages in the leader's name than the leader itself can still move the clock. `status` says when somebody else sends in its name. |
+| One time message is far off: late on its way, or forged | It does nothing. The clock is set in a step only by one that agrees with the time followed, which many messages made, or when 4 in a row say the same; while it is held, one that is over 0.1 ms off alone is not used. PTP has no signature here: who sends as many messages in the leader's name as the leader itself can still move the clock. `status` says when somebody else sends in its name. |
 | The leader's date is wrong (Dante devices often say 1970) | It is used for audio only, where every device has the same. The journal and `status` say so when the date is before this version was made, more than 30 years after, or over a minute from this computer's own time where NTP keeps it. |
 | Cable out, new address, card plugged in later | The service waits and goes on by itself. |
 | The computer slept | It starts afresh and sets the card's clock again. Some cards come back with another time; until it is set, no leader is named. |
@@ -147,6 +147,8 @@ now. An `on` that hangs is ended, not waited for.
 - A file that you changed is kept and named; so is what somebody else has set on
   the card since.
 - If the card has gone, the rest is taken back all the same.
+- If virtual clocks were started on the card meanwhile, its clock keeps the rate it
+  has: the kernel lets nobody set it then. `off` says so, and is done.
 - **Not taken back:** the time in the card's clock. It runs on until something
   sets it. And the lines you wrote into PipeWire's settings.
 
