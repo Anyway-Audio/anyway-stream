@@ -1056,7 +1056,9 @@ own two threads. In common they have what is decided once
   The held line drifts from the true time as the computer's crystal does: 10 ppm
   is 36 ms an hour.
 - *One step.* When the clock at A jumps, all go on together. A port that begins
-  or comes back meanwhile waits until they do.
+  or comes back meanwhile waits until they do, unless they stand still (no pass
+  for 2 s). One that stood still goes with the others when it wakes, or asks for
+  its own network if they went on without a yes that was for it too.
 - *One question* about a jump at A, or about whether A is still A, with one yes
   for all. A question about one of the other networks is that network's alone.
 
