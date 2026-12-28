@@ -597,6 +597,7 @@ fn followed(service: &PtpService) -> Followed {
         } else {
             LockState::NoLeader
         },
+        time_error_ns: st.follower.time_error_ns,
         leader,
     }
 }

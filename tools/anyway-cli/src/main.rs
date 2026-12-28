@@ -1614,6 +1614,20 @@ fn running(until: i64) -> bool {
     !stopped() && through_sleep_ns() < until
 }
 
+/// "locked", or how far off the time may be, and what that leaves out.
+fn lock_words(follower: &anyway_stream::follower::Status) -> String {
+    match (follower.state, follower.time_error_ns) {
+        (LockState::Unsure, Some(error)) => {
+            format!(
+                "unsure (its time may be {:.0} µs off, and by half of what one direction always takes longer)",
+                error as f64 / 1e3
+            )
+        }
+        (LockState::Unsure, None) => "unsure".to_string(),
+        _ => "locked".to_string(),
+    }
+}
+
 fn ptp_line(status: &ClockStatus) -> String {
     let follower = &status.follower;
     let grandmaster = status
@@ -1643,8 +1657,9 @@ fn ptp_line(status: &ClockStatus) -> String {
             ),
             None => "PTP no leader".to_string(),
         },
-        (Role::Follower, LockState::Locked) => format!(
-            "PTP locked {grandmaster}{}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm",
+        (Role::Follower, state) if state.has_time() => format!(
+            "PTP {} {grandmaster}{}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm",
+            lock_words(follower),
             version.map(|v| format!(" ({v})")).unwrap_or_default(),
             follower.path_delay_ns.unwrap_or(0) as f64 / 1e3,
             follower.jitter_ns / 1e3,
@@ -2594,7 +2609,7 @@ impl JitterHint {
 
     /// As [`JitterHint::second`], from a clock's status.
     fn status(&mut self, status: &ClockStatus, link: LinkKind) -> Option<String> {
-        let following = status.role == Role::Follower && status.follower.state == LockState::Locked;
+        let following = status.role == Role::Follower && status.follower.state.has_time();
         let leader = status.grandmaster().map(|g| g.to_string());
         if leader != self.leader {
             self.leader = leader;
@@ -2888,13 +2903,14 @@ fn measure_line(service: &PtpService, status: &ClockStatus) -> String {
         _ => "software",
     };
     let mut line = format!(
-        "measure t_ns={} stamping={stamping} locked={} offset_ns={} delay_ns={} jitter_ns={:.0} drift_ppm={:.3}",
+        "measure t_ns={} stamping={stamping} locked={} offset_ns={} delay_ns={} jitter_ns={:.0} drift_ppm={:.3} time_error_ns={}",
         local_now_ns(),
         status.locked(),
         some(status.offset_ns),
         some(status.follower.path_delay_ns),
         status.follower.jitter_ns,
         status.follower.drift_ppm,
+        some(status.follower.time_error_ns),
     );
     line.push_str(&format!(
         " last_delay_ns={} negative_delays={}",
@@ -3841,7 +3857,8 @@ fn receive(
                 (Some(ptp), Some(_)) => match ptp.status().role {
                     Role::Leader => "PTP grandmaster".to_string(),
                     _ => format!(
-                        "PTP locked, jitter {:.0} µs",
+                        "PTP {}, jitter {:.0} µs",
+                        lock_words(&ptp.status().follower),
                         ptp.status().follower.jitter_ns / 1e3
                     ),
                 },
@@ -6971,6 +6988,13 @@ mod tests {
             "{line}"
         );
         assert_eq!(line.matches("v2.").count(), 1, "{line}");
+        // Its Syncs say that the time is off.
+        status.follower.state = LockState::Unsure;
+        status.follower.time_error_ns = Some(312_400);
+        let line = ptp_line(&status);
+        let said = "PTP unsure (its time may be 312 µs off, and by half of what one direction always takes longer) 02-00-00-FF-FE-00-00-09 (v2.0)  delay";
+        assert!(line.starts_with(said), "{line}");
+        status.follower.state = LockState::Locked;
         // Not known (no Announce read yet): nothing said.
         status.leader_minor_version = None;
         assert!(!ptp_line(&status).contains("v2."));

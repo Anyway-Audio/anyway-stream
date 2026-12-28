@@ -286,7 +286,8 @@ One line each update (each second by default), key=value pairs:
 
 `t` (seconds since the start), `mode` (`steer` or `observe`), `state`
 (`starting`, `locking`, `locked`, `holdover`), `follower` (`no-leader`,
-`locking`, `locked`), `offset_ns` (the servo's: the system clock, or its
+`locking`, `locked`, `unsure`: it gives a time that may be off, by
+`time_error_ns`), `offset_ns` (the servo's: the system clock, or its
 copy, less the leader's time on UTC), `system_offset_ns`, `mean_ns` and
 `std_ns` (of the last 16 offsets), `freq_ppb`, `asked` or `would` (the
 servo's step and frequency), `delay_ns` (the path delay to the leader),
@@ -297,7 +298,9 @@ it announces them), `timescale` (`ptp` or `arb`), `leader_utc_offset`,
 `traceable` (`time,frequency`, `time`, `frequency` or `no`), `steps`,
 `failures`, `passed_over`, `leader_changes` and `no_reading`
 (`not-locked`, `untraceable`, `arbitrary-timescale`, `too-far`,
-`after-step`, `step-refused`, `after-sleep`). Holdover starts after 3 s without
+`after-step`, `step-refused`, `after-sleep`), and `time_error_ns` (how far
+off the follower's time may be, by the Syncs and the Delay_Reqs; not in it: half
+of what one direction always takes longer than the other). Holdover starts after 3 s without
 a reading (the follower lost its lock or its leader).
 
 ## Accuracy to expect

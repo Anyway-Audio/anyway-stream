@@ -1210,16 +1210,33 @@ impl Shared {
             .expect("a pass not for a message always runs")
     }
 
-    /// As [`Shared::with`], for a message that arrived on `port`: `None`,
-    /// and the message not handed to the clock, if the machine slept since
-    /// it was queued as far as can be told (this pass noticed the sleep, or
-    /// an earlier one did and the port's socket has not been drained yet).
+    /// As [`Shared::hear_message`], for what `f` does.
+    #[cfg(test)]
     fn with_message<R>(
         &self,
         place: impl Into<Place>,
         f: impl FnOnce(&mut OrdinaryClock) -> R,
     ) -> Option<R> {
         self.pass(local_now_ns, Some(place.into()), f)
+    }
+
+    /// A message as a socket's thread hands it on: what it is answered with,
+    /// and the Sync measured by it, for the servo of the network card's clock.
+    /// `None`, and not handed on, if the machine slept since it was queued as far
+    /// as can be told (this pass noticed the sleep, or an earlier one did and the
+    /// port's socket has not been drained yet).
+    fn hear_message(
+        &self,
+        now: impl FnOnce() -> i64,
+        place: impl Into<Place>,
+        message: &[u8],
+        arrival_ns: i64,
+        source: Option<SocketAddrV4>,
+    ) -> Option<(Vec<Transmit>, Option<crate::follower::SyncMeasurement>)> {
+        self.pass(now, Some(place.into()), |clock| {
+            let replies = clock.handle_datagram_from(message, arrival_ns, source);
+            (replies, clock.take_sync_measurement())
+        })
     }
 
     fn pass<R>(
@@ -3256,11 +3273,8 @@ fn spawn_receiver(
                                 continue;
                             }
                         }
-                        match clock.with_message(place, |clock| {
-                            let replies =
-                                clock.handle_datagram_from(message, arrival, addressing.source);
-                            (replies, clock.take_sync_measurement())
-                        }) {
+                        let from = addressing.source;
+                        match clock.hear_message(local_now_ns, place, message, arrival, from) {
                             Some((replies, measurement)) => {
                                 if let (Some(hardware), Some(measurement)) =
                                     (&clock.hardware, measurement)
@@ -3301,6 +3315,7 @@ fn spawn_receiver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::follower::LockState;
 
     /// Held is said only where the interface was found: a service that did
     /// not find it tries again, and does not take itself for held.
@@ -4697,6 +4712,212 @@ mod tests {
         );
         // The departures (4 µs calls) count: at least (2 µs)².
         assert!(property.steadiness.kept_s2.unwrap() >= 4e-12);
+    }
+
+    /// Follows a leader with 8 Syncs a second and as many Delay_Reqs, each
+    /// message handed on as the sockets' threads do it, for `seconds`. The way
+    /// takes 10 us, and `late(ns, towards the leader)` ns more; our own `call(n)`th
+    /// send call takes so long, and the message leaves as it begins. Gives, at every
+    /// 10 ms: the time, s; the state; how far off the time given is; and how far
+    /// it is said to be.
+    fn followed_through_the_service(
+        seconds: i64,
+        late: impl Fn(i64, bool) -> i64,
+        call: impl Fn(i64) -> i64,
+    ) -> Vec<(f64, LockState, Option<i64>, Option<i64>)> {
+        const AHEAD_NS: i64 = 2_000_000_000_000;
+        let plan = Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+            TAI,
+        );
+        let service = by_hand(plan);
+        let mut leader = OrdinaryClock::new(
+            ClockConfig::preferred(0, port_identity(1), 128, 128),
+            ClockModel::fixed(0, AHEAD_NS),
+        );
+        // What is on its way: when it is there, to the leader, the message.
+        let mut under_way: Vec<(i64, bool, Vec<u8>)> = Vec::new();
+        let mut looks = Vec::new();
+        let (mut calls, mut ended) = (0, 0);
+        for tick in 0..seconds * 100 {
+            let now = tick * 10_000_000;
+            let mut sent: Vec<(i64, bool, Vec<u8>)> = Vec::new();
+            loop {
+                under_way.sort_by_key(|(at, ..)| *at);
+                if under_way.first().is_none_or(|(at, ..)| *at > now) {
+                    break;
+                }
+                let (at, to_leader, message) = under_way.remove(0);
+                // Read, and stamped, once the call is over.
+                let at = if to_leader { at } else { at.max(ended + 2_000) };
+                let replies = if to_leader {
+                    leader.handle_message(&message, at)
+                } else {
+                    let kind = message[0] & 0x0f;
+                    let general = kind == ptp::ANNOUNCE || kind == ptp::DELAY_RESP;
+                    let port = if general { Port::General } else { Port::Event };
+                    let heard = service.clock.hear_message(|| at, port, &message, at, None);
+                    heard.expect("no sleep").0
+                };
+                sent.extend(replies.into_iter().map(|t| (at, !to_leader, t.bytes)));
+                for (at, to_leader, mut message) in sent.drain(..) {
+                    if message[0] & 0x0f == ptp::DELAY_RESP {
+                        message[33] = -3i8 as u8;
+                    }
+                    let there = at + 10_000 + late(at, to_leader);
+                    under_way.push((there, to_leader, message));
+                }
+            }
+            let mut due: Vec<_> = leader.poll(now).into_iter().map(|t| (false, t)).collect();
+            let own = service.clock.with_at(|| now, |clock| clock.poll(now));
+            due.extend(own.into_iter().map(|t| (true, t)));
+            while let Some((to_leader, transmit)) = due.pop() {
+                if let Some(report) = transmit.report {
+                    let more = if to_leader {
+                        calls += 1;
+                        let after = now + call(calls);
+                        ended = after;
+                        service
+                            .clock
+                            .with_at(|| now, |clock| clock.sent_between(report, now, after))
+                    } else {
+                        leader.sent(report, now)
+                    };
+                    due.extend(more.into_iter().map(|t| (to_leader, t)));
+                }
+                let message = transmit.bytes;
+                under_way.push((now + 10_000 + late(now, to_leader), to_leader, message));
+            }
+            let status = service.clock.with_at(|| now, |clock| clock.status());
+            let given = service.clock.with_at(|| now, |clock| clock.clock());
+            let off = given.map(|given| given.ptp_ns(now) - now - AHEAD_NS);
+            let follower = status.follower;
+            looks.push((
+                now as f64 / 1e9,
+                follower.state,
+                off,
+                follower.time_error_ns,
+            ));
+        }
+        looks
+    }
+
+    /// The way to the leader held up by 26 ms, through the service: a right time
+    /// is kept, and one is had again. Before, no path delay was ever taken again
+    /// ("locking" for good), as the service reads every measurement of a Sync.
+    #[test]
+    fn a_lock_is_had_again_after_a_way_that_was_too_long() {
+        const S: i64 = 1_000_000_000;
+        // For 5 s, once locked.
+        let held_up = |at: i64, to_leader| {
+            if to_leader && (20 * S..25 * S).contains(&at) {
+                26_000_000
+            } else {
+                0
+            }
+        };
+        for (t, state, off, _) in followed_through_the_service(60, held_up, |_| 2_000) {
+            if t > 15.0 {
+                assert_eq!(state, LockState::Locked, "{t} s");
+                assert!(off.unwrap().abs() < 10_000, "{t} s: {off:?} ns");
+            }
+        }
+        // From the start: no path delay to use until it is over.
+        let at_first = |at: i64, to_leader| {
+            if to_leader && at < 30 * S {
+                26_000_000
+            } else {
+                0
+            }
+        };
+        for (t, state, off, _) in followed_through_the_service(60, at_first, |_| 2_000) {
+            if (15.0..30.0).contains(&t) {
+                assert_eq!(state, LockState::Locking, "{t} s");
+            } else if t > 32.0 {
+                assert_eq!(state, LockState::Locked, "{t} s");
+                assert!(off.unwrap().abs() < 10_000, "{t} s: {off:?} ns");
+            }
+        }
+    }
+
+    /// A computer whose send stamps are taken at the middle of the call: one call
+    /// that was held up makes its Delay_Req look quicker than any was. The time is
+    /// right, and stays locked. And where every call is a long one, it locks too.
+    #[test]
+    fn a_long_send_call_does_not_make_it_unsure() {
+        let jitter = |at: i64, _| at / 10_000 % 7 * 500;
+        let now_and_then = |n| {
+            if n % 97 == 0 {
+                500_000
+            } else {
+                4_000 + n % 5 * 1_000
+            }
+        };
+        let always = |n| 30_000 + n % 7 * 10_000;
+        type Call = Box<dyn Fn(i64) -> i64>;
+        let calls: [(&str, i64, Call); 2] = [
+            ("one in 97 of 0.5 ms", 15_000, Box::new(now_and_then)),
+            ("30 to 90 us each", 40_000, Box::new(always)),
+        ];
+        for (name, most, call) in calls {
+            for (t, state, off, said) in followed_through_the_service(400, jitter, call) {
+                if t > 15.0 {
+                    assert_eq!(state, LockState::Locked, "{name}: {t} s, {said:?}");
+                    assert!(off.unwrap().abs() < most, "{name}: {t} s: {off:?} ns");
+                    assert!(off.unwrap().abs() < said.unwrap() + 5_000, "{name}: {t} s");
+                }
+            }
+        }
+    }
+
+    /// Longer by 0.4 to 12 ms, through the service: never off by more than it
+    /// says, but for the first Syncs that show it, and locked again.
+    #[test]
+    fn a_longer_way_is_said_through_the_service() {
+        for (by, both_ways) in [
+            (400_000, true),
+            (3_000_000, true),
+            (12_000_000, true),
+            (3_000_000, false),
+        ] {
+            let longer = |at: i64, to_leader: bool| {
+                let on = (20_000_000_000..60_000_000_000).contains(&at);
+                if on && (both_ways || !to_leader) {
+                    by
+                } else {
+                    0
+                }
+            };
+            let mut short = Vec::new();
+            let mut wrong = Vec::new();
+            let looks = followed_through_the_service(240, longer, |_| 2_000);
+            for &(t, state, off, said) in &looks {
+                let Some(off) = off.filter(|_| t > 15.0) else {
+                    continue;
+                };
+                if state == LockState::Locked && off.abs() > 500_000 {
+                    wrong.push((t, off));
+                }
+                if off.abs() > said.unwrap_or(0) + 20_000 {
+                    short.push((t, state, off, said));
+                }
+            }
+            // Nor with a lock that is claimed again after it.
+            assert!(wrong.is_empty(), "locked, {by} {both_ways}: {wrong:?}");
+            // At the change and at the change back, four Syncs each.
+            assert!(
+                short.len() <= 100,
+                "{by} {both_ways}: {} {:?}",
+                short.len(),
+                &short[..20]
+            );
+            let &(_, state, off, _) = looks.last().unwrap();
+            assert_eq!(state, LockState::Locked, "{by} {both_ways}");
+            assert!(off.unwrap().abs() < 10_000, "{by} {both_ways}: {off:?}");
+        }
     }
 
     /// Polls the service's clock every 100 ms for `seconds`, from `*now`.

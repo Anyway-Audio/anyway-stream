@@ -101,6 +101,7 @@ The once-a-second line says where the clock is:
 | `PTP no leader` | No leader heard on this domain. |
 | `PTP locking to {grandmaster} ({n} syncs)` | A leader is heard; not yet enough measurements. Locking takes about 1.4 s at 8 Syncs a second and about 9 s at one a second: 6 of the last 8 Syncs must agree within 1 ms, then a path delay is measured. A noisier link (Wi-Fi) waits 32 Syncs (4 s, or 32 s at one a second) and then locks within 4 times its scatter, at most 10 ms, with its jitter shown (not yet checked on real Wi-Fi). |
 | `PTP locked {grandmaster}  delay {d} µs  jitter {j} µs  drift {p} ppm` | Locked. |
+| `PTP unsure (its time may be {t} µs off, and by half of what one direction always takes longer) {grandmaster}  delay ...` | Locked, and streams go on, but the time may be off: the leader's own clock is being corrected, or the way to it has become longer. After a correction it is `locked` again a few seconds after the Syncs agree; after a longer way, when that is over, or two minutes later if it stays. Seen all the time, look at what sets the leader's clock and at what loads the network. What one direction always takes longer than the other shows in no message, and is never in the figure. |
 | `PTP grandmaster (this machine) {id} (v2.1)` | This machine is serving time, sending PTP 2.1 (`(v2.0)` with `--ptp-minor-version 0`). |
 
 Each line ends with whether this machine serves, and why not, such as
@@ -211,7 +212,8 @@ the lock is withdrawn and taken again on the next Syncs, with a step or
 slew said as usual. A path through another switch, or a link renegotiated
 at another speed, does this; so does a host on the LAN sending forged
 Delay_Resps. A delay over 10 ms, or under -1 ms, is never used (it is
-not a LAN's), nor an answer more than 1 s after its request:
+not a LAN's: by multicast the one from before is kept, and the time is called
+`unsure` if the Syncs moved too), nor an answer more than 1 s after its request:
 `ClockStatus::delay_resps_refused` counts them.
 
 **Another host sending as the leader.** `PTP: another host seems to be
