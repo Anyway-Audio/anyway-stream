@@ -671,6 +671,235 @@ fn an_older_word_is_not_taken() {
     assert_eq!(lock(&several.core).word.as_ref().unwrap().generation, 1);
 }
 
+/// What was known of home's clock is not forgotten because a lesser one had the
+/// same time for a while: a standby, or the clock itself without satellites.
+#[test]
+fn the_best_that_stood_is_what_a_jump_is_weighed_against() {
+    let year_1970 = HOME - 900_000 * S;
+    let with = |class: u8, flags: u16| {
+        let mut leader = leader(1, 0);
+        (leader.announce.clock_class, leader.flags) = (class, flags);
+        leader
+    };
+    let before = [
+        vec![worse(9)],
+        vec![with(7, 0x3c), with(52, 0x08), with(248, 0x08)],
+    ];
+    for clocks in before {
+        let mut several = Several::giving(3, LeadConfig::default());
+        for clock in clocks {
+            several.home(clock, HOME + 100);
+            several.run(30 * S);
+            several.are("GGG");
+        }
+        several.home(worse(1), year_1970);
+        several.run(60 * S);
+        several.are("HHH");
+        assert_eq!(doubt(&several), Some(JumpDoubt::Worse));
+        for n in 0..3 {
+            assert!(several.times(n).iter().all(|(_, a)| a - HOME <= 100));
+        }
+        // A yes is one to this clock as it is: no more is asked of it.
+        assert!(several.yes(1));
+        several.run(S);
+        several.are("GGG");
+        several.home(worse(1), year_1970 + 3 * S);
+        several.run(20 * S);
+        several.are("GGG");
+    }
+}
+
+/// A lower class alone is worse, and so is time that is no longer traceable.
+#[test]
+fn either_sign_of_a_worse_clock_is_enough() {
+    for (class, flags) in [(248, 0x003c), (7, 0x003c), (6, 0x002c)] {
+        let mut several = Several::giving(2, LeadConfig::default());
+        let mut clock = leader(1, 0);
+        (clock.announce.clock_class, clock.flags) = (class, flags);
+        several.home(clock, HOME + 3 * S);
+        several.run(30 * S);
+        several.are("HH");
+        assert_eq!(doubt(&several), Some(JumpDoubt::Worse), "{class} {flags:x}");
+    }
+}
+
+/// Away for long, a clock is not where its last line says to the millisecond,
+/// as the computer's crystal has drifted. That is no jump.
+#[test]
+fn what_the_crystal_drifted_meanwhile_is_no_jump() {
+    for (off, asks) in [(8 * MS, false), (15 * MS, true)] {
+        let mut several = Several::giving(2, LeadConfig::default());
+        several.home_lost();
+        several.run_by(1000 * S, 100 * MS);
+        several.are("HH");
+        several.home(worse(1), HOME + off);
+        several.run(20 * S);
+        several.are(if asks { "HH" } else { "GG" });
+    }
+}
+
+/// One jump, and one port whose word of home was asked for before it and taken
+/// after another's: one jump still.
+#[test]
+fn two_ports_that_cross_make_one_jump_of_it() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    let old = several.word.clone();
+    several.home(leader(1, 0), HOME + 3 * S);
+    let (new, now) = (several.word.clone(), several.now);
+    several.ports[0].lead.tick(new, now + MS);
+    several.ports[1].lead.tick(old, now + MS + 1000);
+    several.now += 2 * MS;
+    several.run(15 * S);
+    several.are("HH");
+    assert_eq!(several.asked(), [None; 2]);
+    several.run(2 * S);
+    several.are("GG");
+}
+
+/// Its cable out for a moment while a person is asked, a port has no time to
+/// hold and asks. When home is right again there is nothing to ask, as for one
+/// that holds.
+#[test]
+fn a_port_that_asks_goes_on_when_home_is_right_again() {
+    for (count, ask) in [(1, false), (2, false), (1, true), (2, true)] {
+        for later in [0, 3600 * S] {
+            let config = LeadConfig {
+                comes_back: if ask {
+                    ComesBack::Ask
+                } else {
+                    ComesBack::ByItself
+                },
+                ..LeadConfig::default()
+            };
+            let mut several = Several::giving(count, config);
+            several.home(worse(1), HOME - 900_000 * S);
+            several.run(20 * S);
+            for port in &mut several.ports {
+                port.lead.foot(false, None, several.now);
+                port.lead.foot(true, None, several.now);
+            }
+            several.run(10 * S);
+            several.are("A".repeat(count));
+            several.run_by(later, 100 * MS);
+            several.home(leader(1, 0), HOME);
+            several.run(17 * S);
+            several.are("G".repeat(count));
+            assert_eq!(several.times(0).last().unwrap().1, HOME);
+        }
+    }
+}
+
+/// Asleep while a person is asked, or while home's clock restarts in 1970: it
+/// asks when it wakes. A time that went back shows that it is not the one that
+/// stood, though nobody knows how long the sleep was.
+#[test]
+fn a_sleep_does_not_answer_the_question() {
+    let year_1970 = HOME - 900_000 * S;
+    for asked_before in [true, false] {
+        let mut several = Several::giving(2, LeadConfig::default());
+        if asked_before {
+            several.home(worse(1), year_1970);
+            several.run(30 * S);
+            several.are("HH");
+        }
+        several.word.resumes += 1;
+        several.home(worse(1), year_1970);
+        several.forget();
+        several.run(60 * S);
+        several.are("AA");
+        assert_eq!(doubt(&several), Some(JumpDoubt::Worse));
+        assert_eq!(several.ports[0].out.len(), 0);
+        // Home is right again. The computer slept, so its time is ahead.
+        several.home(leader(1, 0), HOME + 5000 * S);
+        several.run(17 * S);
+        several.are("GG");
+    }
+    // The clock that led before leads still, or a lesser one with a time that
+    // may be right: nothing to ask.
+    for clock in [leader(1, 0), worse(9)] {
+        let mut several = Several::giving(2, LeadConfig::default());
+        several.word.resumes += 1;
+        several.home(clock, HOME + 5000 * S);
+        several.run(30 * S);
+        several.are("GG");
+    }
+}
+
+/// The local clock may have stood still: no line from before a sleep holds,
+/// also not for the port that wakes first.
+#[test]
+fn a_sleep_ends_the_time_given_at_once() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.word.resumes += 1;
+    several.ports[1].stuck = several.now + S;
+    several.run(100 * MS);
+    assert!(lock(&several.core).given.is_none());
+    several.run(20 * S);
+    several.are("GG");
+}
+
+/// A clock whose rate is not that of the time held: the figure moves all the
+/// time, and the jump is the same.
+#[test]
+fn a_yes_counts_while_the_figure_moves() {
+    let drifting = || {
+        let mut several = Several::giving(2, LeadConfig::default());
+        several.home(worse(1), HOME - 900_000 * S);
+        several.word.time = Some(ClockModel {
+            local_ref: several.now,
+            ptp_ref: several.now + HOME - 900_000 * S,
+            drift: 200e-6,
+        });
+        several
+    };
+    // Before the lock has stood.
+    let mut several = drifting();
+    several.run(S);
+    assert!(several.yes(0));
+    several.run(17 * S);
+    several.are("GG");
+    // And to what was read a while ago.
+    let mut several = drifting();
+    several.run(17 * S);
+    let read = several.asked()[0].expect("asks");
+    several.run(60 * S);
+    assert_ne!(several.asked()[0], Some(read));
+    let now = several.now;
+    assert!(several.ports[0].lead.answer(Answer::Yes(read), now));
+    several.run(S);
+    several.are("GG");
+}
+
+/// A network joined while home's clock is in doubt: whoever joined it has not
+/// seen that, and is asked. Nor is it a yes for the others.
+#[test]
+fn joining_is_no_yes_to_a_clock_in_doubt() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.home(worse(1), HOME - 900_000 * S);
+    several.run(30 * S);
+    for port in &mut several.ports {
+        port.lead.foot(false, None, several.now);
+        port.lead.foot(true, None, several.now);
+    }
+    several.run(10 * S);
+    several.are("AA");
+    several.add();
+    several.run(30 * S);
+    several.are("AAA");
+    several.one_question();
+    assert!(several.yes(2));
+    several.run(S);
+    several.are("GGG");
+}
+
+/// The question about home's clock that all ask, and why.
+fn doubt(several: &Several) -> Option<JumpDoubt> {
+    match several.one_question() {
+        Question::Jump(jump) => jump.doubt,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The same random things as they befall one port, with the packets it sent
 /// before a clock could lead several networks (966d95a9): byte for byte.
 #[test]
