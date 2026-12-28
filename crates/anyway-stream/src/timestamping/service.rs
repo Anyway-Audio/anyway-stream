@@ -17,7 +17,6 @@ use crate::follower::SyncMeasurement;
 
 /// How long a departure's stamp is waited for: 20 ms. A card stamps
 /// within a millisecond or so; some drivers are slower under load.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const TX_STAMP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// How long the kernel's own stamp is waited for while the card's are not:
@@ -813,6 +812,12 @@ impl CardControl for LinuxCard {
     }
 }
 
+/// The card of the interface `name`.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_card(name: &str) -> Box<dyn CardControl> {
+    Box::new(LinuxCard(name.to_string()))
+}
+
 /// Sets up hardware stamps for a service on the interface holding
 /// `interface`, on its `event` socket, as `request` asks: the hardware
 /// path, or why not ([`Refusal`]). `serving`: the clock may serve, so
@@ -990,6 +995,8 @@ pub(crate) mod tests {
         pub setting: Arc<Mutex<Option<CardSetting>>>,
         pub sets: Arc<Mutex<Vec<CardSetting>>>,
         pub refuse: bool,
+        /// What the driver sets whatever it is asked, but for "off".
+        pub gives: Option<CardSetting>,
     }
 
     impl FakeControl {
@@ -1014,12 +1021,14 @@ pub(crate) mod tests {
                 return Err(std::io::Error::from_raw_os_error(1));
             }
             recover(&self.sets).push(setting);
+            let off = setting.tx_type == super::super::TX_OFF;
+            let setting = self.gives.filter(|_| !off).unwrap_or(setting);
             *recover(&self.setting) = Some(setting);
             Ok(setting)
         }
     }
 
-    fn caps() -> Capabilities {
+    pub(crate) fn caps() -> Capabilities {
         use super::super::*;
         Capabilities {
             so_timestamping: SOF_TX_HARDWARE | SOF_RX_HARDWARE | SOF_RAW_HARDWARE,

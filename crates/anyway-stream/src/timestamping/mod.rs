@@ -51,6 +51,9 @@
 //! Windows and elsewhere the software path is the only one, and
 //! [`plan`] is not asked.
 
+// Its decisions are built and tested everywhere, and called on Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod check;
 pub(crate) mod departures;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;

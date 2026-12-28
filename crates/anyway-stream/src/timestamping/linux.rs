@@ -114,6 +114,50 @@ pub(crate) fn capabilities(name: &str) -> io::Result<Capabilities> {
     })
 }
 
+/// `struct ethtool_drvinfo`.
+#[repr(C)]
+struct EthtoolDrvInfo {
+    cmd: u32,
+    driver: [u8; 32],
+    /// Version, firmware, bus, option ROM, reserved, and five counts.
+    _rest: [u8; 4 * 32 + 12 + 5 * 4],
+}
+
+/// The driver of interface `name`, as it names itself (`ethtool -i`).
+pub(crate) fn driver(name: &str) -> io::Result<String> {
+    const ETHTOOL_GDRVINFO: u32 = 3;
+    let mut info = EthtoolDrvInfo {
+        cmd: ETHTOOL_GDRVINFO,
+        driver: [0; 32],
+        _rest: [0; 160],
+    };
+    request(
+        name,
+        libc::SIOCETHTOOL as _,
+        &mut info as *mut _ as *mut libc::c_void,
+    )?;
+    let length = info.driver.iter().position(|&b| b == 0).unwrap_or(32);
+    if length == 0 {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    Ok(String::from_utf8_lossy(&info.driver[..length]).into_owned())
+}
+
+/// The name of the interface the system numbers `index`.
+pub(crate) fn interface_of(index: u32) -> Option<String> {
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `name` has the room the call asks for; it writes a string that
+    // ends with 0 there, or gives null.
+    unsafe {
+        let found = libc::if_indextoname(index, name.as_mut_ptr());
+        (!found.is_null()).then(|| {
+            std::ffi::CStr::from_ptr(name.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+}
+
 /// The card's stamping setting now (no privilege needed).
 pub(crate) fn card_setting(name: &str) -> io::Result<CardSetting> {
     let mut config = libc::hwtstamp_config {

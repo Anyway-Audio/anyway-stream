@@ -67,6 +67,42 @@ fn on_a_card_without_a_hardware_clock_software_stamps_are_used_or_the_start_refu
     );
 }
 
+/// What `anyway doctor` reads of such a card: no clock and no stamps, its
+/// driver, who else is on it; and the live test is refused, with nothing
+/// sent.
+#[test]
+#[ignore = "needs a veth pair: set ANYWAY_STREAM_VETH_TESTS"]
+fn a_card_without_a_clock_is_said_to_have_none_and_is_not_tested() {
+    use anyway_stream::timestamping::check::{self, LiveRefusal, PtpProgram, Restored};
+    let Some(addresses) = addresses("ANYWAY_STREAM_VETH_TESTS") else {
+        return;
+    };
+    let read = |n: usize| check::inspect(addresses[n]).unwrap();
+    let card = read(0);
+    assert_eq!(card.driver.as_deref(), Some("veth"));
+    assert_eq!((card.clock, card.link_up), (None, Some(true)));
+    assert!(!card.stamps_sent() && !card.stamps_received());
+    assert!(matches!(
+        check::live(addresses[0], 101, &|| false),
+        Err(LiveRefusal::Card(
+            HardwareRefusal::NotOffered,
+            Restored::Untouched
+        ))
+    ));
+    // A PTP clock on one end is seen there, not on the other.
+    assert_eq!(read(0).ptp_program, PtpProgram::NoneSeen);
+    let service = PtpService::start_with(addresses[0], PtpConfig::follow(101)).unwrap();
+    assert_eq!(read(0).ptp_program, PtpProgram::OnThisCard);
+    assert_eq!(read(1).ptp_program, PtpProgram::NoneSeen);
+    drop(service);
+    // Its threads close their sockets a moment after.
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        read(0).ptp_program == PtpProgram::NoneSeen
+    });
+    assert!(gone);
+}
+
 #[test]
 #[ignore = "needs a card with a PTP hardware clock: set ANYWAY_STREAM_HW_TESTS"]
 fn on_a_card_with_a_hardware_clock_its_stamps_are_used() {
