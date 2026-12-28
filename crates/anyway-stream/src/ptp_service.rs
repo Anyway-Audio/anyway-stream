@@ -33,13 +33,21 @@
 //! this machine (heard back over loopback, which no card stamps) is timed
 //! in software, and so is a Delay_Req to such a leader, counted apart;
 //! one the card's filter is not meant to stamp is timed in software and
-//! not counted. When the card stops stamping (8 in a row), its setting is
-//! read and set again if another program changed it; if it still does
-//! not, `auto` falls back to software stamps until it stamps again
-//! (`required` keeps refusing and says it is failing). The card's setting
-//! is the whole card's: one in place is only kept or widened, a one-step
-//! one never replaced, and it is changed only after every other check has
-//! passed ([`crate::timestamping::plan`]). A departure whose stamp does not come within 20 ms is
+//! not counted. The card is asked to stamp every packet where it can, as
+//! some cards pass over PTP 2.1 under a filter of "PTP version 2". When 8
+//! in a row of the messages this clock times come unstamped, the card's
+//! setting is read, and set again if another program changed it or to the
+//! filter not yet tried (every packet, or PTP's events where that gave
+//! nothing); when none is left, `auto`
+//! falls back to software stamps until the card stamps again (`required`
+//! keeps refusing and says it is failing), and so it does when the card's
+//! clock cannot be read any more. Leading, only the followers of the PTP
+//! version passed over are answered in software. The card's setting is the whole card's:
+//! one in place is only kept or widened, a one-step one never replaced; it
+//! is changed only after every other check has passed
+//! ([`crate::timestamping::plan`]), and put back as it was when the last
+//! clock of this program on the card ends, unless another program changed it
+//! or may use it. A departure whose stamp does not come within 20 ms is
 //! counted ([`PtpService::hardware_status`]), and a Sync's Follow_Up then
 //! carries its software stamp, as without (IEEE 1588-2019 7.3.8.3 asks
 //! for the Follow_Up; mixing the two clocks for that one Sync departs
@@ -127,6 +135,7 @@ use crate::ordinary_clock::{
     Timed, Transmit,
 };
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
+use crate::ptp_condition::beside::HeardBeside;
 use crate::ptp_neighbour::{self, Neighbour};
 use crate::ptp_unicast::{UnicastConfig, UnicastServing, UnicastStatus};
 use crate::ring::Snapshot;
@@ -134,7 +143,9 @@ use crate::sleep::{self, SleepCursor, SleepMonitor};
 use crate::timestamping::departures::{Departure, Departures};
 use crate::timestamping::service::{ArrivalTime, DepartureTime, Hardware};
 pub use crate::timestamping::DepartureStamps;
-pub use crate::timestamping::{HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal};
+pub use crate::timestamping::{
+    CardStep, HardwareStatus, HardwareTimestamps, Refusal as HardwareRefusal,
+};
 
 mod by_address;
 mod leading;
@@ -758,6 +769,12 @@ struct Shared {
     /// The counts of [`PtpService::receive_counts`] not held above.
     received: AtomicU64,
     malformed: AtomicU64,
+    /// What the system refused to send ([`Unsent`]).
+    unsent: Unsent,
+    version_1: AtomicU64,
+    /// The clocks heard in every domain, for [`crate::ptp_condition`]: the
+    /// receiving threads only try its lock.
+    beside: HeardBeside,
     other_domain: AtomicU64,
     not_for_us: AtomicU64,
     announces: AtomicU64,
@@ -787,6 +804,28 @@ struct Shared {
     another: AtomicU8,
 }
 
+/// How many of a clock's own messages in a row the system refused to send,
+/// on each port ([`Port::Event`], [`Port::General`]): a firewall that lets
+/// none out, no way to the network. What somebody else asked for is not
+/// counted. Atomics only.
+#[derive(Default)]
+struct Unsent([AtomicU32; 2]);
+
+impl Unsent {
+    fn note(&self, port: Port, sent: bool) {
+        let count = &self.0[port as usize];
+        if sent {
+            count.store(0, Ordering::Relaxed);
+        } else {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn in_a_row(&self) -> [u32; 2] {
+        [Port::Event, Port::General].map(|port| self.0[port as usize].load(Ordering::Relaxed))
+    }
+}
+
 /// Why a `PtpService` last refused a message it received
 /// ([`ReceiveCounts::last_refusal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -806,6 +845,9 @@ pub enum Refusal {
     /// Not for a clock like this one (another transportSpecific, or from an
     /// alternate timeTransmitter).
     NotForUs,
+    /// Of PTP version 1, which Dante devices use among themselves on the
+    /// same group and ports.
+    Version1,
 }
 
 impl Refusal {
@@ -817,6 +859,7 @@ impl Refusal {
             Refusal::Malformed => 4,
             Refusal::OtherDomain => 5,
             Refusal::NotForUs => 6,
+            Refusal::Version1 => 7,
         }
     }
 
@@ -828,6 +871,7 @@ impl Refusal {
             4 => Refusal::Malformed,
             5 => Refusal::OtherDomain,
             6 => Refusal::NotForUs,
+            7 => Refusal::Version1,
             _ => return None,
         })
     }
@@ -841,6 +885,7 @@ impl Refusal {
             Refusal::Malformed => "not a readable PTP message",
             Refusal::OtherDomain => "for another PTP domain",
             Refusal::NotForUs => "not for this kind of clock",
+            Refusal::Version1 => "of PTP version 1",
         }
     }
 }
@@ -853,8 +898,8 @@ impl Refusal {
 pub struct ReceiveCounts {
     /// Datagrams read on the two PTP ports, before any check. Each is
     /// counted once more in exactly one of `off_link_discarded`,
-    /// `stale_read`, `malformed`, `other_domain`, `not_for_us` and
-    /// `accepted`; so at rest `received` is their sum. A snapshot taken
+    /// `stale_read`, `malformed`, `version_1`, `other_domain`, `not_for_us`
+    /// and `accepted`; so at rest `received` is their sum. A snapshot taken
     /// while messages come in may show `received` ahead of the sum by the
     /// messages in flight (at most one per receiving thread).
     pub received: u64,
@@ -872,6 +917,10 @@ pub struct ReceiveCounts {
     pub stale_discarded: u64,
     /// Heard, but not a message this library can read.
     pub malformed: u64,
+    /// Heard, of PTP version 1, which this library does not follow: Dante
+    /// devices use it among themselves. Counted in `malformed` up to
+    /// 0.1.0-beta.17.
+    pub version_1: u64,
     /// Heard, for another domain than the service's.
     pub other_domain: u64,
     /// Heard, but not for this kind of clock ([`Refusal::NotForUs`]).
@@ -909,6 +958,12 @@ impl Shared {
     /// makes first: either one refusal or `accepted`, once. Atomics only.
     fn classify(&self, message: &[u8]) {
         let (header, parsed) = match ptp::parse(message) {
+            Err(ptp::PtpError::UnsupportedVersion(1)) => {
+                self.version_1.fetch_add(1, Ordering::Relaxed);
+                self.refuse(Refusal::Version1);
+                self.beside.hear_version_1(local_now_ns());
+                return;
+            }
             Err(_) => {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
                 self.refuse(Refusal::Malformed);
@@ -916,16 +971,20 @@ impl Shared {
             }
             Ok((header, parsed)) => (header, parsed),
         };
+        let own = u64::from_be_bytes(header.source.clock.0);
+        let ours = own != 0 && own == self.own_clock.load(Ordering::Relaxed);
+        let not_for_us = crate::follower::not_for_us(message, &header);
+        if !ours && !not_for_us {
+            self.beside.hear(&header, &parsed, local_now_ns);
+        }
         if header.domain != self.domain {
             self.other_domain.fetch_add(1, Ordering::Relaxed);
             self.refuse(Refusal::OtherDomain);
-        } else if crate::follower::not_for_us(message, &header) {
+        } else if not_for_us {
             self.not_for_us.fetch_add(1, Ordering::Relaxed);
             self.refuse(Refusal::NotForUs);
         } else {
             self.accepted.fetch_add(1, Ordering::Relaxed);
-            let own = u64::from_be_bytes(header.source.clock.0);
-            let ours = own != 0 && own == self.own_clock.load(Ordering::Relaxed);
             let counter = match parsed {
                 ptp::Message::Announce(_) if ours => &self.own_announces,
                 ptp::Message::Announce(_) => &self.announces,
@@ -1151,6 +1210,9 @@ impl Shared {
             group_heard: [AtomicI64::new(0), AtomicI64::new(0)],
             received: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
+            unsent: Unsent::default(),
+            version_1: AtomicU64::new(0),
+            beside: HeardBeside::default(),
             other_domain: AtomicU64::new(0),
             not_for_us: AtomicU64::new(0),
             announces: AtomicU64::new(0),
@@ -1333,6 +1395,11 @@ pub struct PtpService {
     stop: Arc<AtomicBool>,
     kernel_timestamps: bool,
     domain: u8,
+    /// The address it was started on, whether it was started to lead
+    /// ([`Serve::Prefer`]), and when (local time).
+    interface: Ipv4Addr,
+    asked_to_lead: bool,
+    started_ns: i64,
     /// See [`PtpConfig::on_link_only`]: a [`LeadingPort`] keeps to it too.
     on_link_only: bool,
     /// See [`Plan::refused`].
@@ -1484,6 +1551,65 @@ fn identity_for(
     (PortIdentity { clock, port: 1 }, stands_in, claim)
 }
 
+/// Answers programs on this computer as [`PtpService::answer_management_here`]
+/// does while no clock runs, for a host that waits for its network interface:
+/// it names itself as its own parent, so nobody is followed.
+pub struct Standby(OrdinaryClock);
+
+impl Standby {
+    /// Answers as the clock `identity`.
+    pub fn new(identity: ClockIdentity) -> Standby {
+        let port = PortIdentity {
+            clock: identity,
+            port: 1,
+        };
+        let config = ClockConfig::follow_only(0, port);
+        Standby(OrdinaryClock::new(config, ClockModel::fixed(0, 0)))
+    }
+
+    /// The identity it answers as.
+    pub fn identity(&self) -> ClockIdentity {
+        self.0.identity().clock
+    }
+
+    /// The answer to one management message; `None` when it is no question.
+    pub fn answer(&self, request: &[u8]) -> Option<Vec<u8>> {
+        self.0.answer_here(request, false, 0)
+    }
+}
+
+/// A port identity as the ten octets a message carries.
+fn port_octets(port: PortIdentity) -> [u8; 10] {
+    let mut octets = [0; 10];
+    octets[..8].copy_from_slice(&port.clock.0);
+    octets[8..].copy_from_slice(&port.port.to_be_bytes());
+    octets
+}
+
+/// The port identity in those octets.
+fn port_of_octets(octets: [u8; 10]) -> PortIdentity {
+    let [clock @ .., high, low] = octets;
+    PortIdentity {
+        clock: ClockIdentity(clock),
+        port: u16::from_be_bytes([high, low]),
+    }
+}
+
+/// For how long a Sync that was passed over in setting the card's clock is
+/// told of: 5 s, over twice the slowest Sync interval AES67 allows.
+const DISAGREE_NS: i64 = 5_000_000_000;
+
+/// [`PtpService::holds_card_clock`].
+fn holds_card_clock(card: &HardwareStatus, status: &ClockStatus) -> bool {
+    card.steering
+        && card.held
+        && !card.fallen_back
+        && !card.failing
+        && status.role == Role::Follower
+        && status.locked()
+        && status.step_held.is_none()
+}
+
 /// [`PtpService::allow_list_warning`]'s text for `list`.
 fn old_form_warning(list: &AllowedGrandmasters) -> Option<String> {
     let old: Vec<String> = list.old_form().map(|id| id.to_string()).collect();
@@ -1504,7 +1630,7 @@ fn old_form_warning(list: &AllowedGrandmasters) -> Option<String> {
 /// give none, its hasher's seeds), locally
 /// administered and never a group address, so it cannot pass for a
 /// vendor's.
-pub(crate) fn run_identity() -> ClockIdentity {
+pub fn run_identity() -> ClockIdentity {
     let bits = identity_claim::system_random().unwrap_or_else(|| {
         let seeds = RandomState::new().build_hasher().finish().to_be_bytes();
         [seeds[0], seeds[1], seeds[2], seeds[3], seeds[4]]
@@ -1935,6 +2061,7 @@ impl Sockets {
                     let mut keys = recover(&hardware.keys);
                     let (sent, before, after) =
                         clock.departures.time(|| socket.send_to(&bytes, to));
+                    clock.unsent.note(Port::Event, sent.is_ok());
                     if sent.is_err() {
                         continue;
                     }
@@ -1957,10 +2084,7 @@ impl Sockets {
                         && clock
                             .with(|clock| clock.counterpart(report))
                             .is_some_and(|other| {
-                                let mut id = [0u8; 10];
-                                id[..8].copy_from_slice(&other.clock.0);
-                                id[8..].copy_from_slice(&other.port.to_be_bytes());
-                                hardware.is_local_source(id, after)
+                                hardware.is_local_source(port_octets(other), after)
                             });
                     match hardware.departure_time(socket, &mut keys, key, before, to_local_leader) {
                         DepartureTime::Card(left) => {
@@ -1987,10 +2111,14 @@ impl Sockets {
                 }
                 if transmit.port == Port::General {
                     // Not timed.
-                    let _ = self.send_general(&bytes, to);
+                    let sent = self.send_general(&bytes, to);
+                    if reply_to.is_none() {
+                        clock.unsent.note(Port::General, sent.is_ok());
+                    }
                     continue;
                 }
                 let sent = clock.departures.send(socket, || socket.send_to(&bytes, to));
+                clock.unsent.note(Port::Event, sent.is_ok());
                 if let (Ok(departure), Some(report)) = (sent, transmit.report) {
                     next.extend(clock.left(report, departure));
                 }
@@ -2234,6 +2362,7 @@ impl PtpService {
         let mut service = Self::launch(interface, plan, PTP_NETWORK, sleep::monitor())?;
         service.identity_this_run_only = stands_in;
         service.identity_claim = claim;
+        service.asked_to_lead = options.grandmaster;
         Ok(service)
     }
 
@@ -2330,6 +2459,7 @@ impl PtpService {
         let mut service = Self::launch(interface, plan, network, monitor)?;
         service.identity_this_run_only = stands_in;
         service.identity_claim = claim;
+        service.asked_to_lead = matches!(config.serve, Serve::Prefer { .. });
         Ok(service)
     }
 
@@ -2608,6 +2738,9 @@ impl PtpService {
             stop,
             kernel_timestamps,
             domain: config.domain,
+            interface,
+            asked_to_lead: false,
+            started_ns: local_now_ns(),
             on_link_only: plan.on_link_only,
             refused: plan.refused,
             link: plan.link,
@@ -2811,6 +2944,7 @@ impl PtpService {
             arrivals_unchecked: c.unchecked.load(Ordering::Relaxed),
             stale_discarded: c.discarded.load(Ordering::Relaxed),
             malformed: c.malformed.load(Ordering::Relaxed),
+            version_1: l(&c.version_1),
             other_domain: c.other_domain.load(Ordering::Relaxed),
             not_for_us: c.not_for_us.load(Ordering::Relaxed),
             announces_heard: c.announces.load(Ordering::Relaxed),
@@ -2966,10 +3100,8 @@ impl PtpService {
     pub fn timestamping(&self) -> Timestamping {
         if self.clock.hardware.is_some() {
             Timestamping::Hardware
-        } else if self.kernel_timestamps {
-            Timestamping::Kernel
         } else {
-            Timestamping::Software
+            self.soft_stamps()
         }
     }
 
@@ -2980,6 +3112,61 @@ impl PtpService {
             .hardware
             .as_ref()
             .map(|hardware| hardware.status())
+    }
+
+    /// The steps of the network card's clock numbered above `after`, the
+    /// oldest first, where this clock steers it: the last 32 at most. With the
+    /// last number it gave, each is told once ([`HardwareStatus::steps`] counts
+    /// them all).
+    pub fn card_steps(&self, after: u64) -> Vec<CardStep> {
+        let hardware = self.clock.hardware.as_ref();
+        hardware.map_or_else(Vec::new, |hardware| hardware.steps_after(after))
+    }
+
+    /// Whether the network card's clock runs on the leader's time now: this
+    /// clock steers it ([`PtpConfig::steer_card_clock`]), follows a leader
+    /// that is not on this computer, and holds the card's clock to it. Not so
+    /// before the first lock, nor from 5 s after the leader's last Sync.
+    pub fn holds_card_clock(&self) -> bool {
+        self.hardware_status()
+            .is_some_and(|card| holds_card_clock(&card, &self.status()))
+    }
+
+    /// What a host shows of the card's clock, if this clock steers it.
+    fn card_clock(
+        &self,
+        status: &ClockStatus,
+        now_ns: i64,
+    ) -> Option<crate::ptp_condition::CardClock> {
+        let hardware = self.clock.hardware.as_ref()?;
+        let card = hardware.status_at(now_ns);
+        let leader = status.follower.leader;
+        card.steering.then(|| crate::ptp_condition::CardClock {
+            phc_index: card.phc_index,
+            held: holds_card_clock(&card, status),
+            leader_here: leader
+                .is_some_and(|port| hardware.is_local_source(port_octets(port), now_ns)),
+            offset_ns: card.offset_ns,
+            disagree: card.passed_over_age_ns.is_some_and(|age| age < DISAGREE_NS),
+            steps: card.steps,
+            last_step_ns: card.last_step_ns,
+            refusals: card.steer_errors,
+        })
+    }
+
+    /// The answer to one PTP management message (IEEE 1588 clause 15) that a
+    /// program on this computer asks, on a local socket of the caller's: the
+    /// data sets the network can ask for, read-only, in whatever domain, and
+    /// never held back by a rate limit. `None` when `request` is no question.
+    ///
+    /// While the card's clock is not held to the leader
+    /// ([`PtpService::holds_card_clock`]) this clock names itself as its
+    /// parent: a program that reads the card's clock, as PipeWire does, then
+    /// knows that it runs on nobody's time. Takes the clock's lock for a
+    /// moment.
+    pub fn answer_management_here(&self, request: &[u8]) -> Option<Vec<u8>> {
+        let held = self.holds_card_clock();
+        recover(&self.clock.clock).answer_here(request, held, local_now_ns())
     }
 
     /// How the departures of this clock's event messages (Sync, Delay_Req
@@ -3075,6 +3262,80 @@ impl PtpService {
         old_form_warning(&list)
     }
 
+    /// The address of the interface it was started on.
+    pub fn interface(&self) -> Ipv4Addr {
+        self.interface
+    }
+
+    /// What this clock's condition is judged by, read in one go; what listens
+    /// beside it is added by [`crate::ptp_condition::Watch`]. Takes the
+    /// clock's lock for a moment, as [`PtpService::status`] does.
+    pub(crate) fn facts(&self, interface: String) -> crate::ptp_condition::Facts {
+        let status = self.status();
+        let now_ns = local_now_ns();
+        let ((slewing, delay_age_ns, long_way_ns), seen_off_ns) = {
+            let clock = recover(&self.clock.clock);
+            (clock.way_there(now_ns), clock.seen_error_ns())
+        };
+        let lock = crate::ptp_condition::Lock::of(status.follower.state);
+        let given = self.clock().filter(|_| status.role == Role::Follower);
+        let card = self.hardware_status();
+        let here = net::tai_offset();
+        crate::ptp_condition::Facts {
+            now_ns,
+            started_ns: self.started_ns,
+            interface,
+            domain: self.domain,
+            unicast: self.unicast_status(),
+            away: self.interface_away(),
+            asked_to_lead: self.asked_to_lead,
+            lock,
+            off_ns: status.follower.time_error_ns,
+            seen_off_ns,
+            slewing,
+            delay_age_ns,
+            long_way_ns,
+            stamps: match &card {
+                Some(card) if !card.fallen_back => Timestamping::Hardware,
+                _ => self.soft_stamps(),
+            },
+            card_fell_back: card.is_some_and(|card| card.fallen_back),
+            card_fails: card.is_some_and(|card| card.failing),
+            unstamped: self
+                .clock
+                .hardware
+                .as_ref()
+                .and_then(|hardware| hardware.unstamped_sync(now_ns).map(port_of_octets)),
+            card_not_permitted: card.is_some_and(|card| {
+                matches!(
+                    card.why,
+                    Some(crate::timestamping::Refusal::ArrivalsNotPermitted { .. })
+                )
+            }),
+            card: self.card_clock(&status, now_ns),
+            around: self.clock.beside.around(),
+            peers_heard: Default::default(),
+            unsent: self.clock.unsent.in_a_row(),
+            link_up: None,
+            ethernet: Default::default(),
+            ethernet_look: Default::default(),
+            leaders_time_ns: given.map(|model| model.ptp_ns(now_ns)),
+            difference: None,
+            utc_offset_here: here.known.then_some(here.seconds.into()),
+            sys: None,
+            status,
+        }
+    }
+
+    /// What stamps the messages when the network card does not.
+    fn soft_stamps(&self) -> Timestamping {
+        if self.kernel_timestamps {
+            Timestamping::Kernel
+        } else {
+            Timestamping::Software
+        }
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -3098,6 +3359,9 @@ impl PtpService {
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            interface: Ipv4Addr::LOCALHOST,
+            asked_to_lead: false,
+            started_ns: local_now_ns(),
             on_link_only: false,
             domain,
             refused: None,
@@ -3124,6 +3388,10 @@ impl Drop for PtpService {
         if let Some(sockets) = &self.by_address {
             let last = self.clock.with(|clock| clock.leave(local_now_ns()));
             sockets.send(&self.clock, last, None);
+        }
+        // Now, not when the threads let go: the program may end before.
+        if let Some(hardware) = &self.clock.hardware {
+            hardware.leave();
         }
     }
 }
@@ -3235,6 +3503,7 @@ fn spawn_receiver(
                                 received.arrival_ns,
                                 addressing.source.map(|from| *from.ip()),
                                 clock.is_own(message),
+                                || clock.with(|clock| clock.times(message)),
                             ) {
                                 ArrivalTime::At(local) => Some(local),
                                 ArrivalTime::Drop => None,
@@ -3714,6 +3983,9 @@ mod tests {
             clock: shared,
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            interface: Ipv4Addr::LOCALHOST,
+            asked_to_lead: false,
+            started_ns: local_now_ns(),
             on_link_only: false,
             domain: 0,
             refused: None,
@@ -4481,6 +4753,48 @@ mod tests {
         Box::leak(Box::new(SleepMonitor::new()))
     }
 
+    /// The card's clock is on the leader's time only while each of these is
+    /// so: whoever reads it is told a leader's name by it.
+    #[test]
+    fn the_card_is_held_only_while_nothing_speaks_against_it() {
+        use crate::follower::LockState;
+        let (hardware, _) = crate::timestamping::service::tests::card(0.0, 0.0, true);
+        let card = HardwareStatus {
+            held: true,
+            ..hardware.status()
+        };
+        let plan = Plan::new(
+            &PtpConfig::follow(0),
+            LinkKind::Wired,
+            port_identity(5),
+            false,
+            TAI,
+        );
+        let mut status = by_hand(plan).status();
+        status.role = Role::Follower;
+        status.follower.state = LockState::Locked;
+        assert!(holds_card_clock(&card, &status));
+        for change in [
+            (|card: &mut HardwareStatus| card.steering = false) as fn(&mut HardwareStatus),
+            |card| card.held = false,
+            |card| card.fallen_back = true,
+            |card| card.failing = true,
+        ] {
+            let mut card = card;
+            change(&mut card);
+            assert!(!holds_card_clock(&card, &status), "{card:?}");
+        }
+        for change in [
+            (|status: &mut ClockStatus| status.role = Role::Leader) as fn(&mut ClockStatus),
+            |status| status.follower.state = LockState::Locking,
+            |status| status.step_held = Some(5_000_000_000),
+        ] {
+            let mut status = status;
+            change(&mut status);
+            assert!(!holds_card_clock(&card, &status), "{status:?}");
+        }
+    }
+
     fn by_hand(plan: Plan) -> PtpService {
         PtpService {
             clock: Arc::new(Shared::new_on(
@@ -4490,6 +4804,9 @@ mod tests {
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            interface: Ipv4Addr::LOCALHOST,
+            asked_to_lead: false,
+            started_ns: local_now_ns(),
             on_link_only: false,
             domain: plan.clock.domain,
             refused: plan.refused,

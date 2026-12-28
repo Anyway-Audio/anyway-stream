@@ -40,18 +40,25 @@
 //! notes when its link returned, and if nothing has been heard on the
 //! group for 200 ms it leaves the group and joins it again 250 ms later,
 //! which makes the system report it. Tried at once and, while the group
-//! stays silent, four times more in half a minute: a switch may not
-//! forward from the start. A group that is heard is left alone, and one
+//! stays silent, again 1, 2, 6, 14, 30 and 36 s on: a Linux bridge may take
+//! nothing on a port for up to 1 s after its link came up, a switch with a
+//! spanning tree for 30 s. A
+//! group that is heard is left alone, and one
 //! whose packets come seconds apart ([`Membership::seldom`]) after the
 //! first time, once any has come since the return. All of the process's memberships of one group do
 //! so at the same moment, because the system reports a group only when its
-//! last holder leaves and its first joins; one that another process holds
-//! too is not reported. With more than 32 memberships on the interface the
-//! groups take turns, over two seconds at most. How a returned link
-//! is known: on Linux by the kernel's own count of carriers found, so that
-//! no pull is too short; on macOS and Windows by a look each second at
-//! [`link_up`], so that one under a second can be missed, and UNTESTED on
-//! a real machine there.
+//! last holder leaves and its first joins: one joined meanwhile, beside a
+//! stream that went silent, takes its part in the tries still to come. One
+//! that another process holds too is not reported. With more than 32
+//! memberships on the interface the
+//! groups take turns, over two seconds at most. A link that comes and goes
+//! counts as returned once a second at most. How a returned link
+//! is known, by a look ten times a second (Windows: four): on Linux by the
+//! kernel's own count of carriers found, so that no break is too short; on
+//! macOS and Windows, which give no such count, by the link found down and
+//! then up, so that one shorter than the time between two looks can be
+//! missed, and UNTESTED on a real machine there. (Two Ethernet ports on
+//! copper that lost each other take over a second to agree again.)
 //!
 //! What sends is set up again too: a send opens its sockets again
 //! ([`crate::send_session::SendSession::reopen_attempts`]), a PTP service
@@ -111,15 +118,32 @@ const QUIET_NS: i64 = 200_000_000;
 /// 100 ms or so by a host's own loop) has left it too.
 const APART_NS: i64 = 250_000_000;
 
-/// When it is, after the return: at once, and while nothing is heard 2, 6,
-/// 14 and 30 s on.
-const RENEW_AFTER_NS: [i64; 5] = [
+/// When it is, after the return: at once, and while nothing is heard 1, 2,
+/// 6, 14, 30 and 36 s on. A port of a spanning tree (IEEE 802.1D) listens and
+/// learns for 30 s before it passes anything on: the last is for a switch
+/// that begins to count a little after this end does.
+const RENEW_AFTER_NS: [i64; 7] = [
     0,
+    1_000_000_000,
     2_000_000_000,
     6_000_000_000,
     14_000_000_000,
     30_000_000_000,
+    36_000_000_000,
 ];
+
+/// Least time between two readings of an interface's link: 100 ms, one small
+/// file on Linux (two or three more when it changed) and one question on macOS. On Windows 250 ms:
+/// what the question costs there has not been measured.
+const LOOK_NS: i64 = if cfg!(windows) {
+    250_000_000
+} else {
+    100_000_000
+};
+
+/// A link that comes and goes is taken to have returned no more often than
+/// this: 1 s. The groups are left and joined once for each.
+const RETURN_AGAIN_NS: i64 = 1_000_000_000;
 
 /// Interfaces whose links are watched at a time; more are not. The place of
 /// one nobody has asked about for [`UNUSED_NS`] is free again.
@@ -137,16 +161,64 @@ const SPREAD_MOST_NS: i64 = 2_000_000_000;
 /// counts that (Linux), and whether it is up, where it says.
 type LinkReading = (Option<u64>, Option<bool>);
 
+/// The interface that holds an address, looked for once a second: its link
+/// is read ten times as often.
+#[derive(Debug, Default)]
+struct Holder {
+    /// Empty: none.
+    name: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    index: Option<u32>,
+    found_ns: Option<i64>,
+    /// The index of the last that held it, and whether that was another
+    /// than the one before: its count says nothing of this one's.
+    last: Option<Option<u32>>,
+    another: bool,
+    /// How often its link had come up when that was last judged: while the
+    /// count stays so, nothing else is read.
+    judged: Option<u64>,
+}
+
+impl Holder {
+    /// Looks for it again with `find` (its name and index) if that was
+    /// [`CHECK_NS`] ago: it may have another name by now, or another
+    /// interface may hold the address.
+    fn refresh(&mut self, now_ns: i64, find: impl FnOnce() -> Option<(String, Option<u32>)>) {
+        let known = |at: i64| now_ns.saturating_sub(at) < CHECK_NS;
+        if !self.found_ns.is_some_and(known) {
+            let found = find();
+            if let Some((_, index)) = found {
+                let before = self.last.replace(index);
+                self.another |= before.is_some_and(|before| before != index);
+            }
+            (self.name, self.index) = found.unwrap_or_default();
+            self.found_ns = Some(now_ns);
+        }
+    }
+
+    /// Its count, and whether its link is up only when that says something
+    /// new: a thread that receives may be the one that reads.
+    fn reading(&self, ups: Option<u64>, up: impl FnOnce() -> Option<bool>) -> LinkReading {
+        if ups.is_some() && ups == self.judged {
+            return (ups, None);
+        }
+        (ups, up())
+    }
+}
+
 /// One interface's link, as last read.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Return {
     interface: Ipv4Addr,
+    holder: Holder,
     looked_ns: i64,
     ups: Option<u64>,
     up: Option<bool>,
     /// When the link was found to have returned, the last time, and over how
     /// long its groups are spread.
     returned: Option<Returned>,
+    /// It has returned again since, sooner than [`RETURN_AGAIN_NS`].
+    again: bool,
     /// When somebody last asked; how many have since the reading before
     /// last, and before that: each membership does once a second.
     asked_ns: i64,
@@ -179,21 +251,25 @@ struct Returns([Option<Return>; RETURNS_KEPT]);
 /// Changed with every return, so that all memberships see it at their next
 /// poll and not each at its own second.
 static RETURNED: AtomicU64 = AtomicU64::new(0);
-static RETURNS: Mutex<Returns> = Mutex::new(Returns([None; RETURNS_KEPT]));
+static RETURNS: Mutex<Returns> = Mutex::new(Returns([const { None }; RETURNS_KEPT]));
 
 impl Returns {
     /// When `interface`'s link last returned, reading it if the last
-    /// reading is older than half of [`CHECK_NS`]; and whether that was
-    /// found just now. The first reading only says how it is.
+    /// reading is [`LOOK_NS`] old; and whether that was
+    /// found just now. The first reading only says how it is. `counts`: a
+    /// membership's one look a second that counts it.
     fn look(
         &mut self,
         interface: Ipv4Addr,
         now_ns: i64,
-        read: impl FnOnce() -> LinkReading,
+        counts: bool,
+        read: impl FnOnce(&mut Holder) -> LinkReading,
     ) -> (Option<Returned>, bool) {
-        let kept = |r: &Option<Return>| r.is_some_and(|r| r.interface == interface);
-        let free =
-            |r: &Option<Return>| r.is_none_or(|r| now_ns.saturating_sub(r.asked_ns) > UNUSED_NS);
+        let kept = |r: &Option<Return>| r.as_ref().is_some_and(|r| r.interface == interface);
+        let free = |r: &Option<Return>| {
+            r.as_ref()
+                .is_none_or(|r| now_ns.saturating_sub(r.asked_ns) > UNUSED_NS)
+        };
         let Some(at) = self
             .0
             .iter()
@@ -203,15 +279,18 @@ impl Returns {
             return (None, false);
         };
         let Some(last) = self.0[at].as_mut().filter(|r| r.interface == interface) else {
-            let (ups, up) = read();
+            let mut holder = Holder::default();
+            let (ups, up) = read(&mut holder);
             self.0[at] = Some(Return {
                 interface,
+                holder,
                 looked_ns: now_ns,
                 ups,
                 up,
                 returned: None,
+                again: false,
                 asked_ns: now_ns,
-                asked: (1, 0),
+                asked: (u32::from(counts), 0),
                 counted_ns: now_ns,
             });
             return (None, false);
@@ -221,20 +300,36 @@ impl Returns {
             last.asked = (0, last.asked.0);
             last.counted_ns = now_ns;
         }
-        last.asked.0 = last.asked.0.saturating_add(1);
-        if now_ns.saturating_sub(last.looked_ns) < CHECK_NS / 2 {
+        last.asked.0 = last.asked.0.saturating_add(u32::from(counts));
+        if now_ns.saturating_sub(last.looked_ns) < LOOK_NS {
             return (last.returned, false);
         }
-        let (ups, up) = read();
+        // One that returned too soon is judged again, with the same count.
+        last.holder.judged = last.ups.filter(|_| !last.again);
+        let (ups, up) = read(&mut last.holder);
+        if std::mem::take(&mut last.holder.another) {
+            // Known from now on, as at the first reading. Who has joined on the
+            // one before joins on this one for that ([`Membership::moves`]).
+            (last.ups, last.up, last.again) = (None, None, false);
+        }
         let returned = match (last.ups, ups) {
             (Some(before), Some(now)) => now != before,
             _ => (last.up, up) == (Some(false), Some(true)),
         };
         // Counted up but down again already: it has not returned yet.
-        let returned = returned && up != Some(false);
+        let returned = (returned || last.again) && up != Some(false);
+        // A link that comes and goes: once a second.
+        let soon = last
+            .returned
+            .is_some_and(|r| now_ns.saturating_sub(r.at_ns) < RETURN_AGAIN_NS);
+        if returned {
+            last.again = soon;
+        }
+        let returned = returned && !soon;
         last.looked_ns = now_ns;
         if up != Some(false) {
-            last.ups = ups;
+            // A reading that failed says nothing of the count.
+            last.ups = ups.or(last.ups);
         }
         last.up = up.or(last.up);
         if returned {
@@ -252,18 +347,26 @@ impl Returns {
     }
 }
 
-/// Reads the link of whatever holds `interface`.
-fn read_link(interface: Ipv4Addr) -> LinkReading {
-    let holder = if_addrs::get_if_addrs()
-        .ok()
-        .and_then(|all| all.into_iter().find(|i| i.ip() == interface));
-    match holder {
-        Some(i) => (
-            crate::net::interface_link_ups(&i.name),
-            crate::net::interface_link_up(&i.name, interface),
-        ),
-        None => (None, None),
+/// Reads the link of whatever holds `interface`: of `holder`, looked for
+/// again when that was [`CHECK_NS`] ago.
+fn read_link(interface: Ipv4Addr, now_ns: i64, holder: &mut Holder) -> LinkReading {
+    holder.refresh(now_ns, || {
+        let all = if_addrs::get_if_addrs().ok()?;
+        let found = all.into_iter().find(|i| i.ip() == interface)?;
+        Some((found.name, found.index))
+    });
+    if holder.name.is_empty() {
+        return (None, None);
     }
+    #[cfg(windows)]
+    let up = || {
+        holder
+            .index
+            .and_then(crate::windows::link::link_up_by_index)
+    };
+    #[cfg(not(windows))]
+    let up = || crate::net::interface_link_up(&holder.name, interface);
+    holder.reading(crate::net::interface_link_ups(&holder.name), up)
 }
 
 /// Readings in a row that must miss the address before it is said gone.
@@ -835,11 +938,14 @@ struct Renewal {
     heard_ns: Option<i64>,
     /// Its packets come seconds apart ([`Membership::seldom`]).
     seldom: bool,
-    /// Looked for the first time: a return before that is not one to it.
+    /// Looked for the first time: of a return before that, only the tries
+    /// still to come are its.
     begun: bool,
-    /// [`RETURNED`] at the last look, and when the next is due.
+    /// [`RETURNED`] at the last look, when the next is due, and when the
+    /// next that counts it among the interface's memberships.
     seen: u64,
     next_look_ns: i64,
+    next_count_ns: i64,
     /// The last return it has heard of, and its group's turn after it.
     returned: Option<Returned>,
     turn_ns: i64,
@@ -856,6 +962,7 @@ impl Renewal {
         begun: false,
         seen: 0,
         next_look_ns: 0,
+        next_count_ns: 0,
         returned: None,
         turn_ns: 0,
         done: RENEW_AFTER_NS.len(),
@@ -865,13 +972,19 @@ impl Renewal {
     /// Whether it is time to leave `group`, given when the link last
     /// returned. While the group is heard no try is used up.
     fn leaves(&mut self, group: Ipv4Addr, returned: Option<Returned>, now_ns: i64) -> bool {
-        if !std::mem::replace(&mut self.begun, true) {
-            self.returned = returned;
-        }
+        let begins = !std::mem::replace(&mut self.begun, true);
         if returned != self.returned {
             self.returned = returned;
             self.done = 0;
             self.turn_ns = returned.map_or(0, |r| r.turn_ns(group));
+            if begins {
+                // Joined since. What it was joined beside leaves the group
+                // to have it reported, in vain while this one stays: so
+                // from now on it leaves with them. A try begun less than
+                // APART_NS ago is one of these: they are out of it still.
+                let over = now_ns.saturating_sub(self.turn_ns).saturating_sub(APART_NS);
+                self.done = RENEW_AFTER_NS.iter().take_while(|t| **t <= over).count();
+            }
         }
         let (Some(returned), Some(after)) = (self.returned, RENEW_AFTER_NS.get(self.done)) else {
             return false;
@@ -1143,7 +1256,7 @@ impl Membership {
         &mut self,
         socket: &UdpSocket,
         now_ns: i64,
-        read: impl FnOnce(Ipv4Addr) -> LinkReading,
+        read: impl FnOnce(Ipv4Addr, i64, &mut Holder) -> LinkReading,
     ) {
         let interface = self.watch.interface();
         if let Some(left) = self.renewal.left_ns {
@@ -1159,13 +1272,18 @@ impl Membership {
             let Ok(mut returns) = RETURNS.try_lock() else {
                 return;
             };
-            let (returned, just_now) = returns.look(interface, now_ns, || read(interface));
+            let counts = now_ns >= r.next_count_ns;
+            if counts {
+                r.next_count_ns = now_ns.saturating_add(CHECK_NS);
+            }
+            let (returned, just_now) =
+                returns.look(interface, now_ns, counts, |on| read(interface, now_ns, on));
             drop(returns);
             if just_now {
                 RETURNED.fetch_add(1, Ordering::Release);
             }
             r.seen = epoch;
-            r.next_look_ns = now_ns.saturating_add(CHECK_NS);
+            r.next_look_ns = now_ns.saturating_add(LOOK_NS);
             if !r.leaves(self.group, returned, now_ns) {
                 return;
             }
@@ -1765,28 +1883,31 @@ mod tests {
     }
 
     #[test]
-    fn a_return_is_told_by_the_count_or_by_down_then_up_and_read_twice_a_second_at_most() {
+    fn a_return_is_told_by_the_count_or_by_down_then_up_and_read_ten_times_a_second_at_most() {
         const MS: i64 = 1_000_000;
         let at = Ipv4Addr::new(192, 0, 2, 7);
-        let mut returns = Returns([None; RETURNS_KEPT]);
+        let mut returns = Returns([const { None }; RETURNS_KEPT]);
         let up = |n| (Some(n), Some(true));
-        assert_eq!(returns.look(at, 0, || up(3)), (None, false));
-        // Within half a second: not read.
-        let not_read = || panic!("read again");
-        assert_eq!(returns.look(at, 499 * MS, not_read), (None, false));
-        assert_eq!(returns.look(at, 500 * MS, || up(3)), (None, false));
+        assert_eq!(returns.look(at, 0, true, |_| up(3)), (None, false));
+        // Too soon: not read.
+        let not_read = |_: &mut Holder| panic!("read again");
+        assert_eq!(returns.look(at, LOOK_NS - 1, true, not_read), (None, false));
+        assert_eq!(returns.look(at, 500 * MS, true, |_| up(3)), (None, false));
         // Down; counted up and down again; then up: one return, at the end.
         for (t, ups, is_up) in [(1_000, 3, false), (1_500, 4, false)] {
-            let read = || (Some(ups), Some(is_up));
-            assert_eq!(returns.look(at, t * MS, read), (None, false));
+            let read = |_: &mut Holder| (Some(ups), Some(is_up));
+            assert_eq!(returns.look(at, t * MS, true, read), (None, false));
         }
         let back = at_once(2_000 * MS);
-        assert_eq!(returns.look(at, 2_000 * MS, || up(4)), (back, true));
-        assert_eq!(returns.look(at, 2_100 * MS, not_read), (back, false));
+        assert_eq!(returns.look(at, 2_000 * MS, true, |_| up(4)), (back, true));
+        assert_eq!(
+            returns.look(at, 2_000 * MS + LOOK_NS - 1, true, not_read),
+            (back, false)
+        );
         // Too short to be seen down; a virtual link, which cannot say.
         let again = at_once(3_000 * MS);
-        let read = || (Some(5), None);
-        assert_eq!(returns.look(at, 3_000 * MS, read), (again, true));
+        let read = |_: &mut Holder| (Some(5), None);
+        assert_eq!(returns.look(at, 3_000 * MS, true, read), (again, true));
         // Another interface, whose system does not count.
         let other = Ipv4Addr::new(192, 0, 2, 8);
         for (t, is_up, want) in [
@@ -1796,7 +1917,135 @@ mod tests {
             (3_000, Some(true), (again, true)),
             (4_000, Some(true), (again, false)),
         ] {
-            assert_eq!(returns.look(other, t * MS, || (None, is_up)), want, "{t}");
+            assert_eq!(
+                returns.look(other, t * MS, true, |_| (None, is_up)),
+                want,
+                "{t}"
+            );
+        }
+    }
+
+    /// A count that could not be read once is not forgotten: the link may have
+    /// returned while it could not.
+    #[test]
+    fn a_reading_that_fails_hides_no_return() {
+        let at = Ipv4Addr::new(192, 0, 2, 12);
+        let mut returns = Returns([const { None }; RETURNS_KEPT]);
+        let look = |returns: &mut Returns, second: i64, reading| {
+            returns.look(at, second * CHECK_NS, true, |_| reading).1
+        };
+        assert!(!look(&mut returns, 0, (Some(3), Some(true))));
+        assert!(!look(&mut returns, 1, (None, None)));
+        assert!(!look(&mut returns, 2, (None, Some(true))));
+        assert!(look(&mut returns, 3, (Some(4), Some(true))));
+        assert!(!look(&mut returns, 4, (None, None)));
+        assert!(!look(&mut returns, 5, (Some(4), None)));
+    }
+
+    /// Only the count is read while it stays the same, and everything until a
+    /// link that was found down, or came back too soon, has been judged.
+    #[test]
+    fn whether_the_link_is_up_is_read_only_when_its_count_changed() {
+        let at = Ipv4Addr::new(192, 0, 2, 13);
+        let mut returns = Returns([const { None }; RETURNS_KEPT]);
+        for (ms, ups, is_up, reads, returned) in [
+            (0, Some(3), true, true, false),
+            (1_000, Some(3), true, false, false),
+            (2_000, Some(4), false, true, false),
+            (3_000, Some(4), false, true, false),
+            (4_000, Some(4), true, true, true),
+            (4_300, Some(5), true, true, false),
+            (5_300, Some(5), true, true, true),
+            (6_300, Some(5), true, false, false),
+            // Where nothing counts it is read each time.
+            (7_300, None, true, true, false),
+        ] {
+            let mut read = false;
+            let found = returns.look(at, ms * 1_000_000, true, |on| {
+                on.reading(ups, || {
+                    read = true;
+                    Some(is_up)
+                })
+            });
+            assert_eq!((read, found.1), (reads, returned), "{ms}");
+        }
+    }
+
+    /// An interface that was renamed, or another that has the address now, is
+    /// the one that is read a second later at the latest; and none if none has.
+    #[test]
+    fn who_holds_the_address_is_looked_for_again_each_second() {
+        let mut holder = Holder::default();
+        let named = |name: &str, index| Some((name.to_string(), Some(index)));
+        let is = |holder: &Holder| (holder.name.clone(), holder.index);
+        holder.refresh(0, || named("eth0", 2));
+        assert_eq!(is(&holder), ("eth0".into(), Some(2)));
+        holder.refresh(CHECK_NS - 1, || panic!("looked for too soon"));
+        // Renamed; then replaced by another.
+        holder.refresh(CHECK_NS, || named("lan0", 2));
+        assert_eq!(is(&holder), ("lan0".into(), Some(2)));
+        holder.refresh(2 * CHECK_NS, || named("eth1", 7));
+        assert_eq!(is(&holder), ("eth1".into(), Some(7)));
+        holder.refresh(3 * CHECK_NS, || None);
+        assert_eq!(is(&holder), (String::new(), None));
+        holder.refresh(4 * CHECK_NS, || named("eth1", 8));
+        assert_eq!(is(&holder), ("eth1".into(), Some(8)));
+    }
+
+    /// Another interface that has the address now has a count of its own: that
+    /// it differs is no return, for which a stream just begun would lose 250 ms.
+    /// A rename changes nothing.
+    #[test]
+    fn another_interface_with_the_address_is_no_return_of_the_link() {
+        let at = Ipv4Addr::new(192, 0, 2, 15);
+        let mut returns = Returns([const { None }; RETURNS_KEPT]);
+        for (second, name, index, ups, returned) in [
+            (0, "eth0", 2, 5, false),
+            (1, "beside", 9, 1, false),
+            (2, "beside", 9, 2, true),
+            (4, "eth0", 2, 5, false),
+            (5, "lan0", 2, 5, false),
+            (6, "lan0", 2, 6, true),
+        ] {
+            let now_ns = second * CHECK_NS;
+            let found = returns.look(at, now_ns, true, |on| {
+                on.refresh(now_ns, || Some((name.to_string(), Some(index))));
+                on.reading(Some(ups), || Some(true))
+            });
+            assert_eq!(found.1, returned, "{second} s");
+        }
+    }
+
+    /// How many hold groups on the interface is counted by the second: the one
+    /// under way has hardly begun, or the one before had fewer. The more of the
+    /// two sets the spread.
+    #[test]
+    fn the_spread_goes_by_the_fuller_of_two_seconds() {
+        const S: i64 = 1_000_000_000;
+        let at = Ipv4Addr::new(192, 0, 2, 14);
+        // Memberships in each second, and when the link returns.
+        for (many, back_ns, in_this_second) in [
+            ([100, 100, 100], 2 * S, false),
+            ([10, 10, 100], 2 * S + S * 3 / 4, true),
+        ] {
+            let mut returns = Returns([const { None }; RETURNS_KEPT]);
+            let (mut found, mut counted) = (None, 0);
+            'all: for (second, many) in many.into_iter().enumerate() {
+                counted = 0;
+                for n in 0..many {
+                    let now = second as i64 * S + n * (S / many);
+                    let ups = 1 + u64::from(now >= back_ns);
+                    counted += 1;
+                    found = returns.look(at, now, true, |_| (Some(ups), Some(true))).0;
+                    if found.is_some() {
+                        break 'all;
+                    }
+                }
+            }
+            let members = if in_this_second { counted } else { 100 };
+            assert_eq!(counted > 32, in_this_second, "{counted}");
+            let spread_ns = found.expect("it returned").spread_ns;
+            assert_eq!(spread_ns, members * SPREAD_EACH_NS);
         }
     }
 
@@ -1806,24 +2055,27 @@ mod tests {
     fn the_place_of_an_interface_no_longer_used_is_free_again() {
         const S: i64 = 1_000_000_000;
         let interface = |n| Ipv4Addr::new(198, 51, 100, n);
-        let mut returns = Returns([None; RETURNS_KEPT]);
+        let mut returns = Returns([const { None }; RETURNS_KEPT]);
         let kept = RETURNS_KEPT as u8;
         let up = |n| (Some(n), Some(true));
         for n in 0..=kept {
-            returns.look(interface(n), 0, || up(1));
+            returns.look(interface(n), 0, true, |_| up(1));
         }
-        assert_eq!(returns.look(interface(kept), S, || up(2)), (None, false));
+        assert_eq!(
+            returns.look(interface(kept), S, true, |_| up(2)),
+            (None, false)
+        );
         // The first few are asked about all along, the others are gone.
         for second in 1..=11 {
             for n in 0..4 {
-                returns.look(interface(n), second * S, || up(1));
+                returns.look(interface(n), second * S, true, |_| up(1));
             }
         }
-        returns.look(interface(kept), 11 * S, || up(2));
-        let found = returns.look(interface(kept), 12 * S, || up(3));
+        returns.look(interface(kept), 11 * S, true, |_| up(2));
+        let found = returns.look(interface(kept), 12 * S, true, |_| up(3));
         assert_eq!(found, (at_once(12 * S), true));
         assert_eq!(
-            returns.look(interface(0), 12 * S, || up(2)),
+            returns.look(interface(0), 12 * S, true, |_| up(2)),
             (at_once(12 * S), true)
         );
     }
@@ -1835,13 +2087,13 @@ mod tests {
         const S: i64 = 1_000_000_000;
         let at = Ipv4Addr::new(192, 0, 2, 9);
         for (memberships, spread_ns) in [(1, 0), (32, 0), (100, 800_000_000), (900, 2 * S)] {
-            let mut returns = Returns([None; RETURNS_KEPT]);
+            let mut returns = Returns([const { None }; RETURNS_KEPT]);
             let mut found = None;
             for second in 0..4 {
                 for n in 0..memberships {
                     let ups = 1 + u64::from(second == 3);
                     let now = second * S + n * (S / memberships);
-                    let look = returns.look(at, now, || (Some(ups), Some(true)));
+                    let look = returns.look(at, now, true, |_| (Some(ups), Some(true)));
                     found = found.or(look.0);
                 }
             }
@@ -1865,7 +2117,7 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_group_is_joined_again_five_times_and_a_heard_one_never() {
+    fn a_silent_group_is_joined_again_seven_times_and_a_heard_one_never() {
         const S: i64 = 1_000_000_000;
         let group = Ipv4Addr::new(239, 1, 2, 3);
         // When it leaves, in tenths of a second, the link back at 10 s.
@@ -1887,25 +2139,99 @@ mod tests {
             }
             at
         };
-        assert_eq!(leaves(false, &|t| t < 80), [100, 120, 160, 240, 400]);
-        assert_eq!(leaves(false, &|t| !(80..=130).contains(&t)), [100, 120]);
+        assert_eq!(
+            leaves(false, &|t| t < 80),
+            [100, 110, 120, 160, 240, 400, 460]
+        );
+        assert_eq!(
+            leaves(false, &|t| !(80..=130).contains(&t)),
+            [100, 110, 120]
+        );
         assert_eq!(leaves(false, &|_| true), []);
         // Heard at first, by a switch that floods until it is asked: no try
         // is lost by that.
-        assert_eq!(leaves(false, &|t| t < 105), [106, 120, 160, 240, 400]);
-        assert_eq!(leaves(false, &|t| t < 150), [151, 160, 240, 400]);
+        assert_eq!(
+            leaves(false, &|t| t < 105),
+            [106, 110, 120, 160, 240, 400, 460]
+        );
+        assert_eq!(leaves(false, &|t| t < 150), [151, 160, 240, 400, 460]);
         // Silent only when the half minute is over: for its own reasons.
-        assert_eq!(leaves(false, &|t| t < 420), []);
+        assert_eq!(leaves(false, &|t| t < 480), []);
         // A packet every 5 s: enough, once one came after the return.
-        assert_eq!(leaves(true, &|t| t % 50 == 30), [100, 120]);
-        assert_eq!(leaves(false, &|t| t % 50 == 30), [100, 120, 160, 240, 400]);
+        assert_eq!(leaves(true, &|t| t % 50 == 30), [100, 110, 120]);
+        assert_eq!(
+            leaves(false, &|t| t % 50 == 30),
+            [100, 110, 120, 160, 240, 400, 460]
+        );
         assert_eq!(leaves(true, &|_| true), [100]);
         // Never said: once.
         assert_eq!(leaves(false, &|_| false), [100]);
-        // A return from before it was joined is not one to it.
-        let mut late = Renewal::NEW;
-        assert!(!late.leaves(group, at_once(S), 2 * S));
-        assert!(!late.leaves(group, at_once(S), 20 * S));
+    }
+
+    /// A listener that joins the group after the link returned, beside a
+    /// stream that is silent, leaves with it: while it stayed, the system
+    /// would have nothing to report.
+    #[test]
+    fn a_group_joined_after_the_return_is_left_with_the_others() {
+        const S: i64 = 1_000_000_000;
+        let group = Ipv4Addr::new(239, 1, 2, 3);
+        // When it leaves, in hundredths of a second after the return.
+        let leaves = |joined: i64, heard_from: i64| {
+            let mut renewal = Renewal {
+                heard_ns: Some(i64::MIN),
+                ..Renewal::NEW
+            };
+            let mut at = Vec::new();
+            for now in joined..6_000 {
+                if now >= heard_from {
+                    renewal.heard_ns = Some(now * S / 100);
+                }
+                if renewal.leaves(group, at_once(0), now * S / 100) {
+                    at.push(now);
+                }
+            }
+            at
+        };
+        const NEVER: i64 = 10_000;
+        // Its own first look finds the return, or finds it just found.
+        assert_eq!(leaves(0, NEVER), [0, 100, 200, 600, 1_400, 3_000, 3_600]);
+        assert_eq!(leaves(24, NEVER), [24, 100, 200, 600, 1_400, 3_000, 3_600]);
+        // The others are back already.
+        assert_eq!(leaves(25, NEVER), [100, 200, 600, 1_400, 3_000, 3_600]);
+        assert_eq!(leaves(700, NEVER), [1_400, 3_000, 3_600]);
+        // Heard: nothing to do. Long after: a return like any before it.
+        assert_eq!(leaves(25, 26), []);
+        assert_eq!(leaves(3_800, NEVER), []);
+    }
+
+    /// A link that comes and goes ten times a second counts once a second,
+    /// and once more when it stays.
+    #[test]
+    fn a_link_that_flaps_returns_once_a_second() {
+        const MS: i64 = 1_000_000;
+        let at = Ipv4Addr::new(192, 0, 2, 11);
+        let mut returns = Returns([const { None }; RETURNS_KEPT]);
+        let mut found = Vec::new();
+        for look in 0..80 {
+            let ups = 1 + look.min(35);
+            let read = |_: &mut Holder| (Some(ups as u64), Some(true));
+            if returns.look(at, look * 100 * MS, true, read).1 {
+                found.push(look * 100);
+            }
+        }
+        assert_eq!(found, [100, 1_100, 2_100, 3_100, 4_100]);
+        // Down when the second is over: when it is up again.
+        for (ms, ups, up, returned) in [
+            (10_000, 40, true, true),
+            (10_100, 41, true, false),
+            (11_000, 41, false, false),
+            (11_500, 41, false, false),
+            (12_000, 42, true, true),
+            (14_000, 42, true, false),
+        ] {
+            let read = |_: &mut Holder| (Some(ups), Some(up));
+            assert_eq!(returns.look(at, ms * MS, true, read).1, returned, "{ms}");
+        }
     }
 
     #[test]
@@ -1920,7 +2246,7 @@ mod tests {
             // Another test's look may hold the table for a moment.
             let before = membership.renewal;
             for _ in 0..1_000 {
-                membership.renew(&pair.0, now_ms * MS, |_| (Some(ups), Some(true)));
+                membership.renew(&pair.0, now_ms * MS, |_, _, _| (Some(ups), Some(true)));
                 if membership.renewal != before || now_ms % 1_000 != 0 {
                     break;
                 }
@@ -1928,8 +2254,16 @@ mod tests {
             }
             membership
         };
-        // Far ahead of what the other tests' looks at loopback use.
+        // Far ahead of what the other tests' looks at loopback use. What they
+        // read of it may differ from what is given here, a return: long over
+        // when this one is joined.
         let from = 1_000_000_000_000;
+        let mut returns = RETURNS.lock().unwrap();
+        let long_before = (from - 100_000) * MS;
+        returns.look(Ipv4Addr::LOCALHOST, long_before, true, |_| {
+            (Some(1), Some(true))
+        });
+        drop(returns);
         at(from, 1);
         at(from + 1_000, 1);
         assert!(heard(&pair, group, 1));

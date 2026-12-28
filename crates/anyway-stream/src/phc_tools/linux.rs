@@ -421,14 +421,17 @@ pub const SYSTEM_CLOCK_STEERERS: &[&str] = &[
 /// Programs that may steer a PHC: linuxptp's (ptp4l steers its card's
 /// clock when it follows a grandmaster, phc2sys can steer one from
 /// another, ts2phc from a pulse, timemaster runs them), and another
-/// `anyway phc gnss` that is not only observing. Some of them may not be
-/// steering this PHC: `--alongside` is for then.
+/// `anyway phc gnss` that is not only observing, the service of `anyway ptp
+/// audio`, and an `anyway` that follows PTP with `--ptp-steer-card-clock`.
+/// Some of them may not be steering this PHC: `--alongside` is for then.
 pub const PHC_STEERERS: &[&str] = &[
     "ts2phc",
     "ptp4l",
     "phc2sys",
     "timemaster",
     "anyway phc gnss",
+    "anyway ptp audio run",
+    "anyway --ptp-steer-card-clock",
 ];
 
 /// The one-letter options of `comm` that take a value, which may be
@@ -505,8 +508,10 @@ pub fn is_steerer(entry: &str, comm: &str, args: &[&str]) -> bool {
     rest.iter().all(|w| at.any(|a| arg_is(a, w, with_value)))
 }
 
-/// The running programs `entries` name (other than this process); see
-/// [`is_steerer`]. Nothing found when it cannot look: see
+/// The running programs `entries` name (other than this process), of root,
+/// of the program's own user or of this one; see [`is_steerer`]. Another
+/// user's is passed over: it has no right to a clock, and its name proves
+/// nothing. Nothing found when it cannot look: see
 /// [`look_for_steerers`] for why.
 pub fn steerers(entries: &[&str]) -> Vec<Steerer> {
     look_for_steerers(entries).0
@@ -516,6 +521,97 @@ pub fn steerers(entries: &[&str]) -> Vec<Steerer> {
 /// unreadable, or hiding other users' processes (mounted `hidepid`).
 pub fn look_for_steerers(entries: &[&str]) -> (Vec<Steerer>, Option<String>) {
     look_for_steerers_in(std::path::Path::new("/proc"), entries)
+}
+
+/// Whether a program of one of these `names` runs here, whoever started it.
+/// Good for a sentence and for nothing else: any user can call a program so.
+pub fn runs_by_name(names: &[&str]) -> bool {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter(|entry| process_number(entry).is_some_and(|pid| pid != std::process::id()))
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("comm")).ok())
+        .any(|comm| names.contains(&comm.trim_end()))
+}
+
+/// The arguments of process `pid`, the program first, as far as 64 KiB go.
+/// Only of one that [`steerers`] gave: reading another user's may wait for as
+/// long as that user likes.
+pub fn arguments(pid: u32) -> Vec<String> {
+    let line = arguments_in(&std::path::Path::new("/proc").join(pid.to_string()));
+    let line = String::from_utf8_lossy(&line).into_owned();
+    let all = line.split('\0').filter(|a| !a.is_empty());
+    all.map(str::to_string).collect()
+}
+
+fn arguments_in(process: &std::path::Path) -> Vec<u8> {
+    let mut line = Vec::new();
+    if let Ok(file) = std::fs::File::open(process.join("cmdline")) {
+        let _ = io::Read::read_to_end(&mut io::Read::take(file, 64 * 1024), &mut line);
+    }
+    line
+}
+
+fn process_number(entry: &std::fs::DirEntry) -> Option<u32> {
+    entry.file_name().to_str()?.parse().ok()
+}
+
+/// The user that the program `comm` changes to once it runs, where it does.
+fn own_users(comm: &str) -> &'static [&'static str] {
+    match comm {
+        "chronyd" => &["chrony", "_chrony"],
+        "ntpd" | "ntpsec" | "openntpd" => &["ntp", "ntpsec", "openntpd", "_ntp", "_openntpd"],
+        "systemd-timesyn" => &["systemd-timesync"],
+        _ => &[],
+    }
+}
+
+/// The number of the user called `name`.
+fn user_number(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: all-zero is a valid passwd; getpwnam_r fills it, with what it
+    // points to in `room`, both of which live until the number is copied.
+    unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let mut room = [0 as libc::c_char; 4096];
+        let mut found = std::ptr::null_mut();
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut entry,
+            room.as_mut_ptr(),
+            room.len(),
+            &mut found,
+        );
+        (!found.is_null()).then_some(entry.pw_uid)
+    }
+}
+
+/// Whether the process in the folder `process`, which calls itself `comm`, is
+/// one of the system's own: root's, or of the user that this program is known
+/// to change to; or this user's. A name proves nothing: any user can start a
+/// program called `chronyd`, which steers no clock.
+///
+/// Its real, effective and saved user must all be so. A program that every
+/// user may start with root's rights (`su`, `sudo` while it asks) can be called
+/// `chronyd` by a link, and keeps the real user of who started it.
+fn is_the_systems(process: &std::path::Path, comm: &str) -> bool {
+    let Ok(status) = std::fs::read_to_string(process.join("status")) else {
+        return false;
+    };
+    let line = status.lines().find_map(|line| line.strip_prefix("Uid:"));
+    let users: Vec<u32> = line
+        .unwrap_or("")
+        .split_whitespace()
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    users.len() == 4 && users.iter().all(|user| may_run(comm, *user))
+}
+
+/// Whether the user numbered `user` is one the system runs the program `comm`
+/// as (root, or the program's own), or this one.
+pub fn may_run(comm: &str, user: u32) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let own = |name: &&str| user_number(name) == Some(user);
+    [0, me].contains(&user) || own_users(comm).iter().any(own)
 }
 
 /// [`look_for_steerers`] in `proc`, a directory laid out as `/proc` is.
@@ -539,11 +635,7 @@ fn look_for_steerers_in(
     let mut found = Vec::new();
     let mut saw_init = false;
     for entry in dir.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
+        let Some(pid) = process_number(&entry) else {
             continue;
         };
         if pid == own {
@@ -554,11 +646,14 @@ fn look_for_steerers_in(
         };
         saw_init |= pid == 1;
         let name = comm.trim_end();
-        let cmdline = if entries
-            .iter()
-            .any(|e| e.contains(' ') && e.split(' ').next() == Some(name))
-        {
-            std::fs::read(entry.path().join("cmdline")).unwrap_or_default()
+        let of_that_name = |e: &&str| e.split(' ').next() == Some(name);
+        // Whose it is comes first: the system reads the arguments out of the
+        // process itself, which can keep the reader waiting.
+        if !entries.iter().any(of_that_name) || !is_the_systems(&entry.path(), name) {
+            continue;
+        }
+        let cmdline = if entries.iter().any(|e| of_that_name(e) && e.contains(' ')) {
+            arguments_in(&entry.path())
         } else {
             Vec::new()
         };
@@ -1005,9 +1100,60 @@ mod tests {
             std::fs::write(process.join("comm"), format!("{comm}\n")).unwrap();
             let cmdline: String = args.iter().map(|a| format!("{a}\0")).collect();
             std::fs::write(process.join("cmdline"), cmdline).unwrap();
+            of_users(&dir, *pid, [0; 4]);
         }
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The process `pid` is of these users: real, effective, saved, files'.
+    fn of_users(proc: &std::path::Path, pid: u32, users: [u32; 4]) {
+        let [r, e, s, f] = users;
+        let status = format!("Name:\tx\nUid:\t{r}\t{e}\t{s}\t{f}\nGid:\t0\t0\t0\t0\n");
+        std::fs::write(proc.join(pid.to_string()).join("status"), status).unwrap();
+    }
+
+    /// Anybody can call a program `chronyd` or `ptp4l`. Its arguments are not
+    /// even read: a pipe in their place stands for those that never come.
+    #[test]
+    fn a_program_of_another_user_is_not_taken_at_its_name() {
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let bob = me + 1;
+        let proc = fake_proc(
+            "bob",
+            &[
+                (1, "systemd", &["/sbin/init"]),
+                (10, "ptp4l", &["ptp4l"]),
+                (11, "chronyd", &["chronyd"]),
+                (12, "phc2sys", &["phc2sys"]),
+            ],
+        );
+        let cmdline = proc.join("11/cmdline");
+        std::fs::remove_file(&cmdline).unwrap();
+        let name = std::ffi::CString::new(cmdline.to_str().unwrap()).unwrap();
+        // SAFETY: a path that ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // All of it bob's, or started by him with root's rights, as `sudo` is.
+        for users in [[bob; 4], [bob, 0, 0, 0]] {
+            for pid in [10, 11, 12] {
+                of_users(&proc, pid, users);
+            }
+            for entries in [PHC_STEERERS, SYSTEM_CLOCK_STEERERS] {
+                assert_eq!(look_for_steerers_in(&proc, entries), (Vec::new(), None));
+            }
+        }
+        // Root's, and this user's own, are.
+        of_users(&proc, 10, [0; 4]);
+        of_users(&proc, 12, [me; 4]);
+        let (found, _) = look_for_steerers_in(&proc, PHC_STEERERS);
+        let pids: Vec<u32> = found.iter().map(|found| found.pid).collect();
+        assert_eq!(pids, [10, 12]);
+        // One that says nothing of its user has gone.
+        std::fs::remove_file(proc.join("12/status")).unwrap();
+        let found = look_for_steerers_in(&proc, PHC_STEERERS).0;
+        assert_eq!(found.iter().map(|f| f.pid).collect::<Vec<_>>(), [10]);
+        let _ = std::fs::remove_dir_all(proc);
     }
 
     /// The note that the look may be incomplete: said when `/proc` does

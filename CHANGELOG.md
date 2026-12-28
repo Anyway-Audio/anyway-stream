@@ -13,43 +13,18 @@ under them and stay as written.
 
 ## Unreleased
 
-### Fixed: a PTP clock that said "locked" while its time was wrong
+### What breaks
 
-- **The leader's clock is being corrected.** Followed at 185 ppm, our time was
-  0.5 ms off and "locked" throughout. It now says by how much it may be off from the
-  second Sync that shows it, and `unsure` once that is over 50 us and four of them
-  say so, or for a second when they only come late, as a copy over the network
-  makes them too (`LockState::Unsure`,
-  `Status::time_error_ns`; `anyway ptp`, `anyway receive`, `anyway ptp sys`), and
-  is right again after 4 s, not 14 (simulated, 8 Syncs a second, quiet network).
-  Streams go on throughout; the correction goes out at 200 ppm.
-- **The way to the leader became longer.** The path delay from before stayed in
-  use, for up to two minutes or, over 10 ms, for good: locked, and off by the
-  whole change. The time is given on, and is `unsure` by as much as it may be off;
-  if only the way back takes longer, the Syncs show that it is right and it stays
-  locked. Half of what one direction always takes longer than the other shows in
-  no message: it is not in the figure, and the line says so.
-- Where the system stamps no departure (macOS, Windows), a send call that was held
-  up no longer makes the way to the leader look shorter than it is: neither the
-  path delay in use nor what is said of the time goes by it.
-- `anyway ptp --lead-on` announces an accuracy no better than that figure.
-- `LockState` has a new state, so a host that asks for `== LockState::Locked` to
-  learn whether there is a time should ask `LockState::has_time`.
-  **Breaking** in `phc_tools::ptp_sys`: `Followed` and `PtpSysStatus` have a new
-  field, `time_error_ns`.
-
-### Added: `anyway doctor` says what the network card does with PTP's stamps
-
-- A new check, `stamps`: whether the card stamps PTP packets going out and
-  coming in, has a clock of its own, takes PTP 2.0 and 2.1, who holds its
-  setting, which right is missing and the command that gives it, and the
-  driver and kernel. It sends nothing and sets nothing. In the JSON the check
-  has the same facts as a `data` object.
-- `anyway doctor --stamp-test` (Linux) sends 160 Delay_Reqs on a domain nobody
-  uses, and says how late the slowest stamp came and how many did not. It
-  refuses while a PTP program runs on the card, or may, and while the card's
-  stamps are on; it puts the card's setting back.
-- `anyway-stream`: `timestamping::check` (`inspect`, `listen`, `live`).
+- **Scripts that read PTP's words.** `anyway ptp query`, `anyway ptp sys` and
+  `anyway-bench` write leader and follower where they had the old pair of words:
+  each name is in the next entry. `--ptp-unicast-leader` is the option's new name;
+  the old one is still taken.
+- **Programs built on `anyway-stream`.** The same words in its names, with no alias
+  (next entry). `follower::LockState` has a new state, `Unsure`, in which there is
+  a time: ask `LockState::has_time` where you asked `== LockState::Locked`.
+  `phc_tools::ptp_sys::Followed` and `PtpSysStatus` have a new field,
+  `time_error_ns`. `ptp_service::ReceiveCounts` counts messages of PTP version 1 in
+  `version_1`, and no longer in `malformed`.
 
 ### Changed: clocks are leader and follower
 
@@ -106,6 +81,173 @@ Nothing changes on the wire, nor in what a clock does.
 
 - `BridgeError::NoMaster` is `BridgeError::NoLeader`.
 
+### Fixed: a stream is back about a second after a short break of the cable
+
+On a switch that filters multicast, forgets what a port wanted when its link
+goes, and does not ask again, a stream could stay away until the switch's next
+question (up to 125 s) after its cable had been out for about a second or less.
+
+- **Cause:** the system tells the switch that a group is wanted only when the
+  last of a program's sockets leaves it and the first joins again. A second
+  listener opened beside a stream that had gone silent (Anyway Route opens one
+  after a second, to say who sends) did not leave with the others when it was
+  opened after the link was back, so nothing was ever told.
+  Now it takes its part in every try still to come.
+- A link's return is noticed within about 0.15 s, was up to 1 s. On Linux by the
+  kernel's count of link changes as before, so no break is too short; on macOS by
+  a look every 100 ms and on Windows every 250 ms, untested on a real machine there.
+- While the stream stays silent the group is joined again after 1, 2, 6, 14, 30
+  and 36 s, was 2, 6, 14 and 30 s: a Linux bridge may take nothing for the first
+  second after its link is up, a switch with a spanning tree for 30 s.
+- A link that comes and goes makes this start again once a second at most. A
+  group that is heard is not left, and nothing is sent where the link stayed up.
+- Measured with 600 breaks of 5 to 1,500 ms on a Linux bridge that forgets: back
+  after 1.6 s at the latest; with a second listener it was up to 134 s, without one
+  3.0 s. `scripts/short-break.sh` measures it, in network namespaces.
+
+### Fixed: a PTP clock that said "locked" while its time was wrong
+
+- **The leader's clock is being corrected.** With a leader that was moved at
+  185 ppm our time was 0.5 ms off, and "locked" throughout. The clock now says how
+  far off its time may be from the second Sync that shows it, and calls itself
+  `unsure` over 50 µs. It is right again after 4 s, not 14 (simulated, 8 Syncs a
+  second, quiet network). Streams go on throughout; the time is put right at
+  200 ppm, which nobody hears.
+- **The way to the leader became longer.** The old path delay stayed in use, for up
+  to two minutes or, over 10 ms, for good: locked, and off by the whole change. The
+  clock is `unsure` now, by as much as it may be off. If only the way back takes
+  longer, the Syncs show that the time is right, and it stays locked.
+- Messages that a busy network holds up for a second or more make a clock `unsure`
+  too.
+- Half of what one direction always takes longer than the other shows in no message.
+  It is not in the figure, and the line says so.
+- Where the system stamps no departure (macOS, Windows), a send call that was held
+  up no longer makes the way to the leader look shorter than it is.
+- `anyway ptp`, `anyway receive` and `anyway ptp sys` show it; in the library it is
+  `LockState::Unsure` and `Status::time_error_ns`.
+
+### Fixed: PTP 2.1 leaders on cards that pass over PTP 2.1 (Linux)
+
+- On a Raspberry Pi 5, `--ptp-hardware-timestamps required` never locked to a
+  leader of PTP 2.1 when the card's receive filter was "PTP version 2 events", as
+  linuxptp leaves it: the card then stamps PTP 2.0 alone. The card is now asked to
+  stamp every packet, where it offers that. A setting that is on already is kept,
+  and widened to every packet when 8 Syncs of the leader in a row come without a
+  stamp. A card that offers "every packet" and then stamps none is set to PTP's
+  filter instead.
+- With `auto`, a card that cannot stamp the leader's Syncs at all is given up after
+  8 of them, for software stamps; before, never, if anybody else's messages were
+  stamped. So is one whose clock (`/dev/ptpN`) cannot be read any more. `anyway ptp`
+  and `anyway ptp sys` say so once, with the reason, and with the command where only
+  the right to set the card is missing.
+- Leading, on a card that passes over PTP 2.1 whatever is done: a follower of
+  PTP 2.1 is answered with software timestamps (with `required` not at all,
+  which is said), and the others keep the card's.
+- The card's stamp setting is put back as it was when the last clock of the program
+  on that card ends, unless another program changed it or may use it. Before, the
+  card was left on.
+- In the library: `HardwareStatus::why` and `delay_reqs`,
+  `HardwareRefusal::ArrivalsUnstamped`, `ArrivalsNotPermitted` and
+  `DeparturesUnstamped`.
+
+### Fixed: setting the network card's clock (`--ptp-steer-card-clock`)
+
+- **One time message alone moved it.** A single Sync, forged or late, set the card's
+  clock by as much as it was off, and the next one set it back. Now it is stepped
+  only by a Sync that agrees with the time followed, which many Syncs made, or when
+  4 in a row say the same. While the clock is held to the leader, one that is over
+  0.1 ms off is not used.
+- **It was called locked after its leader was gone.** `card_locked` of `anyway ptp
+  --measure` (`HardwareStatus::servo_locked`) kept its last value when the Syncs
+  stopped. It is false once none has measured the card's clock for 5 s.
+- It says which other programs run that may set the card's clock too, and
+  `anyway phc gnss` refuses beside an `anyway` that does.
+- Another user of the computer could keep `anyway phc`, `ptp sys` or this option
+  from starting by calling a program of theirs `ptp4l`. Only programs of root, of the
+  user they are known to change to, and your own count now.
+- In the library: `HardwareStatus::held` (8 Syncs within 20 µs), `measured_age_ns`,
+  `passed_over_age_ns` and `last_step_ns`; `PtpService::card_steps`, `CardStep` and
+  `holds_card_clock`; `phc_tools::linux::may_run`, `arguments` and `runs_by_name`.
+
+### Added: `anyway ptp status`: is the clock ready, and why not
+
+(`anyway-stream`, `anyway-cli`.)
+
+- **`anyway ptp status`** says in plain words what the PTP clocks of Anyway on
+  this computer are doing, whether they are ready for audio or for the time of
+  day, what stops them and what to do. `--wait 60` waits until ready, so that a
+  script or a service can start after the clock. Exit status 0 ready, 3 not, 1
+  when none runs. `--json`, `--metrics` and `--watch` for programs. See
+  `docs/COMMAND.md`.
+- It says "locked" only where the clock does, and that agreement with a leader is
+  not accuracy. Where it is not known why a clock is not ready, it says that.
+- Ready for audio is also a clock that is `unsure` by up to 1 ms: streams go on by
+  it. It is not ready for the time of day.
+- Not ready: a clock that leads while its cable is out or the system refuses what
+  it sends; one that follows by a way it has not measured for 128 s, or not since
+  the time or the way changed; one whose process has ended; and with
+  `--ptp-steer-card-clock` one whose card is not held to the leader.
+- Among what it names: devices in another PTP domain; delay requests that are no
+  longer answered while the clock stays locked on the old delay; peer to peer
+  against end to end; two clocks that both lead; only PTP version 1, PTP straight
+  over Ethernet, or gPTP; Syncs without the Follow_Up they promise, or without the
+  network card's stamp; a leader that is 37 s or 36 s behind, or stands in 1970; and
+  with `ptp sys` that the leader's date was not checked, where the computer did not
+  know the time itself.
+- `anyway ptp` prints the same, on standard output, when it changes, and
+  `anyway ptp sys` on standard error, beside the lines they had.
+- `anyway doctor` names PTP version 1, PTP straight over Ethernet (looked for with
+  root), gPTP and a clock that never announces in the same words.
+- In the library: the module `ptp_condition` (`Watch`, `Condition`, `Reason`),
+  `phc_tools::run::run_ptp_sys_watched` and `PtpService::interface`.
+- Tried in network namespaces on one computer, against linuxptp's ptp4l and a
+  sender with one planted fault at a time (`scripts/ptp-status-lab.py`). Not
+  tried: switches and Dante devices, Wi-Fi, a Mac or Windows clock, and `ptp sys`
+  steering a real clock (it steered a pretended one).
+
+### Added: `anyway ptp audio`: the network card's clock follows the audio leader
+
+(`anyway-stream`, `anyway-cli`.) For programs that read the clock in the network
+card: PipeWire's own AES67, and Inferno. Anyway Route, `send` and `receive` do not
+need it. Linux with systemd, and a card with a clock. See `docs/ptp-audio.md`.
+
+- `anyway ptp audio` looks, says what it would do and changes nothing. `sudo
+  anyway ptp audio on` asks and sets up a service that follows from every start,
+  `status` says how it stands in the words of `anyway ptp status`, and `off`
+  takes back what `on` did, also when that was broken off, and names what it left.
+- NTP keeps the time of day: the service has no right to set the computer's clock.
+- It refuses beside chrony where that uses the card, beside another PTP program that
+  may set the card, and on a card without a clock.
+- A local socket, `/run/anyway-ptp-audio/management`, answers PipeWire's question
+  whom the clock follows (its `ptp.management-socket`), in every PTP domain and at
+  once. It names the leader only while the card's clock is held to it.
+- Other users of the computer cannot stop the service, change its program or keep
+  PipeWire waiting, and an update that does not work leaves the one that did.
+- Tried in virtual machines with a simulated network card (Fedora 45, Debian 12
+  and 13), with PipeWire 1.6.12's AES67 on it. Not tried: a real card, a Raspberry
+  Pi, a Dante device, Inferno, a real sleep.
+- In the library: `PtpService::answer_management_here`, `ptp_service::Standby` and
+  `run_identity`; `ptp_condition::CardClock`; `timestamping::check::inspect_named`,
+  `clock_of`, `put_setting_back`, `clock_time`, `clock_rate` and `set_clock_rate`;
+  `net::system_clock_synchronised`.
+
+### Added: `--interface` takes a name
+
+- `--interface eth0` is taken as well as the interface's address, by every command.
+
+### Added: `anyway doctor` says what the network card does with PTP's stamps
+
+- A new check, `stamps`: whether the card stamps PTP packets going out and
+  coming in, has a clock of its own, takes PTP 2.0 and 2.1, whether its setting
+  is on and a PTP program runs on it, which right is missing and the command that
+  gives it, and the driver and kernel. It sends nothing and sets nothing. In the JSON the check
+  has the same facts as a `data` object.
+- `anyway doctor --stamp-test` (Linux) sends 160 Delay_Reqs on a domain nobody
+  uses, and says how late the slowest stamp came and how many did not. It
+  refuses while a PTP program runs on the card, or may, and while the card's
+  stamps are on; it puts the card's setting back.
+- `anyway-stream`: `timestamping::check` (`inspect`, `listen`, `live`).
+
 ### Added: one clock for two networks
 
 For a computer that stands in two networks (`anyway-stream`, `anyway-cli`).
@@ -116,7 +258,8 @@ without it nothing changes on the wire.
   It names A's grandmaster only while it gives that clock's time. When that is
   lost it goes on with the time it had, in its own name; when it jumps, B
   follows after 16 s, or after a yes with `--lead-ask`. It is quiet for a better
-  clock at B, never follows there, and says no better than "within 1 ms". A yes
+  clock at B, never follows there, and says no better than "within 1 ms", or
+  than it knows its own time to be. A yes
   is for the one jump that was shown: when it is another one, it is asked again.
 - It sends nothing before it has listened for 6 s and the clock at A has been
   locked for 16 s.

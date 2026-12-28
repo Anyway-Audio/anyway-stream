@@ -227,7 +227,7 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `anyway interfaces` lists them. |
+| `--interface <ADDR\|NAME>` | the first interface with an IPv4 address; the command says which | The interface to use, by its IPv4 address or by its name such as `eth0` (then its first IPv4 address). `anyway interfaces` lists them. |
 | `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain, 0 to 127 (128 to 255 are reserved by IEEE 1588-2019 7.1.4 and refused). Domain 0 is where AES67 devices usually are. **By default, without `--no-serve`, a wired machine serves whenever its clock is the best on the network** (priority1 250, its true quality: see above). `receive` uses the domain in the stream's description instead, and stops with the reason if that domain is 128 or more. |
 | `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). With `--priority1` 249 or less, taking over from any clock already serving steps the network's time to this machine's own. Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
 | `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no leader is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
@@ -250,7 +250,7 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 | `--ptp-unicast-serve` | off | **PTP, by address.** For `ptp`, `receive` and `send`: while this machine's clock leads, give its time to machines that ask for it by address: those on its own subnet (up to 64), and those listed. Its multicast goes on beside it. No other PTP program may run on this machine. See [how-it-works.md](how-it-works.md#ptp-by-address). |
 | `--ptp-unicast-client <ADDR>` | none | **PTP, by address.** With `--ptp-unicast-serve`: serve the machine at this address too, beyond this machine's own subnet. Up to 32 times. |
 | `--ptp-max-step <MS>` | off | **PTP, step guard.** For `ptp`, `receive` and `send`: while the grandmaster followed stays the same, a jump in its time of more than this many milliseconds (1 to 3 600 000) is not followed. The time held runs on at the leader's rate, and the command says `PTP: grandmaster <id>'s time jumped by ...; held, not followed`. The step is followed again if the leader's time comes back within the limit, or when the grandmaster changes; to follow it otherwise, restart the command. Off by default, because a real grandmaster's step must be followed. A guard against a delay or replay attack (SMPTE ER 1009 5.12); see [trust-and-the-network.md](trust-and-the-network.md). |
-| `--ptp-hardware-timestamps <auto\|off\|required>` | `auto` | **PTP, timestamps.** For every command that runs PTP, on Linux: use the network card's own stamps of PTP event messages where it has a PTP hardware clock (`ethtool -T` shows one: the Raspberry Pi 5, CM4 and CM5 built-in ports, Intel i210 and i226). The card must be set up to stamp, which needs `cap_net_admin` unless it is set up already (by ptp4l, or `hwstamp_ctl -i IFACE -t 1 -r 12`), and its clock `/dev/ptpN` must be readable. `auto` falls back to software stamps and says why as it starts (`PTP: software timestamps: ...`); `required` does not start without them; `off` never uses them. On macOS, Windows and other systems, software stamps always. |
+| `--ptp-hardware-timestamps <auto\|off\|required>` | `auto` | **PTP, timestamps.** For every command that runs PTP, on Linux: use the network card's own stamps of PTP event messages where it has a PTP hardware clock (`ethtool -T` shows one: the Raspberry Pi 5, CM4 and CM5 built-in ports, Intel i210 and i226). The card must be set up to stamp, which needs `cap_net_admin` unless it is set up already (by ptp4l, or `hwstamp_ctl -i IFACE -t 1 -r 1`), and its clock `/dev/ptpN` must be readable. The card is asked to stamp every packet, as some cards (the Raspberry Pi 5's) pass over PTP 2.1 under a filter of "PTP version 2"; a setting that is on already is kept, and widened to every packet only when 8 Syncs of the leader in a row come unstamped (or, leading, 8 Delay_Reqs of one PTP version); a card that then stamps nothing is set to PTP's filter, or back. A follower whose Delay_Reqs the card passes over all the same is answered with software stamps, with `required` not at all, and the others keep the card's. If the card was set by hand with `-r 12`, as this page once advised, and `anyway` has no `cap_net_admin`, set it again with `-r 1`. It is put back as it was when `anyway` ends, unless another program changed it or a program that may use it started meanwhile; killed (SIGKILL), it is left on. `auto` falls back to software stamps and says why, as it starts (`PTP: software timestamps: ...`) or while it runs, when the card does not stamp the leader's Syncs or its clock cannot be read any more; `required` does not start without them, and says so when they fail later; `off` never uses them. On macOS, Windows and other systems, software stamps always. |
 | `--ptp-steer-card-clock` | off | **PTP, timestamps.** With hardware stamps, steer the card's clock to the time followed (a PI servo) and take the media clock from it once it is held there. Needs write access to `/dev/ptpN`. Not while ptp4l or phc2sys steers the same clock. |
 | `--dns-domain <DOMAIN>` | off (multicast discovery) | Find streams by asking a DNS server for the RAVENNA sessions of this domain. SAP and multicast DNS are then not used. |
 | `--dns-server <ADDR[:PORT]>` | the server this machine uses | The DNS server to ask. Needs `--dns-domain`. |
@@ -299,6 +299,137 @@ allowed to (see `--grandmaster`, `--no-serve`).
 | `--lead-on <ADDR>` | off | Give this network's time to another one, by the interface with this address; given again, to several, up to 8, that all have one time: see [One clock for two networks](how-it-works.md#one-clock-for-two-networks). Nothing heard there reaches the clock here. Refused on Wi-Fi, on a link not known to be wired, in the same subnet as this or another one, with `--ptp-profile st2059-2`, with PTP by address and under `--conformance strict`. `--ptp-on-link-only` holds there too. The other networks are served end to end (E2E) only, whatever `--ptp-delay-mechanism` says of the first, with an Announce every second and 8 Syncs a second whatever the interval flags say: a device there that is set to P2P does not lock. While it gives time, what is asked by unicast at that interface goes to it and not to another PTP program there. It says on standard output what it does and why; answer its questions with `yes` or `no` on standard input. With several networks it prints a line for each whenever one changes, a question about this network's clock is one for all of them, and where more than one thing is asked the answer names the network: `yes 192.0.2.5`. A `yes` is to the question as it was printed. It is printed again after an hour, and when a jump is another one: twice as large, a second away or in the other direction. Nobody has to answer for the sound to go on: the networks keep the last good time together meanwhile. When standard input is closed it says so. An address that no interface has yet stops nothing: the network is joined once it is there. In the background of a terminal it goes on and reads no answers until it is in front again. Look first with `anyway ptp-look`. Linux so far. |
 | `--lead-ask` | off | With `--lead-on`: ask before the time of the networks led jumps by more than 1 ms, after the first time; also when it is not known by how much, as after a restart in a network where no clock is heard. Without it a jump goes on by itself after 16 s, but for two cases that are asked about all the same: this network's clock came back worse than it was, and the third jump within 10 minutes. |
 | `--lead-unattended` | off | With `--lead-on`, for a machine that nobody attends: those two go on by themselves too, instead of holding the last good time until somebody answers. Not with `--lead-ask`. |
+
+## `anyway ptp status`
+
+What the PTP clocks of Anyway that run on this computer are doing, whether they
+are ready, and why not: the clock of `ptp`, `ptp sys`, `receive`, `send` and
+`link --ptp`. It asks nothing on the network and needs no special rights.
+
+```
+Locked. It follows the clock 00-1D-C1-FF-FE-00-00-01, its leader, in PTP domain 0.
+The leader's last time message was 3 µs off this clock. That is agreement with the leader, not accuracy: whether the leader is right does not show here.
+A message takes 48 µs from the leader to here.
+The network card notes when messages come and go: the most exact way.
+Ready for audio: yes. Time of day: this command does not set the computer's clock.
+```
+
+```
+This computer gives the time itself in PTP domain 0.
+Ready for audio: no. Time of day: this command does not set the computer's clock.
+! The clock 00-1D-C1-FF-FE-00-00-01 gives the time in domain 1, and this computer gives it in domain 0. Devices in the two domains do not run in step.
+  Start this clock again with --domain 1, and leave the devices as they are. Only if this computer is meant to give the time to others in its own domain, start it with --grandmaster instead.
+```
+
+A line that begins with `!` says what stops it, one with `-` what is good to
+know; the line below each says what to do.
+
+| Word | Means |
+|---|---|
+| Leader | The clock that gives the time (also: grandmaster). All others follow it. |
+| Follows | This computer has chosen a leader and listens to it. |
+| Locked | It has measured enough of the leader's messages to give its time. |
+| Domain | A number from 0 to 127. Only clocks with the same number hear each other. |
+| Sync, Follow_Up, Announce | The leader's messages: when it is (the first two), and that it leads. |
+| PTP time (TAI) | The time PTP counts in: without leap seconds, 37 s ahead of UTC. |
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--for <audio\|time-of-day>` | what the clock is there for: the time of day for `ptp sys` that steers, audio for all others | Ready for what. The two are different questions: a leader with a wrong date is ready for audio, as every device follows the same clock, and not for the time of day. |
+| `--wait <SECONDS>` | off | Wait until ready, this long at most, then say how it is. Also waits for a clock that is not started yet. |
+| `--steady <SECONDS>` | 2 | How long everything must have held without a break. A lock that turns out to be a false one is found out within 16 s: `--steady 16` rules that out. |
+| `--leader <ID\|any>` | none | Ready only while following this grandmaster, or any: not while this computer gives the time itself. Without it a clock that leads because it heard no other is ready, and it is said (`leads_alone`). |
+| `--watch` | off | Print each change until stopped; with `--json` one object a line. |
+| `--json` | off | One JSON object. What is not known is `null`, never 0. Names are only ever added; `schema` rises if one goes. |
+| `--metrics` | off | Prometheus text, for node_exporter's text folder. It names no clock. |
+
+`--interface` and `--domain` choose among several clocks. Exit status: 0 ready,
+1 no clock runs here or one does not answer, 2 the options were refused, 3 a
+clock runs and is not ready (also when `--wait` ran out). With several clocks it
+is the worst one.
+
+**Ready for audio** asks for all of this, for `--steady` seconds: the clock is
+locked, with at least 8 Syncs measured since; they scatter by 1 ms at most; the
+way to the leader was measured in the last 128 s, and since the time or the way
+last changed; no more than three Syncs in a row are missing (2 s at least; by the
+rate they come at, if that is faster than the one stated); the interface has a
+link, where the system says; and nobody else was heard sending in the leader's
+name in the last 60 s. A clock that leads is ready only while the system takes
+what it sends. **Ready for the time of day** only `ptp sys` can be: see
+[ptp-sys.md](ptp-sys.md#is-it-ready).
+
+**Ready is not "accurate".** It says that the clock agrees with its leader and
+that nothing known speaks against it. A way that takes longer in one direction
+than in the other shows in no message. "Was not heard" is not "there is none"
+either: a shut firewall and an empty network look the same from here. And what
+leaves this computer may still be held back behind it: a clock that leads cannot
+see whether anybody hears it.
+
+**How it works.** Each clock writes its state to a small file in memory on every
+change and once a second, and the command reads it: nothing listens. A clock
+that root runs writes to `/run/anyway` (Mac: `/var/run/anyway`), which everybody
+on the computer may read: the identities and addresses of clocks, no audio. One
+of a person's writes to their own `$XDG_RUNTIME_DIR/anyway` (Mac:
+`~/Library/Caches/anyway`, Windows: `%LOCALAPPDATA%\anyway`). In a unit of systemd
+use a folder of its own in there, `RuntimeDirectory=anyway/NAME`: systemd gives
+the folder to the unit's user and removes it when the unit stops, so
+`RuntimeDirectory=anyway` would take it from all the others. A clock that cannot
+write says so once, tries again, and runs as ever. So you see your own clocks and
+root's, not a container's or another user's. On Linux and a Mac a clock whose
+process has ended is gone from the answer at once; one that hangs is found out
+after 3 s, and until then the last answer stands.
+
+**PTP straight over Ethernet and gPTP** cannot be followed, and are named when
+they are heard and no leader is. The clock looks for them only if it may
+(`CAP_NET_RAW`; Linux), else it says that this is not known; `sudo anyway doctor`
+looks. Most switches do not pass gPTP on: of that only the device at the other
+end of the cable is heard.
+
+```
+anyway ptp status --wait 60 && start-the-show     # when the clock is ready
+anyway ptp status --leader any --wait 60          # ... and follows a device
+anyway ptp status --json                          # for a program
+```
+
+The states are `locked`, `unsure` (it gives a time that may be off by
+`time_error_ns`: ready for audio up to 1 ms, as streams go on and the time is put
+right too slowly to be heard, and not ready for the time of day), `adjusting` (its time is still being moved to the leader's,
+by 1 ms at most), `holding` (it runs on alone), `locking`, `listening`,
+`no_leader`, `leading` and `no_network`. The codes of the reasons never change:
+
+| Code | When |
+|---|---|
+| `interface_away`, `no_link`, `cannot_send` | The interface is not there, or the cable is out; the system refuses what the clock sends (a firewall, for what goes out). |
+| `syncs_unstamped` | The leader's Syncs arrive, but without the network card's stamp, and are not used. |
+| `stamps_gone`, `stamps_soft` | The network card does not stamp what the clock needs: it takes no other stamps, or the system's. |
+| `no_leader`, `leads_alone`, `may_not_lead`, `not_allowed`, `other_domain`, `heard_not_followed` | Nobody to follow, and what is known of why. |
+| `only_version_1`, `only_ethernet`, `only_gptp`, `ethernet_not_looked` | PTP is heard that this clock cannot follow, or that was not looked for. |
+| `announce_no_sync`, `sync_no_announce`, `sync_no_follow_up`, `leader_silent` | A part of the leader's messages, or all of them, do not arrive. |
+| `delay_unanswered`, `delay_old`, `way_not_measured_since`, `peer_unanswered`, `delay_way_differs_we_e2e`, `delay_way_may_differ`, `delay_way_differs_we_p2p`, `way_too_long` | The way to the leader cannot be measured, or not any more, or is over 10 ms. |
+| `leader_copied`, `own_identity_used`, `two_leaders`, `another_program` | Two of something there should be one of. |
+| `noisy`, `leader_moves`, `step_held` | The leader's time messages are uneven or late, or its time or the way to it moved. |
+| `leader_1970`, `leader_37`, `leader_36`, `leader_off`, `utc_offset_wrong`, `time_not_compared` | The leader's date. Compared with this computer's clock only while that is kept to UTC by somebody else. |
+| `time_not_vouched`, `time_scale_own`, `accuracy_not_said`, `utc_offset_not_known`, `step_refused`, `shared_clock`, `date_not_checked`, `time_not_settled` | `ptp sys` only. |
+| `asked_no_answer`, `asked_refused`, `asked_withdrawn`, `asked_wrong_rate` | PTP by address (`--ptp-unicast-leader`). |
+| `still_listening`, `gathering`, `adjusting`, `time_settling` | It has just begun: wait. |
+| `leader_here`, `card_settling`, `card_apart`, `card_refuses` | Only where the card's clock is set (`ptp audio`, `--ptp-steer-card-clock`): the leader is a program on this computer, whose messages no card stamps; the card's clock is not on the leader's time yet; it has not been for 15 s (longer with slow Syncs); the card refuses to be set. |
+| `not_known_why` | It is not ready after 15 s (longer with a leader that sends slowly), and nothing is found to be wrong. |
+
+## `anyway ptp audio`
+
+Lets the clock in the network card follow the audio leader from every start of
+the computer, for programs that read that clock: PipeWire's own AES67, and
+Inferno. NTP keeps the time of day. Linux with systemd, and a wired card with a
+clock, as in a Raspberry Pi 5. In full: [ptp-audio.md](ptp-audio.md).
+
+| | |
+|---|---|
+| `anyway ptp audio` | Looks at the card, the leader and what is in the way, says what `on` would do, and changes nothing. With root it also listens for the leader (6 s or more; it sends nothing). Exit status 0, or 3 when something is in the way. |
+| `sudo anyway ptp audio on` | Says the same, asks, sets it up, and waits up to a minute until the card's clock follows. `--yes` does not ask. Exit status 0 when it follows, 3 when it is set up and does not follow yet or something is in the way, 1 when it was not set up. Over a set-up that works, one that does not work leaves that as it was. |
+| `anyway ptp audio status` | How it stands: the card's clock first, then in the words of `anyway ptp status`. Exit status 0 the card's clock follows, 3 not, 1 not set up or the service does not run. |
+| `sudo anyway ptp audio off` | Takes back everything that `on` set up, also after an `on` that was broken off; one that hangs is ended. Exit status 0 when all is back. |
+
+It takes `--interface` and `--domain`, and no other PTP option.
 
 ## `anyway ptp query [WHAT]...`
 
@@ -672,7 +803,7 @@ The checks, always all of them, in this order:
 | `ptp` | every PTP clock heard, on every domain; which leads on `--domain` by the best timeTransmitter clock comparison; the version each writes (2.0 or 2.1); followers heard | WARN when no leader is heard, or when two clocks keep announcing as grandmaster; FAIL when leaders are only on another domain (and it names the `--domain` to pass) |
 | `ptp-identity` | one port identity (clock identity and port number) sent from more than one address | FAIL: two machines share an identity (a cloned image, or one `--clock-id`). One clock whose ports send from several addresses is fine, and said |
 | `dscp` | the DSCP the leader's Syncs arrive with; and, from another machine running `doctor`, whether its marked test packets keep their mark | OK when the leader's Syncs are marked (46, EF, as AES67 asks, or another mark, which is said), or a peer's 34 arrives as 34; WARN when they arrive unmarked (0) or a peer's mark is changed. From the leader alone it cannot tell a device that does not mark from a switch that clears marks, and says so |
-| `stamps` | whether the network card stamps PTP packets going out and coming in, and has a clock of its own; whether its filter takes PTP 2.0 and 2.1; who holds its setting; a right this program lacks, with the command that gives it; the driver and kernel. With `--stamp-test`, how late the slowest send stamp came and how many did not | OK when the card can, and when it cannot (Anyway then stamps in software); a missing right is said with its fix, not graded. WARN when another program holds the card's setting in a way Anyway cannot use, when PTP arrives and the card passes it over (8 or more of a version, none stamped), when send stamps come late or some do not, when a stamp test asked for was not made, or when it could not leave the card as it was; FAIL when no send stamp came. SKIP on Wi-Fi, on a virtual card, on a bond of several cards, and where the system does not say (macOS, Windows) |
+| `stamps` | whether the network card stamps PTP packets going out and coming in, and has a clock of its own; whether its filter takes PTP 2.0 and 2.1; whether its setting is on, and whether a PTP program runs on it; a right this program lacks, with the command that gives it; the driver and kernel. With `--stamp-test`, how late the slowest send stamp came and how many did not | OK when the card can, and when it cannot (Anyway then stamps in software); a missing right is said with its fix, not graded. WARN when another program holds the card's setting in a way Anyway cannot use, when PTP arrives and the card passes it over (8 or more of a version, none stamped), when send stamps come late or some do not, when a stamp test asked for was not made, or when it could not leave the card as it was; FAIL when no send stamp came. SKIP on Wi-Fi, on a virtual card, on a bond of several cards, and where the system does not say (macOS, Windows) |
 | `time` | whether this machine's clock is kept by a time service; on Linux, which time programs run (chronyd, ptp4l, phc2sys, ...); the leader's time against this machine's clock, its UTC offset and timescale flags | OK, with the fix as a note, when no time service keeps the clock (audio does not need one); SKIP when it cannot be told (macOS, or a clock kept by phc2sys); WARN when the leader states a UTC offset other than 37 s as valid, or when both say they keep true time on the PTP timescale and are more than a second apart |
 | `sessions` | the streams announced over SAP or listed by RAVENNA devices, and problems in their descriptions: two senders on one multicast address and port (FAIL), one name from two senders, no reference clock, a reference clock that is not the domain's leader or is on a domain with no leader, an encoding outside AES67 (L20, F32), a stream left out (protected, or an encoding this build cannot read). One device announcing a stream over SAP and listing it for RAVENNA, or again after a restart, is one sender. Settings only some AES67 devices take (not 48 kHz, not 1 ms packets, more than 8 channels) are listed as notes, not graded | SKIP when none is heard on a run under 35 s; OK, saying so, when none is heard in 35 s or more |
 | `ports` | UDP 319, 320, 5004, 9875 and 5353: free, shared with another program, or held by one that does not share | FAIL when held: on 319 or 320 that is another PTP program (ptp4l or a vendor's service), which matters if Anyway is to take part in PTP on this machine |
@@ -776,7 +907,7 @@ The output holds addresses, clock identities and stream names: see
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments (`doctor` adds 3 and 4, and `link status` 3, above):
+program with bad arguments (`doctor` adds 3 and 4, and `link status` and `ptp status` 3, above):
 
 | Code | When |
 |---|---|

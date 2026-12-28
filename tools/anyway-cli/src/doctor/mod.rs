@@ -12,7 +12,7 @@
 //! nothing, unless `--stamp-test` asks for the test of the card's stamps
 //! ([`stamps`]).
 
-mod host;
+pub(crate) mod host;
 mod igmp;
 mod link;
 mod loopback;
@@ -29,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyway_stream::browse::{Browser, Lookup, StreamEvent, Via};
 use anyway_stream::net;
 use anyway_stream::proto::sdp::RefClock;
+use anyway_stream::ptp_condition::{EthernetListener, EthernetLook};
 use anyway_stream::timestamping::check;
 
 use report::{Check, RunFacts, Status};
@@ -107,8 +108,18 @@ fn listen_ptp(interface: Ipv4Addr, start: Instant, seconds: u64) -> PtpResult {
     }
     let done = stop_at(start, seconds);
     let mut heard = ptp::Heard::default();
+    // PTP that is not over IP, which these sockets do not hear.
+    let mut ethernet = EthernetListener::open(interface);
+    heard.ethernet_look = match &ethernet {
+        Ok(_) => EthernetLook::Looked,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => EthernetLook::NotPermitted,
+        Err(_) => EthernetLook::NotLooked,
+    };
     let mut buf = [0u8; 1500];
     while !done() {
+        if let Ok(ethernet) = &mut ethernet {
+            heard.ethernet = ethernet.look(net::local_now_ns());
+        }
         for socket in [&event, &general] {
             match sockets::recv(socket, &mut buf) {
                 Ok((n, Some(from), dscp)) => {

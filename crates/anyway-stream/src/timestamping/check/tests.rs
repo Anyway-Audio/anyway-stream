@@ -18,7 +18,7 @@ const OFF: CardSetting = CardSetting {
 };
 const ON: CardSetting = CardSetting {
     tx_type: TX_ON,
-    rx_filter: FILTER_PTP_V2_L4_EVENT,
+    rx_filter: FILTER_ALL,
 };
 
 fn ms(ms: u64) -> Duration {
@@ -187,7 +187,7 @@ fn none() -> PtpProgram {
 fn a_card_that_was_off_is_set_and_put_back() {
     let control = FakeControl::off();
     let (during, filter, restored) = with(&control, none, |_| Ok(setting(&control))).unwrap();
-    assert_eq!((during, filter), (ON, FILTER_PTP_V2_L4_EVENT));
+    assert_eq!((during, filter), (ON, FILTER_ALL));
     assert_eq!(restored, Restored::PutBack);
     assert_eq!(setting(&control), OFF);
     assert_eq!(*control.sets.lock().unwrap(), [ON, OFF]);
@@ -273,18 +273,18 @@ fn a_driver_that_gives_less_than_asked_is_put_back_too() {
 #[test]
 fn what_another_program_did_meanwhile_is_left_to_it() {
     // It set the card otherwise.
-    let all = CardSetting {
+    let events = CardSetting {
         tx_type: TX_ON,
-        rx_filter: FILTER_ALL,
+        rx_filter: FILTER_PTP_V2_L4_EVENT,
     };
     let other = FakeControl::off();
     let (_, _, restored) = with(&other, none, |_| {
-        *other.setting.lock().unwrap() = Some(all);
+        *other.setting.lock().unwrap() = Some(events);
         Ok(())
     })
     .unwrap();
     assert_eq!(restored, Restored::LeftToAnother);
-    assert_eq!(setting(&other), all);
+    assert_eq!(setting(&other), events);
     // A PTP program started and found the very setting this test made: left
     // on, as it may be using it.
     let same = FakeControl::off();

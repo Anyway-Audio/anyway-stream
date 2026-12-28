@@ -300,6 +300,33 @@ ST 2022-7 sender or receiver (none on the bench), two physically separate
 networks if both legs share one switch, and Class B or a stream timed from
 its own packets on hardware.
 
+### 7. The card's clock on the audio leader (`anyway ptp audio`; not yet run on a card)
+
+Needs a Raspberry Pi 5 (or a computer with an i210 or i226) whose wired port
+`eth0` is in the audio network, a leader there (a Dante unit in AES67 mode), and
+no other PTP program on it: `pgrep -l 'ptp4l|phc2sys|ts2phc|timemaster'` prints
+nothing. Not the computer that is the network's grandmaster. A terminal by another
+way than `eth0`, or a screen, for 7.6. First keep how it was:
+
+```
+snap() { ls -l /dev/ptp*; getent passwd | grep anyway; find /etc /opt /usr/local -newer /tmp/start 2>/dev/null; sudo hwstamp_ctl -i eth0; }
+touch /tmp/start; snap | tee /tmp/before
+```
+
+| # | Do | Pass |
+|---|---|---|
+| 7.1 | `sudo anyway ptp audio --interface eth0` | Names the card's clock, the leader and its date; "nothing found" in the way; changes nothing (`snap` as before). |
+| 7.2 | `sudo anyway ptp audio on --interface eth0`, answer `y` | "follows the leader" within a minute. Record the time it took and the figure it was off. |
+| 7.3 | `anyway ptp status --json` once a second for ten minutes: `card.offset_ns`, `card.steps` | It stays within 1 µs or so; `steps` does not rise. That is agreement with the leader, not accuracy. |
+| 7.4 | `timedatectl`, `chronyc tracking` before and an hour after | The time of day is NTP's all along. |
+| 7.5 | PipeWire's AES67 with the lines that `on` shows (`pipewire-aes67`), for an hour, with 7.3 beside it | The announcement has `ts-refclk:ptp=IEEE1588-2008:` and the leader; the figures of 7.3 do not get worse; a Dante unit plays and is heard. |
+| 7.6 | Cable out for a minute; then another leader (switch AES67 mode off at the first unit) | `status` says what is missing, and follows again by itself; the journal gives the size of any step. |
+| 7.7 | Start the computer again | It follows without anybody signing in. |
+| 7.8 | `sudo anyway ptp audio off`; `snap \| diff /tmp/before -` | "Everything ... is taken back". Only files of the system's own differ (`/etc/passwd-` and the like). |
+
+To put it back at any point: `sudo anyway ptp audio off`; it may be run twice, and
+after a crash. Should the command be gone: `sudo /opt/anyway/bin/anyway ptp audio off`.
+
 ## The Linux sound card driver
 
 The aim: Anyway Stream appears on Linux as a sound card, so any program can

@@ -2951,6 +2951,16 @@ impl OrdinaryClock {
             .collect()
     }
 
+    /// The answer to a management message `buf` of a program on this computer
+    /// ([`crate::ptp_management::answer_here`]). It is not counted in the
+    /// status, which tells of the network.
+    pub(crate) fn answer_here(&self, buf: &[u8], held: bool, now_ns: i64) -> Option<Vec<u8>> {
+        crate::ptp_management::answer_here(buf, self.config.identity, held, || {
+            self.data_sets(now_ns)
+        })
+        .map(|bytes| with_minor_version(bytes, self.config.ptp_minor_version))
+    }
+
     /// This clock's data sets as management gives them (IEEE 1588-2019
     /// clause 8; 15.5.3).
     fn data_sets(&self, now_ns: i64) -> crate::ptp_management::DataSets {
@@ -3732,6 +3742,28 @@ impl OrdinaryClock {
         Some(unicast.status(now_ns, self.followed(now_ns)))
     }
 
+    /// How far off the time followed is by what the messages show
+    /// ([`crate::follower::Follower::seen_error_ns`]).
+    pub(crate) fn seen_error_ns(&self) -> Option<i64> {
+        self.follower.seen_error_ns()
+    }
+
+    /// What a clock's condition is judged by beside its status
+    /// ([`crate::ptp_condition`]): whether the time given is still on its way
+    /// to the leader's, how old the last path delay is, and the last one
+    /// measured if it was too long to use, ns.
+    pub(crate) fn way_there(&self, now_ns: i64) -> (bool, Option<i64>, Option<i64>) {
+        let slewing = self.slew.is_some_and(|slew| !slew.done(now_ns));
+        let following = self.role == Role::Follower;
+        let age_ns = self.follower.delay_age_ns(now_ns);
+        let refused_ns = self.follower.refused_delay_ns();
+        (
+            slewing && following,
+            age_ns.filter(|_| following),
+            refused_ns.filter(|ns| following && *ns > 0),
+        )
+    }
+
     /// Gives back what other clocks granted, and withdraws what this one
     /// did: the messages to send before this clock goes away. Nothing is
     /// waited for.
@@ -3828,6 +3860,22 @@ impl OrdinaryClock {
             Sent::PdelayReq(_) => self.peer_delay.peer(),
             Sent::PdelayResp(sequence) => self.peer_delay.requester_of(sequence),
             Sent::Sync(_) | Sent::UnicastSync { .. } => None,
+        }
+    }
+
+    /// Whether this clock times `message`, an event message: a Sync of the
+    /// leader it follows, a Delay_Req while it leads, or a peer delay
+    /// message on a port that uses them.
+    pub(crate) fn times(&self, message: &[u8]) -> bool {
+        if message.len() < ptp::HEADER_LEN || message[4] != self.config.domain {
+            return false;
+        }
+        match message[0] & 0x0f {
+            ptp::SYNC => self.counterpart(Sent::DelayReq(0)).is_some_and(|leader| {
+                message[20..28] == leader.clock.0 && message[28..30] == leader.port.to_be_bytes()
+            }),
+            ptp::DELAY_REQ => self.serves(),
+            _ => self.config.delay_mechanism() == DelayMechanism::P2P,
         }
     }
 
@@ -5012,6 +5060,48 @@ mod tests {
 
     fn identity(last: u8) -> PortIdentity {
         config(last, true, 128).identity
+    }
+
+    /// Which event messages a clock times, so that the card's stamps are
+    /// judged by those alone.
+    #[test]
+    fn a_clock_times_its_leaders_syncs_and_what_it_answers() {
+        let message = |kind: u8, from: PortIdentity, domain: u8| {
+            let mut bytes = vec![0u8; 44];
+            (bytes[0], bytes[1], bytes[4]) = (kind, 0x12, domain);
+            bytes[20..28].copy_from_slice(&from.clock.0);
+            bytes[28..30].copy_from_slice(&from.port.to_be_bytes());
+            bytes
+        };
+        // As [`foreign_announce`] makes it.
+        let clock = ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0, 0, 7]);
+        let (leader, other) = (PortIdentity { clock, port: 1 }, identity(8));
+        let other_port = PortIdentity { port: 2, ..leader };
+        let mut clock = OrdinaryClock::new(config(1, false, 255), ClockModel::fixed(0, 0));
+        assert!(!clock.times(&message(ptp::SYNC, leader, 0)), "no leader");
+        for n in 0..4u16 {
+            let at = i64::from(n) * 1_000_000_000;
+            clock.handle_message(&foreign_announce(7, 100, n), at);
+            clock.poll(at);
+        }
+        assert_eq!(clock.status().follower.leader, Some(leader));
+        assert!(clock.times(&message(ptp::SYNC, leader, 0)));
+        for from in [other, other_port] {
+            assert!(!clock.times(&message(ptp::SYNC, from, 0)));
+        }
+        assert!(!clock.times(&message(ptp::SYNC, leader, 1)), "domain 1");
+        assert!(!clock.times(&message(ptp::SYNC, leader, 0)[..20]));
+        // Another follower's request is the leader's to time.
+        assert!(!clock.times(&message(ptp::DELAY_REQ, other, 0)));
+        assert!(!clock.times(&message(ptp::PDELAY_REQ, other, 0)));
+
+        let mut leads = OrdinaryClock::new(config(1, true, 1), ClockModel::fixed(0, 0));
+        leads.poll(0);
+        leads.poll(LISTEN_NS);
+        assert!(leads.serves());
+        assert!(leads.times(&message(ptp::DELAY_REQ, other, 0)));
+        assert!(!leads.times(&message(ptp::DELAY_REQ, other, 1)));
+        assert!(!leads.times(&message(ptp::SYNC, other, 0)));
     }
 
     #[test]

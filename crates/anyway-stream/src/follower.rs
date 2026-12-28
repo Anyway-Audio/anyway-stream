@@ -2108,6 +2108,8 @@ pub struct Follower {
     /// See [`Status::last_path_delay_ns`] and
     /// [`Status::negative_path_delays`].
     last_path_delay_ns: Option<i64>,
+    /// See [`Follower::refused_delay_ns`].
+    refused_delay_ns: Option<i64>,
     negative_path_delays: u64,
     /// The path delay a lock was last claimed or kept with, and a change
     /// beyond the lock bound from it, until
@@ -2169,7 +2171,16 @@ pub(crate) struct SyncMeasurement {
     pub origin_ns: i64,
     /// The path delay measured last, if one has been.
     pub path_delay_ns: Option<i64>,
+    /// The leader's time by this Sync less the time followed, which many Syncs
+    /// made; `None` unless that is locked, sure of itself and made of Syncs that
+    /// scatter by [`STEADY_SCATTER_NS`] at most.
+    pub from_followed_ns: Option<i64>,
 }
+
+/// Scatter of the Syncs up to which one of them is judged by the time that all
+/// of them made ([`SyncMeasurement::from_followed_ns`]): 50 µs. False ones that
+/// get into it make it many times that.
+const STEADY_SCATTER_NS: f64 = 50_000.0;
 
 /// Delay_Reqs whose answers are watched for at once: more than are sent
 /// in [`DELAY_RESP_WINDOW_NS`] at the fastest rate asked (8 a second, with
@@ -2264,6 +2275,7 @@ impl Follower {
             copy_bucket: SyncBucket::default(),
             delay_resps_refused: 0,
             last_path_delay_ns: None,
+            refused_delay_ns: None,
             negative_path_delays: 0,
             delay_reference: None,
             delay_change: None,
@@ -2373,10 +2385,18 @@ impl Follower {
     /// The last Sync measured since this was last asked, if any.
     pub(crate) fn take_measurement(&mut self) -> Option<SyncMeasurement> {
         let (rx_local_ns, origin_ns) = self.last_measurement.take()?;
+        // One whose Syncs scatter widely is a line between false ones and true.
+        let sure = self.locked() && !self.unsure();
+        let steady = self.fit.is_some_and(|fit| fit.rms_ns <= STEADY_SCATTER_NS);
+        let followed = self.clock().filter(|_| sure && steady);
+        let by_this = self.delay_ns.map(|delay| origin_ns.saturating_add(delay));
         Some(SyncMeasurement {
             rx_local_ns,
             origin_ns,
             path_delay_ns: self.delay_ns,
+            from_followed_ns: by_this
+                .zip(followed)
+                .map(|(by_this, followed)| by_this.saturating_sub(followed.ptp_ns(rx_local_ns))),
         })
     }
 
@@ -3556,9 +3576,11 @@ impl Follower {
     fn note_delay(&mut self, delay: i64) -> bool {
         if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay) {
             self.delay_resps_refused += 1;
+            self.refused_delay_ns = Some(delay);
             return false;
         }
         self.last_path_delay_ns = Some(delay);
+        self.refused_delay_ns = None;
         if delay < 0 {
             self.negative_path_delays += 1;
         }
@@ -4154,6 +4176,12 @@ impl Follower {
         Some(now_ns.saturating_sub(at).max(0))
     }
 
+    /// The last path delay measured to the leader followed, when it was one not
+    /// to use: over 10 ms, or under -1 ms.
+    pub(crate) fn refused_delay_ns(&self) -> Option<i64> {
+        self.refused_delay_ns
+    }
+
     /// Whether the way to the leader followed is too long to take its time
     /// over.
     pub(crate) fn way_too_long(&self) -> bool {
@@ -4556,6 +4584,14 @@ impl Follower {
         let (way_ns, unseen_ns) = self.way_error_ns();
         let error_ns = self.astray.error_ns(fit.rms_ns) + way_ns + unseen_ns;
         Some((error_ns + self.left_ns().abs()).ceil() as i64)
+    }
+
+    /// The part of [`Status::time_error_ns`] that the messages show; the rest is
+    /// what may have moved unseen since the way was last measured.
+    pub(crate) fn seen_error_ns(&self) -> Option<i64> {
+        let unseen_ns = self.way_error_ns().1.ceil() as i64;
+        self.time_error_ns()
+            .map(|all| all.saturating_sub(unseen_ns))
     }
 
     /// A snapshot of what the follower knows now, for display and logging.
@@ -6824,6 +6860,39 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(follower.take_failed_lock(), None);
+    }
+
+    /// What a card's clock is set by beside a forger: a true Sync is told from
+    /// a false one by the time followed, or by nothing, and never the wrong way.
+    #[test]
+    fn a_measurement_says_how_far_it_is_from_the_time_followed() {
+        for (false_ns, every, told) in [
+            (5_000_000_000, 3, true),
+            (-5_000_000_000, 3, true),
+            // These get into the line, so nobody is judged by it.
+            (7_000_000, 3, false),
+            (3_000_000, 2, false),
+            (700_000, 2, false),
+        ] {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(9));
+            let mut now = locked_at_a_window_start(&mut network, &mut follower);
+            let mut agreed = 0;
+            for n in 1..=300 {
+                follower.take_measurement();
+                let by_ns = if n % every == 0 { false_ns } else { 0 };
+                let origin = network.ptp_at(now) + by_ns;
+                sync_pair(&mut network, &mut follower, origin, now + DELAY_NS);
+                now += 125_000_000;
+                let measured = follower.take_measurement();
+                let from_ns = measured.and_then(|measured| measured.from_followed_ns);
+                if from_ns.is_some_and(|ns| ns.abs() <= 100_000) {
+                    assert_eq!(by_ns, 0, "{false_ns}, {n}: {from_ns:?}");
+                    agreed += 1;
+                }
+            }
+            assert_eq!(agreed >= 150, told, "{false_ns}: {agreed}");
+        }
     }
 
     #[test]

@@ -57,15 +57,16 @@ ask for this.
 
 When the clock falls back to software stamps, or another PTP program says it
 timed out waiting for a transmit timestamp, ask `anyway doctor`: its `stamps`
-line says whether the card can stamp PTP packets both ways, who holds its
-setting, and which right is missing, with the command that gives it. Then stop
+line says whether the card can stamp PTP packets both ways, whether its
+setting is on, and which right is missing, with the command that gives it. Then stop
 any PTP program on that card and run `sudo anyway doctor --interface ADDRESS
 --stamp-test`: it sends PTP on a domain nobody uses and says how late the
 slowest stamp came and how many did not. Late or missing stamps are the
 driver's: try a newer kernel, or use `--ptp-hardware-timestamps off`; raising
 another program's waiting time only hides them. A card that stamps PTP 2.0
-and not 2.1 can often be set to stamp every packet
-(`sudo hwstamp_ctl -i IFACE -t 1 -r 1`), which Anyway then keeps. The card's
+and not 2.1, as the Raspberry Pi 5's under a filter of "PTP version 2", is set
+to stamp every packet by Anyway itself; for another program, do so with
+`sudo hwstamp_ctl -i IFACE -t 1 -r 1`. The card's
 clock, `/dev/ptpN`, is often readable by root alone; to let every user read it
 after each restart too, put `SUBSYSTEM=="ptp", MODE="0644"` in
 `/etc/udev/rules.d/60-ptp.rules` (not tried).
@@ -93,6 +94,9 @@ the user) are not tried. On macOS the Mac card prints its own line,
 is busy.`
 
 ## PTP does not lock
+
+`anyway ptp status`, in another window, says what the clock does, whether it is
+ready, what stops it and what to do ([COMMAND.md](COMMAND.md#anyway-ptp-status)).
 
 The once-a-second line says where the clock is:
 
