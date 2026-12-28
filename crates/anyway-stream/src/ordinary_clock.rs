@@ -3458,8 +3458,9 @@ impl OrdinaryClock {
             accepted: led.map_or((0, 0), |led| led.accepted),
             generation: self.generation,
             resumes: self.resumes,
-            spread_ns: (status.jitter_ns as i64)
-                .max(self.follower.astray_ns())
+            // Never better than what is stated of it.
+            spread_ns: (status.time_error_ns.unwrap_or(0))
+                .max(status.jitter_ns as i64)
                 .saturating_add(slewing),
             announced: self.announced.back().copied(),
             own_port_ns: led.and_then(|led| led.own_port_twice_ns),
@@ -7583,6 +7584,9 @@ mod tests {
                 let status = network.clocks[0].status();
                 assert!(status.locked());
                 unsure += u32::from(status.follower.state == LockState::Unsure);
+                // What another network is told of it is no better.
+                let told = network.clocks[0].home_word(network.now).spread_ns;
+                assert!(Some(told) >= status.follower.time_error_ns);
                 let model = network.clocks[0].clock().expect("a time throughout");
                 let jump = last.map_or(0, |last| {
                     model.ptp_ns(network.now) - last.ptp_ns(network.now)

@@ -1210,10 +1210,8 @@ impl Shared {
             .expect("a pass not for a message always runs")
     }
 
-    /// As [`Shared::with`], for a message that arrived on `port`: `None`,
-    /// and the message not handed to the clock, if the machine slept since
-    /// it was queued as far as can be told (this pass noticed the sleep, or
-    /// an earlier one did and the port's socket has not been drained yet).
+    /// As [`Shared::hear_message`], for what `f` does.
+    #[cfg(test)]
     fn with_message<R>(
         &self,
         place: impl Into<Place>,
@@ -1224,6 +1222,9 @@ impl Shared {
 
     /// A message as a socket's thread hands it on: what it is answered with,
     /// and the Sync measured by it, for the servo of the network card's clock.
+    /// `None`, and not handed on, if the machine slept since it was queued as far
+    /// as can be told (this pass noticed the sleep, or an earlier one did and the
+    /// port's socket has not been drained yet).
     fn hear_message(
         &self,
         now: impl FnOnce() -> i64,

@@ -10,9 +10,11 @@
 
 use std::collections::VecDeque;
 
-/// So many Syncs in a row, all on one side of the line and all far from it, say
-/// that the time is off.
+/// So many Syncs in a row over so long, ns, all on one side of the line and all
+/// far from it, say that the time is off. At 8 a second the one is the other; at
+/// 128 a second four Syncs are a queue of 30 ms.
 const IN_A_ROW: usize = 4;
+const ROW_NS: i64 = 350_000_000;
 /// Far is this, ns, or so many times the usual scatter about the line, if that
 /// is more. No queue makes a Sync early, but one that lasts makes them all late,
 /// so late ones have to be further off.
@@ -57,6 +59,9 @@ pub(super) struct Astray {
     latest: VecDeque<Heard>,
     /// The scatter about the line before the time went off.
     usual_ns: f64,
+    /// The Syncs up to now that are all far, on one side: how many, and when the
+    /// first came.
+    row: (usize, i64),
     /// Since when the time is off, and when a row last said so.
     off: Option<(i64, i64)>,
     /// Syncs since a row last said so.
@@ -99,6 +104,14 @@ impl Astray {
         }
         self.calm = self.calm.saturating_add(1);
         let was_off = self.is();
+        let before = self.latest.iter().rev().nth(1).map_or(0, |h| h.off_ns);
+        self.row = if !self.far(off_ns) {
+            (0, rx_ns)
+        } else if self.row.0 > 0 && before.signum() == off_ns.signum() {
+            (self.row.0 + 1, self.row.1)
+        } else {
+            (1, rx_ns)
+        };
         self.off = match self.off {
             _ if self.row_says_so() => {
                 if since.is_none() {
@@ -109,7 +122,11 @@ impl Astray {
                             && h.off_ns.saturating_abs() as f64 > EARLY.1 * self.usual_ns
                     };
                     let row = self.latest.iter().rev().take_while(same);
-                    self.began_ns = row.last().map_or(rx_ns, |h| h.rx_ns);
+                    let began_ns = row.last().map_or(rx_ns, |h| h.rx_ns);
+                    self.began_ns = match self.row {
+                        (0, _) => began_ns,
+                        (_, first_ns) => began_ns.min(first_ns),
+                    };
                     self.began_early = off_ns > 0;
                     self.both_ways = false;
                 }
@@ -126,24 +143,24 @@ impl Astray {
         }
     }
 
+    /// Whether a Sync so far from the line, ns, is far from it.
+    fn far(&self, off_ns: i64) -> bool {
+        // Once the time is off, either side counts as the early one.
+        let (least_ns, scatters) = if off_ns > 0 || self.is() { EARLY } else { LATE };
+        off_ns.saturating_abs() as f64 > least_ns.max(scatters * self.usual_ns)
+    }
+
     /// Whether the latest Syncs say that the time is off.
     fn row_says_so(&self) -> bool {
-        let early = self.latest.back().is_some_and(|h| h.off_ns > 0);
-        // Once it is off, either side counts as the early one.
-        let (least_ns, scatters) = if early || self.is() { EARLY } else { LATE };
-        let beyond = |n, scatters: f64| {
-            let far = least_ns.max(scatters * self.usual_ns);
-            self.row_ns(n).is_some_and(|(least, _)| least > far)
+        let Some(last) = self.latest.back() else {
+            return false;
         };
-        let third = self.latest.iter().rev().nth(2);
-        let apart = self
-            .latest
-            .back()
-            .zip(third)
-            .is_some_and(|(last, third)| last.rx_ns.saturating_sub(third.rx_ns) >= APART_NS);
-        beyond(IN_A_ROW, scatters)
-            || apart && beyond(3, scatters)
-            || early && beyond(2, PLAIN_SCATTERS)
+        let (syncs, first_ns) = self.row;
+        let lasts_ns = last.rx_ns.saturating_sub(first_ns);
+        let plain_ns = EARLY.0.max(PLAIN_SCATTERS * self.usual_ns);
+        syncs >= IN_A_ROW && lasts_ns >= ROW_NS
+            || syncs >= 3 && lasts_ns >= APART_NS
+            || last.off_ns > 0 && self.row_ns(2).is_some_and(|(least, _)| least > plain_ns)
     }
 
     /// The least and the most, ns, that the latest `n` Syncs are off, if all are
@@ -201,7 +218,18 @@ impl Astray {
     pub(super) fn started_again(&mut self) {
         self.whole_from_ns = self.latest.back().map(|h| h.rx_ns);
         self.latest.clear();
+        self.row = (0, 0);
         self.off = None;
+    }
+
+    /// The scatter about the line before the time went off, ns.
+    pub(super) fn usual_ns(&self) -> f64 {
+        self.usual_ns
+    }
+
+    /// Whether the last Sync is about the line.
+    pub(super) fn still(&self) -> bool {
+        self.row.0 == 0
     }
 
     /// Whether the time given is off.

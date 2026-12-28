@@ -1609,11 +1609,14 @@ fn running(until: i64) -> bool {
     !stopped() && through_sleep_ns() < until
 }
 
-/// "locked", or how far off the time is when the leader's Syncs say so.
+/// "locked", or how far off the time may be, and what that leaves out.
 fn lock_words(follower: &anyway_stream::follower::Status) -> String {
     match (follower.state, follower.time_error_ns) {
         (LockState::Unsure, Some(error)) => {
-            format!("unsure (its time may be {:.0} µs off)", error as f64 / 1e3)
+            format!(
+                "unsure (its time may be {:.0} µs off, and by half of what one direction always takes longer)",
+                error as f64 / 1e3
+            )
         }
         (LockState::Unsure, None) => "unsure".to_string(),
         _ => "locked".to_string(),
@@ -6984,7 +6987,7 @@ mod tests {
         status.follower.state = LockState::Unsure;
         status.follower.time_error_ns = Some(312_400);
         let line = ptp_line(&status);
-        let said = "PTP unsure (its time may be 312 µs off) 02-00-00-FF-FE-00-00-09 (v2.0)  delay";
+        let said = "PTP unsure (its time may be 312 µs off, and by half of what one direction always takes longer) 02-00-00-FF-FE-00-00-09 (v2.0)  delay";
         assert!(line.starts_with(said), "{line}");
         status.follower.state = LockState::Locked;
         // Not known (no Announce read yet): nothing said.

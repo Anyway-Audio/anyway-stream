@@ -21,9 +21,13 @@ under them and stay as written.
   `Status::time_error_ns`; `anyway ptp`, `anyway receive`, `anyway ptp sys`), and
   is right again after 4 s, not 14 (simulated, 8 Syncs a second, quiet network).
   Streams go on throughout; the correction goes out at 200 ppm.
-- **The way to the leader became longer than 10 ms.** No path delay over that is
-  used, and the old one was kept: locked, and off by the whole change. By
-  multicast the time now goes until a path delay can be used again.
+- **The way to the leader became longer.** The path delay from before stayed in
+  use, for up to two minutes or, over 10 ms, for good: locked, and off by the
+  whole change. The time is given on, and is `unsure` by as much as it may be off;
+  if only the way back takes longer, the Syncs show that it is right and it stays
+  locked. Half of what one direction always takes longer than the other shows in
+  no message: it is not in the figure, and the line says so.
+- `anyway ptp --lead-on` announces an accuracy no better than that figure.
 - `LockState` has a new state, so a host that asks for `== LockState::Locked` to
   learn whether there is a time should ask `LockState::has_time`.
   **Breaking** in `phc_tools::ptp_sys`: `Followed` and `PtpSysStatus` have a new
