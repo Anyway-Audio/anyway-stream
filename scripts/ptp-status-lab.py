@@ -82,6 +82,8 @@ def leader(o):
         ns = time.monotonic_ns() + base + (TAI + o.off) * 10**9
         if o.year_1970:
             ns = time.monotonic_ns() - int(began * 1e9)
+        if o.slew_at and run > o.slew_at:
+            ns += int(min(run - o.slew_at, o.slew_for) * o.slew * 1000)
         if o.step_at and run > o.step_at:
             ns += int(o.step_by * 1e9)
         return ns
@@ -158,6 +160,9 @@ def leader_options(words):
     p.add_argument("--year-1970", action="store_true")
     p.add_argument("--step-at", type=float)
     p.add_argument("--step-by", type=float, default=5)
+    p.add_argument("--slew-at", type=float)
+    p.add_argument("--slew-for", type=float, default=20)
+    p.add_argument("--slew", type=float, default=185, help="ppm")
     p.add_argument("--copied", type=float)
     p.add_argument("--jitter", type=float, default=0)
     p.add_argument("--delay-until", type=float)
@@ -312,6 +317,8 @@ def text_of(rig, *words):
 # ------------------------------------------------------------------- the cases
 
 CASES = {}
+# Run only when named.
+LATER = {"leader_moves"}
 
 
 def case(f):
@@ -613,6 +620,20 @@ def noisy(rig):
 
 
 @case
+def leader_moves(rig):
+    """Needs a follower that says it is unsure (fix/locked-but-wrong): run only
+    when it is named, until that is in."""
+    rig.leader("--slew-at", "14")
+    rig.anyway("--no-serve")
+    check(rig.status("--wait", "13")[0] == 0, "not ready before the leader moves")
+    clock, _ = until(rig, "leader_moves", 40, after_lock=True)
+    check(clock["state"] == "unsure" and "Locked" not in text_of(rig), clock)
+    said = text_of(rig)
+    check(rig.status("--wait", "60")[0] == 0, "not ready after the leader has moved")
+    return said + text_of(rig)
+
+
+@case
 def step_held(rig):
     rig.leader("--step-at", "14")
     rig.anyway("--no-serve", "--ptp-max-step", "100")
@@ -806,7 +827,7 @@ def main():
     unknown = [name for name in o.cases if name not in CASES]
     if unknown:
         p.error(f"no such case: {', '.join(unknown)}; there are {', '.join(CASES)}")
-    waiting = o.cases or list(CASES)
+    waiting = o.cases or [name for name in CASES if name not in LATER]
     print(f"ptp-status-lab: {len(waiting)} cases, {o.jobs} at once")
     running, wrong = {}, []
     while waiting or running:
