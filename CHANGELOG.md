@@ -57,6 +57,10 @@ Known limits:
   without a question if this computer's crystal could explain the difference.
 - `anyway ptp status` shows a question and takes no answer: that is typed where
   `anyway ptp` runs.
+- With `--ptp-steer-card-clock`, several time messages in a row that come late by the
+  same amount can still make the card's clock jump for a moment, and on a network that
+  scatters by more than 1 µs it is never reported as locked; the time given to sound is
+  not affected.
 - The others are in each entry.
 
 ### What breaks
