@@ -8,7 +8,10 @@ use std::fmt::Write as _;
 
 use anyway_stream::ptp_condition::{Purpose, State};
 
-use super::file::{is_yes, purpose_code, Found, Written, WrittenField, WrittenReason};
+use super::file::{
+    is_yes, purpose_code, Found, Written, WrittenField, WrittenNetwork, WrittenQuestion,
+    WrittenReason,
+};
 use crate::doctor::report::json_string;
 
 const S: i64 = 1_000_000_000;
@@ -165,6 +168,38 @@ pub(super) fn trouble(reason: &WrittenReason, stops: bool) -> String {
     format!("{mark} {}\n  {}", reason.text, reason.next)
 }
 
+/// How long something has been so, for people.
+fn age(ns: i64) -> String {
+    match ns.max(0) / S {
+        s @ ..120 => format!("{s} s"),
+        s @ ..7_200 => format!("{} min", s / 60),
+        s @ ..172_800 => format!("{} h", s / 3_600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
+/// What is asked, since when, and how it is answered.
+pub(super) fn question(question: &WrittenQuestion, clock: &Written) -> String {
+    let since = age(clock.written_ns - question.since_ns);
+    format!(
+        "! {}\n  Asked for {since}. {}",
+        question.text, question.next
+    )
+}
+
+/// The other networks that the clock leads, and what it asks about them.
+fn networks(clock: &Written) -> Vec<String> {
+    if clock.networks.is_empty() {
+        return Vec::new();
+    }
+    let line = |network: &WrittenNetwork| format!("  {:<15} {}", network.address, network.text);
+    let asked = clock.questions.iter().map(|asked| question(asked, clock));
+    std::iter::once("It leads other networks too:".to_string())
+        .chain(clock.networks.iter().map(line))
+        .chain(asked)
+        .collect()
+}
+
 /// Said of a clock that hangs.
 pub(super) fn silent(clock: &Found) -> String {
     format!(
@@ -189,6 +224,7 @@ pub(super) fn text(clock: &Found, ready: (Purpose, bool), asked: Option<&str>) -
     for (reason, stops) in written.reasons_for(ready.0) {
         lines.push(trouble(reason, stops));
     }
+    lines.extend(networks(written));
     lines.join("\n")
 }
 
@@ -364,6 +400,28 @@ fn clock_json(clock: &Found) -> Json {
             ("code", words(&change.code)),
         ])
     };
+    let texts = |all: &[String]| Json::List(all.iter().map(|one| words(one)).collect());
+    let network = |network: &WrittenNetwork| {
+        object([
+            ("interface", words(&network.address)),
+            ("state", words(&network.state)),
+            ("state_since_s", or_null(network.since_ns, seconds_ago)),
+            ("gets_time", Json::Bool(network.gets_time)),
+            ("text", words(&network.text)),
+        ])
+    };
+    let asked = |asked: &WrittenQuestion| {
+        object([
+            ("code", words(&asked.code)),
+            ("since_s", seconds_ago(asked.since_ns)),
+            ("jump_ns", or_null(asked.jump_ns, Json::Int)),
+            ("doubt", or_null(asked.doubt.as_deref(), words)),
+            ("networks", texts(&asked.networks)),
+            ("without_time", texts(&asked.without_time)),
+            ("text", words(&asked.text)),
+            ("do", words(&asked.next)),
+        ])
+    };
     let answers = object([
         ("audio", words(&written.audio)),
         ("time_of_day", words(&written.time_of_day)),
@@ -412,6 +470,14 @@ fn clock_json(clock: &Found) -> Json {
         (
             "changes",
             Json::List(written.changes.iter().map(change).collect()),
+        ),
+        (
+            "leads",
+            Json::List(written.networks.iter().map(network).collect()),
+        ),
+        (
+            "questions",
+            Json::List(written.questions.iter().map(asked).collect()),
         ),
     ])
 }
@@ -522,6 +588,35 @@ pub(super) fn metrics(clocks: &[Found]) -> String {
             codes
                 .into_iter()
                 .map(|code| (format!(",code=\"{code}\""), 1.0))
+                .collect()
+        },
+    );
+    family(
+        "anyway_ptp_lead_gets_time",
+        "1 while this clock gives time to another network it leads, 0 while not.",
+        &|c| {
+            let networks = c.written.networks.iter().filter(|_| alive(c));
+            networks
+                .map(|n| {
+                    (
+                        format!(",network=\"{}\"", n.address),
+                        f64::from(n.gets_time),
+                    )
+                })
+                .collect()
+        },
+    );
+    family(
+        "anyway_ptp_question_age_seconds",
+        "For how long a question about the other networks has waited for a person.",
+        &|c| {
+            let questions = c.written.questions.iter().filter(|_| alive(c));
+            questions
+                .map(|q| {
+                    let network = q.networks.first().map_or("", String::as_str);
+                    let age = (c.written.written_ns - q.since_ns) as f64 / 1e9;
+                    (format!(",code=\"{}\",network=\"{network}\"", q.code), age)
+                })
                 .collect()
         },
     );

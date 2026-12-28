@@ -12,6 +12,7 @@
 //! it.
 
 mod file;
+pub(crate) mod led;
 mod show;
 
 use std::io::{self, Write as _};
@@ -40,6 +41,7 @@ const LINES_KEPT: usize = 64;
 #[derive(Default)]
 struct Shared {
     sys: Mutex<Option<SysFacts>>,
+    leading: Mutex<led::Leading>,
     lines: Mutex<Vec<String>>,
 }
 
@@ -92,6 +94,11 @@ impl Reporter {
         *lock(&self.shared.sys) = Some(sys.clone());
     }
 
+    /// What the program knows of the networks it leads beside its own.
+    pub(crate) fn leading(&self, leading: led::Leading) {
+        *lock(&self.shared.leading) = leading;
+    }
+
     /// What there is to say since the last call: what the clock does when
     /// that changes, and each trouble with what to do.
     pub fn lines(&self) -> Vec<String> {
@@ -121,15 +128,18 @@ fn report(
     let mut narration = Narration::default();
     let mut last: Option<(Vec<String>, i64)> = None;
     let mut is_shown = true;
+    let mut since = led::Since::default();
     while !stop.load(Ordering::Relaxed) {
-        let condition = {
+        let (condition, leads) = {
             let Some(service) = service.upgrade() else {
                 return;
             };
             let sys = lock(&shared.sys).clone();
-            watch.look(&service, sys.as_ref())
+            (watch.look(&service, sys.as_ref()), service.leads())
         };
-        let written = Written::of(&condition, program, purpose);
+        let mut written = Written::of(&condition, program, purpose);
+        let leading = lock(&shared.leading).clone();
+        led::write(&mut written, &leads, &leading, &mut since);
         let said = narration.lines(&condition, &written, purpose);
         if !said.is_empty() {
             let mut lines = lock(&shared.lines);
@@ -140,7 +150,10 @@ fn report(
         if let Some(writer) = &writer {
             let is = [&written.state, &written.audio, &written.time_of_day];
             let codes = written.reasons.iter().map(|reason| &reason.code);
-            let is: Vec<String> = is.into_iter().chain(codes).cloned().collect();
+            let networks = written.networks.iter().map(|network| &network.state);
+            let questions = written.questions.iter().map(|question| &question.code);
+            let is = is.into_iter().chain(codes).chain(networks);
+            let is: Vec<String> = is.chain(questions).cloned().collect();
             let due = last.as_ref().is_none_or(|(was, at)| {
                 // A little early rather than a look late.
                 *was != is || condition.at_ns - at >= WRITE_NS - WRITE_NS / 8
@@ -589,6 +602,21 @@ fn watch(args: &StatusArgs, look: &dyn Fn() -> Vec<Found>, stopped: fn() -> bool
                 if let Some(line) = line.filter(|_| open) {
                     open &= tell(&change.event, &change.code, change.number, line);
                 }
+            }
+            // They are no changes of the clock itself, and have no number.
+            let asks = |of: &Written, question: &file::WrittenQuestion| {
+                let same = |q: &file::WrittenQuestion| {
+                    (&q.code, &q.networks) == (&question.code, &question.networks)
+                };
+                of.questions.iter().any(same)
+            };
+            for question in was.questions.iter().filter(|q| !asks(written, q)) {
+                let line = "A question about the other networks is not asked any more.".into();
+                open = open && tell("question_gone", &question.code, *told, line);
+            }
+            for question in written.questions.iter().filter(|q| !asks(was, q)) {
+                let line = show::question(question, written);
+                open = open && tell("question", &question.code, *told, line);
             }
             if !open {
                 return Ok(args.exit(&clocks));

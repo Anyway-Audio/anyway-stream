@@ -2930,6 +2930,9 @@ fn ptp(
         for line in joined.iter_mut().flat_map(|joined| joined.lines(&service)) {
             println!("{line}");
         }
+        if let Some(joined) = &joined {
+            reporter.leading(joined.leading());
+        }
         if local_now_ns() < next_status {
             continue;
         }

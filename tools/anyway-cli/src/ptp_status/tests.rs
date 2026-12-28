@@ -425,6 +425,56 @@ fn a_file_is_whole_whoever_reads_it_while_it_is_written() {
     });
 }
 
+/// Who comes later reads what is led, what is asked and since when.
+#[test]
+fn the_networks_led_and_a_question_are_shown() {
+    let mut clock = good();
+    let network = |address: &str, gets_time, text: &str| WrittenNetwork {
+        address: address.into(),
+        state: "holding".into(),
+        gets_time,
+        text: text.into(),
+        ..WrittenNetwork::default()
+    };
+    clock.networks = vec![
+        network("192.0.2.5", true, "A"),
+        network("192.0.2.77", false, "B"),
+    ];
+    clock.questions = vec![WrittenQuestion {
+        code: "jump".into(),
+        since_ns: clock.written_ns - 3 * 3600 * S,
+        jump_ns: Some(5 * S),
+        doubt: Some("worse".into()),
+        networks: vec!["192.0.2.5".into()],
+        without_time: vec!["192.0.2.77".into()],
+        text: "Go on?".into(),
+        next: "So.".into(),
+    }];
+    let back: Written = toml::from_str(&toml::to_string(&clock).unwrap()).unwrap();
+    assert_eq!(back, clock);
+    let all = [found(clock)];
+    let text = args(&[]).text(&all);
+    let wanted = "It leads other networks too:\n  192.0.2.5       A\n  192.0.2.77      B\n! Go \
+                  on?\n  Asked for 3 h. So.";
+    assert!(text.ends_with(wanted), "{text}");
+    assert_eq!(args(&[]).exit(&all), 0);
+    let json = show::json(&all);
+    let question = "\"questions\":[{\"code\":\"jump\",\"since_s\":10800,\"jump_ns\":5000000000,\
+                    \"doubt\":\"worse\",\"networks\":[\"192.0.2.5\"],\
+                    \"without_time\":[\"192.0.2.77\"]";
+    assert!(json.contains(question), "{json}");
+    let metrics = show::metrics(&all);
+    for line in [
+        "anyway_ptp_lead_gets_time{domain=\"110\",interface=\"192.0.2.10\",network=\"192.0.2.77\"} 0",
+        "code=\"jump\",network=\"192.0.2.5\"} 10800",
+    ] {
+        assert!(metrics.contains(line), "{line}\n{metrics}");
+    }
+    // Of a clock that leads no other there is nothing to say.
+    let text = args(&[]).text(&[found(good())]);
+    assert!(!text.contains("other networks"), "{text}");
+}
+
 #[test]
 fn json_says_null_for_what_is_not_known() {
     let mut clock = good();

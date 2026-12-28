@@ -100,6 +100,41 @@ pub(super) struct WrittenCard {
     pub(super) last_step_ns: Option<i64>,
 }
 
+/// One more network that this clock leads.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct WrittenNetwork {
+    /// Empty while no interface has the address.
+    pub(super) interface: String,
+    pub(super) address: String,
+    pub(super) state: String,
+    #[serde(default)]
+    pub(super) since_ns: Option<i64>,
+    /// Whether this computer gives time there now.
+    pub(super) gets_time: bool,
+    pub(super) text: String,
+}
+
+/// What a person is asked about the networks led.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct WrittenQuestion {
+    pub(super) code: String,
+    pub(super) since_ns: i64,
+    /// By how much their time would jump; `None` when that is not known, or
+    /// another thing is asked.
+    #[serde(default)]
+    pub(super) jump_ns: Option<i64>,
+    /// Why the first network's time is not believed: `worse` or `again`.
+    #[serde(default)]
+    pub(super) doubt: Option<String>,
+    /// The networks that ask it, and those that get no time until it is
+    /// answered, by address.
+    pub(super) networks: Vec<String>,
+    pub(super) without_time: Vec<String>,
+    pub(super) text: String,
+    #[serde(rename = "do")]
+    pub(super) next: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct WrittenChange {
     pub(super) number: u64,
@@ -163,6 +198,11 @@ pub(super) struct Written {
     pub(super) reasons: Vec<WrittenReason>,
     #[serde(default)]
     pub(super) changes: Vec<WrittenChange>,
+    /// The other networks that this clock leads, and what it asks about them.
+    #[serde(default)]
+    pub(super) networks: Vec<WrittenNetwork>,
+    #[serde(default)]
+    pub(super) questions: Vec<WrittenQuestion>,
 }
 
 pub(super) fn purpose_code(purpose: Purpose) -> &'static str {
@@ -330,6 +370,8 @@ impl Written {
                     }
                 })
                 .collect(),
+            networks: Vec::new(),
+            questions: Vec::new(),
         }
     }
 

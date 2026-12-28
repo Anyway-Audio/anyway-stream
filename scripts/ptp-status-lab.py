@@ -196,10 +196,10 @@ class Rig:
         sh(f"ip addr add {HERE}/24 dev net; ip link set net up; ip link set net-sw up; ip link set sw up")
         self.devices = []
 
-    def wired(self):
+    def wired(self, *more):
         """A clock leads only on a link known to be wired, which no virtual one
         is: for this case the system says that these are cards on a bus."""
-        for name in ["net", "far"]:
+        for name in ["net", "far", *more]:
             os.makedirs(f"/tmp/class-net/{name}/device")
             os.symlink("/drivers/igc", f"/tmp/class-net/{name}/device/driver")
             told = {"type": "1", "operstate": "up", "address": "02:00:00:00:00:10", "flags": "0x1003", "carrier": "1"}
@@ -209,10 +209,13 @@ class Rig:
         sh("mount --bind /tmp/class-net /sys/class/net")
 
     def pull_cable(self):
-        """After `wired`, which stands in for what the system says of it."""
         sh("ip link set net-sw down")
-        for file, text in [("operstate", "down"), ("carrier", "0")]:
-            with open(f"/tmp/class-net/net/{file}", "w") as f:
+        self.cable("net", False)
+
+    def cable(self, name, there):
+        """After `wired`, which stands in for what the system says of it."""
+        for file, text in [("operstate", "up" if there else "down"), ("carrier", str(int(there)))]:
+            with open(f"/tmp/class-net/{name}/{file}", "w") as f:
                 f.write(text + "\n")
 
     def device(self):
@@ -937,6 +940,101 @@ def follows_and_the_cable_is_pulled(rig):
     rig.pull_cable()
     _, took = until(rig, "no_link", 10, after_lock=True)
     return f"not ready {took} s after\n" + text_of(rig)
+
+
+def led(rig, n):
+    """One more network of this computer's, and its address there."""
+    pid = rig.spawn(["unshare", "-n", "sleep", "600"]).pid
+    own = os.readlink("/proc/self/ns/net")
+    while os.readlink(f"/proc/{pid}/ns/net") == own:
+        time.sleep(0.02)
+    sh(f"ip link add led{n} type veth peer name far netns {pid}; nsenter -t {pid} -n ip link set far up")
+    sh(f"ip addr add 203.0.113.{n * 16 + 1}/28 dev led{n}; ip link set led{n} up")
+    return f"203.0.113.{n * 16 + 1}"
+
+
+def leads_and_asks(rig, stdin):
+    """Home's good clock goes and a worse one comes, 5 s off: what somebody who
+    looks later is told, also of a network whose cable was out meanwhile."""
+    rig.wired("led1", "led2", "led3")
+    networks = [led(rig, 1), led(rig, 2)]
+    late = "203.0.113.49"
+    good = rig.leader("--traceable")
+    words = [rig.binary, "--interface", HERE, "--domain", str(DOMAIN), "--no-serve", "ptp"]
+    for address in [*networks, late]:
+        words += ["--lead-on", address]
+
+    def start():
+        rig.log = open("/tmp/anyway.log", "a")
+        return rig.spawn(words, stdin=stdin, stdout=rig.log, stderr=rig.log)
+
+    def wait(what, so, seconds=60):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            clock = rig.look()[1]
+            if clock and so(clock):
+                return clock
+            time.sleep(0.2)
+        said = [line for line in open("/tmp/anyway.log") if not line.startswith("PTP locked")]
+        check(False, f"{what}: {clock}\n{str().join(said)}")
+
+    def states(clock):
+        return [network["state"] for network in clock["leads"]]
+
+    ours = start()
+    clock = wait("given", lambda c: states(c) == ["giving", "giving", "missing"])
+    check(clock["questions"] == [], clock)
+    good.kill()
+    wait("held", lambda c: states(c)[:2] == ["holding", "holding"])
+    rig.leader("--off", "5", "--clock-class", "248", clock=2)
+    clock = wait("asked", lambda c: c["questions"] and c["questions"][0]["networks"] == networks)
+    asked = clock["questions"][0]
+    check((asked["code"], asked["doubt"], asked["networks"]) == ("jump", "worse", networks), asked)
+    check(abs(asked["jump_ns"] - 5e9) < 1e8 and asked["without_time"] == [], asked)
+    # One cable is out for a moment, and the third network's interface comes.
+    sh("ip link set led2 down")
+    rig.cable("led2", False)
+    wait("no cable", lambda c: states(c)[1] == "looking")
+    sh("ip link set led2 up")
+    rig.cable("led2", True)
+    check(led(rig, 3) == late, late)
+    none = [networks[1], late]
+    clock = wait("they wait", lambda c: c["questions"] and c["questions"][0]["without_time"] == none)
+    check([network["gets_time"] for network in clock["leads"]] == [True, False, False], clock)
+    check(clock["questions"][0]["since_s"] >= 5, clock)
+    text = text_of(rig)
+    lines = [line.split() for line in text.splitlines()]
+    for address in none:
+        check([address, *"gets no time from this computer until somebody answers".split()] in lines, text)
+    check(f"gives no time at {', '.join(none)}." in text, text)
+    log = open("/tmp/anyway.log").read()
+    check(log.count(f"gives no time at {', '.join(none)}.") == 1, log)
+    _, metrics, _ = rig.status("--metrics")
+    check(f'network="{late}"}} 0' in metrics and 'code="jump"' in metrics, metrics)
+    return ours, start, wait, states, text
+
+
+@case
+def leads_and_asks_a_closed_input(rig):
+    ours, start, wait, states, text = leads_and_asks(rig, subprocess.DEVNULL)
+    check("start it again: that counts as yes" in text and "--lead-unattended" in text, text)
+    ours.terminate()
+    ours.wait()
+    start()
+    clock = wait("a restart is a yes", lambda c: states(c) == ["giving"] * 3, 90)
+    check(clock["questions"] == [], clock)
+    return text
+
+
+@case
+def leads_and_asks_a_terminal(rig):
+    ours, _, wait, states, text = leads_and_asks(rig, subprocess.PIPE)
+    check("type yes or no where" in text and "closed" not in text, text)
+    ours.stdin.write(b"yes\n")
+    ours.stdin.flush()
+    clock = wait("yes", lambda c: states(c) == ["giving"] * 3)
+    check(clock["questions"] == [], clock)
+    return text
 
 
 @case

@@ -853,6 +853,51 @@ fn after_the_day_the_best_of_it_stands() {
     several.are("HH");
 }
 
+/// A network whose cable was out while the question stood, and one that is
+/// joined meanwhile, get nothing until it is answered, and that shows.
+#[test]
+fn who_comes_while_it_is_asked_waits_for_the_answer() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.home(worse(1), HOME + 3 * S);
+    several.run(20 * S);
+    several.are("HH");
+    let now = several.now;
+    several.ports[1].lead.foot(false, None, now);
+    several.ports[1].lead.foot(true, None, now);
+    several.add();
+    several.forget();
+    several.run_by(HOUR, 100 * MS);
+    several.are("HWW");
+    for n in [1, 2] {
+        let status = several.ports[n].lead.status(several.now);
+        assert!(matches!(status.why, LeadWhy::HomeJumped(_)), "{status:?}");
+        assert!(several.times(n).is_empty());
+    }
+    assert!(several.yes(0));
+    several.run(S);
+    several.are("GGG");
+}
+
+/// A restart forgets what stood, and what was agreed: it counts as a yes.
+#[test]
+fn a_restart_counts_as_a_yes() {
+    for comes_back in [ComesBack::ByItself, ComesBack::Ask] {
+        let config = LeadConfig {
+            comes_back,
+            ..LeadConfig::default()
+        };
+        let mut several = Several::giving(2, config.clone());
+        several.home(worse(1), HOME + 3 * S);
+        several.run(20 * S);
+        several.are("HH");
+        let mut anew = Several::new(2, config);
+        anew.word = several.word.clone();
+        anew.run(40 * S);
+        anew.are("GG");
+        assert_eq!(anew.times(1).last().unwrap().1, HOME + 3 * S);
+    }
+}
+
 /// One jump, and one port whose word of home was asked for before it and taken
 /// after another's: one jump still.
 #[test]

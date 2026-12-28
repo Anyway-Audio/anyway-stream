@@ -1112,7 +1112,9 @@ is held and not the question; with none open, it is asked after a sleep only if 
 worse clock's time has gone back, as nobody knows how long the sleep was. A
 restart of the program forgets both. On a machine that nobody attends,
 `--lead-unattended` takes these jumps too after 16 s. `anyway ptp` says so at the
-start when its standard input is closed.
+start when its standard input is closed, and `anyway ptp status` shows whoever comes
+later what is asked, since when, which networks get no time until then, and how to
+answer.
 
 **What it says of the time.** Never better than within 1 ms, whatever the
 grandmaster says: its own stamps are taken in software. When the time at A may

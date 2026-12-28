@@ -365,6 +365,25 @@ either: a shut firewall and an empty network look the same from here. And what
 leaves this computer may still be held back behind it: a clock that leads cannot
 see whether anybody hears it.
 
+**With `--lead-on`** it shows each network led and what it gets, and a question
+that waits for a person: what is in doubt, by how much the time would jump, for
+how long it has been asked, who gets no time until then, and how to answer. The
+command itself takes no answer. Where the standard input of `anyway ptp` is
+closed, as in a service, nobody can type one: a restart of it counts as a yes to a
+jump, and `--lead-unattended` makes it go on by itself. A question that is open
+changes nothing of "ready", which is about this clock.
+
+```
+It leads other networks too:
+  203.0.113.17    the first network's clock jumped by 5.0 s, and the other has the old time still
+  203.0.113.33    gets no time from this computer until somebody answers
+! The first network's clock came back worse than it was. The time at 203.0.113.17 would jump by 5.0 s, and what plays there may stop for a moment. Until then it keeps the last good time and plays on, also if nobody answers. Until you answer, this computer gives no time at 203.0.113.33. Go on?
+  Asked for 3 h. Nobody can answer the program that runs: its standard input is closed. Stop it (process 4711) and start it again: that counts as yes. With --lead-unattended it goes on by itself from then on. To answer no, leave it as it is.
+```
+
+With `--json` these are `leads` and `questions`, with `--metrics`
+`anyway_ptp_lead_gets_time` and `anyway_ptp_question_age_seconds`, for an alarm.
+
 **How it works.** Each clock writes its state to a small file in memory on every
 change and once a second, and the command reads it: nothing listens. A clock
 that root runs writes to `/run/anyway` (Mac: `/var/run/anyway`), which everybody

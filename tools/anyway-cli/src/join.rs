@@ -20,6 +20,7 @@ use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::ptp_look::{LeaderSeen, PtpLook, Winner};
 use anyway_stream::ptp_service::{LeadLine, LeadQuestion, LeadingPort, LeadsStatus, PtpService};
 
+use crate::ptp_status::led::Leading;
 use crate::Result;
 
 /// The two feet of a join, or why this computer cannot make it.
@@ -151,23 +152,33 @@ const LOOKED_FOR: Duration = Duration::from_secs(2);
 
 /// The questions as they were printed, and when: what an answer is to. One that
 /// was is not printed again within an hour, though the figure of a jump moves
-/// all the time, and though the question goes and comes with a bad cable.
+/// all the time, and though the question goes and comes with a bad cable; but
+/// it is once a further network gets no time until it is answered.
 #[derive(Default)]
-struct Told(Vec<(LeadQuestion, Instant)>);
+struct Told(Vec<(LeadQuestion, Instant)>, Vec<Ipv4Addr>);
 
 impl Told {
     /// Which of those asked now are to be printed. They count as printed.
-    fn news(&mut self, asked: &[LeadQuestion], now: Instant) -> Vec<LeadQuestion> {
+    /// `without`: who gets no time until each of them is answered.
+    fn news(
+        &mut self,
+        asked: &[LeadQuestion],
+        without: impl Fn(&LeadQuestion) -> Vec<Ipv4Addr>,
+        now: Instant,
+    ) -> Vec<LeadQuestion> {
         let mut news = Vec::new();
         for question in asked {
+            let mut further = without(question);
+            further.retain(|address| !self.1.contains(address));
             let read = |(told, at): &(LeadQuestion, Instant)| {
                 now.duration_since(*at) < ASKED_AGAIN
                     && question.question.is_as_shown(&told.question)
                     && question.ports.iter().all(|port| told.ports.contains(port))
             };
-            if self.0.iter().any(read) {
+            if further.is_empty() && self.0.iter().any(read) {
                 continue;
             }
+            self.1.extend(further);
             for (told, _) in &mut self.0 {
                 told.ports.retain(|port| !question.ports.contains(port));
             }
@@ -195,6 +206,7 @@ impl Told {
     fn answered(&mut self, ports: &[u16]) {
         let theirs = |told: &LeadQuestion| told.ports.iter().any(|port| ports.contains(port));
         self.0.retain(|(told, _)| !theirs(told));
+        self.1.clear();
     }
 }
 
@@ -375,17 +387,15 @@ impl Joined {
                 .eq(self.before.iter().map(kind));
         self.before.clone_from(&leads.asked);
         let news = match settled {
-            true => self.told.news(&leads.asked, Instant::now()),
+            true => {
+                let without = |question: &LeadQuestion| without(&leads, question);
+                self.told.news(&leads.asked, without, Instant::now())
+            }
             false => Vec::new(),
         };
         for question in &news {
             let networks = addresses(&leads, &question.ports);
-            let held = |line: &LeadLine| {
-                !question.ports.contains(&line.status.port.port)
-                    || line.status.state == LeadState::Holding
-            };
-            let held = leads.ports.iter().all(held);
-            let words = question_words(question.question, &networks, one, held);
+            let words = asked_words(&leads, question, one);
             let answers = match networks.first().filter(|_| leads.asked.len() > 1) {
                 Some(address) => format!("yes {address} or no {address}"),
                 None => "yes or no".to_string(),
@@ -428,6 +438,14 @@ impl Joined {
             self.told.answered(&to);
         }
         Ok(counted)
+    }
+
+    /// What `anyway ptp status` cannot see by itself.
+    pub(crate) fn leading(&self) -> Leading {
+        Leading {
+            heard: self.heard,
+            missing: self.missing.clone(),
+        }
     }
 
     /// The lines of `--measure`, one for each network.
@@ -504,7 +522,7 @@ fn measure_line(port: &LeadingPort) -> String {
 fn status_lines(leads: &LeadsStatus) -> Vec<String> {
     let line = |line: &LeadLine| {
         let address = line.foot.address.to_string();
-        let words = port_words(&line.status);
+        let words = line_words(leads, &line.status);
         format!("  {address:<15} {words}")
     };
     let head = "other networks:".to_string();
@@ -513,8 +531,51 @@ fn status_lines(leads: &LeadsStatus) -> Vec<String> {
         .collect()
 }
 
+/// What the port of `status` does, one of `leads`: a network that gets no time
+/// because of a question that others ask is said to.
+pub(crate) fn line_words(leads: &LeadsStatus, status: &LeadStatus) -> String {
+    match waits_with_the_others(leads, status) && status.stands_still_ns.is_none() {
+        true => NO_TIME.to_string(),
+        false => port_words(status),
+    }
+}
+
+/// Said of a network that nobody gives time from here until a question is
+/// answered.
+const NO_TIME: &str = "gets no time from this computer until somebody answers";
+
+/// Whether the port of `status` begins only when others, that hold the time,
+/// go on after a question: its cable was out, or it was joined meanwhile.
+fn waits_with_the_others(leads: &LeadsStatus, status: &LeadStatus) -> bool {
+    let asked = |line: &LeadLine| {
+        line.status.state == LeadState::Holding
+            && matches!(line.status.asks, Some(Question::Jump(_)))
+    };
+    status.state == LeadState::Waiting
+        && matches!(status.why, LeadWhy::HomeJumped(_))
+        && leads.ports.iter().any(asked)
+}
+
+/// The networks that get no time until `question` is answered.
+pub(crate) fn without(leads: &LeadsStatus, question: &LeadQuestion) -> Vec<Ipv4Addr> {
+    let jump = matches!(question.question, Question::Jump(_));
+    let none = |line: &&LeadLine| match question.ports.contains(&line.status.port.port) {
+        true => line.status.state != LeadState::Holding,
+        false => jump && waits_with_the_others(leads, &line.status),
+    };
+    let ports = leads.ports.iter().filter(none);
+    ports.map(|line| line.foot.address).collect()
+}
+
+/// `question` as it is printed.
+pub(crate) fn asked_words(leads: &LeadsStatus, question: &LeadQuestion, one: bool) -> String {
+    let networks = addresses(leads, &question.ports);
+    let without = without(leads, question);
+    question_words(question.question, &networks, one, &without)
+}
+
 /// The addresses of the ports with these numbers.
-fn addresses(leads: &LeadsStatus, numbers: &[u16]) -> Vec<Ipv4Addr> {
+pub(crate) fn addresses(leads: &LeadsStatus, numbers: &[u16]) -> Vec<Ipv4Addr> {
     let asked = |line: &&LeadLine| numbers.contains(&line.status.port.port);
     let ports = leads.ports.iter().filter(asked);
     ports.map(|line| line.foot.address).collect()
@@ -666,17 +727,32 @@ fn why_words(why: LeadWhy, status: &LeadStatus) -> String {
             "{} gives another time in the name of the first network's clock",
             port.clock
         ),
-        LeadWhy::Asked(_) => "not joined until you have answered".to_string(),
+        LeadWhy::Asked(_) => NO_TIME.to_string(),
         _ => "in a state this version does not name".to_string(),
     }
 }
 
-/// `networks`: those that ask it, `one` when only one is led at all, `held`
-/// when all of them are given the last good time meanwhile.
-fn question_words(question: Question, networks: &[Ipv4Addr], one: bool, held: bool) -> String {
-    let named = || {
-        let names: Vec<String> = networks.iter().map(Ipv4Addr::to_string).collect();
+/// `networks`: those that ask it, `one` when only one is led at all, `without`:
+/// those that are given no time until it is answered. The others that ask it are
+/// given the last good time meanwhile.
+fn question_words(
+    question: Question,
+    networks: &[Ipv4Addr],
+    one: bool,
+    without: &[Ipv4Addr],
+) -> String {
+    let names = |of: &[Ipv4Addr]| {
+        let names: Vec<String> = of.iter().map(Ipv4Addr::to_string).collect();
         names.join(", ")
+    };
+    let named = || names(networks);
+    let nothing = match without {
+        [] => String::new(),
+        _ if one => " Until you answer, this computer gives no time there.".to_string(),
+        _ => format!(
+            " Until you answer, this computer gives no time at {}.",
+            names(without)
+        ),
     };
     let words = match question {
         Question::HomeWouldLose(port) => format!(
@@ -698,25 +774,44 @@ fn question_words(question: Question, networks: &[Ipv4Addr], one: bool, held: bo
                 false => format!("The time at {}", named()),
             };
             // Nobody has to get up at night for this.
-            let meanwhile = match (held, networks) {
-                (true, [_]) => {
-                    "Until then it keeps the last good time and plays on, also if nobody answers."
+            let held: Vec<Ipv4Addr> = networks
+                .iter()
+                .filter(|network| !without.contains(network))
+                .copied()
+                .collect();
+            let all = held.len() == networks.len();
+            let meanwhile = match &held[..] {
+                [] => String::new(),
+                [one] => {
+                    let whoever = match all {
+                        true => "it".to_string(),
+                        false => format!("the network at {one}"),
+                    };
+                    format!(
+                        " Until then {whoever} keeps the last good time and plays on, also if \
+                         nobody answers."
+                    )
                 }
-                (true, _) => {
-                    "Until then they keep the last good time together and play on, also if nobody \
-                     answers."
+                _ => {
+                    let whoever = match all {
+                        true => "they".to_string(),
+                        false => format!("the networks at {}", names(&held)),
+                    };
+                    format!(
+                        " Until then {whoever} keep the last good time together and play on, \
+                         also if nobody answers."
+                    )
                 }
-                (false, _) => "Until then this computer gives no time there.",
             };
             return match jump.ns {
                 Some(ns) => format!(
                     "{doubt}{whose} would jump by {}, and what plays there may stop for a \
-                     moment. {meanwhile} Go on?",
+                     moment.{meanwhile}{nothing} Go on?",
                     apart(ns)
                 ),
                 None => format!(
                     "{doubt}{whose} may jump, by how much is not known, and what plays there \
-                     may stop for a moment. {meanwhile} Go on?"
+                     may stop for a moment.{meanwhile}{nothing} Go on?"
                 ),
             };
         }
@@ -734,8 +829,8 @@ fn question_words(question: Question, networks: &[Ipv4Addr], one: bool, held: bo
         _ => "Go on?".to_string(),
     };
     match one || question == Question::HomeNotKnown {
-        true => words,
-        false => format!("{}: {words}", named()),
+        true => format!("{words}{nothing}"),
+        false => format!("{}: {words}{nothing}", named()),
     }
 }
 
@@ -818,33 +913,60 @@ mod tests {
         let home = |ports| vec![question(Question::HomeNotKnown, ports)];
         let other = |ports| vec![question(Question::OtherNotKnown, ports)];
         let mut told = Told::default();
-        assert_eq!(told.news(&home(vec![2, 3]), start), home(vec![2, 3]));
-        assert_eq!(told.news(&home(vec![2, 3]), after(5)), []);
+        let none = |_: &LeadQuestion| Vec::new();
+        assert_eq!(told.news(&home(vec![2, 3]), none, start), home(vec![2, 3]));
+        assert_eq!(told.news(&home(vec![2, 3]), none, after(5)), []);
         // One cable is bad, and the clock at home comes and goes.
-        assert_eq!(told.news(&home(vec![2]), after(10)), []);
-        assert_eq!(told.news(&[], after(15)), []);
-        assert_eq!(told.news(&home(vec![2, 3]), after(20)), []);
+        assert_eq!(told.news(&home(vec![2]), none, after(10)), []);
+        assert_eq!(told.news(&[], none, after(15)), []);
+        assert_eq!(told.news(&home(vec![2, 3]), none, after(20)), []);
         // Another network asks it too, or another thing is asked.
-        assert_eq!(told.news(&home(vec![2, 3, 4]), after(30)).len(), 1);
-        assert_eq!(told.news(&other(vec![3]), after(40)), other(vec![3]));
-        assert_eq!(told.news(&other(vec![3]), after(3639)), []);
-        assert_eq!(told.news(&other(vec![3]), after(3640)), other(vec![3]));
+        assert_eq!(told.news(&home(vec![2, 3, 4]), none, after(30)).len(), 1);
+        assert_eq!(told.news(&other(vec![3]), none, after(40)), other(vec![3]));
+        assert_eq!(told.news(&other(vec![3]), none, after(3639)), []);
+        assert_eq!(
+            told.news(&other(vec![3]), none, after(3640)),
+            other(vec![3])
+        );
         // An answer is to what was printed, and to nothing else.
         assert_eq!(told.read(&home(vec![2])), home(vec![2]));
         assert_eq!(told.read(&home(vec![3])), []);
         // Answered, it is new when it comes again.
         told.answered(&[3]);
-        assert_eq!(told.news(&other(vec![3]), after(3650)), other(vec![3]));
+        assert_eq!(
+            told.news(&other(vec![3]), none, after(3650)),
+            other(vec![3])
+        );
+        // Printed again once a further network gets no time until it is answered,
+        // and not again as that one's bad cable comes and goes.
+        let there = |_: &LeadQuestion| vec![B];
+        let asked = other(vec![3]);
+        assert_eq!(told.news(&asked, there, after(3660)), asked);
+        assert_eq!(told.news(&asked, none, after(3670)), []);
+        assert_eq!(told.news(&asked, there, after(3680)), []);
     }
 
     #[test]
     fn a_question_names_its_networks_only_where_there_are_several() {
-        let one = question_words(Question::OtherNotKnown, &[A], true, false);
+        let one = question_words(Question::OtherNotKnown, &[A], true, &[]);
         assert!(!one.contains("192.0.2.5"), "{one}");
-        let several = question_words(Question::OtherNotKnown, &[A], false, false);
+        let several = question_words(Question::OtherNotKnown, &[A], false, &[]);
         assert!(several.starts_with("192.0.2.5: "), "{several}");
-        let home = question_words(Question::HomeNotKnown, &[A, B], false, true);
+        let home = question_words(Question::HomeNotKnown, &[A, B], false, &[]);
         assert_eq!(home, "Is this still the first network?");
+    }
+
+    #[test]
+    fn a_question_names_who_gets_no_time_until_it_is_answered() {
+        let c = Ipv4Addr::new(203, 0, 113, 5);
+        let nothing = "Until you answer, this computer gives no time at 203.0.113.5.";
+        let home = question_words(Question::HomeNotKnown, &[A, B, c], false, &[c]);
+        assert_eq!(home, format!("Is this still the first network? {nothing}"));
+        let one = question_words(Question::HomeNotKnown, &[c], true, &[c]);
+        assert!(
+            one.ends_with("Until you answer, this computer gives no time there."),
+            "{one}"
+        );
     }
 
     #[test]
