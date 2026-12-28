@@ -5,7 +5,8 @@
 //! once the first packet has gone, `send_next` neither allocates nor
 //! frees, and neither does reading the service's status with
 //! `PtpService::try_status_snapshot`, which `send_next` does on every
-//! packet. And opening a session starts no thread of its own. After a
+//! packet, while another thread judges the clock's condition
+//! (`ptp_condition::Watch`). And opening a session starts no thread of its own. After a
 //! sleep (faked, during the wait for a packet, in the record of sleeps
 //! the service and the session read) the session sends nothing, that packet included, until the
 //! service serves again one generation on, holding without allocating,
@@ -36,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use anyway_stream::net::LinkKind;
 use anyway_stream::proto::ptp::ClockIdentity;
+use anyway_stream::ptp_condition::Watch;
 use anyway_stream::ptp_service::{PtpConfig, PtpService, TestNetwork};
 use anyway_stream::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
 
@@ -98,6 +100,21 @@ fn sending_a_stream_with_a_clock_service_allocates_nothing_and_starts_no_thread(
     assert!(status.serving && status.locked);
     assert_eq!(status.grandmaster, Some(ClockIdentity([0x10; 8])));
     assert_eq!(status.domain, 0);
+
+    // Meanwhile somebody looks at the clock's condition all the time, as
+    // `anyway ptp status`'s thread does four times a second: what follows is
+    // none of its business.
+    {
+        let service = std::sync::Arc::downgrade(&service);
+        std::thread::spawn(move || {
+            let mut watch = None;
+            while let Some(service) = service.upgrade() {
+                let watch = watch.get_or_insert_with(|| Watch::new(&service));
+                std::hint::black_box(watch.look(&service, None));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
 
     let mut config = SendConfig::new("no alloc clock test", 2);
     config.destination = Some(Ipv4Addr::new(239, 69, 250, 78));

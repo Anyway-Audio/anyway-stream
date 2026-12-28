@@ -548,12 +548,15 @@ impl ByAddress {
             let _one_at_a_time = recover(&pair.general_sending);
             let socket = SockRef::from(&pair.general);
             let _ = socket.set_ttl_v4(ttl);
-            let _ = marked_send(
+            let sent = marked_send(
                 bytes.first().is_some_and(|b| clock_class(b & 0x0f)),
                 &self.marking_lost,
                 |tos| socket.set_tos_v4(tos),
                 || send_now(&pair.general, &bytes, to),
             );
+            if self.alone && given.is_some() {
+                clock.unsent.note(Port::General, sent.is_ok());
+            }
             return Vec::new();
         }
         // One at a time there: the kernel's numbers are counted.
@@ -573,7 +576,11 @@ impl ByAddress {
                 Ok(None) | Err(_) => Vec::new(),
             };
         }
-        match (pair.departures.send(&pair.event, send), transmit.report) {
+        let sent = pair.departures.send(&pair.event, send);
+        if self.alone {
+            clock.unsent.note(Port::Event, sent.is_ok());
+        }
+        match (sent, transmit.report) {
             (Ok(departure), Some(report)) => clock.left(report, departure),
             _ => Vec::new(),
         }
@@ -788,6 +795,9 @@ pub(super) fn launch_follower(
         stop,
         kernel_timestamps,
         domain: config.domain,
+        interface,
+        asked_to_lead: false,
+        started_ns: local_now_ns(),
         on_link_only: false,
         refused: plan.refused,
         link: plan.link,

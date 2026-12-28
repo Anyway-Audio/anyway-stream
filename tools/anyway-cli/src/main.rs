@@ -22,6 +22,7 @@ mod mac_card;
 mod mapping;
 mod phc;
 mod ptp_query;
+mod ptp_status;
 mod ptp_sys;
 mod rate_match;
 mod receiver_watch;
@@ -59,6 +60,7 @@ use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::ptp::ClockIdentity;
 use anyway_stream::proto::sdp::{LeftOut, Limit, RefClock, Sdp, StreamInfo};
 use anyway_stream::proto::text::shown;
+use anyway_stream::ptp_condition::Purpose;
 use anyway_stream::ptp_service::{
     pdelay_interval_refusal, DelayMechanism, GrandmasterQuality, HardwareRefusal,
     HardwareTimestamps, IdentityKey, PeerDelayStatus, PortIntervals, PtpConfig, PtpOptions,
@@ -925,6 +927,11 @@ enum PtpCommand {
     /// timemaster or another steering program runs, unless --alongside;
     /// --observe measures and steers nothing. See docs/ptp-sys.md
     Sys(ptp_sys::PtpSysArgs),
+    /// Whether the PTP clocks of Anyway that run on this computer are ready,
+    /// and why not: `ptp`, `ptp sys`, and the clock of `receive`, `send` and
+    /// `link --ptp`. Exit status 0 when ready, 3 when not, 1 when no clock runs
+    /// or one does not answer. --interface and --domain choose among several
+    Status(ptp_status::StatusArgs),
     /// Ask PTP clocks for their data sets with PTP management GETs, as a
     /// management node does (IEEE 1588 clause 15), and print each clock's
     /// answers. Read-only: GET only, never SET or COMMAND; serves no time.
@@ -1208,6 +1215,18 @@ fn run(mut cli: Cli) -> Result<()> {
     if let Command::Phc { command } = &cli.command {
         return phc::run(command, &STOP);
     }
+    if let Command::Ptp {
+        query: Some(PtpCommand::Status(args)),
+        ..
+    } = &cli.command
+    {
+        let code = ptp_status::run(args, cli.interface, cli.domain, stopped)?;
+        if code != 0 {
+            lines::finish_said();
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     let profile = cli_profile(&cli);
     let domain = cli.domain.unwrap_or(profile.default_domain());
     if let Some(why) = profile_flags_refused(&cli, profile, domain) {
@@ -1378,6 +1397,11 @@ fn run(mut cli: Cli) -> Result<()> {
             },
             json,
         ),
+        // Answered above, before an interface is chosen.
+        Command::Ptp {
+            query: Some(PtpCommand::Status(_)),
+            ..
+        } => Ok(()),
         Command::PtpLook { lead_on } => join::look(interface, lead_on, domain, stopped),
         Command::Ptp {
             seconds,
@@ -2724,7 +2748,8 @@ fn ptp(
     measure: bool,
     lead: Option<join::LeadOn>,
 ) -> Result<()> {
-    let service = start_ptp(interface, options)?;
+    let service = Arc::new(start_ptp(interface, options)?);
+    let reporter = ptp_status::Reporter::start("ptp", Purpose::Audio, &service);
     let mut joined = lead
         .map(|lead| join::Joined::start(&service, interface, lead))
         .transpose()?;
@@ -2756,6 +2781,9 @@ fn ptp(
         }
         let status = service.status();
         if let Some(line) = said.lock(status.locked()) {
+            println!("{line}");
+        }
+        for line in reporter.lines() {
             println!("{line}");
         }
         for line in joined.iter_mut().flat_map(|joined| joined.lines()) {
@@ -3418,6 +3446,10 @@ fn receive(
     } else {
         None
     };
+    // `anyway ptp status` shows it: a thread of its own, not this one.
+    let _reporter = ptp
+        .as_ref()
+        .map(|ptp| ptp_status::Reporter::start("receive", Purpose::Audio, ptp));
     let locked = ptp
         .as_ref()
         .is_some_and(|ptp| wait_for_lock(ptp, 15).is_some());
@@ -5186,6 +5218,10 @@ fn send(
     } else {
         Some(Arc::new(start_ptp(interface, options)?))
     };
+    // `anyway ptp status` shows it: a thread of its own, not this one.
+    let _reporter = ptp
+        .as_ref()
+        .map(|ptp| ptp_status::Reporter::start("send", Purpose::Audio, ptp));
     let model = match &ptp {
         Some(ptp) => wait_for_lock(ptp, 15).ok_or(
             "no PTP leader on this network; AES67 receivers need one. \

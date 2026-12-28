@@ -26,7 +26,7 @@ use anyway_stream_audio as audio;
 use clap::{Args, Subcommand};
 
 use crate::wav::{WavFormat, WavWriter};
-use crate::{input_error_line, input_pick, link_status, running, until, Result};
+use crate::{input_error_line, input_pick, link_status, ptp_status, running, until, Result};
 
 /// What a player leaves beyond its card's own delay.
 const PLAYER_MS: u32 = 2;
@@ -420,10 +420,15 @@ pub fn run(command: LinkCommand, interface: Option<Ipv4Addr>, domain: Option<u8>
     config.delay = args.delay;
     config.takes_channels = args.max_channels;
     config.takes_rate = args.max_rate;
+    let mut _clock_reporter = None;
     if args.ptp {
         let interface = interface.ok_or("--ptp needs --interface: this site's audio network")?;
         let service = PtpService::start_with(interface, PtpConfig::follow(domain.unwrap_or(0)))?;
-        config.clock = LinkClock::Ptp(Arc::new(service));
+        let service = Arc::new(service);
+        // `anyway ptp status` shows it.
+        let purpose = anyway_stream::ptp_condition::Purpose::Audio;
+        _clock_reporter = Some(ptp_status::Reporter::start("link", purpose, &service));
+        config.clock = LinkClock::Ptp(service);
     }
     let (sends, input) = sending(&args)?;
     if let Some((format, _)) = &sends {

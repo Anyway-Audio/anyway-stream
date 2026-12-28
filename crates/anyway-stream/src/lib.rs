@@ -39,6 +39,8 @@
 //!   (`mediaclk:direct=` or `mediaclk:sender`)
 //! * [`foot`] and [`ptp_look`]: a computer in two networks: sockets held to one
 //!   of them, and who gives the time in each
+//! * [`ptp_condition`]: what a running PTP clock is doing, whether it is ready, and
+//!   why not: what every program shows of it
 //! * [`link_session`]: an audio link between two sites over a private network or
 //!   a VPN, with lost packets asked for again
 //!
@@ -83,6 +85,7 @@ pub mod passed_on;
 pub mod peer_delay;
 pub mod phc_tools;
 pub mod playout;
+pub mod ptp_condition;
 mod ptp_heard;
 pub mod ptp_look;
 mod ptp_management;

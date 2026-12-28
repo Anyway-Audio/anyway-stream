@@ -303,6 +303,49 @@ off the follower's time may be, by the Syncs and the Delay_Reqs; not in it: half
 of what one direction always takes longer than the other). Holdover starts after 3 s without
 a reading (the follower lost its lock or its leader).
 
+## Is it ready?
+
+`anyway ptp status` ([COMMAND.md](COMMAND.md#anyway-ptp-status)) says what a
+running `ptp sys` does, and why it is not ready. A service that needs the time of
+day can wait for it:
+
+    anyway ptp status --for time-of-day --wait 300
+
+With software stamps it can take some minutes until the computer's clock is held
+closely enough, and on a busy computer it may never be: in our network namespaces
+it took 70 to 170 s, and in some runs it had not in 300 s. What it says then is
+`time_settling`, and after 300 s `time_not_settled`.
+
+It answers **ready for the time of day** only while all of this holds:
+
+* this program steers (never with `--observe`, never beside another program with
+  `--alongside`), and it tells the kernel "synchronised" ([above](#what-the-kernel-is-told)):
+  the leader calls its time traceable, on the PTP time scale, and says how far off
+  it may be. So a leader followed only by `--untraceable` is never ready;
+* TAI less UTC comes from `--utc-offset`, the leap-second file or the kernel, not
+  from the 37 built in here, and a figure that the leader marks as valid is the
+  same;
+* the leader was not 37 s, 36 s or decades off when this program started. That is
+  compared once, before the first step, and only if the kernel said then that the
+  computer's clock was kept to UTC: afterwards the leader would be compared with
+  itself. Each new leader is compared again, before it first sets the clock, if
+  the ones before it were right. **A leader that calls itself traceable and is 37 s off is still followed
+  at the start**, as the first step has no limit; it is said, and `ready` stays
+  no.
+
+If the computer did not know the time itself, as after a start without NTP, the
+date is not checked, and that is said: "yes, on the leader's word alone", with how
+far its clock was from the leader's time before it was set (`date_not_checked`).
+The exit status is 0 then. It is not ready only if the leader was 37 s or 36 s
+behind, within half a second: that is no chance, but which of the two is wrong is
+not known.
+
+"Ready" says that nothing known speaks against the time. It does not say that it
+is right.
+
+What changes is printed on standard error as well, as the notes are; the status
+line on standard output is as it was.
+
 ## Accuracy to expect
 
 **Not measured yet** on a wire with this program steering. What is known:

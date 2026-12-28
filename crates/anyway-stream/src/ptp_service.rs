@@ -135,6 +135,7 @@ use crate::ordinary_clock::{
     Timed, Transmit,
 };
 pub use crate::peer_delay::{DelayMechanism, PeerDelayStatus};
+use crate::ptp_condition::beside::HeardBeside;
 use crate::ptp_neighbour::{self, Neighbour};
 use crate::ptp_unicast::{UnicastConfig, UnicastServing, UnicastStatus};
 use crate::ring::Snapshot;
@@ -766,6 +767,12 @@ struct Shared {
     /// The counts of [`PtpService::receive_counts`] not held above.
     received: AtomicU64,
     malformed: AtomicU64,
+    /// What the system refused to send ([`Unsent`]).
+    unsent: Unsent,
+    version_1: AtomicU64,
+    /// The clocks heard in every domain, for [`crate::ptp_condition`]: the
+    /// receiving threads only try its lock.
+    beside: HeardBeside,
     other_domain: AtomicU64,
     not_for_us: AtomicU64,
     announces: AtomicU64,
@@ -795,6 +802,28 @@ struct Shared {
     another: AtomicU8,
 }
 
+/// How many of a clock's own messages in a row the system refused to send,
+/// on each port ([`Port::Event`], [`Port::General`]): a firewall that lets
+/// none out, no way to the network. What somebody else asked for is not
+/// counted. Atomics only.
+#[derive(Default)]
+struct Unsent([AtomicU32; 2]);
+
+impl Unsent {
+    fn note(&self, port: Port, sent: bool) {
+        let count = &self.0[port as usize];
+        if sent {
+            count.store(0, Ordering::Relaxed);
+        } else {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn in_a_row(&self) -> [u32; 2] {
+        [Port::Event, Port::General].map(|port| self.0[port as usize].load(Ordering::Relaxed))
+    }
+}
+
 /// Why a `PtpService` last refused a message it received
 /// ([`ReceiveCounts::last_refusal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -814,6 +843,9 @@ pub enum Refusal {
     /// Not for a clock like this one (another transportSpecific, or from an
     /// alternate timeTransmitter).
     NotForUs,
+    /// Of PTP version 1, which Dante devices use among themselves on the
+    /// same group and ports.
+    Version1,
 }
 
 impl Refusal {
@@ -825,6 +857,7 @@ impl Refusal {
             Refusal::Malformed => 4,
             Refusal::OtherDomain => 5,
             Refusal::NotForUs => 6,
+            Refusal::Version1 => 7,
         }
     }
 
@@ -836,6 +869,7 @@ impl Refusal {
             4 => Refusal::Malformed,
             5 => Refusal::OtherDomain,
             6 => Refusal::NotForUs,
+            7 => Refusal::Version1,
             _ => return None,
         })
     }
@@ -849,6 +883,7 @@ impl Refusal {
             Refusal::Malformed => "not a readable PTP message",
             Refusal::OtherDomain => "for another PTP domain",
             Refusal::NotForUs => "not for this kind of clock",
+            Refusal::Version1 => "of PTP version 1",
         }
     }
 }
@@ -861,8 +896,8 @@ impl Refusal {
 pub struct ReceiveCounts {
     /// Datagrams read on the two PTP ports, before any check. Each is
     /// counted once more in exactly one of `off_link_discarded`,
-    /// `stale_read`, `malformed`, `other_domain`, `not_for_us` and
-    /// `accepted`; so at rest `received` is their sum. A snapshot taken
+    /// `stale_read`, `malformed`, `version_1`, `other_domain`, `not_for_us`
+    /// and `accepted`; so at rest `received` is their sum. A snapshot taken
     /// while messages come in may show `received` ahead of the sum by the
     /// messages in flight (at most one per receiving thread).
     pub received: u64,
@@ -880,6 +915,10 @@ pub struct ReceiveCounts {
     pub stale_discarded: u64,
     /// Heard, but not a message this library can read.
     pub malformed: u64,
+    /// Heard, of PTP version 1, which this library does not follow: Dante
+    /// devices use it among themselves. Counted in `malformed` up to
+    /// 0.1.0-beta.17.
+    pub version_1: u64,
     /// Heard, for another domain than the service's.
     pub other_domain: u64,
     /// Heard, but not for this kind of clock ([`Refusal::NotForUs`]).
@@ -917,6 +956,12 @@ impl Shared {
     /// makes first: either one refusal or `accepted`, once. Atomics only.
     fn classify(&self, message: &[u8]) {
         let (header, parsed) = match ptp::parse(message) {
+            Err(ptp::PtpError::UnsupportedVersion(1)) => {
+                self.version_1.fetch_add(1, Ordering::Relaxed);
+                self.refuse(Refusal::Version1);
+                self.beside.hear_version_1(local_now_ns());
+                return;
+            }
             Err(_) => {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
                 self.refuse(Refusal::Malformed);
@@ -924,16 +969,20 @@ impl Shared {
             }
             Ok((header, parsed)) => (header, parsed),
         };
+        let own = u64::from_be_bytes(header.source.clock.0);
+        let ours = own != 0 && own == self.own_clock.load(Ordering::Relaxed);
+        let not_for_us = crate::follower::not_for_us(message, &header);
+        if !ours && !not_for_us {
+            self.beside.hear(&header, &parsed, local_now_ns);
+        }
         if header.domain != self.domain {
             self.other_domain.fetch_add(1, Ordering::Relaxed);
             self.refuse(Refusal::OtherDomain);
-        } else if crate::follower::not_for_us(message, &header) {
+        } else if not_for_us {
             self.not_for_us.fetch_add(1, Ordering::Relaxed);
             self.refuse(Refusal::NotForUs);
         } else {
             self.accepted.fetch_add(1, Ordering::Relaxed);
-            let own = u64::from_be_bytes(header.source.clock.0);
-            let ours = own != 0 && own == self.own_clock.load(Ordering::Relaxed);
             let counter = match parsed {
                 ptp::Message::Announce(_) if ours => &self.own_announces,
                 ptp::Message::Announce(_) => &self.announces,
@@ -1159,6 +1208,9 @@ impl Shared {
             group_heard: [AtomicI64::new(0), AtomicI64::new(0)],
             received: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
+            unsent: Unsent::default(),
+            version_1: AtomicU64::new(0),
+            beside: HeardBeside::default(),
             other_domain: AtomicU64::new(0),
             not_for_us: AtomicU64::new(0),
             announces: AtomicU64::new(0),
@@ -1341,6 +1393,11 @@ pub struct PtpService {
     stop: Arc<AtomicBool>,
     kernel_timestamps: bool,
     domain: u8,
+    /// The address it was started on, whether it was started to lead
+    /// ([`Serve::Prefer`]), and when (local time).
+    interface: Ipv4Addr,
+    asked_to_lead: bool,
+    started_ns: i64,
     /// See [`PtpConfig::on_link_only`]: a [`LeadingPort`] keeps to it too.
     on_link_only: bool,
     /// See [`Plan::refused`].
@@ -1941,6 +1998,7 @@ impl Sockets {
                     let mut keys = recover(&hardware.keys);
                     let (sent, before, after) =
                         clock.departures.time(|| socket.send_to(&bytes, to));
+                    clock.unsent.note(Port::Event, sent.is_ok());
                     if sent.is_err() {
                         continue;
                     }
@@ -1993,10 +2051,14 @@ impl Sockets {
                 }
                 if transmit.port == Port::General {
                     // Not timed.
-                    let _ = self.send_general(&bytes, to);
+                    let sent = self.send_general(&bytes, to);
+                    if reply_to.is_none() {
+                        clock.unsent.note(Port::General, sent.is_ok());
+                    }
                     continue;
                 }
                 let sent = clock.departures.send(socket, || socket.send_to(&bytes, to));
+                clock.unsent.note(Port::Event, sent.is_ok());
                 if let (Ok(departure), Some(report)) = (sent, transmit.report) {
                     next.extend(clock.left(report, departure));
                 }
@@ -2240,6 +2302,7 @@ impl PtpService {
         let mut service = Self::launch(interface, plan, PTP_NETWORK, sleep::monitor())?;
         service.identity_this_run_only = stands_in;
         service.identity_claim = claim;
+        service.asked_to_lead = options.grandmaster;
         Ok(service)
     }
 
@@ -2336,6 +2399,7 @@ impl PtpService {
         let mut service = Self::launch(interface, plan, network, monitor)?;
         service.identity_this_run_only = stands_in;
         service.identity_claim = claim;
+        service.asked_to_lead = matches!(config.serve, Serve::Prefer { .. });
         Ok(service)
     }
 
@@ -2614,6 +2678,9 @@ impl PtpService {
             stop,
             kernel_timestamps,
             domain: config.domain,
+            interface,
+            asked_to_lead: false,
+            started_ns: local_now_ns(),
             on_link_only: plan.on_link_only,
             refused: plan.refused,
             link: plan.link,
@@ -2816,6 +2883,7 @@ impl PtpService {
             arrivals_unchecked: c.unchecked.load(Ordering::Relaxed),
             stale_discarded: c.discarded.load(Ordering::Relaxed),
             malformed: c.malformed.load(Ordering::Relaxed),
+            version_1: l(&c.version_1),
             other_domain: c.other_domain.load(Ordering::Relaxed),
             not_for_us: c.not_for_us.load(Ordering::Relaxed),
             announces_heard: c.announces.load(Ordering::Relaxed),
@@ -2971,10 +3039,8 @@ impl PtpService {
     pub fn timestamping(&self) -> Timestamping {
         if self.clock.hardware.is_some() {
             Timestamping::Hardware
-        } else if self.kernel_timestamps {
-            Timestamping::Kernel
         } else {
-            Timestamping::Software
+            self.soft_stamps()
         }
     }
 
@@ -3080,6 +3146,64 @@ impl PtpService {
         old_form_warning(&list)
     }
 
+    /// The address of the interface it was started on.
+    pub fn interface(&self) -> Ipv4Addr {
+        self.interface
+    }
+
+    /// What this clock's condition is judged by, read in one go; what listens
+    /// beside it is added by [`crate::ptp_condition::Watch`]. Takes the
+    /// clock's lock for a moment, as [`PtpService::status`] does.
+    pub(crate) fn facts(&self, interface: String) -> crate::ptp_condition::Facts {
+        let status = self.status();
+        let now_ns = local_now_ns();
+        let (slewing, delay_age_ns, long_way_ns) = recover(&self.clock.clock).way_there(now_ns);
+        let lock = crate::ptp_condition::Lock::of(status.follower.state);
+        let given = self.clock().filter(|_| status.role == Role::Follower);
+        let card = self.hardware_status();
+        let here = net::tai_offset();
+        crate::ptp_condition::Facts {
+            now_ns,
+            started_ns: self.started_ns,
+            interface,
+            domain: self.domain,
+            unicast: self.unicast_status(),
+            away: self.interface_away(),
+            asked_to_lead: self.asked_to_lead,
+            lock,
+            off_ns: None,
+            slewing,
+            delay_age_ns,
+            long_way_ns,
+            stamps: match &card {
+                Some(card) if !card.fallen_back => Timestamping::Hardware,
+                _ => self.soft_stamps(),
+            },
+            card_fell_back: card.is_some_and(|card| card.fallen_back),
+            card_fails: card.is_some_and(|card| card.failing),
+            around: self.clock.beside.around(),
+            peers_heard: Default::default(),
+            unsent: self.clock.unsent.in_a_row(),
+            link_up: None,
+            ethernet: Default::default(),
+            ethernet_look: Default::default(),
+            leaders_time_ns: given.map(|model| model.ptp_ns(now_ns)),
+            difference: None,
+            utc_offset_here: here.known.then_some(here.seconds.into()),
+            sys: None,
+            status,
+        }
+    }
+
+    /// What stamps the messages when the network card does not.
+    fn soft_stamps(&self) -> Timestamping {
+        if self.kernel_timestamps {
+            Timestamping::Kernel
+        } else {
+            Timestamping::Software
+        }
+    }
+
     /// The PTP domain this clock follows (or serves), as it was started.
     pub fn domain(&self) -> u8 {
         self.domain
@@ -3103,6 +3227,9 @@ impl PtpService {
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            interface: Ipv4Addr::LOCALHOST,
+            asked_to_lead: false,
+            started_ns: local_now_ns(),
             on_link_only: false,
             domain,
             refused: None,
@@ -3723,6 +3850,9 @@ mod tests {
             clock: shared,
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            interface: Ipv4Addr::LOCALHOST,
+            asked_to_lead: false,
+            started_ns: local_now_ns(),
             on_link_only: false,
             domain: 0,
             refused: None,
@@ -4498,6 +4628,9 @@ mod tests {
             )),
             stop: Arc::new(AtomicBool::new(true)),
             kernel_timestamps: false,
+            interface: Ipv4Addr::LOCALHOST,
+            asked_to_lead: false,
+            started_ns: local_now_ns(),
             on_link_only: false,
             domain: plan.clock.domain,
             refused: plan.refused,

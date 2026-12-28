@@ -236,10 +236,12 @@ mod linux {
     use anyway_stream::phc_tools::ptp_sys::{PtpSysStatus, Trust};
     use anyway_stream::phc_tools::run::{self, PtpSysOptions};
     use anyway_stream::phc_tools::Action;
+    use anyway_stream::ptp_condition::Purpose;
     use anyway_stream::ptp_service::PtpConfig;
 
     use super::PtpSysArgs;
     use crate::phc::linux::{opt, seconds, servo};
+    use crate::ptp_status::Reporter;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -284,11 +286,27 @@ mod linux {
             }
         );
         let start = Instant::now();
-        let end = run::run_ptp_sys(
+        // Told what is known after each update; its thread writes it for
+        // `anyway ptp status`, and what changes is said here as the notes are.
+        let mut reporter = None;
+        let end = run::run_ptp_sys_watched(
             &o,
             stop,
             |s| println!("{}", line(start.elapsed().as_secs_f64(), s)),
             |n| eprintln!("note: {n}"),
+            |service, sys| {
+                let purpose = if sys.steers {
+                    Purpose::TimeOfDay
+                } else {
+                    Purpose::Audio
+                };
+                let reporter =
+                    reporter.get_or_insert_with(|| Reporter::start("ptp sys", purpose, service));
+                reporter.tell(sys);
+                for line in reporter.lines() {
+                    eprintln!("{line}");
+                }
+            },
         )?;
         println!("end {}", line(start.elapsed().as_secs_f64(), &end));
         Ok(())

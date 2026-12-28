@@ -64,6 +64,45 @@ under them and stay as written.
   `HardwareRefusal::ArrivalsUnstamped`, `ArrivalsNotPermitted` and
   `DeparturesUnstamped`. Additive.
 
+### Added: `anyway ptp status`: is the clock ready, and why not
+
+(`anyway-stream`, `anyway-cli`.) What a clock does on the wire, whom it follows
+and when it locks is as before.
+
+- **`anyway ptp status`** says in plain words what the PTP clocks of Anyway on
+  this computer are doing, whether they are ready for audio or for the time of
+  day, what stops them and what to do. `--wait 60` waits until ready, so that a
+  script or a service can start after the clock. Exit status 0 ready, 3 not, 1
+  when none runs. `--json`, `--metrics` and `--watch` for programs. See
+  `docs/COMMAND.md`.
+- It says "locked" only where the clock does, and that agreement with a leader is
+  not accuracy. Where it is not known why a clock is not ready, it says that, and
+  not "wait" for ever.
+- Not ready: a clock that leads while its cable is out or the system refuses what
+  it sends; one that follows by a way it has not measured for 128 s, or not since
+  the time or the way changed; one whose process has ended.
+- Named now, and not before: devices in another PTP domain, also while this
+  computer leads because it heard nobody in its own; delay requests that are no
+  longer answered while the clock stays locked on the old delay; peer to peer
+  against end to end; two clocks that both lead; only PTP version 1, PTP straight
+  over Ethernet, or gPTP; Syncs without the Follow_Up they promise; a clock that is
+  heard and cannot be followed; a leader that is 37 s or 36 s behind, or stands in
+  1970; and with `ptp sys` that the leader's date was not checked, where the
+  computer did not know the time itself.
+- `anyway ptp` prints the same, on standard output, when it changes, and
+  `anyway ptp sys` on standard error. Their other lines are as they were.
+- `anyway doctor` names PTP version 1, PTP straight over Ethernet, gPTP and a
+  clock that never announces in the same words. With root it looks for PTP
+  straight over Ethernet.
+- In the library: the module `ptp_condition` (`Watch`, `Condition`, `Reason`),
+  `phc_tools::run::run_ptp_sys_watched` and `PtpService::interface`.
+  `ptp_service::ReceiveCounts` has `version_1`: messages of PTP version 1 are
+  counted there and no longer in `malformed`.
+- Tried in network namespaces on one computer, against linuxptp's ptp4l and a
+  sender with one planted fault at a time (`scripts/ptp-status-lab.py`). Not
+  tried: real cards, switches and Dante devices, Wi-Fi, a Mac or Windows clock,
+  and `ptp sys` steering a real clock (it steered a pretended one).
+
 ### Added: `anyway doctor` says what the network card does with PTP's stamps
 
 - A new check, `stamps`: whether the card stamps PTP packets going out and
