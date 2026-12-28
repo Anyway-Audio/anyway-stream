@@ -146,6 +146,31 @@ fn a_wrong_domain_while_leading_reads_as_the_design_has_it() {
     assert_eq!(args(&[]).exit(&clock), 3);
 }
 
+/// Ready, and nobody could check the date: no plain "yes".
+#[test]
+fn a_date_that_was_not_checked_stands_beside_the_yes() {
+    let mut clock = good();
+    clock.purpose = "time_of_day".into();
+    clock.time_of_day = "yes".into();
+    clock.time_of_day_since_ns = clock.audio_since_ns;
+    let yes = "Ready for audio: yes. Ready for the time of day: yes";
+    let text = args(&[]).text(&[found(clock.clone())]);
+    assert!(text.contains(&format!("{yes}.")), "{text}");
+    let not_checked = Reason::DateNotChecked { by_ns: 5 * S };
+    clock.reasons = vec![reason(not_checked, "silent", "note")];
+    let clock = [found(clock)];
+    let text = args(&[]).text(&clock);
+    assert!(
+        text.contains(&format!("{yes}, on the leader's word alone.")),
+        "{text}"
+    );
+    assert!(
+        text.contains("- The leader's date was not checked"),
+        "{text}"
+    );
+    assert_eq!(args(&[]).exit(&clock), 0);
+}
+
 /// "Locked" is said of no other state, whatever else stands.
 #[test]
 fn only_a_locked_clock_is_called_locked() {

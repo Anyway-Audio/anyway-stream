@@ -824,6 +824,7 @@ pub(crate) fn judge(facts: &Facts, memory: &mut Memory) -> Condition {
         } else {
             Reason::TimeNotSettled {
                 seconds: whole_seconds(waited_ns),
+                off_ns: sys.and_then(|sys| sys.offset_ns),
             }
         });
     } else {

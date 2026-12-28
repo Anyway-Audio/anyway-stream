@@ -199,6 +199,7 @@ pub enum Reason {
     TimeSettling,
     TimeNotSettled {
         seconds: u32,
+        off_ns: Option<i64>,
     },
     DateNotChecked {
         by_ns: i64,
@@ -591,7 +592,15 @@ impl Reason {
                  how right this computer's clock is, is not known."
                 .into(),
             Reason::TimeSettling => "This computer's clock is still being set.".into(),
-            Reason::TimeNotSettled { seconds } => format!(
+            Reason::TimeNotSettled {
+                seconds,
+                off_ns: Some(off_ns),
+            } => format!(
+                "This computer's clock is still not held close enough to the leader after \
+                 {seconds} s. At the last look it was {} off. Why is not known here.",
+                span(*off_ns)
+            ),
+            Reason::TimeNotSettled { seconds, .. } => format!(
                 "This computer's clock is still not set after {seconds} s. Why is not known here."
             ),
             Reason::DateNotChecked { by_ns } => {
@@ -824,7 +833,8 @@ impl Reason {
             Reason::AccuracyNotSaid => "Look at the leader's settings for its accuracy.".into(),
             Reason::TimeSettling => "Wait. It can take some minutes.".into(),
             Reason::TimeNotSettled { .. } => "Look at the lines of ptp sys itself: state and \
-                 offset_ns. If the offset does not get smaller, start it again."
+                 offset_ns. If the offset goes up and down, the network or this computer is too \
+                 busy, or the card does not stamp. If it only grows, start ptp sys again."
                 .into(),
             Reason::DateNotChecked { by_ns } => match super::behind_by_the_leap_seconds(*by_ns) {
                 Some(_) => "Compare this computer's clock with a watch. If it is wrong by \
@@ -921,9 +931,11 @@ impl Reason {
             }
             Reason::Noisy { ms } => vec![("ms", number(*ms))],
             Reason::Gathering { count } => vec![("count", number(*count as f64))],
-            Reason::StillListening { seconds } | Reason::TimeNotSettled { seconds } => {
-                vec![("seconds", number((*seconds).into()))]
-            }
+            Reason::StillListening { seconds } => vec![("seconds", number((*seconds).into()))],
+            Reason::TimeNotSettled { seconds, off_ns } => vec![
+                ("seconds", number((*seconds).into())),
+                ("us", Field::Number(off_ns.map(|ns| ns as f64 / 1e3))),
+            ],
             Reason::NotKnownWhy { seconds, count, .. } => vec![
                 ("seconds", number((*seconds).into())),
                 ("count", number(*count as f64)),
@@ -1091,7 +1103,14 @@ impl Reason {
             Reason::UtcOffsetNotKnown,
             Reason::AccuracyNotSaid,
             Reason::TimeSettling,
-            Reason::TimeNotSettled { seconds: 400 },
+            Reason::TimeNotSettled {
+                seconds: 400,
+                off_ns: Some(-9_000),
+            },
+            Reason::TimeNotSettled {
+                seconds: 400,
+                off_ns: None,
+            },
             Reason::DateNotChecked {
                 by_ns: -5_000_000_000,
             },

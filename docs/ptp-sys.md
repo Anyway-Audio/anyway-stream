@@ -309,7 +309,9 @@ day can wait for it:
     anyway ptp status --for time-of-day --wait 300
 
 With software stamps it can take some minutes until the computer's clock is held
-closely enough: 70 to 120 s and more in our network namespaces.
+closely enough, and on a busy computer it may never be: in our network namespaces
+it took 70 to 170 s, and in some runs it had not in 300 s. What it says then is
+`time_settling`, and after 300 s `time_not_settled`.
 
 It answers **ready for the time of day** only while all of this holds:
 
