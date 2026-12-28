@@ -4577,6 +4577,14 @@ impl Follower {
         Some((error_ns + self.left_ns().abs()).ceil() as i64)
     }
 
+    /// The part of [`Status::time_error_ns`] that the messages show; the rest is
+    /// what may have moved unseen since the way was last measured.
+    pub(crate) fn seen_error_ns(&self) -> Option<i64> {
+        let unseen_ns = self.way_error_ns().1.ceil() as i64;
+        self.time_error_ns()
+            .map(|all| all.saturating_sub(unseen_ns))
+    }
+
     /// A snapshot of what the follower knows now, for display and logging.
     pub fn status(&self) -> Status {
         let state = match &self.leader {

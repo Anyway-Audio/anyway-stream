@@ -3712,6 +3712,12 @@ impl OrdinaryClock {
         Some(unicast.status(now_ns, self.followed(now_ns)))
     }
 
+    /// How far off the time followed is by what the messages show
+    /// ([`crate::follower::Follower::seen_error_ns`]).
+    pub(crate) fn seen_error_ns(&self) -> Option<i64> {
+        self.follower.seen_error_ns()
+    }
+
     /// What a clock's condition is judged by beside its status
     /// ([`crate::ptp_condition`]): whether the time given is still on its way
     /// to the leader's, how old the last path delay is, and the last one

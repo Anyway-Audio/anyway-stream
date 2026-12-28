@@ -64,6 +64,7 @@ fn locked() -> Facts {
         asked_to_lead: false,
         lock: Lock::Locked,
         off_ns: None,
+        seen_off_ns: None,
         slewing: false,
         delay_age_ns: Some(S / 2),
         long_way_ns: None,
@@ -680,6 +681,26 @@ fn an_unsure_clock_is_ready_for_audio_as_long_as_the_sound_does_not_mind() {
         };
         assert_eq!(said, ["leader_moves"]);
     }
+    // Nobody says how long the way takes any more: that is said, with its own
+    // bound, and not that the leader moves. Unless the Syncs show that.
+    facts.off_ns = Some(1_700_000);
+    for (age_s, seen_ns, ready, why) in [
+        (100, 60_000, Ready::Yes, vec!["delay_old"]),
+        (130, 60_000, Ready::No, vec!["delay_old"]),
+        (100, 1_200_000, Ready::No, vec!["leader_moves"]),
+    ] {
+        facts.delay_age_ns = Some(age_s * S);
+        facts.seen_off_ns = Some(seen_ns);
+        let condition = after(&facts, 4);
+        assert_eq!(condition.audio, ready, "{age_s} s");
+        assert_eq!(condition.time_of_day, Ready::No);
+        let said = match ready {
+            Ready::Yes => notes(&condition),
+            _ => stops(&condition),
+        };
+        assert_eq!(said, why, "{age_s} s");
+    }
+    facts.delay_age_ns = Some(S / 2);
     // It becomes unsure and sure again while it runs: ready throughout.
     let mut memory = Memory::default();
     for look in 0..80 {
@@ -912,6 +933,7 @@ fn it_never_says_more_than_the_clock_does() {
             facts.slewing = one(random(20));
             facts.card_fails = one(random(40));
             facts.off_ns = Some(random(2_000_000) as i64);
+            facts.seen_off_ns = facts.off_ns.map(|off| off / 2);
             facts.status.step_held = one(random(40)).then_some(S);
             facts.status.follower.sync_count += random(9);
             facts.status.leader_syncs += random(9);
@@ -935,7 +957,9 @@ fn it_never_says_more_than_the_clock_does() {
                         assert!([State::Locked, State::Unsure, State::Leading]
                             .contains(&condition.state));
                         if condition.state == State::Unsure {
-                            assert!(purpose == Purpose::Audio && facts.off_ns <= Some(S / 1_000));
+                            assert!(
+                                purpose == Purpose::Audio && facts.seen_off_ns <= Some(S / 1_000)
+                            );
                         }
                         assert!(facts.link_up != Some(false));
                         if condition.state == State::Leading {

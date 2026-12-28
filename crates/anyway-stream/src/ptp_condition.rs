@@ -307,6 +307,9 @@ pub(crate) struct Facts {
     pub(crate) lock: Lock,
     /// How far off the time given may be, as far as the follower says.
     pub(crate) off_ns: Option<i64>,
+    /// The part of it that the messages show, and not only the time since the
+    /// way was measured.
+    pub(crate) seen_off_ns: Option<i64>,
     /// The time given is on its way to the leader's.
     pub(crate) slewing: bool,
     pub(crate) delay_age_ns: Option<i64>,
@@ -1392,9 +1395,16 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
             off_ns: facts.off_ns,
         };
         // Within that, audio goes on as it does while locked. The time of day
-        // is another question.
-        let sounds = facts.off_ns.is_some_and(|off| off <= SOUND_OFF_NS);
-        let audio = if sounds { Level::Note } else { Level::Stops };
+        // is another question. While nobody says how long the way takes, more
+        // and more is possible that nothing shows: that it is not measured is
+        // the cause, is said, and has its own bound.
+        let old = found.has("delay_old") || found.has("peer_unanswered");
+        let off_ns = if old { facts.seen_off_ns } else { facts.off_ns };
+        let audio = match off_ns {
+            Some(off) if off <= SOUND_OFF_NS && old => Level::Silent,
+            Some(off) if off <= SOUND_OFF_NS => Level::Note,
+            _ => Level::Stops,
+        };
         found.0.push((reason, audio, Level::Stops));
     }
     if follower.jitter_ns > NOISY_NS && follower.sync_count >= READY_SYNCS {
