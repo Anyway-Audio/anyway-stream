@@ -640,21 +640,31 @@ fn gone(written: &Written, age_ns: i64, boot: Option<&str>) -> bool {
         || (age_ns > SILENT_NS && !runs(written).unwrap_or(age_ns < FORGOTTEN_NS))
 }
 
+/// The clocks' files in `folder`. Listed a few times: a file that is put in
+/// place anew while the folder is read may be in none of one list's answers.
+fn files(folder: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let lists = (0..3).flat_map(|_| std::fs::read_dir(folder).into_iter().flatten());
+    lists
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("ptp-") && name.ends_with(".toml")
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
 /// Removes what this user's clocks left that were killed.
 fn sweep(folder: &Path) {
     let boot = boot();
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("ptp-") || !name.ends_with(".toml") {
-            continue;
-        }
-        let Some(written) = read(&entry.path(), None) else {
+    for path in files(folder) {
+        let Some(written) = read(&path, None) else {
             continue;
         };
         let age_ns = local_now_ns().saturating_sub(written.written_ns);
         if gone(&written, age_ns, boot.as_deref()) {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -671,16 +681,8 @@ pub(super) fn clocks(folders: &[PathBuf]) -> Vec<Found> {
         };
         #[cfg(not(unix))]
         let owner = None;
-        let Ok(entries) = std::fs::read_dir(folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if !name.starts_with("ptp-") || !name.ends_with(".toml") {
-                continue;
-            }
-            let Some(written) = read(&entry.path(), owner) else {
+        for path in files(folder) {
+            let Some(written) = read(&path, owner) else {
                 continue;
             };
             let age_ns = local_now_ns().saturating_sub(written.written_ns);
