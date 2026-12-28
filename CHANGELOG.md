@@ -33,7 +33,9 @@ question (up to 125 s) after its cable had been out for about a second or less.
   second after its link is up, a switch with a spanning tree for 30 s.
 - A link that comes and goes makes this start again once a second at most. A
   group that is heard is not left, and nothing is sent where the link stayed up.
-- `scripts/short-break.sh` measures it, in network namespaces.
+- Measured with 600 breaks of 5 to 1,500 ms on a Linux bridge that forgets: back
+  after 1.6 s at the latest; with a second listener it was up to 134 s, without one
+  3.0 s. `scripts/short-break.sh` measures it, in network namespaces.
 
 ### Added: `anyway doctor` says what the network card does with PTP's stamps
 
