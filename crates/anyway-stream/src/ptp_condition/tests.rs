@@ -638,7 +638,9 @@ fn a_way_measured_before_it_changed_is_not_ready() {
         now.status.leader_syncs += 2 * look as u64;
         now.delay_age_ns = Some(look * S / 4);
         now.status.generation = u64::from(look >= 20);
-        unready += u32::from(look > 20 && judge(&now, &mut memory).audio == Ready::Yes);
+        let ready = judge(&now, &mut memory).audio == Ready::Yes;
+        assert!(ready || look != 19);
+        unready += u32::from(look > 20 && ready);
     }
     assert_eq!(unready, 0);
     // Nor is it said at the same time that the old figure is good enough.
