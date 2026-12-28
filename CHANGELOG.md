@@ -269,6 +269,36 @@ without it nothing changes on the wire.
 - Tried among linuxptp 4.4 clocks in network namespaces on one computer. Not
   tried: real cards and switches, other makers' devices.
 
+### Added: one clock for several networks
+
+- `--lead-on` can be given more than once (`anyway-stream`, `anyway-cli`): one
+  computer follows the clock in one network and leads up to 8 others. All get
+  one time under one name, also while it is held after the clock is lost, and
+  step together. A pulled cable, a rival, a flood or a sending that hangs in one
+  network changes nothing in the others. Linux so far, software timestamps.
+- A question about a jump of the first network's clock is asked once, and one
+  yes is for all. A line for each network says what it gets.
+- Changed for one network too: when the first network's clock comes back worse
+  than it was *and* more than 1 ms away, or jumps for the third time within 10
+  minutes, a person is asked before the other networks follow. With
+  `--lead-unattended` they follow by themselves after 16 s, as they do after any
+  other jump. Until somebody answers, the networks led keep the last good time
+  together. But for these two cases one leading port sends byte for byte what it
+  did, where nobody is asked.
+- A question that stands is printed once an hour, not each time its figure moves
+  by 1 ms, and a yes counts while it drifts. A port that asks about a jump goes
+  on by itself when that jump is over. `Question::is_as_shown` says when a
+  question is to be shown again.
+- With standard input closed `anyway ptp --lead-on` says that nobody can answer.
+  An address that no interface has yet does not end it: that network is joined
+  when it is there. Another address in the same subnet ends nothing either.
+- In the library `PtpService::leads` has a line for each port and each question
+  once; `LeadConfig::unattended`, `Jump::doubt`. `LeadStatus::stands_still_ns`
+  names a port whose thread hangs.
+- Tried in simulation and among linuxptp clocks in network namespaces. Not
+  tried: real cards and switches, other makers' devices. Two of the networks
+  led that are one by a wrong cable are not recognised yet.
+
 ### Added: a look at the clocks of two networks
 
 For a computer that stands in two networks (`anyway-stream`, `anyway-cli`).

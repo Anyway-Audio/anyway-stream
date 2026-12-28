@@ -8,6 +8,8 @@
 use super::*;
 use crate::proto::ptp::{FOLLOW_UP, SYNC};
 
+mod several;
+
 const MS: i64 = 1_000_000;
 /// PTP time less local time at home.
 const HOME: i64 = 1_000_000 * S;
@@ -107,12 +109,24 @@ struct Out {
     path: Path,
 }
 
+/// The one leading port of a clock.
+fn alone(config: LeadConfig, clock: ClockIdentity, seed: u64, now: i64) -> Lead {
+    let core = Arc::new(Mutex::new(Core::new(&config, clock)));
+    let me = PortIdentity {
+        clock,
+        port: FIRST_PORT,
+    };
+    Lead::new(core, config, 110, 1, me, seed, now)
+}
+
 struct Sim {
     now: i64,
     lead: Lead,
     word: HomeWord,
     others: Vec<Other>,
     out: Vec<Out>,
+    /// The same as octets, and when.
+    raw: Vec<(i64, Vec<u8>)>,
 }
 
 fn leader(gm: u8, steps: u16) -> HomeLeader {
@@ -131,6 +145,7 @@ impl Sim {
     fn new(config: LeadConfig) -> Sim {
         let now = 1000 * S;
         let word = HomeWord {
+            number: 0,
             identity: ME,
             serving: false,
             time: None,
@@ -144,11 +159,11 @@ impl Sim {
             resumes: 0,
             spread_ns: 2_000,
             announced: None,
-            own_port_ns: None,
+            own_ports: Vec::new(),
             circle_ns: None,
             returns: 0,
         };
-        let mut lead = Lead::new(config, 110, 1, ME, 7, now);
+        let mut lead = alone(config, ME, 7, now);
         lead.foot(true, None, now);
         Sim {
             now,
@@ -156,6 +171,7 @@ impl Sim {
             word,
             others: Vec::new(),
             out: Vec::new(),
+            raw: Vec::new(),
         }
     }
 
@@ -224,6 +240,7 @@ impl Sim {
 
     /// Keeps a message, and holds it to what may be sent at all.
     fn keep(&mut self, bytes: &[u8]) {
+        self.raw.push((self.now, bytes.to_vec()));
         let state = self.lead.state;
         assert!(
             matches!(state, LeadState::Giving | LeadState::Holding),
@@ -332,7 +349,7 @@ impl Sim {
     }
 
     fn asks_first(&mut self) {
-        self.lead.config.comes_back = ComesBack::Ask;
+        lock(&self.lead.core).comes_back = ComesBack::Ask;
     }
 
     /// The jump a person is asked about, if that is what is asked.
@@ -580,7 +597,7 @@ fn h6_home_steps() {
 #[test]
 fn h6_home_steps_and_a_person_is_asked() {
     let mut sim = Sim::in_state(LeadState::Giving);
-    sim.lead.config.comes_back = ComesBack::Ask;
+    sim.asks_first();
     sim.home(leader(1, 0), HOME + 3 * S);
     sim.run(60 * S);
     assert_eq!(sim.state(), LeadState::Holding);
@@ -630,7 +647,7 @@ fn h7_home_holds_back_a_step() {
 fn h8_the_step_held_back_is_accepted() {
     // Also where jumps are asked about: the person has answered.
     let mut sim = Sim::in_state(LeadState::Giving);
-    sim.lead.config.comes_back = ComesBack::Ask;
+    sim.asks_first();
     sim.word.step_held = true;
     sim.run(5 * S);
     sim.accept_step(3 * S, HOME + 3 * S);
@@ -922,8 +939,7 @@ fn b4_two_that_begin_together_part() {
         let start = 1000 * S;
         // The second is up to 100 ms behind.
         let late = [0, (n % 11) as i64 * 10 * MS];
-        let mut leads =
-            [id(0x40), id(0x41)].map(|me| Lead::new(LeadConfig::default(), 110, 1, me, n, start));
+        let mut leads = [id(0x40), id(0x41)].map(|me| alone(LeadConfig::default(), me, n, start));
         let mut word = Sim::new(LeadConfig::default());
         word.home(leader(1, 0), HOME);
         let mut both = 0;
@@ -1036,7 +1052,7 @@ fn b9_the_clock_it_was_quiet_for_is_gone() {
     for (far, asks) in [(0, false), (3 * S, false), (3 * S, true)] {
         let mut sim = Sim::in_state(LeadState::Quiet);
         if asks {
-            sim.lead.config.comes_back = ComesBack::Ask;
+            sim.asks_first();
         }
         sim.others[0].ahead = HOME + far;
         sim.run(5 * S);
@@ -1066,7 +1082,7 @@ fn b9_the_clock_it_was_quiet_for_is_gone() {
 fn b10_both_cables_are_in_one_network() {
     // Three ways to tell: its Announce heard at home, home's heard here, and
     // home's leader heard here by the very same port.
-    let at_home = |sim: &mut Sim| sim.word.own_port_ns = Some(sim.now);
+    let at_home = |sim: &mut Sim| sim.word.own_ports = vec![(2, sim.now)];
     row("OOOOOOO", S, at_home);
     let leaders_port = || vec![Other::new(1, announce(1, 128, 6, 0x21, 0), HOME)];
     heard("OOOOQOO", 7 * S, leaders_port);
@@ -1217,7 +1233,7 @@ fn c4_the_cable_is_in_again_after_ten_minutes() {
     // The jump follows the join's choice: by itself.
     assert_eq!(sim.state(), LeadState::Giving);
     let mut sim = Sim::in_state(LeadState::Giving);
-    sim.lead.config.comes_back = ComesBack::Ask;
+    sim.asks_first();
     sim.others = vec![Other::device(HOME)];
     sim.run(5 * S);
     sim.lead.foot(false, None, sim.now);
@@ -1344,7 +1360,7 @@ fn m4_a_person_says_yes() {
     row("LLWGHQL", 20 * MS, Sim::yes);
     // It is no word on jumps to come.
     let mut sim = Sim::in_state(LeadState::Giving);
-    sim.lead.config.comes_back = ComesBack::Ask;
+    sim.asks_first();
     sim.yes();
     sim.home(leader(1, 0), HOME + S);
     sim.run(30 * S);
@@ -1359,7 +1375,7 @@ fn m5_a_person_says_not_now() {
     row("OOWGHQO", 20 * MS, not_now);
     // About a jump at home: the question stays, and so does the time.
     let mut sim = Sim::in_state(LeadState::Giving);
-    sim.lead.config.comes_back = ComesBack::Ask;
+    sim.asks_first();
     sim.home(leader(1, 0), HOME + S);
     sim.run(20 * S);
     not_now(&mut sim);
@@ -1437,7 +1453,7 @@ fn a_jump_that_waits_goes_on_waiting_through_a_short_break_of_the_cable() {
         if refused {
             sim.lead.foot(true, Some(LeadRefusal::OtherSubnet), sim.now);
         } else {
-            sim.word.own_port_ns = Some(sim.now);
+            sim.word.own_ports = vec![(2, sim.now)];
         }
         sim.run(S);
         assert_eq!(sim.state(), LeadState::Off);
@@ -1474,7 +1490,7 @@ fn a_jump_that_is_not_known_is_asked_about_too() {
                 comes_back: ComesBack::Ask,
                 ..LeadConfig::default()
             };
-            sim.lead = Lead::new(config, 110, 1, ME, 8, sim.now);
+            sim.lead = alone(config, ME, 8, sim.now);
             sim.lead.foot(true, None, sim.now);
         }
         sim.run(60 * S);
@@ -1842,6 +1858,38 @@ fn random_orders_of_events_never_put_a_name_on_another_time() {
             }
         }
     }
+}
+
+/// What a port sends, and when, while random things befall it.
+fn random_run(seed: u64, config: LeadConfig) -> Vec<(i64, Vec<u8>)> {
+    let mut random = mix(seed ^ 0x966d_95a9);
+    let mut draw = |n: u64| {
+        random = mix(random);
+        random % n
+    };
+    let mut sim = Sim::new(config);
+    for _ in 0..25 {
+        match draw(14) {
+            0..=4 => sim.home(
+                leader(1 + draw(2) as u8, draw(3) as u16),
+                HOME + draw(3) as i64 * S + draw(2_000) as i64,
+            ),
+            5 => sim.home_lost(),
+            6 => sim.word.step_held = sim.word.time.is_some() && draw(2) == 0,
+            7 => sim.others.push(Other::device(HOME + draw(2) as i64 * S)),
+            8 => sim.others.push(Other::better(HOME)),
+            9 => sim.others.clear(),
+            10 => sim.lead.foot(draw(3) != 0, None, sim.now),
+            11 => sim.yes(),
+            12 => {
+                sim.word.resumes += 1;
+                sim.word.time = None;
+            }
+            _ => sim.word.circle_ns = Some(sim.now),
+        }
+        sim.run(20 * MS + draw(20_000) as i64 * MS);
+    }
+    sim.raw
 }
 
 #[test]

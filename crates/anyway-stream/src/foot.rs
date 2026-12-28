@@ -44,21 +44,29 @@ impl Foot {
     /// The interface that holds `address` now. Fails with
     /// [`io::ErrorKind::NotFound`] when none does.
     pub fn at(address: Ipv4Addr) -> io::Result<Foot> {
-        if_addrs::get_if_addrs()?
+        Foot::all()?
             .into_iter()
-            .find_map(|interface| match interface.addr {
-                if_addrs::IfAddr::V4(v4) if v4.ip == address => Some(Foot {
-                    address,
-                    netmask: v4.netmask,
-                    index: interface.index?,
-                    name: interface.name,
-                }),
-                _ => None,
-            })
+            .find(|foot| foot.address == address)
             .ok_or_else(|| {
                 let message = format!("no interface has the address {address}");
                 io::Error::new(io::ErrorKind::NotFound, message)
             })
+    }
+
+    /// All this computer has now, one for each address. It may wait for the
+    /// system, which lists no interface while a driver holds it up.
+    pub(crate) fn all() -> io::Result<Vec<Foot>> {
+        let one = |interface: if_addrs::Interface| match interface.addr {
+            if_addrs::IfAddr::V4(v4) => Some(Foot {
+                address: v4.ip,
+                netmask: v4.netmask,
+                index: interface.index?,
+                name: interface.name,
+            }),
+            if_addrs::IfAddr::V6(_) => None,
+        };
+        let all = if_addrs::get_if_addrs()?;
+        Ok(all.into_iter().filter_map(one).collect())
     }
 
     /// Whether `address` is on this foot's subnet.
@@ -71,6 +79,18 @@ impl Foot {
     /// the two networks apart, and they cannot be joined.
     pub fn same_subnet(&self, other: &Foot) -> bool {
         self.holds(other.address) || other.holds(self.address)
+    }
+
+    /// Which of `feet`, those there are now, is this one: the one with its
+    /// address, or if none has it the one on the same interface in the same
+    /// subnet, as when a DHCP server gave another address there.
+    pub(crate) fn among(&self, feet: &[Foot]) -> Option<Foot> {
+        let same = |foot: &&Foot| foot.address == self.address;
+        let subnet = |foot: &Foot| (foot.address & foot.netmask, foot.netmask);
+        let moved = |foot: &&Foot| foot.name == self.name && subnet(foot) == subnet(self);
+        let mut found = feet.iter().find(same);
+        found = found.or_else(|| feet.iter().find(moved));
+        found.cloned()
     }
 
     /// The kind of link it is on.
@@ -151,6 +171,20 @@ impl Foot {
         let warning = net::configure_sending(&socket, self.address, 1, dscp)?;
         socket.set_ttl_v4(1)?;
         Ok(warning)
+    }
+
+    /// Sends a datagram now or not at all: an interface that takes nothing
+    /// more fails with [`io::ErrorKind::WouldBlock`] and keeps nobody waiting.
+    pub(crate) fn send_now(
+        socket: &UdpSocket,
+        bytes: &[u8],
+        to: SocketAddrV4,
+    ) -> io::Result<usize> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = libc::MSG_DONTWAIT;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0;
+        SockRef::from(socket).send_to_with_flags(bytes, &SockAddr::from(to), flags)
     }
 
     /// What the system says of this interface now.
@@ -244,6 +278,21 @@ mod tests {
         assert!(!a.same_subnet(&foot([198, 51, 100, 5], [255, 255, 255, 0])));
         // A netmask of 0.0.0.0 says nothing of the link.
         assert!(!foot([192, 0, 2, 5], [0; 4]).holds(Ipv4Addr::new(192, 0, 2, 6)));
+    }
+
+    #[test]
+    fn another_address_in_its_subnet_is_the_same_foot() {
+        let was = foot([192, 0, 2, 5], [255, 255, 255, 0]);
+        let moved = foot([192, 0, 2, 77], [255, 255, 255, 0]);
+        let elsewhere = foot([198, 51, 100, 5], [255, 255, 255, 0]);
+        let mut other = foot([192, 0, 2, 78], [255, 255, 255, 0]);
+        other.name = "net-b".to_string();
+        let all = [other.clone(), elsewhere.clone(), moved.clone()];
+        assert_eq!(was.among(&all), Some(moved.clone()));
+        assert_eq!(was.among(&[moved, was.clone()]), Some(was.clone()));
+        // A part of it is another subnet.
+        let part = foot([192, 0, 2, 130], [255, 255, 255, 128]);
+        assert_eq!(was.among(&[other, elsewhere, part]), None);
     }
 
     #[test]

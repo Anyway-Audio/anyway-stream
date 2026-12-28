@@ -62,8 +62,9 @@ What Anyway Stream bounds:
     second hold back that machine's own requests. List only what you need.
   - In their own names, strangers beyond the link get no answer and take
     nothing from anybody.
-- A clock that gives its time to a second network (`--lead-on`, off by
-  default) hears nothing there that could change the time here. Anybody
+- A clock that gives its time to other networks (`--lead-on`, off by
+  default; what is said here holds for each of them, and what somebody does
+  in one changes nothing in the others) hears nothing there that could change the time here. Anybody
   *there* can stop it, as PTP proves no name. Quiet for as long as it goes on:
   a forged better clock with Syncs, or another time in the name of the clock
   here. Off, and back by itself some seconds after the last: a copy of the

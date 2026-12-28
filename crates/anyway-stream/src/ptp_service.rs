@@ -151,7 +151,7 @@ mod by_address;
 mod leading;
 
 use by_address::ByAddress;
-pub use leading::{LeadingPort, Side};
+pub use leading::{LeadLine, LeadQuestion, LeadingPort, LeadsStatus, Side};
 
 /// How often the sending thread looks for work at least: time-outs, a new
 /// role, a sleep, the interface. What it sends on time it wakes for
@@ -1426,6 +1426,8 @@ pub struct PtpService {
     advertised: Option<Advertised>,
     /// The sockets of a clock that follows by address.
     by_address: Option<Arc<ByAddress>>,
+    /// Its ports in other networks: [`PtpService::lead_on`].
+    leads: Arc<leading::Leads>,
 }
 
 /// How a clock describes itself to the best timeTransmitter clock algorithm when it
@@ -2752,6 +2754,7 @@ impl PtpService {
             on_link_warning,
             advertised: Advertised::of(&config),
             by_address,
+            leads: Arc::default(),
         })
     }
 
@@ -3373,6 +3376,7 @@ impl PtpService {
             on_link_warning: None,
             advertised: None,
             by_address: None,
+            leads: Arc::default(),
         }
     }
 }
@@ -3996,6 +4000,7 @@ mod tests {
             on_link_warning: None,
             advertised: None,
             by_address: None,
+            leads: Arc::default(),
         };
         let _ = service.status();
         // Updates through the lock carry on too.
@@ -4816,6 +4821,7 @@ mod tests {
             on_link_warning: None,
             advertised: None,
             by_address: None,
+            leads: Arc::default(),
         }
     }
 

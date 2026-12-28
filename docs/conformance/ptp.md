@@ -238,22 +238,22 @@ Answered for `--ptp-profile 1588-e2e` (I.3) and `1588-p2p` (I.4). Without that f
 | 16.1.3-b | A renewal is at least as generous as what is left | should | Yes | Yes | test `a_neighbour_is_served_without_being_listed_and_nothing_leaves_the_link` | **300 s at most at a time; for a machine that is not listed 10 s at first, then 60 s** |
 | 16.1.1-i | A cancel is sent again until it is acknowledged, or as often as the implementation has it | should | Yes | Yes | test `leaving_gives_everything_back_once`; test `a_withdrawal_is_sent_three_times_at_most_and_no_more_time_with_it` | **3 times at most, 1 s apart; on leaving, once** |
 
-### 9.2.2.2, 9.3, 16.2 A port that leads another network (`--lead-on`, off unless asked for, refused under strict)
+### 9.2.2.2, 9.3, 16.2 Ports that lead other networks (`--lead-on`, off unless asked for, refused under strict)
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 7.5.2.3-b | Its port number | information | - | - |  | **2, under the clock identity of the port that follows** |
+| 7.5.2.3-b | Their port numbers | information | - | - |  | **from 2 on, one for each network led (up to 8), under the clock identity of the port that follows; never another port's while the clock runs** |
 | 9.2.2.2-a | Is it a timeTransmitterOnly port | information | - | - |  | **no: it never follows, but it listens, and is quiet while a better clock, or another with the same grandmaster, gives time there** |
 | 9.3.3-b | What it weighs | information | - | - |  | **a better clock counts when it announces and sends Syncs: one that sends none is said and not obeyed, which departs from 9.3.3. While it is not giving time itself it is quiet for an equal clock too** |
 | 9.3.5-b | What it announces of the grandmaster | information | - | - |  | **what its leader does, one step more, but for clockAccuracy: that is the worse of the grandmaster's and its own part's, never better than within 1 ms, which departs from 9.3.5. While its source is lost, has sent no Sync for over 4 s (5 s where it states one Sync in 2 s, at most 10 s while another clock there announces itself), is in doubt or has jumped, it says its own name, class 248, accuracy unknown** |
 | 9.3.2.5-c | Steps from the grandmaster | information | - | - |  | **it leaves the grandmaster's name at 8 steps, or on a rise of 2 within 3 s, for 10 s** |
 | 7.7.2-b | Its delay mechanism, intervals and management | information | - | - |  | **end to end only, whatever the first port uses; an Announce every second and 8 Syncs a second, not configurable; no answer to Pdelay_Req or to management messages** |
-| 9.5.2.3-a | Both ports in one network | information | - | - |  | **the second goes off, whichever is the lower; a new look after 10 s without a sign. Only that they hear the same leader's port tells on Linux, which drops what bears one of the computer's own addresses** |
+| 9.5.2.3-a | Both ports in one network | information | - | - |  | **the one that leads goes off, whichever is the lower; a new look after 10 s without a sign. Only that they hear the same leader's port tells on Linux, which drops what bears one of the computer's own addresses** |
 | 16.2-a | Path trace | information | - | - |  | **its Announces carry the list of 16.2.5. An Announce whose list has this clock is dropped at both ports, whoever sends it, not only the parent's (16.2.3). One whose list has over 32 clocks or cannot be read is dropped at the port that leads, and taken as one without a list at the port that follows. A clock that is not leading another network neither sends nor reads it** |
 
 ### Outside What this clock is not
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 10-a | Boundary and transparent clocks | information | - | - |  | **neither: one port, an ordinary clock. With `--lead-on` (off unless asked for, Linux) it has a second port that gives its time to another network: the part of a boundary clock that only leads. Its rows are below** |
+| 10-a | Boundary and transparent clocks | information | - | - |  | **neither: one port, an ordinary clock. With `--lead-on` (off unless asked for, Linux) it leads several networks: a further port in each gives them its time, and never follows. That is not a boundary clock. Their rows are below** |
 | 16-a | Options of clauses 16 and 17 | information | - | - |  | **unicast negotiation (16.1) and discovery (17.4), off unless asked for by flag; and 17.8, which strict turns off (I.3.3-a). No security TLV or enhanced accuracy. Path trace (16.2) only while `--lead-on` is used** |
