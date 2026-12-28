@@ -151,6 +151,9 @@ pub(crate) struct Core {
     pub(super) given: Option<Given>,
     pub(super) number: u64,
     pub(super) held: Option<LeadWhy>,
+    /// The number of the last one that was far from the one before, with a
+    /// port that stood still not asked.
+    pub(super) unasked: u64,
     pub(super) drift: f64,
     /// The ports that give it, and when each last did a pass.
     givers: Vec<(u16, i64)>,
@@ -195,6 +198,7 @@ impl Core {
             given: None,
             number: 0,
             held: None,
+            unasked: 0,
             drift: 0.0,
             givers: Vec::new(),
             waits: Waits::default(),
@@ -585,10 +589,26 @@ impl Core {
     }
 
     /// `port` gives home's time from now on, and so does every other one that
-    /// gives time.
-    pub(super) fn give(&mut self, port: u16, agreed: bool, now_ns: i64) -> bool {
+    /// gives time. `yes`: what a person has said there, and to which jump.
+    pub(super) fn give(
+        &mut self,
+        port: u16,
+        yes: (Option<Yes>, Option<Jump>),
+        now_ns: i64,
+    ) -> bool {
+        // The others stand still, or they would have been waited for. If they
+        // were to ask first, they still do when they wake.
+        let moved = !self.alone(port) && self.waits.far();
+        let asks = self.comes_back == ComesBack::Ask || self.doubt.is_some();
+        let theirs = match (yes, self.waits.jump) {
+            ((Some(Yes::Jump), Some(jump)), Some(waits)) => waits.near(jump.ns),
+            _ => false,
+        };
         if !self.go_on() {
             return false;
+        }
+        if moved && asks && !theirs {
+            self.unasked = self.number;
         }
         if self.alone(port) || self.held.is_some() {
             self.jumps += 1;
@@ -602,7 +622,7 @@ impl Core {
                 yes: None,
             };
         }
-        if agreed {
+        if yes.0.is_some() {
             // A person has seen what home's clock does.
             self.leaps.clear();
         }

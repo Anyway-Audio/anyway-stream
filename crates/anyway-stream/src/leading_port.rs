@@ -952,7 +952,7 @@ impl Lead {
 
     /// Takes over what home's word has for this port. Gives whether the
     /// computer slept.
-    fn take_home(&mut self, core: &Core, now_ns: i64) -> bool {
+    fn take_home(&mut self, core: &mut Core, now_ns: i64) -> bool {
         let Some(home) = &core.word else { return false };
         if home.identity != self.me.clock {
             // Home took a new name after a clash.
@@ -997,8 +997,16 @@ impl Lead {
 
     /// Another port found first that home's clock was lost, or is back: the
     /// time is one for all.
-    fn go_with_the_others(&mut self, core: &Core, now_ns: i64) {
+    fn go_with_the_others(&mut self, core: &mut Core, now_ns: i64) {
         if self.number == core.number || core.given.is_none() {
+            return;
+        }
+        if self.number < core.unasked {
+            // It stood still while they went on to a time that a person was to
+            // be asked about first: its network is asked about by itself.
+            self.stop(core, now_ns);
+            self.waits = Waits::default();
+            self.go(LeadState::Waiting, LeadWhy::HomeHasNoTime, now_ns);
             return;
         }
         self.take_given(core, now_ns);
@@ -1645,8 +1653,9 @@ impl Lead {
             self.go(LeadState::Waiting, LeadWhy::HomeJumped(ns), now_ns);
             return;
         }
-        let agreed = self.waits(core).yes.is_some();
-        if !core.give(self.me.port, agreed, now_ns) {
+        let waits = self.waits(core);
+        let yes = (waits.yes, waits.jump);
+        if !core.give(self.me.port, yes, now_ns) {
             return;
         }
         if !self.sends() {

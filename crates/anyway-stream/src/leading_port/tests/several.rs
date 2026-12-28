@@ -280,6 +280,44 @@ fn a_port_that_begins_does_not_wait_for_one_that_stands_still() {
     assert_eq!((a, b), (HOME + 3 * S, HOME + 3 * S));
 }
 
+/// Set to ask, the one that stood still asks for its network when it wakes, if
+/// the others went on without a yes that was for it too.
+#[test]
+fn a_port_that_stood_still_asks_what_it_was_to_ask() {
+    let config = LeadConfig {
+        comes_back: ComesBack::Ask,
+        ..LeadConfig::default()
+    };
+    for yes in [false, true] {
+        let mut several = Several::giving(2, config.clone());
+        several.home(leader(1, 0), HOME + 3 * S);
+        several.run(S);
+        several.are("HH");
+        if yes {
+            assert!(several.yes(0));
+        }
+        several.ports[1].stuck = several.now + 40 * S;
+        if !yes {
+            // The first is joined anew, which is a yes for its network.
+            several.ports[0].lead.end(several.now);
+            several.run(S);
+            assert!(several.ports[0].lead.answer(Answer::Join, several.now));
+        }
+        several.run(30 * S);
+        several.are("GH");
+        several.run(12 * S);
+        if yes {
+            several.are("GG");
+            continue;
+        }
+        several.are("GA");
+        assert!(several.times(1).iter().all(|(_, ahead)| *ahead == HOME));
+        assert!(several.yes(1));
+        several.run(S);
+        several.are("GG");
+    }
+}
+
 #[test]
 fn a_jump_of_homes_time_is_asked_about_once_for_all() {
     let config = LeadConfig {
