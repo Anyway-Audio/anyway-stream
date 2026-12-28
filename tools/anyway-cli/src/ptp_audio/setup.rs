@@ -296,7 +296,7 @@ fn rule(place: &str, clock_group: Option<&str>) -> String {
 fn user() -> String {
     format!(
         "# Written by `anyway ptp audio on`; `sudo anyway ptp audio off` takes it back.\n\
-         u {USER} - \"Anyway: the network card's clock\"\n"
+         u {USER} - \"Anyway PTP audio\"\n"
     )
 }
 
