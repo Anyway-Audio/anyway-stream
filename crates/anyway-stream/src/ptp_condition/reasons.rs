@@ -897,7 +897,8 @@ impl Reason {
                 .into(),
             Reason::CardSettling => "Wait. It usually takes a few seconds.".into(),
             Reason::CardApart { .. } => "Look whether another program sets the card's clock, for \
-                 example ptp4l or phc2sys. If none does, start this clock again."
+                 example ptp4l or phc2sys, and whether the network is very busy. If neither is \
+                 so, start this clock again."
                 .into(),
             Reason::CardRefuses => "Look whether the system uses the card's clock for something \
                  else, for example virtual clocks. This program needs the right to write to the \

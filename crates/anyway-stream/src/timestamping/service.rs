@@ -40,6 +40,15 @@ const ARRIVALS_KEPT: usize = 32;
 /// back to software stamps ([`HardwareStatus::fallen_back`]).
 pub(crate) const HEAL_AFTER: u32 = 8;
 
+/// The card's clock is held to the leader once [`HELD_COUNT`] Syncs in a row
+/// found it within this: 20 µs, a sample at 48 kHz. Not held any more once so
+/// many in a row did not, or when it was stepped. Wider than the servo's own
+/// lock (1 µs): behind a switch that does not know PTP single Syncs scatter
+/// by some microseconds, and the clock is right for audio all the same.
+pub(crate) const HELD_WITHIN_NS: i64 = 20_000;
+/// See [`HELD_WITHIN_NS`].
+pub(crate) const HELD_COUNT: u32 = 8;
+
 /// How long the card's clock counts as held after the last Sync it was
 /// measured by: 5 s, over twice the slowest Sync interval AES67 allows (2 s).
 /// Longer without one, it runs on alone.
@@ -112,6 +121,10 @@ pub struct HardwareStatus {
     /// Whether the servo holds it to the time followed: false too when no
     /// Sync has measured it for 5 s, as it then runs on alone.
     pub servo_locked: bool,
+    /// Whether it runs on the leader's time as audio needs it: the last 8
+    /// Syncs found it within 20 µs, or once did and not 8 in a row since
+    /// missed, and the last is no older than 5 s.
+    pub held: bool,
     /// How long ago a Sync last measured it, ns; `None` before the first.
     pub measured_age_ns: Option<i64>,
     /// The card clock's offset from the leader at the last Sync, ns.
@@ -285,6 +298,9 @@ pub(crate) struct Hardware {
     /// When a Sync last measured the card's clock (local time).
     measured_ns: AtomicI64,
     servo_locked: AtomicBool,
+    held: AtomicBool,
+    /// Syncs in a row that speak against what `held` says.
+    held_against: AtomicU32,
     frequency_bits: AtomicU64,
     cross_window_ns: AtomicI64,
     media_from_card: AtomicBool,
@@ -358,6 +374,8 @@ impl Hardware {
             steer_errors: AtomicU64::new(0),
             offset_ns: AtomicI64::new(i64::MIN),
             servo_locked: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            held_against: AtomicU32::new(0),
             frequency_bits: AtomicU64::new(frequency.to_bits()),
             cross_window_ns: AtomicI64::new(0),
             media_from_card: AtomicBool::new(false),
@@ -726,6 +744,7 @@ impl Hardware {
             .store(measurement.rx_local_ns, Ordering::Relaxed);
         let mut servo = recover(servo);
         let steer = servo.sample(offset, measurement.rx_local_ns);
+        self.judge_held(offset, matches!(steer, Steer::Step { .. }));
         let applied = match steer {
             Steer::Hold => Ok(()),
             Steer::Frequency(ppb) => self.clock.set_frequency_ppb(ppb),
@@ -737,10 +756,30 @@ impl Hardware {
         if applied.is_err() {
             self.steer_errors.fetch_add(1, Ordering::Relaxed);
             servo.reset();
+            self.held.store(false, Ordering::Relaxed);
         }
         self.servo_locked.store(servo.locked(), Ordering::Relaxed);
         self.frequency_bits
             .store(servo.frequency_ppb().to_bits(), Ordering::Relaxed);
+    }
+
+    /// Whether the card's clock is held, by one more Sync that found it
+    /// `offset_ns` off. Called with the servo's lock held.
+    fn judge_held(&self, offset_ns: i64, stepped: bool) {
+        let held = self.held.load(Ordering::Relaxed);
+        let against = (offset_ns.unsigned_abs() <= HELD_WITHIN_NS as u64) != held;
+        let count = match against {
+            true => self.held_against.load(Ordering::Relaxed) + 1,
+            false => 0,
+        };
+        let turns = count >= HELD_COUNT;
+        self.held_against
+            .store(if turns || stepped { 0 } else { count }, Ordering::Relaxed);
+        if stepped {
+            self.held.store(false, Ordering::Relaxed);
+        } else if turns {
+            self.held.store(!held, Ordering::Relaxed);
+        }
     }
 
     /// The media clock: the card's clock, when it is steered, locked, and
@@ -795,6 +834,7 @@ impl Hardware {
     pub(crate) fn status_at(&self, now_ns: i64) -> HardwareStatus {
         let some = |ns: &AtomicI64| Some(ns.load(Ordering::Relaxed)).filter(|&ns| ns != i64::MIN);
         let measured_age_ns = some(&self.measured_ns).map(|at| now_ns.saturating_sub(at).max(0));
+        let fresh = measured_age_ns.is_some_and(|age| age < HELD_NS);
         HardwareStatus {
             phc_index: self.phc_index,
             rx_filter: self.rx_filter.load(Ordering::Relaxed),
@@ -812,8 +852,8 @@ impl Hardware {
                 || self.tx_run.failing.load(Ordering::Relaxed),
             setting_unreadable: self.setting_unreadable.load(Ordering::Relaxed),
             steering: self.servo.is_some(),
-            servo_locked: self.servo_locked.load(Ordering::Relaxed)
-                && measured_age_ns.is_some_and(|age| age < HELD_NS),
+            servo_locked: self.servo_locked.load(Ordering::Relaxed) && fresh,
+            held: self.held.load(Ordering::Relaxed) && fresh,
             measured_age_ns,
             offset_ns: some(&self.offset_ns),
             frequency_ppb: f64::from_bits(self.frequency_bits.load(Ordering::Relaxed)),
@@ -1202,7 +1242,7 @@ pub(crate) mod tests {
         // then the card's clock runs on alone, whatever the servo last said.
         assert!(hardware.status_at(last + HELD_NS - 1).servo_locked);
         let alone = hardware.status_at(last + HELD_NS + 1);
-        assert!(!alone.servo_locked, "{alone:?}");
+        assert!(!alone.servo_locked && !alone.held, "{alone:?}");
         assert_eq!(alone.measured_age_ns, Some(HELD_NS + 1));
         assert!((status.frequency_ppb + 25_000.0).abs() < 100.0);
         let now = recover(&state).now_local;
@@ -1216,6 +1256,41 @@ pub(crate) mod tests {
         assert_eq!(hardware.media_model(Some(other), now), Some(other));
         assert!(!hardware.status().media_from_card);
         assert_eq!(hardware.media_model(None, now), None);
+    }
+
+    /// A switch that scatters Syncs by some microseconds keeps the servo from
+    /// its own lock; the clock is held for audio all the same. One wild Sync
+    /// changes nothing, and a leader that jumps does.
+    #[test]
+    fn a_scattered_leader_holds_the_card_and_one_that_jumps_does_not() {
+        let (hardware, state) = card(1e15, 5e-6, true);
+        let mut t = 0;
+        let mut sync = |extra: i64| {
+            t += 125_000_000;
+            if let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) {
+                hardware.measured(SyncMeasurement {
+                    rx_local_ns: local,
+                    origin_ns: 1_000_000_000_000_000 + t + extra,
+                    path_delay_ns: Some(0),
+                });
+            }
+            hardware.status_at(t)
+        };
+        let scatter = |n: i64| if n % 2 == 0 { 6_000 } else { -6_000 };
+        for n in 0..80 {
+            sync(scatter(n));
+        }
+        let status = sync(scatter(0));
+        assert!(status.held && !status.servo_locked, "{status:?}");
+        assert!(sync(300_000).held);
+        for n in 0..20 {
+            assert!(sync(scatter(n)).held, "{n}");
+        }
+        let status = sync(5_000_000);
+        assert!(!status.held, "{status:?}");
+        assert_eq!(status.last_step_ns.map(|by| by / 1_000_000), Some(5));
+        let again = (0..40).position(|n| sync(5_000_000 + scatter(n)).held);
+        assert!(again.is_some_and(|n| n < 20), "{again:?}");
     }
 
     #[test]

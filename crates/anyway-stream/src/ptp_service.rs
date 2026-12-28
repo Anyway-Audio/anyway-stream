@@ -1560,7 +1560,7 @@ fn port_octets(port: PortIdentity) -> [u8; 10] {
 /// [`PtpService::holds_card_clock`].
 fn holds_card_clock(card: &HardwareStatus, status: &ClockStatus) -> bool {
     card.steering
-        && card.servo_locked
+        && card.held
         && !card.fallen_back
         && !card.failing
         && status.role == Role::Follower
