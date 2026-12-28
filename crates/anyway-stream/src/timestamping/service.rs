@@ -997,6 +997,9 @@ pub(crate) mod tests {
         pub refuse: bool,
         /// What the driver sets whatever it is asked, but for "off".
         pub gives: Option<CardSetting>,
+        /// What the driver answers a setting with, where that is not what it
+        /// then reads back.
+        pub replies: Option<CardSetting>,
     }
 
     impl FakeControl {
@@ -1024,7 +1027,7 @@ pub(crate) mod tests {
             let off = setting.tx_type == super::super::TX_OFF;
             let setting = self.gives.filter(|_| !off).unwrap_or(setting);
             *recover(&self.setting) = Some(setting);
-            Ok(setting)
+            Ok(self.replies.filter(|_| !off).unwrap_or(setting))
         }
     }
 

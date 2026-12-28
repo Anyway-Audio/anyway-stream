@@ -42,7 +42,8 @@ const VIRTUAL_DRIVERS: [&str; 8] = [
 #[derive(Debug)]
 pub(crate) enum Live {
     NotAsked,
-    NotMade(String),
+    /// Why, and what became of the card's setting.
+    NotMade(String, Restored),
     Made(u8, LiveReport),
 }
 
@@ -65,6 +66,10 @@ fn candidates() -> impl Iterator<Item = u8> {
     (100..=126).chain(64..=99)
 }
 
+/// How long the domains are listened for, at least, before one is called
+/// free: PTP's Announces come every 2 s or oftener in every audio profile.
+pub(crate) const LISTEN_AT_LEAST: u64 = 5;
+
 /// A domain for the live test that nobody uses, or `None`.
 pub(crate) fn free_domain(in_use: &BTreeSet<u8>) -> Option<u8> {
     candidates().find(|domain| !in_use.contains(domain))
@@ -73,26 +78,24 @@ pub(crate) fn free_domain(in_use: &BTreeSet<u8>) -> Option<u8> {
 /// What is said before the live test sends anything.
 pub(crate) fn notice(card: &CardReport, domain: u8) -> String {
     let set = card.plan().ok().and_then(|plan| plan.set);
-    let setting = match (set, card.setting) {
-        (Some(new), Ok(old)) => format!(
-            "The card's stamp setting goes from {} to {} for the test and is then put back; on \
-             some cards that drops the link for a moment. Should this program be killed, put it \
-             back with: {}",
-            setting_numbers(old),
-            setting_numbers(new),
-            hwstamp(&card.interface, old)
-        ),
-        _ => "The card is set to stamp already, and its setting is not touched.".into(),
-    };
+    let to = set.map_or("on".to_string(), setting_numbers);
+    let name = &card.interface;
     format!(
-        "Stamp test on {}: sending {} PTP Delay_Req messages, half PTP 2.0 and half 2.1, to \
-         224.0.1.129 UDP port 319 on domain {domain}, which nobody was heard to use, in {} s. \
-         They cross no router, and no clock follows or answers them. {setting}",
-        card.interface,
+        "Stamp test on {name}: sending {} PTP Delay_Req messages, half PTP 2.0 and half 2.1, to \
+         224.0.1.129 UDP port 319 on domain {domain}, not heard in use here, in {} s, with a \
+         time to live of 1. The card's stamp setting goes from off to {to} for the test, and is \
+         put back unless somebody else changes it meanwhile; on some cards that drops the link \
+         for a moment. Should this program be killed, put it back with: {}",
         check::LIVE_MESSAGES,
         (check::LIVE_SPACING * check::LIVE_MESSAGES).as_secs(),
+        hwstamp(name, OFF)
     )
 }
+
+const OFF: CardSetting = CardSetting {
+    tx_type: 0,
+    rx_filter: 0,
+};
 
 fn setting_numbers(setting: CardSetting) -> String {
     if setting.tx_type == 0 && setting.rx_filter == 0 {
@@ -123,45 +126,62 @@ fn ms(time: Duration) -> String {
 
 /// Why the live test was refused or broke off.
 pub(crate) fn refusal_words(name: &str, refusal: &LiveRefusal) -> String {
-    let (why, restored) = match refusal {
-        LiveRefusal::PtpProgram(PtpProgram::OnThisCard) => (
-            "a PTP program runs on this card, and the test would disturb it: stop it first"
-                .to_string(),
-            None,
+    match refusal {
+        LiveRefusal::PtpProgram(PtpProgram::OnThisCard) => {
+            "a PTP program runs on this card, and the test would disturb it: stop it first".into()
+        }
+        LiveRefusal::PtpProgram(_) => "a program that keeps PTP, or listens to everything as \
+             ptp4l does, runs on this machine, and may be on this card: stop it first"
+            .into(),
+        LiveRefusal::SetOn(setting) => format!(
+            "the card's stamp setting is on {}, so a program may be using it (chronyd's \
+             hwtimestamp, or ptp4l); if none is, turn it off and try again: {}",
+            setting_numbers(*setting),
+            hwstamp(name, OFF)
         ),
-        LiveRefusal::PtpProgram(_) => (
-            "a PTP program runs on this machine and its card could not be told: stop it first"
-                .to_string(),
-            None,
-        ),
-        LiveRefusal::Domain(domain) => (format!("domain {domain} is not for tests"), None),
-        LiveRefusal::NoLink => (
-            "no link: plug in a cable, or nothing leaves the card".to_string(),
-            None,
-        ),
-        LiveRefusal::Card(why, restored) => (why.explain(), Some(restored)),
-        LiveRefusal::Send(error, restored) => (format!("sending failed ({error})"), Some(restored)),
-        _ => ("refused".to_string(), None),
-    };
-    match restored.and_then(|r| restored_words(name, r)) {
-        Some(more) => format!("{why}; {more}"),
-        None => why,
+        LiveRefusal::AnotherTest => "another stamp test runs on this machine".into(),
+        LiveRefusal::SeveralCards => {
+            format!("{name} joins several cards, and which one sends is not known")
+        }
+        LiveRefusal::Started(_) => {
+            "a PTP program started meanwhile, so the test stopped; look whether that program \
+             has the card's stamps, and start it again if not"
+                .into()
+        }
+        LiveRefusal::Domain(domain) => format!("domain {domain} is not for tests"),
+        LiveRefusal::NoLink => "no link: plug in a cable, or nothing leaves the card".into(),
+        LiveRefusal::Card(why, _) => why.explain(),
+        LiveRefusal::Send(error, _) => format!("sending failed ({error})"),
+        _ => "refused".into(),
     }
 }
 
-/// What to know of the card's setting after the test, unless it is as it
-/// was.
-fn restored_words(name: &str, restored: &Restored) -> Option<String> {
+/// The card's setting after the test, in words, and the command that is left
+/// to the person, if it is not as it was.
+fn restored_words(name: &str, restored: Restored) -> (&'static str, Option<String>) {
     match restored {
-        Restored::Untouched | Restored::PutBack => None,
-        Restored::LeftToAnother => Some(
-            "another program took the card's setting meanwhile, and it is left to that program"
-                .into(),
+        Restored::Untouched => ("the card's setting was not touched", None),
+        Restored::PutBack => ("the card's setting is as it was", None),
+        Restored::LeftToAnother => (
+            "the card's setting was changed by something else meanwhile and is NOT as it was",
+            Some(format!(
+                "if no program uses the card's stamps: {}",
+                hwstamp(name, OFF)
+            )),
         ),
-        Restored::Failed(before) => Some(format!(
-            "the card's setting could NOT be put back: {}",
-            hwstamp(name, *before)
-        )),
+        Restored::Failed(before) => (
+            "the card's setting could NOT be put back",
+            Some(hwstamp(name, before)),
+        ),
+    }
+}
+
+fn restored_code(restored: Restored) -> &'static str {
+    match restored {
+        Restored::Untouched => "untouched",
+        Restored::PutBack => "put-back",
+        Restored::LeftToAnother => "left-to-another",
+        Restored::Failed(_) => "failed",
     }
 }
 
@@ -189,6 +209,9 @@ fn takes_words(version: &str, takes: Option<Takes>, heard: Heard) -> String {
 }
 
 fn sends_words(sends: Sends) -> String {
+    if sends.sent == 0 {
+        return "none sent long enough to tell".into();
+    }
     let mut words = format!("{} sent, ", sends.sent);
     let missing = sends.missing();
     if missing == 0 {
@@ -278,10 +301,11 @@ fn data(
     };
     let _ = match live {
         Live::NotAsked => write!(out, ",\"stamp_test\":null}}"),
-        Live::NotMade(why) => write!(
+        Live::NotMade(why, restored) => write!(
             out,
-            ",\"stamp_test\":{{\"made\":false,\"why\":{}}}}}",
-            json_string(why)
+            ",\"stamp_test\":{{\"made\":false,\"why\":{},\"setting_after\":\"{}\"}}}}",
+            json_string(why),
+            restored_code(*restored)
         ),
         Live::Made(domain, live) => write!(
             out,
@@ -289,12 +313,7 @@ fn data(
              \"setting_after\":\"{}\"}}}}",
             sends(live.v2_0),
             sends(live.v2_1),
-            match live.restored {
-                Restored::Untouched => "untouched",
-                Restored::PutBack => "put-back",
-                Restored::LeftToAnother => "left-to-another",
-                Restored::Failed(_) => "failed",
-            }
+            restored_code(live.restored)
         ),
     };
     out
@@ -355,8 +374,34 @@ fn cannot(around: &Around<'_>, card: &CardReport, made_of: &str) -> Check {
     )
 }
 
-/// The `stamps` check.
+/// The `stamps` check. A test that was asked for and not made is a warning,
+/// so that the exit status shows it, and so is a card left changed.
 pub(crate) fn check(
+    around: &Around<'_>,
+    card: std::io::Result<&CardReport>,
+    arrivals: Arrivals,
+    live: &Live,
+) -> Check {
+    let mut check = of_the_card(around, card, arrivals, live);
+    let restored = match live {
+        Live::NotAsked => return check,
+        Live::NotMade(_, restored) => {
+            check.status = check.status.max(Status::Warn);
+            *restored
+        }
+        Live::Made(_, live) => live.restored,
+    };
+    if let (_, Some(command)) = restored_words(around.name, restored) {
+        check.status = check.status.max(Status::Warn);
+        check.fix = Some(match check.fix {
+            Some(fix) => format!("{command}; and {fix}"),
+            None => command,
+        });
+    }
+    check
+}
+
+fn of_the_card(
     around: &Around<'_>,
     card: std::io::Result<&CardReport>,
     arrivals: Arrivals,
@@ -422,7 +467,11 @@ pub(crate) fn check(
     let data = data(card, versions, arrivals, &rights, live);
     let live_line = match live {
         Live::NotAsked => None,
-        Live::NotMade(why) => Some(format!("stamp test NOT made: {why}")),
+        Live::NotMade(why, Restored::Untouched) => Some(format!("stamp test NOT made: {why}")),
+        Live::NotMade(why, restored) => Some(format!(
+            "stamp test NOT finished: {why}; {}",
+            restored_words(name, *restored).0
+        )),
         Live::Made(domain, live) => {
             let both = live.v2_0.and(live.v2_1);
             // By version only where they differ.
@@ -436,12 +485,31 @@ pub(crate) fn check(
             } else {
                 sends_words(both)
             };
-            let after = restored_words(name, &live.restored)
-                .unwrap_or_else(|| "the card's setting is as it was".into());
-            Some(format!("stamp test, domain {domain}: {words}; {after}"))
+            let after = restored_words(name, live.restored).0;
+            let early = if both.sent < check::LIVE_MESSAGES {
+                "stopped early, "
+            } else {
+                ""
+            };
+            Some(format!(
+                "stamp test, domain {domain}: {early}{words}; {after}"
+            ))
         }
     };
 
+    if card.several_cards() {
+        let mut check = Check::new(
+            "stamps",
+            Status::Skip,
+            format!(
+                "not known: {name} joins several cards ({made_of}), and what one of them can do \
+                 is not said of the others"
+            ),
+        );
+        check.details.extend(live_line);
+        check.data = Some(data);
+        return check;
+    }
     if !card.capabilities.is_ok_and(|caps| caps.hardware()) {
         let mut check = cannot(around, card, &made_of);
         check.details.extend(live_line);
@@ -462,10 +530,11 @@ pub(crate) fn check(
         (Err(_), ..) => "its setting cannot be read, so Anyway leaves it and stamps in software",
         (_, Some(_), PtpProgram::OnThisCard) => "a PTP program on this card holds its setting",
         (_, Some(_), PtpProgram::CardUnknown) => {
-            "its setting is on, and a PTP program runs, on this card or another"
+            "its setting is on, and a PTP program may run on it"
         }
         (_, Some(_), PtpProgram::NoneSeen) => {
-            "its setting is on, though no PTP program is seen (ptp4l leaves it on when it ends)"
+            "its setting is on, by a program that is no PTP program seen here (chronyd's \
+             hwtimestamp, or a ptp4l that has ended)"
         }
         (_, None, PtpProgram::OnThisCard) => {
             "its setting is off, and a PTP program on this card does without it"
@@ -524,7 +593,7 @@ pub(crate) fn check(
     }
     if let Live::Made(_, live) = live {
         let both = live.v2_0.and(live.v2_1);
-        if both.sent > 0 && both.came == 0 {
+        if both.sent >= PASSED_OVER && both.came == 0 {
             check.status = Status::Fail;
             fixes.push(DRIVER_FIX.into());
         } else if live.v2_1.came == 0 && live.v2_1.sent > 0 && live.v2_0.missing() == 0 {
@@ -533,9 +602,6 @@ pub(crate) fn check(
         } else if both.missing() > 0 || both.late > 0 {
             check.status = check.status.max(Status::Warn);
             fixes.push(DRIVER_FIX.into());
-        }
-        if matches!(live.restored, Restored::Failed(_)) {
-            check.status = check.status.max(Status::Warn);
         }
     }
     fixes.dedup();
@@ -549,52 +615,86 @@ pub(crate) fn check(
 const DRIVER_FIX: &str = "this is the card's driver, not the network: try a newer kernel, or \
                           stamp in software: --ptp-hardware-timestamps off";
 
+/// Whether the test may begin on `card`, or why not.
+fn may_begin(card: &CardReport, may_set: bool) -> Result<(), String> {
+    let refused = |refusal| Err(refusal_words(&card.interface, &refusal));
+    if card.several_cards() {
+        return refused(LiveRefusal::SeveralCards);
+    }
+    if !card.capabilities.is_ok_and(|caps| caps.hardware()) {
+        return Err(card
+            .plan()
+            .map_or_else(Refusal::explain, |_| "this card has no stamps".into()));
+    }
+    if card.ptp_program != PtpProgram::NoneSeen {
+        return refused(LiveRefusal::PtpProgram(card.ptp_program));
+    }
+    if let Some(on) = card.set_on() {
+        return refused(LiveRefusal::SetOn(on));
+    }
+    if let Err(why) = card.plan() {
+        return Err(why.explain());
+    }
+    if card.link_up == Some(false) {
+        return refused(LiveRefusal::NoLink);
+    }
+    if let Some(Err(errno)) = card.clock {
+        return Err(Refusal::ClockUnreadable(errno).explain());
+    }
+    if !may_set {
+        return Err("this program may not set the card (cap_net_admin)".into());
+    }
+    Ok(())
+}
+
 /// Makes the live test, or says why not. `in_use`: the domains heard, or
 /// why none could be.
 pub(crate) fn run(
     interface: Ipv4Addr,
-    name: &str,
     may_set: bool,
     in_use: Result<BTreeSet<u8>, String>,
 ) -> Live {
+    let not_made = |why: String| Live::NotMade(why, Restored::Untouched);
     let card = match check::inspect(interface) {
         Ok(card) => card,
-        Err(error) => return Live::NotMade(error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            return not_made("it is made on Linux only".into())
+        }
+        Err(error) => return not_made(error.to_string()),
     };
-    if let Err(why) = card.plan() {
-        return Live::NotMade(why.explain());
-    }
-    if card.ptp_program != PtpProgram::NoneSeen {
-        return Live::NotMade(refusal_words(
-            name,
-            &LiveRefusal::PtpProgram(card.ptp_program),
-        ));
-    }
-    if card.link_up == Some(false) {
-        return Live::NotMade(refusal_words(name, &LiveRefusal::NoLink));
-    }
-    if let Some(Err(errno)) = card.clock {
-        return Live::NotMade(Refusal::ClockUnreadable(errno).explain());
-    }
-    if card.plan().is_ok_and(|plan| plan.set.is_some()) && !may_set {
-        return Live::NotMade("this program may not set the card (cap_net_admin)".into());
+    if let Err(why) = may_begin(&card, may_set) {
+        return not_made(why);
     }
     let domain = match in_use.map(|in_use| free_domain(&in_use)) {
         Ok(Some(domain)) => domain,
-        Ok(None) => return Live::NotMade("no PTP domain is free".into()),
+        Ok(None) => return not_made("no PTP domain is free".into()),
         Err(why) => {
-            return Live::NotMade(format!(
+            return not_made(format!(
                 "PTP could not be heard, so no domain is known to be free ({why})"
             ))
         }
     };
     if crate::stopped() {
-        return Live::NotMade("stopped".into());
+        return not_made("stopped".into());
     }
     eprintln!("{}", notice(&card, domain));
-    match check::live(interface, domain, &crate::stopped) {
+    judged(
+        domain,
+        &card.interface,
+        check::live(interface, domain, &crate::stopped),
+    )
+}
+
+/// The test's outcome; one stopped before any stamp could be told found
+/// nothing.
+fn judged(domain: u8, name: &str, outcome: Result<LiveReport, LiveRefusal>) -> Live {
+    match outcome {
+        Ok(report) if report.v2_0.and(report.v2_1).sent == 0 => Live::NotMade(
+            "stopped before any stamp could be told".into(),
+            report.restored,
+        ),
         Ok(report) => Live::Made(domain, report),
-        Err(refusal) => Live::NotMade(refusal_words(name, &refusal)),
+        Err(refusal) => Live::NotMade(refusal_words(name, &refusal), refusal.restored()),
     }
 }
 

@@ -22,8 +22,8 @@ under them and stay as written.
   has the same facts as a `data` object.
 - `anyway doctor --stamp-test` (Linux) sends 160 Delay_Reqs on a domain nobody
   uses, and says how late the slowest stamp came and how many did not. It
-  refuses while a PTP program runs on the card, and puts the card's setting
-  back.
+  refuses while a PTP program runs on the card, or may, and while the card's
+  stamps are on; it puts the card's setting back.
 - `anyway-stream`: `timestamping::check` (`inspect`, `listen`, `live`).
 
 ### Changed: clocks are leader and follower

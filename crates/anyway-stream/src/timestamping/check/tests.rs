@@ -207,11 +207,20 @@ fn it_is_put_back_when_the_sending_fails() {
 }
 
 #[test]
-fn a_card_that_stamps_already_is_not_touched() {
-    let control = control(ON);
-    let (_, _, restored) = with(&control, none, |_| Ok(())).unwrap();
-    assert_eq!(restored, Restored::Untouched);
-    assert!(control.sets.lock().unwrap().is_empty());
+fn a_card_that_is_on_is_another_programs_and_not_tested() {
+    let one_step = CardSetting {
+        tx_type: TX_ONESTEP_SYNC,
+        rx_filter: FILTER_PTP_V2_L4_EVENT,
+    };
+    for on in [ON, one_step] {
+        let control = control(on);
+        let refused = with(&control, none, |_| -> io::Result<()> { panic!("sent") });
+        assert!(
+            matches!(refused, Err(LiveRefusal::SetOn(s)) if s == on),
+            "{refused:?}"
+        );
+        assert!(control.sets.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -222,22 +231,6 @@ fn nothing_is_set_while_a_ptp_program_runs_on_the_card() {
         assert!(matches!(refused, Err(LiveRefusal::PtpProgram(p)) if p == seen));
         assert!(control.sets.lock().unwrap().is_empty());
     }
-}
-
-#[test]
-fn a_setting_this_test_cannot_use_is_left_to_the_program_that_made_it() {
-    let one_step = CardSetting {
-        tx_type: TX_ONESTEP_SYNC,
-        rx_filter: FILTER_PTP_V2_L4_EVENT,
-    };
-    let control = control(one_step);
-    let refused = with(&control, none, |_| -> io::Result<()> { panic!("sent") });
-    let why = Refusal::SetByAnotherProgram(one_step);
-    assert!(
-        matches!(refused, Err(LiveRefusal::Card(w, Restored::Untouched)) if w == why),
-        "{refused:?}"
-    );
-    assert_eq!(setting(&control), one_step);
 }
 
 #[test]
@@ -292,7 +285,8 @@ fn what_another_program_did_meanwhile_is_left_to_it() {
     .unwrap();
     assert_eq!(restored, Restored::LeftToAnother);
     assert_eq!(setting(&other), all);
-    // It began to use the very setting this test made.
+    // Somebody listens on PTP's port at the end, and the setting is still
+    // the one this test made: put back.
     let same = FakeControl::off();
     let running = RefCell::new(PtpProgram::NoneSeen);
     let program = || *running.borrow();
@@ -301,8 +295,22 @@ fn what_another_program_did_meanwhile_is_left_to_it() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(restored, Restored::LeftToAnother);
-    assert_eq!(setting(&same), ON);
+    assert_eq!(restored, Restored::PutBack);
+    assert_eq!(setting(&same), OFF);
+}
+
+#[test]
+fn a_driver_that_answers_other_than_it_reads_back_is_no_other_program() {
+    let control = FakeControl {
+        replies: Some(CardSetting {
+            tx_type: TX_ON,
+            rx_filter: FILTER_ALL,
+        }),
+        ..FakeControl::off()
+    };
+    let (_, _, restored) = with(&control, none, |_| Ok(())).unwrap();
+    assert_eq!(restored, Restored::PutBack);
+    assert_eq!(setting(&control), OFF);
 }
 
 #[test]
@@ -345,7 +353,8 @@ fn hex(address: [u8; 4]) -> String {
 
 fn udp(address: [u8; 4], port: u16) -> String {
     format!(
-        "   sl  local_address rem_address   st\n  77: {}:{port:04X} 00000000:0000 07 0:0\n",
+        "   sl  local_address rem_address   st\n  77: {}:{port:04X} 00000000:0000 07 0:0 0:0 0 0 \
+         0 4711 2 0 0\n",
         hex(address)
     )
 }
@@ -428,7 +437,112 @@ fn a_ptp_program_is_found_on_ipv6_and_straight_over_ethernet() {
     };
     assert_eq!(seen(&raw("88f7", 2)), OnThisCard);
     assert_eq!(seen(&raw("88f7", 0)), CardUnknown);
-    assert_eq!(seen(&raw("0003", 2)), NoneSeen);
+    // ptp4l -2 asks for every protocol, so any such socket may be one.
+    assert_eq!(seen(&raw("0003", 2)), CardUnknown);
+    assert_eq!(seen(&raw("0806", 2)), NoneSeen);
+}
+
+#[test]
+fn a_ptp_process_is_enough_and_a_doctor_listening_is_none() {
+    use PtpProgram::*;
+    let mut quiet = lists(udp([0; 4], 5353), String::new());
+    assert_eq!(seen(&quiet), NoneSeen);
+    quiet.process = true;
+    assert_eq!(seen(&quiet), CardUnknown);
+    let mut doctor = lists(udp([224, 0, 1, 129], 319), igmp("eth0", [224, 0, 1, 129]));
+    let named = |number: u32| {
+        Some(format!(
+            "Num RefCount Protocol Flags Type St Inode Path\n\
+             0000000000000000: 00000002 00000000 00000000 0002 01 99 @{LISTENER}{number}\n"
+        ))
+    };
+    doctor.unix = named(4711);
+    assert_eq!(seen(&doctor), NoneSeen);
+    doctor.unix = named(4712);
+    assert_eq!(seen(&doctor), OnThisCard);
+}
+
+#[test]
+fn a_vlan_shares_its_cards_clock_and_another_card_does_not() {
+    let clock = |name: &str| match name {
+        "eth0" | "eth0.3" => Some(0),
+        "eth1" => Some(1),
+        _ => None,
+    };
+    assert!(same_card("eth0.3", "eth0", &clock));
+    assert!(same_card("eth0", "eth0.3", &clock));
+    assert!(!same_card("eth0", "eth1", &clock));
+    // Two without a clock are not one card for that.
+    assert!(!same_card("veth0", "veth1", &clock));
+    assert!(same_card("veth0", "veth0", &clock));
+}
+
+#[test]
+fn a_program_that_starts_during_the_test_is_found_and_a_glimpse_is_not() {
+    let looks = RefCell::new(0);
+    let from = |n: u32| {
+        *looks.borrow_mut() = 0;
+        let looks = &looks;
+        move || {
+            *looks.borrow_mut() += 1;
+            if *looks.borrow() >= n {
+                PtpProgram::CardUnknown
+            } else {
+                PtpProgram::NoneSeen
+            }
+        }
+    };
+    assert!(watch(from(3), ms(1), &|| false));
+    assert_eq!(*looks.borrow(), 3);
+    let end = std::time::Instant::now() + ms(30);
+    let done = || std::time::Instant::now() > end;
+    assert!(!watch(from(u32::MAX), ms(1), &done));
+    // Seen once and gone at the second look.
+    let glimpse = RefCell::new(vec![PtpProgram::NoneSeen, PtpProgram::OnThisCard]);
+    let look = || glimpse.borrow_mut().pop().unwrap();
+    assert_eq!(surely(look, ms(1)), PtpProgram::NoneSeen);
+    assert_eq!(
+        surely(|| PtpProgram::OnThisCard, ms(1)),
+        PtpProgram::OnThisCard
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listener_is_known_by_its_sockets_number_while_it_lives() {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let number = super::super::linux::socket_number(&socket)
+        .unwrap()
+        .to_string();
+    let read = |file: &str| std::fs::read_to_string(format!("/proc/net/{file}")).unwrap();
+    let in_udp = read("udp");
+    let line = in_udp
+        .lines()
+        .find(|line| line.split_whitespace().nth(9) == Some(&number));
+    assert!(line.is_some(), "{number} in {in_udp}");
+    let known = announce_listener(&socket).unwrap();
+    assert!(listeners(&read("unix")).contains(&number.as_str()));
+    drop(known);
+    assert!(!listeners(&read("unix")).contains(&number.as_str()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_is_one_programs_at_a_time() {
+    let name = format!("anyway-test-{}", std::process::id());
+    let take = || super::super::linux::system_wide_name(&name);
+    let held = take().unwrap();
+    assert_eq!(take().unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    drop(held);
+    assert!(take().is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_test_sends_no_further_than_this_network_and_not_to_itself() {
+    let socket = test_socket(Ipv4Addr::LOCALHOST).unwrap();
+    assert_eq!(socket.multicast_ttl_v4().unwrap(), 1);
+    assert!(!socket.multicast_loop_v4().unwrap());
 }
 
 // ------------------------------------------------------------ the report
@@ -462,6 +576,10 @@ fn a_report_says_what_the_clock_would_do() {
     let half = report(deaf, OFF);
     assert!(!half.stamps_sent() && half.stamps_received());
     assert_eq!(half.plan(), Err(Refusal::NotOffered));
+    let mut bond = full;
+    assert!(!bond.several_cards());
+    bond.driver = Some("bonding".into());
+    assert!(bond.several_cards());
 }
 
 #[cfg(target_os = "linux")]

@@ -8,10 +8,6 @@ use anyway_stream::timestamping::{
 
 use super::*;
 
-const OFF: CardSetting = CardSetting {
-    tx_type: 0,
-    rx_filter: 0,
-};
 const ON: CardSetting = CardSetting {
     tx_type: 1,
     rx_filter: FILTER_PTP_V2_EVENT,
@@ -70,9 +66,10 @@ fn where_nothing_can_be_known_it_says_so() {
     for (os, words) in [("macos", "macOS does not say"), ("windows", "ask Windows")] {
         let error = std::io::Error::from(std::io::ErrorKind::Unsupported);
         let around = around(os, LinkKind::Wired, false);
-        let live = Live::NotMade("no".into());
+        let live = Live::NotMade("no".into(), Restored::Untouched);
         let check = check(&around, Err(error), Arrivals::default(), &live);
-        assert_eq!(check.status, Status::Skip);
+        // Asked for and not made: the exit status shows it.
+        assert_eq!(check.status, Status::Warn);
         assert!(check.summary.contains(words), "{}", check.summary);
         assert!(check.details[0].contains("not made"));
     }
@@ -189,8 +186,6 @@ fn before_the_test_it_says_what_is_sent_and_how_to_put_the_card_back() {
     assert!(text.contains("in 10 s"));
     assert!(text.contains("from off to (transmit 1, receive filter 6)"));
     assert!(text.ends_with("sudo hwstamp_ctl -i eth0 -t 0 -r 0"));
-    let text = notice(&card(|c| c.setting = Ok(ON)), 101);
-    assert!(text.ends_with("its setting is not touched."));
 }
 
 #[test]
@@ -259,15 +254,116 @@ fn what_the_test_found_is_judged() {
 }
 
 #[test]
-fn a_refused_test_says_why_and_what_became_of_the_setting() {
+fn a_test_not_made_is_a_warning_and_a_card_left_changed_has_its_command() {
+    let after = |live: &Live| {
+        let check = said(&card(|_| {}), true, Arrivals::default(), live);
+        assert_eq!(check.status, Status::Warn, "{live:?}");
+        (check.details[1].clone(), check.fix, check.data.unwrap())
+    };
     let program = LiveRefusal::PtpProgram(PtpProgram::OnThisCard);
-    assert!(refusal_words("eth0", &program).contains("stop it first"));
-    let failed = LiveRefusal::Send(
-        std::io::Error::from(std::io::ErrorKind::NetworkDown),
-        Restored::Failed(OFF),
+    let (line, fix, data) = after(&judged(101, "eth0", Err(program)));
+    assert!(line.contains("NOT made") && line.contains("stop it first"));
+    assert_eq!(fix, None);
+    assert!(data.contains("\"setting_after\":\"untouched\""), "{data}");
+
+    let down = || std::io::Error::from(std::io::ErrorKind::NetworkDown);
+    for (restored, code) in [
+        (Restored::Failed(OFF), "failed"),
+        (Restored::LeftToAnother, "left-to-another"),
+    ] {
+        let report = LiveReport {
+            v2_0: good(80),
+            v2_1: good(80),
+            arrivals: None,
+            rx_filter: FILTER_ALL,
+            restored,
+        };
+        for outcome in [Err(LiveRefusal::Send(down(), restored)), Ok(report)] {
+            let (line, fix, data) = after(&judged(101, "eth0", outcome));
+            assert!(line.contains("NOT be put back") || line.contains("NOT as it was"));
+            assert!(fix.unwrap().contains("sudo hwstamp_ctl -i eth0 -t 0 -r 0"));
+            assert!(
+                data.contains(&format!("\"setting_after\":\"{code}\"")),
+                "{data}"
+            );
+        }
+    }
+    let (line, ..) = after(&judged(
+        101,
+        "eth0",
+        Err(LiveRefusal::Started(Restored::PutBack)),
+    ));
+    assert!(line.contains("NOT finished") && line.contains("is as it was"));
+}
+
+fn good(sent: u32) -> Sends {
+    Sends {
+        sent,
+        came: sent,
+        late: 0,
+        slowest: Some(Duration::from_millis(1)),
+    }
+}
+
+#[test]
+fn a_test_stopped_early_does_not_claim_more_than_it_saw() {
+    let report = |v2_0, v2_1| LiveReport {
+        v2_0,
+        v2_1,
+        arrivals: None,
+        rx_filter: FILTER_ALL,
+        restored: Restored::PutBack,
+    };
+    let none = judged(101, "eth0", Ok(report(Sends::default(), Sends::default())));
+    let check = said(&card(|_| {}), true, Arrivals::default(), &none);
+    assert_eq!(check.status, Status::Warn);
+    assert!(check.details[1].contains("stopped before any stamp could be told"));
+    assert!(!check.details[1].contains("every stamp came"));
+    let some = judged(101, "eth0", Ok(report(good(10), good(9))));
+    let check = said(&card(|_| {}), true, Arrivals::default(), &some);
+    assert!(check.details[1].contains("stopped early, 19 sent, every stamp came"));
+}
+
+#[test]
+fn the_test_begins_only_on_a_card_that_is_free_and_may_be_set() {
+    let begin = |edit: fn(&mut CardReport), may_set| may_begin(&card(edit), may_set);
+    assert_eq!(begin(|_| {}, true), Ok(()));
+    let no = |edit, may_set, words: &str| {
+        let why = begin(edit, may_set).unwrap_err();
+        assert!(why.contains(words), "{why}");
+    };
+    no(|_| {}, false, "cap_net_admin");
+    no(
+        |c| c.ptp_program = PtpProgram::OnThisCard,
+        true,
+        "on this card",
     );
-    let words = refusal_words("eth0", &failed);
-    assert!(words.contains("could NOT be put back: sudo hwstamp_ctl -i eth0 -t 0 -r 0"));
-    let refused = LiveRefusal::Card(Refusal::NotOffered, Restored::Untouched);
-    assert!(!refusal_words("eth0", &refused).contains("setting"));
+    no(
+        |c| c.ptp_program = PtpProgram::CardUnknown,
+        true,
+        "may be on this card",
+    );
+    no(
+        |c| c.setting = Ok(ON),
+        true,
+        "hwstamp_ctl -i eth0 -t 0 -r 0",
+    );
+    no(|c| c.link_up = Some(false), true, "no link");
+    no(|c| c.clock = Some(Err(Some(13))), true, "/dev/ptpN");
+    no(|c| c.driver = Some("bonding".into()), true, "several cards");
+    no(
+        |c| c.capabilities = Ok(Capabilities::default()),
+        true,
+        "no PTP hardware clock",
+    );
+}
+
+#[test]
+fn of_a_bond_nothing_is_claimed() {
+    let bond = card(|c| c.driver = Some("bonding".into()));
+    let check = said(&bond, true, Arrivals::default(), &Live::NotAsked);
+    assert_eq!(check.status, Status::Skip);
+    assert!(check
+        .summary
+        .starts_with("not known: eth0 joins several cards"));
 }

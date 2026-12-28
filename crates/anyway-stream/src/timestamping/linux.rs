@@ -143,6 +143,22 @@ pub(crate) fn driver(name: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&info.driver[..length]).into_owned())
 }
 
+/// The system's number for `socket`, as `/proc/net/udp` lists it.
+pub(crate) fn socket_number(socket: &UdpSocket) -> Option<u64> {
+    let link = std::fs::read_link(format!("/proc/self/fd/{}", socket.as_raw_fd())).ok()?;
+    let number = link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
+    number.parse().ok()
+}
+
+/// Takes `name` for as long as the socket given lives, in this network
+/// namespace (a Unix socket's abstract name: no file, and gone with the
+/// process, however it ends): an error while another program has it.
+pub(crate) fn system_wide_name(name: &str) -> io::Result<std::os::unix::net::UnixDatagram> {
+    use std::os::linux::net::SocketAddrExt;
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+    std::os::unix::net::UnixDatagram::bind_addr(&address)
+}
+
 /// The name of the interface the system numbers `index`.
 pub(crate) fn interface_of(index: u32) -> Option<String> {
     let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];

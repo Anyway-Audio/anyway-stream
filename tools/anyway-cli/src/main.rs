@@ -505,8 +505,9 @@ enum Command {
         /// card with a PTP clock): sends 160 PTP Delay_Reqs in 10 s on a
         /// domain nobody uses, never 0, and tells how late the slowest stamp
         /// came and how many did not. Says first what it sends, puts the
-        /// card's setting back, and refuses while a PTP program runs on the
-        /// card
+        /// card's setting back, and refuses while a PTP program runs, or
+        /// may, on the card or the card's stamps are on. Listens 5 s or more
+        /// first; exit status 3 or more when the test was not made
         #[arg(long)]
         stamp_test: bool,
     },

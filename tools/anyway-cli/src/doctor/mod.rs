@@ -56,6 +56,16 @@ pub(crate) fn listen_seconds(seconds: Option<u64>, long: bool) -> u64 {
     seconds.unwrap_or(if long { LONG_SECONDS } else { DEFAULT_SECONDS })
 }
 
+/// The stamp test's domain is free only if nobody was heard on it for a
+/// while.
+fn seconds_for(seconds: u64, stamp_test: bool) -> u64 {
+    if stamp_test {
+        seconds.max(stamps::LISTEN_AT_LEAST)
+    } else {
+        seconds
+    }
+}
+
 /// This machine's clock now, as TAI nanoseconds (UTC plus TAI − UTC as
 /// this machine knows it, `net::tai_offset`).
 fn tai_now_ns() -> i64 {
@@ -90,6 +100,7 @@ fn listen_ptp(interface: Ipv4Addr, start: Instant, seconds: u64) -> PtpResult {
     };
     let general = open(anyway_stream::proto::ptp::GENERAL_PORT)?;
     let event = open(anyway_stream::proto::ptp::EVENT_PORT)?;
+    let _known = check::announce_listener(&event);
     let readable = sockets::enable_tos(&event) & sockets::enable_tos(&general);
     for socket in [&general, &event] {
         let _ = socket.set_read_timeout(Some(Duration::from_millis(20)));
@@ -545,6 +556,7 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
         stamp_test,
         lookup,
     } = options;
+    let seconds = seconds_for(seconds, stamp_test);
     let name = net::interfaces()
         .into_iter()
         .find(|(_, a)| *a == interface)
@@ -557,7 +569,9 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
          description from each device that lists one. {}{}",
         loopback::GROUP,
         if stamp_test {
-            "The stamp test then sends PTP and sets the card, and says so first."
+            "The stamp test comes last: if this system and the card allow it, it sends PTP and \
+             sets the card, and says exactly what before it does. Until then no PTP is sent and \
+             no setting is changed."
         } else {
             "No PTP is sent and no setting is changed."
         },
@@ -620,7 +634,7 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
                 ptp::NotHeard::Permission(e) | ptp::NotHeard::Held(e) | ptp::NotHeard::Other(e),
             ) => Err(e.clone()),
         };
-        stamps::run(interface, &name, may_set, in_use)
+        stamps::run(interface, may_set, in_use)
     } else {
         stamps::Live::NotAsked
     };
@@ -762,6 +776,51 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<crate::Cli, clap::Error> {
         <crate::Cli as clap::Parser>::try_parse_from(args)
+    }
+
+    #[test]
+    fn the_stamp_test_listens_5_s_at_least() {
+        assert_eq!(seconds_for(1, true), 5);
+        assert_eq!(seconds_for(130, true), 130);
+        assert_eq!(seconds_for(1, false), 1);
+    }
+
+    #[test]
+    fn the_stamp_test_keeps_off_every_domain_heard_named_or_asked_for() {
+        use anyway_stream::proto::ptp::{self as wire, ClockIdentity, PortIdentity};
+        let mut heard = ptp::Heard::default();
+        // A follower alone uses its domain too.
+        let header = wire::Header {
+            message_type: wire::DELAY_REQ,
+            domain: 100,
+            flags: 0,
+            correction: 0,
+            source: PortIdentity {
+                clock: ClockIdentity([1; 8]),
+                port: 1,
+            },
+            sequence_id: 1,
+            log_interval: 0x7f,
+        };
+        let bytes = wire::write(&header, &wire::Message::DelayReq { origin_ns: 0 }).unwrap();
+        heard.record(Ipv4Addr::new(192, 0, 2, 7), &bytes, 0, 0, None);
+        let sdp = "v=0\r\no=- 1 1 IN IP4 192.0.2.7\r\ns=x\r\nc=IN IP4 239.69.0.1/32\r\nt=0 0\r\n\
+                   m=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n\
+                   a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-00-00-01:101\r\n\
+                   a=mediaclk:direct=0\r\n";
+        let stream = anyway_stream::proto::sdp::Sdp::parse(sdp)
+            .unwrap()
+            .streams()
+            .remove(0);
+        let seen = sessions::Seen {
+            stream,
+            from: Ipv4Addr::new(192, 0, 2, 7).into(),
+            via: "sap",
+            key: "k".into(),
+        };
+        let in_use = domains_in_use(&heard, &[seen], 102);
+        assert_eq!(in_use.iter().copied().collect::<Vec<_>>(), [100, 101, 102]);
+        assert_eq!(stamps::free_domain(&in_use), Some(103));
     }
 
     #[test]

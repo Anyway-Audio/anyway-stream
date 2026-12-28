@@ -13,8 +13,9 @@
 //!   changes nothing: only a card already set to stamp gives any.
 //! - [`live`] sends: [`LIVE_MESSAGES`] Delay_Reqs on a domain of the
 //!   caller's, with the card set to stamp, and says how late the card's
-//!   stamps came. It puts the card's setting back, and refuses while a PTP
-//!   program runs on the card.
+//!   stamps came. It puts the card's setting back. It is for a card that is
+//!   off: it refuses while a PTP program runs on the card, or may, and while
+//!   the card is set on, and it stops when a PTP program starts.
 //!
 //! **Why Delay_Reqs.** Nobody follows whoever sends one, and with no leader
 //! on the domain nobody answers it. They go out with a time to live of 1
@@ -48,7 +49,7 @@ pub const LATE_AFTER: Duration = TX_STAMP_TIMEOUT;
 pub enum PtpProgram {
     /// None on this card.
     NoneSeen,
-    /// One runs on this machine, and its card could not be told.
+    /// One runs on this machine, or may, and its card could not be told.
     CardUnknown,
     /// One runs on this card.
     OnThisCard,
@@ -77,6 +78,12 @@ pub struct CardReport {
 }
 
 impl CardReport {
+    /// Whether the interface joins several cards (a bond or a team): what
+    /// one of them states is not said of the others.
+    pub fn several_cards(&self) -> bool {
+        joins_cards(self.driver.as_deref())
+    }
+
     fn states(&self, flag: u32) -> bool {
         self.capabilities
             .is_ok_and(|caps| caps.so_timestamping & flag != 0)
@@ -131,6 +138,10 @@ impl CardReport {
         let setting = self.setting.map_err(Refusal::SettingUnreadable)?;
         super::plan(caps, Some(setting), true)
     }
+}
+
+fn joins_cards(driver: Option<&str>) -> bool {
+    matches!(driver, Some("bonding" | "team"))
 }
 
 /// Whether a filter takes a PTP version.
@@ -238,12 +249,12 @@ impl Sends {
 /// What became of the card's setting after [`live`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Restored {
-    /// It was set to stamp already, and was not touched.
+    /// This program did not set it.
     Untouched,
     /// It is as it was before.
     PutBack,
-    /// Another program set the card, or began to use it, during the test:
-    /// left to it.
+    /// It is neither what this program set nor what it was before: somebody
+    /// else set the card during the test, and it is left so.
     LeftToAnother,
     /// It could not be put back: it was this.
     Failed(CardSetting),
@@ -270,6 +281,16 @@ pub struct LiveReport {
 pub enum LiveRefusal {
     /// A PTP program runs on the card, or may.
     PtpProgram(PtpProgram),
+    /// The card is set on, so a program may be using its stamps, a PTP
+    /// program or another (chrony's `hwtimestamp`).
+    SetOn(CardSetting),
+    /// Another live test runs on this machine.
+    AnotherTest,
+    /// The interface joins several cards, and which one sends is not known.
+    SeveralCards,
+    /// A PTP program started during the test, which stopped; and what became
+    /// of the card's setting.
+    Started(Restored),
     /// Domain 0, or one no profile sends on (above 127).
     Domain(u8),
     /// The interface has no link: nothing leaves, so nothing is stamped.
@@ -278,6 +299,18 @@ pub enum LiveRefusal {
     Card(Refusal, Restored),
     /// The system refused to send, and what became of the card's setting.
     Send(io::Error, Restored),
+}
+
+impl LiveRefusal {
+    /// What became of the card's setting.
+    pub fn restored(&self) -> Restored {
+        match self {
+            LiveRefusal::Started(restored)
+            | LiveRefusal::Card(_, restored)
+            | LiveRefusal::Send(_, restored) => *restored,
+            _ => Restored::Untouched,
+        }
+    }
 }
 
 /// Sends, and gives back the card's stamps by the kernel's numbers.
@@ -361,21 +394,15 @@ fn measure(
     Ok(sends)
 }
 
-/// Puts the card's setting back to `before` after this program set it to
-/// `given` (`None`: what the driver gave is not known), unless another
-/// program has it now.
-fn put_back(
-    card: &dyn CardControl,
-    before: CardSetting,
-    given: Option<CardSetting>,
-    program: PtpProgram,
-) -> Restored {
+/// Puts the card's setting back to `before`, as long as it is still `given`:
+/// what was read back after this program set it (`None`: that could not be
+/// read, and it is put back).
+fn put_back(card: &dyn CardControl, before: CardSetting, given: Option<CardSetting>) -> Restored {
     let now = card.setting().ok();
     if now == Some(before) {
         return Restored::PutBack;
     }
-    let changed = matches!((now, given), (Some(now), Some(given)) if now != given);
-    if changed || program != PtpProgram::NoneSeen {
+    if matches!((now, given), (Some(now), Some(given)) if now != given) {
         return Restored::LeftToAnother;
     }
     let _ = card.set(before);
@@ -404,6 +431,11 @@ fn with_the_card_set<T>(
     }
     let own = card();
     let before = own.setting();
+    if let Ok(on) = before {
+        if on.tx_type != TX_OFF || on.rx_filter != FILTER_NONE {
+            return Err(LiveRefusal::SetOn(on));
+        }
+    }
     let hardware = set_up(
         caps,
         card(),
@@ -413,28 +445,24 @@ fn with_the_card_set<T>(
         open_clock,
         enable_socket,
     );
+    // Read afresh: some drivers answer a setting otherwise than they read back.
+    let given = own.setting().ok();
     let rx_filter = match hardware {
         Ok(hardware) => hardware.status().rx_filter,
         Err(why) => {
             // Set, and what the driver gave was not enough: the one refusal
             // that leaves the card changed.
             let restored = match (why, before) {
-                (Refusal::DriverRefused(None), Ok(before)) => {
-                    put_back(&*own, before, None, program())
-                }
+                (Refusal::DriverRefused(None), Ok(before)) => put_back(&*own, before, given),
                 _ => Restored::Untouched,
             };
             return Err(LiveRefusal::Card(why, restored));
         }
     };
-    let given = CardSetting {
-        tx_type: TX_ON,
-        rx_filter,
-    };
     let result = test(rx_filter);
     let restored = match before {
-        Ok(before) if before != given => put_back(&*own, before, Some(given), program()),
-        _ => Restored::Untouched,
+        Ok(before) => put_back(&*own, before, given),
+        Err(_) => Restored::Untouched,
     };
     match result {
         Ok(result) => Ok((result, rx_filter, restored)),
@@ -443,7 +471,8 @@ fn with_the_card_set<T>(
 }
 
 /// The kernel's lists that show who uses PTP's ports and groups
-/// (`/proc/net/udp` and the rest); `None` for one that cannot be read.
+/// (`/proc/net/udp` and the rest; `None` for one that cannot be read), and
+/// the PTP programs in the list of processes.
 #[derive(Debug, Clone, Default)]
 struct Lists {
     udp: Option<String>,
@@ -451,6 +480,23 @@ struct Lists {
     igmp: Option<String>,
     igmp6: Option<String>,
     packet: Option<String>,
+    unix: Option<String>,
+    process: bool,
+}
+
+/// Programs that keep PTP, by the names the kernel gives them.
+const PTP_PROCESSES: [&str; 6] = ["ptp4l", "ptpd", "ptpd2", "gptp", "daemon_cl", "timemaster"];
+
+/// How a listener of [`listen`]'s kind is named among the system's sockets,
+/// before its own socket's number: it reads, and uses no card.
+const LISTENER: &str = "anyway-doctor-listens-";
+
+/// The numbers of the sockets on PTP's port that only listen for `doctor`.
+fn listeners(unix: &str) -> Vec<&str> {
+    unix.lines()
+        .filter_map(|line| line.split_whitespace().last()?.strip_prefix('@'))
+        .filter_map(|name| name.strip_prefix(LISTENER))
+        .collect()
 }
 
 /// An IPv4 address as those lists print it: the network's 32 bits, read as
@@ -461,9 +507,13 @@ fn listed_v4(hex: &str) -> Option<Ipv4Addr> {
 }
 
 /// The local addresses, still in hexadecimal, of the sockets on PTP's event
-/// port in `/proc/net/udp` or `udp6`.
-fn on_the_event_port(list: &str) -> Vec<&str> {
+/// port in `/proc/net/udp` or `udp6`, but for those numbered in `listeners`.
+fn on_the_event_port<'a>(list: &'a str, listeners: &[&str]) -> Vec<&'a str> {
     list.lines()
+        .filter(|line| {
+            let number = line.split_whitespace().nth(9);
+            number.is_none_or(|number| !listeners.contains(&number))
+        })
         .filter_map(|line| line.split_whitespace().nth(1)?.split_once(':'))
         .filter(|(_, port)| u16::from_str_radix(port, 16) == Ok(ptp::EVENT_PORT))
         .map(|(address, _)| address)
@@ -510,8 +560,9 @@ fn in_ptp_groups_v6(igmp6: &str) -> Vec<String> {
 
 /// Whether a PTP program runs on the card, by the `lists`: a socket on
 /// PTP's event port, with the interface that joined PTP's group or the
-/// address it is bound to saying which card; or a socket for PTP straight
-/// over Ethernet (0x88F7). `on_card` says whether an interface is on the
+/// address it is bound to saying which card; a socket for PTP straight over
+/// Ethernet (0x88F7), or for every protocol, as `ptp4l -2` opens, which may
+/// be one; or a process that keeps PTP. `on_card` says whether an interface is on the
 /// card, `address_on_card` an address, `name_of` names an interface.
 fn ptp_program(
     lists: &Lists,
@@ -522,7 +573,8 @@ fn ptp_program(
     let Some(udp) = &lists.udp else {
         return PtpProgram::CardUnknown;
     };
-    let mut unknown = false;
+    let mut unknown = lists.process;
+    let listeners = listeners(lists.unix.as_deref().unwrap_or(""));
     // Sockets that hear every address or a group: on the cards that joined.
     let mut by_group = |any: bool, joined: Vec<String>| {
         if any && joined.iter().any(|name| on_card(name)) {
@@ -531,7 +583,7 @@ fn ptp_program(
         unknown |= any && joined.is_empty();
         false
     };
-    let bound: Vec<Ipv4Addr> = on_the_event_port(udp)
+    let bound: Vec<Ipv4Addr> = on_the_event_port(udp, &listeners)
         .into_iter()
         .filter_map(listed_v4)
         .collect();
@@ -543,7 +595,7 @@ fn ptp_program(
         in_ptp_groups(lists.igmp.as_deref().unwrap_or("")),
     );
     let v6 = by_group(
-        !on_the_event_port(lists.udp6.as_deref().unwrap_or("")).is_empty(),
+        !on_the_event_port(lists.udp6.as_deref().unwrap_or(""), &listeners).is_empty(),
         in_ptp_groups_v6(lists.igmp6.as_deref().unwrap_or("")),
     );
     if v4 || v6 || single.into_iter().any(address_on_card) {
@@ -551,11 +603,14 @@ fn ptp_program(
     }
     for line in lists.packet.as_deref().unwrap_or("").lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
-        if words.get(3).is_none_or(|p| !p.eq_ignore_ascii_case("88f7")) {
-            continue;
-        }
+        let every = match words.get(3) {
+            Some(p) if p.eq_ignore_ascii_case("88f7") => false,
+            Some(&"0003") => true,
+            _ => continue,
+        };
         let index = words.get(4).and_then(|w| w.parse().ok()).unwrap_or(0);
         match name_of(index) {
+            Some(name) if on_card(&name) && every => unknown = true,
             Some(name) if on_card(&name) => return PtpProgram::OnThisCard,
             Some(_) => {}
             None => unknown = true,
@@ -565,6 +620,53 @@ fn ptp_program(
         PtpProgram::CardUnknown
     } else {
         PtpProgram::NoneSeen
+    }
+}
+
+/// Whether interface `other` is on the card of `name`: the same one, or one
+/// with the same clock (a VLAN of it, or what it is a VLAN of).
+fn same_card(name: &str, other: &str, clock: &dyn Fn(&str) -> Option<u32>) -> bool {
+    other == name || clock(name).is_some_and(|own| clock(other) == Some(own))
+}
+
+/// Whether a process that keeps PTP runs in this network namespace, or in
+/// one that this program may not look at.
+#[cfg(target_os = "linux")]
+fn ptp_process() -> bool {
+    let own = std::fs::read_link("/proc/self/ns/net").ok();
+    let Ok(all) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    all.flatten().any(|entry| {
+        std::fs::read_to_string(entry.path().join("comm"))
+            .is_ok_and(|comm| PTP_PROCESSES.contains(&comm.trim()))
+            && std::fs::read_link(entry.path().join("ns/net"))
+                .map_or(true, |theirs| Some(theirs) == own)
+    })
+}
+
+/// A socket that only listens to PTP's event port for `doctor`, made known
+/// to every `doctor` on this machine for as long as this lives, so that a
+/// live test does not take it for a PTP program.
+#[derive(Debug)]
+pub struct Listener {
+    #[cfg(target_os = "linux")]
+    _name: std::os::unix::net::UnixDatagram,
+}
+
+/// Makes `socket` known as a [`Listener`]; `None` where that cannot be done,
+/// or is not needed.
+pub fn announce_listener(socket: &std::net::UdpSocket) -> Option<Listener> {
+    #[cfg(target_os = "linux")]
+    {
+        let number = super::linux::socket_number(socket)?;
+        let name = super::linux::system_wide_name(&format!("{LISTENER}{number}")).ok()?;
+        Some(Listener { _name: name })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        None
     }
 }
 
@@ -578,14 +680,42 @@ fn program_on(name: &str) -> PtpProgram {
         igmp: read("igmp"),
         igmp6: read("igmp6"),
         packet: read("packet"),
+        unix: read("unix"),
+        process: ptp_process(),
     };
-    // A VLAN's or a bond's card is the one under it: one clock, one card.
     let clock = |name: &str| linux::capabilities(name).ok().and_then(|c| c.phc_index);
-    let own = clock(name);
-    let on_card = |other: &str| other == name || (own.is_some() && clock(other) == own);
+    let on_card = |other: &str| same_card(name, other, &clock);
     let address_on_card =
         |address: Ipv4Addr| linux::interface_name(address).is_some_and(|other| on_card(&other));
     ptp_program(&lists, &on_card, &address_on_card, &linux::interface_of)
+}
+
+/// `look`s twice before a program is said to run: a socket that a `doctor`
+/// has just opened is not yet known as one.
+fn surely(look: impl Fn() -> PtpProgram, pause: Duration) -> PtpProgram {
+    match look() {
+        PtpProgram::NoneSeen => PtpProgram::NoneSeen,
+        _ => {
+            std::thread::sleep(pause);
+            look()
+        }
+    }
+}
+
+/// `look`s every `pause` until `done`, or until a PTP program runs: whether
+/// one does.
+fn watch(look: impl Fn() -> PtpProgram, pause: Duration, done: &dyn Fn() -> bool) -> bool {
+    let mut last = std::time::Instant::now();
+    while !done() {
+        if last.elapsed() >= pause {
+            if look() != PtpProgram::NoneSeen {
+                return true;
+            }
+            last = std::time::Instant::now();
+        }
+        std::thread::sleep(pause.min(Duration::from_millis(20)));
+    }
+    false
 }
 
 /// Reads what the card of the interface holding `interface` can do for PTP
@@ -628,6 +758,7 @@ pub fn listen(interface: Ipv4Addr, filter: u32, stop: &dyn Fn() -> bool) -> io::
     #[cfg(target_os = "linux")]
     {
         let socket = crate::net::open_receiver(ptp::MULTICAST, ptp::EVENT_PORT, interface, true)?;
+        let _known = announce_listener(&socket);
         super::linux::enable_timestamping(&socket, true)?;
         let own: Vec<Ipv4Addr> = crate::net::interfaces()
             .into_iter()
@@ -714,6 +845,19 @@ impl Line for Socket {
     }
 }
 
+/// How often the live test looks whether a PTP program has started.
+#[cfg(target_os = "linux")]
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// The socket the live test sends from: its messages cross no router and are
+/// not heard on this machine.
+#[cfg(target_os = "linux")]
+fn test_socket(interface: Ipv4Addr) -> io::Result<std::net::UdpSocket> {
+    let socket = crate::net::open_sender(interface, 1, crate::net::DSCP_CLOCK)?;
+    socket.set_multicast_loop_v4(false)?;
+    Ok(socket)
+}
+
 /// How long a link that the new setting took down may take to come back.
 #[cfg(target_os = "linux")]
 const LINK_BACK: Duration = Duration::from_secs(8);
@@ -736,13 +880,18 @@ fn live_on_linux(
     if !caps.hardware() {
         return Err(card(Refusal::NotOffered));
     }
+    if joins_cards(linux::driver(&name).ok().as_deref()) {
+        return Err(LiveRefusal::SeveralCards);
+    }
+    // Held to the end: one test at a time.
+    let _alone = linux::system_wide_name("anyway-doctor-stamp-test")
+        .map_err(|_| LiveRefusal::AnotherTest)?;
     let no_link = || crate::net::interface_link_up(&name, interface) == Some(false);
     if no_link() {
         return Err(LiveRefusal::NoLink);
     }
     let failed = |e| LiveRefusal::Send(e, Restored::Untouched);
-    let socket = crate::net::open_sender(interface, 1, crate::net::DSCP_CLOCK).map_err(failed)?;
-    socket.set_multicast_loop_v4(false).map_err(failed)?;
+    let socket = test_socket(interface).map_err(failed)?;
     // Numbered from this machine's clock: nobody's identity.
     let [_, _, _, a, b, c, d, e] = crate::net::local_now_ns().to_be_bytes();
     let source = ptp::PortIdentity {
@@ -754,12 +903,13 @@ fn live_on_linux(
         start: Instant::now(),
     };
     let asked = line.socket.try_clone().map_err(failed)?;
-    let ((sends, arrivals), rx_filter, restored) = with_the_card_set(
+    let look = || surely(|| program_on(&name), Duration::from_millis(150));
+    let ((sends, arrivals, started), rx_filter, restored) = with_the_card_set(
         caps,
         || super::service::linux_card(&name),
         |index| linux::Phc::open(index, false).map(|phc| Box::new(phc) as Box<dyn StampClock>),
         || linux::enable_timestamping(&asked, true),
-        || program_on(&name),
+        look,
         |filter| {
             // Some drivers start the card again for a new setting.
             let set = Instant::now();
@@ -771,17 +921,25 @@ fn live_on_linux(
                 std::thread::sleep(Duration::from_millis(50));
             }
             line.start = Instant::now();
-            let done = AtomicBool::new(false);
+            let (done, started) = (AtomicBool::new(false), AtomicBool::new(false));
             std::thread::scope(|scope| {
-                let heard =
-                    scope.spawn(|| listen(interface, filter, &|| done.load(Ordering::Relaxed)));
-                let sends = measure(&mut line, domain, source, stopped);
+                let is_done = || done.load(Ordering::Relaxed);
+                let heard = scope.spawn(move || listen(interface, filter, &is_done));
+                scope.spawn(|| {
+                    let found = watch(look, LOOK_EVERY, &|| done.load(Ordering::Relaxed));
+                    started.store(found, Ordering::Relaxed);
+                });
+                let stop = || stopped() || started.load(Ordering::Relaxed);
+                let sends = measure(&mut line, domain, source, &stop);
                 done.store(true, Ordering::Relaxed);
                 let heard = heard.join().ok().and_then(Result::ok);
-                sends.map(|sends| (sends, heard))
+                sends.map(|sends| (sends, heard, started.load(Ordering::Relaxed)))
             })
         },
     )?;
+    if started {
+        return Err(LiveRefusal::Started(restored));
+    }
     Ok(LiveReport {
         v2_0: sends[0],
         v2_1: sends[1],
