@@ -22,9 +22,6 @@ anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.17
 anyway-dns = { version = "0.1.0-beta.16", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
-# What `anyway ptp audio` wrote is known by its checksum (the version the
-# library brings in).
-sha2 = { version = "0.11", default-features = false }
 toml = "1"
 serde = { version = "1", features = ["derive"] }
 anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.17" }
@@ -53,6 +50,9 @@ socket2 = { version = "0.6", features = ["all"] }
 anyway-card = { path = "../../macos-driver/card", version = "=0.1.0-alpha.7" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# What `anyway ptp audio` wrote is known by its checksum (the version the
+# library brings in).
+sha2 = { version = "0.11", default-features = false }
 # v0_3_49: a buffer's `requested` (what the converter asks of a recording
 # card), which PipeWire's headers give from 0.3.50 (stream.h: "Since
 # 0.3.50"; the crate names the feature after 0.3.49): build.rs
