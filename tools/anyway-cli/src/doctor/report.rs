@@ -55,6 +55,8 @@ pub(crate) struct Check {
     pub(crate) fix: Option<String>,
     /// Further lines: what each part of the check saw.
     pub(crate) details: Vec<String>,
+    /// The same facts for scripts, a JSON object, where the check has one.
+    pub(crate) data: Option<String>,
 }
 
 impl Check {
@@ -65,6 +67,7 @@ impl Check {
             summary: summary.into(),
             fix: None,
             details: Vec::new(),
+            data: None,
         }
     }
 
@@ -108,7 +111,7 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 
 /// Every check, in the order printed. Each run lists every one; a check
 /// that could not run on this system is there as SKIP.
-pub(crate) const CHECK_IDS: [&str; 14] = [
+pub(crate) const CHECK_IDS: [&str; 15] = [
     "interface",
     "link",
     "eee",
@@ -117,6 +120,7 @@ pub(crate) const CHECK_IDS: [&str; 14] = [
     "ptp",
     "ptp-identity",
     "dscp",
+    "stamps",
     "time",
     "sessions",
     "ports",
@@ -268,7 +272,11 @@ pub(crate) fn json(facts: &RunFacts, checks: &[Check]) -> String {
             }
             out.push_str(&json_string(line));
         }
-        out.push_str("]}");
+        out.push(']');
+        if let Some(data) = &check.data {
+            let _ = write!(out, ",\"data\":{data}");
+        }
+        out.push('}');
     }
     let [ok, warn, fail, skip] = counts(checks);
     let _ = writeln!(
@@ -338,6 +346,7 @@ mod tests {
                 "ptp",
                 "ptp-identity",
                 "dscp",
+                "stamps",
                 "time",
                 "sessions",
                 "ports",
@@ -354,7 +363,7 @@ mod tests {
         let ids: Vec<&str> = all.iter().map(|c| c.id).collect();
         assert_eq!(ids, CHECK_IDS);
         assert_eq!(all[5].status, Status::Warn);
-        assert_eq!(all[13].status, Status::Ok);
+        assert_eq!(all[14].status, Status::Ok);
         assert_eq!(all[0].status, Status::Skip);
         assert_eq!(all[0].summary, "interface not made here");
     }

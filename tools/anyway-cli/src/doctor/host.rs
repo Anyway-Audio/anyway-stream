@@ -63,6 +63,8 @@ pub(crate) fn run_bounded(program: &str, args: &[&str], limit: Duration) -> Opti
 pub(crate) const CAP_NET_BIND_SERVICE: u32 = 10;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const CAP_SYS_NICE: u32 = 23;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const CAP_NET_ADMIN: u32 = 12;
 
 /// The effective capabilities from `/proc/self/status`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -89,15 +91,21 @@ pub(crate) struct LinuxPermissions {
     pub(crate) root: bool,
 }
 
-/// The `permissions` check on Linux.
+/// The command that gives the program `exe` the capabilities `caps`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn linux_permissions_check(p: &LinuxPermissions, exe: &str) -> Check {
+pub(crate) fn setcap_line(caps: &str, exe: &str) -> String {
     let quoted = if exe.contains([' ', '\'', '"', '$', '\\']) {
         format!("'{}'", exe.replace('\'', "'\\''"))
     } else {
         exe.to_string()
     };
-    let setcap = format!("sudo setcap cap_net_bind_service,cap_sys_nice+ep {quoted}");
+    format!("sudo setcap {caps}+ep {quoted}")
+}
+
+/// The `permissions` check on Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn linux_permissions_check(p: &LinuxPermissions, exe: &str) -> Check {
+    let setcap = setcap_line("cap_net_bind_service,cap_sys_nice", exe);
     if p.root {
         return Check::new(
             "permissions",

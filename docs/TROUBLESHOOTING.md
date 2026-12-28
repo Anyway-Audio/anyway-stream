@@ -35,7 +35,7 @@ the firewall's settings, the `setcap` step and real-time scheduling. Each
 line is OK, WARN, FAIL or SKIP with a fix; some name the section here
 to read. It only listens, apart from a test group it joins
 and a small packet a second to it; it sends no PTP and changes no
-setting. Every check and what it can see on each system is in
+setting (unless you add `--stamp-test`). Every check and what it can see on each system is in
 [COMMAND.md](COMMAND.md#anyway-doctor).
 
 ## Linux: permission for PTP's ports
@@ -52,6 +52,23 @@ once:
 rather than adding to it: build, then run `setcap` once with both. After
 `cargo install`, the binary is `~/.cargo/bin/anyway`. macOS does not
 ask for this.
+
+## Linux: is it the network card's time stamps?
+
+When the clock falls back to software stamps, or another PTP program says it
+timed out waiting for a transmit timestamp, ask `anyway doctor`: its `stamps`
+line says whether the card can stamp PTP packets both ways, who holds its
+setting, and which right is missing, with the command that gives it. Then stop
+any PTP program on that card and run `sudo anyway doctor --interface ADDRESS
+--stamp-test`: it sends PTP on a domain nobody uses and says how late the
+slowest stamp came and how many did not. Late or missing stamps are the
+driver's: try a newer kernel, or use `--ptp-hardware-timestamps off`; raising
+another program's waiting time only hides them. A card that stamps PTP 2.0
+and not 2.1 can often be set to stamp every packet
+(`sudo hwstamp_ctl -i IFACE -t 1 -r 1`), which Anyway then keeps. The card's
+clock, `/dev/ptpN`, is often readable by root alone; to let every user read it
+after each restart too, put `SUBSYSTEM=="ptp", MODE="0644"` in
+`/etc/udev/rules.d/60-ptp.rules` (not tried).
 
 ## Real-time scheduling refused
 
