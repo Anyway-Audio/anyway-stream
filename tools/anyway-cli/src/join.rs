@@ -152,9 +152,11 @@ pub(crate) struct Joined {
     cursors: Vec<u64>,
     /// The questions as they were printed: what an answer is to.
     asked: Vec<LeadQuestion>,
-    /// Those that were asked the last time: the ports find out one after the
-    /// other, and a question is printed once all have it.
+    /// Those that were asked the last time, and whether a port changed since
+    /// its lines were printed: the ports find out one after the other, and
+    /// what they do is printed once all have.
     before: Vec<LeadQuestion>,
+    changed: bool,
     also: Vec<Option<String>>,
     answers: mpsc::Receiver<String>,
 }
@@ -198,6 +200,7 @@ impl Joined {
             ports,
             asked: Vec::new(),
             before: Vec::new(),
+            changed: false,
             answers,
         })
     }
@@ -226,9 +229,10 @@ impl Joined {
             }
         }
         let leads = service.leads();
-        if changed && !one {
+        if self.changed && !changed && !one {
             lines.extend(status_lines(&leads));
         }
+        self.changed = changed;
         let settled = one || leads.asked == self.before;
         self.before.clone_from(&leads.asked);
         // Also when only the figure is another one: a yes is to what is read.
