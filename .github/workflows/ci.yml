@@ -257,7 +257,7 @@ jobs:
           ip link set anyway-va up
           ip link set anyway-vb up
           cargo test -p anyway-stream --lib a_veth_pair_stamps_in_software_both_ways -- --ignored --nocapture
-          cargo test -p anyway-stream --test hardware_timestamps -- --ignored --nocapture
+          cargo test -p anyway-stream --test hardware_timestamps -- --ignored --nocapture --test-threads=1
           ip link del anyway-va
       # Every published crate that builds here, each with the features it
       # documents (the command with the PipeWire card). The card bridge has its own step below.
