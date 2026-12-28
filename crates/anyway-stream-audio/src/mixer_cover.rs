@@ -343,6 +343,39 @@ fn what_was_sent_before_a_pause_is_not_heard_after_it() {
     }
 }
 
+/// Nor when the packets it goes on with have new numbers, or are said to be
+/// another sender's, or the first of them are lost: a feed that plays.
+#[test]
+fn nor_when_it_comes_back_with_other_headers() {
+    for (what, ssrc, sequence, lost) in [
+        ("the first five lost", 5, None, 5u32),
+        ("new sequence numbers", 5, Some(40_000), 0),
+        ("a new SSRC", 6, Some(40_000), 0),
+    ] {
+        let mut sim = Sim::new(48_000, 480, Card::Quiet, false, 3);
+        let mut real = Real::new(true);
+        real.run_ms(&mut sim, 500, -0.7);
+        let feed = real.feed(&sim);
+        sim.add(1, feed);
+        real.run_ms(&mut sim, 1_000, -0.7);
+        sim.run_ms(3_000);
+        real.due = sim.play_ns() - sim.base_ns;
+        for _ in 0..lost {
+            real.sender
+                .packet(real.timestamp, &[0.5; 48], &mut real.packet);
+            real.timestamp += 48;
+        }
+        if let Some(sequence) = sequence {
+            real.sender = Packetizer::new(97, Encoding::L24, 1, ssrc, sequence);
+        }
+        let from = sim.out.len();
+        real.run_ms(&mut sim, 1_000, 0.5);
+        let old = sim.out[from..].iter().filter(|s| **s < -0.1).count();
+        assert_eq!(sim.ms(old), 0.0, "{what}");
+        assert!((sim.out.last().unwrap() - 0.5).abs() < 1e-5, "{what}");
+    }
+}
+
 /// A stream retimed from PTP to its own packets has a new clock on a full
 /// buffer: it is the clock that is listened to.
 #[test]
