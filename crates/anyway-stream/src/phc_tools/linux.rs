@@ -1151,7 +1151,8 @@ mod tests {
         assert_eq!(pids, [10, 12]);
         // One that says nothing of its user has gone.
         std::fs::remove_file(proc.join("12/status")).unwrap();
-        assert_eq!(look_for_steerers_in(&proc, PHC_STEERERS).0, []);
+        let found = look_for_steerers_in(&proc, PHC_STEERERS).0;
+        assert_eq!(found.iter().map(|f| f.pid).collect::<Vec<_>>(), [10]);
         let _ = std::fs::remove_dir_all(proc);
     }
 
