@@ -30,7 +30,7 @@ need it. Linux with systemd, and a card with a clock. See `docs/ptp-audio.md`.
   whom the clock follows (its `ptp.management-socket`), in every PTP domain and at
   once. It names the leader only while the card's clock is held to it.
 - Tried in virtual machines with a simulated network card (Fedora 45, Debian 12
-  and 13),  with PipeWire 1.6.12's AES67 on it. Not tried: a real card, a Raspberry Pi, a
+  and 13), with PipeWire 1.6.12's AES67 on it. Not tried: a real card, a Raspberry Pi, a
   Dante device, Inferno, a real sleep.
 - `--interface` takes an interface's name, such as `eth0`, as well as its address,
   for every command.
