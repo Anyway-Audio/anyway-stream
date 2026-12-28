@@ -237,7 +237,7 @@ said so; it is never left out. The checks are those of
 
 - receiving a hardware sender's stream, with the lost and late counts;
 - playing a received stream;
-- serving PTP when no master is present, and giving the clock back when
+- serving PTP when no leader is present, and giving the clock back when
   one returns;
 - following a hardware grandmaster;
 - the machine going to sleep and waking;

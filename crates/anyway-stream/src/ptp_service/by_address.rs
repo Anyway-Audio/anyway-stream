@@ -40,7 +40,7 @@ pub(super) fn refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String>
     if unicast.serve || unicast.clients.iter().next().is_some() {
         return serving_refusal(config, interface);
     }
-    if unicast.masters.is_empty() {
+    if unicast.leaders.is_empty() {
         return None;
     }
     if config.serve != Serve::Never {
@@ -71,7 +71,7 @@ pub(super) fn refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String>
         ));
     }
     unicast
-        .masters
+        .leaders
         .iter()
         .find_map(|address| unreachable_from(address, interface))
 }
@@ -86,7 +86,7 @@ fn serving_refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String> {
                 .into(),
         );
     }
-    if !unicast.masters.is_empty() {
+    if !unicast.leaders.is_empty() {
         return Some(
             "a clock that follows by address gives no time to others, by address or \
              otherwise: give clock addresses, or serve"

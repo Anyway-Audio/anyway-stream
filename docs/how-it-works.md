@@ -10,7 +10,7 @@ Moved here from the README on 2026-12-19, unchanged but for links. The README's 
 ## Playout and the sound card's clock
 
 Working and tested without hardware: every wire format, the PTP follower
-against a simulated master, the receiver under loss and reordering, a
+against a simulated leader, the receiver under loss and reordering, a
 send → discover → receive loop on one machine, playing a received stream
 on a real sound card, and a PTP-timed stream between two processes with
 one serving as grandmaster. Sound card clocks are matched to the network
@@ -322,7 +322,7 @@ time runs on. Anyway Stream notices on waking (Linux: `CLOCK_BOOTTIME` against
 against unbiased interrupt time; elsewhere nothing is noticed) and stops trusting what
 it measured before. Following PTP, it gives no time until it has relocked
 (about a second), then says the time stepped; serving PTP, it stops at
-once and listens again for 6 s as at start. If it hears a master then
+once and listens again for 6 s as at start. If it hears a leader then
 (one that took over while it slept), it follows it and takes the role
 back, if it ranks better, carrying that time on, so no clock on the
 network steps; hearing none, it serves on with its time moved on by the
@@ -365,7 +365,7 @@ index), so over many plug cycles a long-running socket could reach the
 system's limit (`igmp_max_memberships`) and a join fail with `ENOBUFS`;
 the receive's health then says so, with that cause. PTP is unchanged by
 an outage: a follower carries its fit through it until it loses the
-master (6 s), then starts again as after any loss.
+leader (6 s), then starts again as after any loss.
 
 ## Packets numbered from the clock
 
@@ -614,26 +614,26 @@ or IEEE 1588-2019 on purpose (`--conformance strict` turns each off):
 | What | AES67 Annex A or IEEE 1588-2019 | Anyway Stream's default | Why |
 |---|---|---|---|
 | priority1 when serving by quality | 128 (A.2.2) | 250 | A computer's software-timestamped, free-running clock should rank behind any device left at its defaults (see [COMMAND.md](COMMAND.md)) |
-| logAnnounceInterval | 1, every 2 s (A.2.2) | 0, every second | Followers notice a master gone sooner |
-| announceReceiptTimeout | 3 intervals (A.2.2) | 4 intervals, and never under 6 s | One or two lost Announces do not unseat a master, including one that announces every 2 s |
-| A better clock heard while another serves (9.3.3, Figure 33) | it goes to MASTER at the next state decision | it follows the master serving until locked, then takes over carrying that master's time on | The network's time does not step when a better clock joins |
-| A master-capable clock whose master has gone (9.2.6.12 expiry) | it may go to MASTER at once | `ServeGuard` keeps it from serving while a better clock heard lately may still be there: as long as a follower would hold that clock, and 48 s while fewer than two gaps of it are known; records go 64 s after its last Announce | Two clocks do not serve at once after a lost Announce or two |
-| The master followed starts to announce a worse clock than this one (9.3.3, Figure 33; the data set comparison of 9.3.4) | a clock that may serve goes to MASTER at the state decision after that Announce | it waits for a second worse Announce in a row (distinct sequenceIds, no better one between), then takes over carrying the time on; the same for Announces that name a grandmaster not on the allowed list (`PtpConfig::allowed_grandmasters`) before the master is left | One stray or forged worse Announce changes nothing (SMPTE ER 1009 5.11; [robustness.md](robustness.md)) |
+| logAnnounceInterval | 1, every 2 s (A.2.2) | 0, every second | Followers notice a leader gone sooner |
+| announceReceiptTimeout | 3 intervals (A.2.2) | 4 intervals, and never under 6 s | One or two lost Announces do not unseat a leader, including one that announces every 2 s |
+| A better clock heard while another serves (9.3.3, Figure 33) | it goes to TIME_TRANSMITTER at the next state decision | it follows the leader serving until locked, then takes over carrying that leader's time on | The network's time does not step when a better clock joins |
+| A leader-capable clock whose leader has gone (9.2.6.12 expiry) | it may go to TIME_TRANSMITTER at once | `ServeGuard` keeps it from serving while a better clock heard lately may still be there: as long as a follower would hold that clock, and 48 s while fewer than two gaps of it are known; records go 64 s after its last Announce | Two clocks do not serve at once after a lost Announce or two |
+| The leader followed starts to announce a worse clock than this one (9.3.3, Figure 33; the data set comparison of 9.3.4) | a clock that may serve goes to TIME_TRANSMITTER at the state decision after that Announce | it waits for a second worse Announce in a row (distinct sequenceIds, no better one between), then takes over carrying the time on; the same for Announces that name a grandmaster not on the allowed list (`PtpConfig::allowed_grandmasters`) before the leader is left | One stray or forged worse Announce changes nothing (SMPTE ER 1009 5.11; [robustness.md](robustness.md)) |
 
-Both modes follow a master only once it has qualified (two Announces
+Both modes follow a leader only once it has qualified (two Announces
 with distinct sequenceIds within four of its intervals, IEEE 1588-2019
-9.3.2.5), the first master included. Both modes also add a random part
+9.3.2.5), the first leader included. Both modes also add a random part
 of up to one interval to the receipt time-out (9.2.6.12 as amended by
 1588a-2023). Up to 0.1.0-beta.5 the default mode followed the first
-master on its first Announce and had no random part. Under `--ptp-profile st2059-2` the
+leader on its first Announce and had no random part. Under `--ptp-profile st2059-2` the
 follower keeps ST 2059-2's own values and never serves.
 
 The cost of the 9.3.3 departure is the better clock's lock time before
 it serves: 2.9 s on loopback (below). The cost of the guard is up to 48 s
-without a master when a better clock heard only once or twice vanishes,
+without a leader when a better clock heard only once or twice vanishes,
 and up to 64 s when one returns from an outage and dies at once
 ([STATUS.md](STATUS.md), "waiting to serve"). The cost of
-waiting for a second worse Announce is one more of the master's Announce
+waiting for a second worse Announce is one more of the leader's Announce
 intervals before the takeover: 1 s measured at an interval of 1 s.
 
 `--aes67-defaults` (`PtpProfile::Aes67Defaults` in the library) uses
@@ -641,9 +641,9 @@ Annex A's values instead:
 - priority1 128 when serving by quality, and with `--grandmaster`
   unless `--priority1` is given;
 - Announces every 2 s (logAnnounceInterval 1);
-- a master dropped three of the intervals it states after its last
+- a leader dropped three of the intervals it states after its last
   Announce, plus the random part, with no 6 s floor (log 0 to 4 taken
-  as stated; a shorter interval than 2 s for a master just followed is
+  as stated; a shorter interval than 2 s for a leader just followed is
   taken only once stated for a whole time-out);
 - domain 0, 8 Syncs a second, Delay_Req once a second.
 
@@ -652,13 +652,13 @@ guard, and the second worse Announce) stay under `--aes67-defaults`. It is for `
 `send`; `card` and `--ptp-profile st2059-2` refuse it.
 
 Measured on 2026-12-20, between two processes over loopback in a
-network namespace (`crates/anyway-stream/tests/ptp_master.rs`, three
+network namespace (`crates/anyway-stream/tests/ptp_leader.rs`, three
 runs, Linux):
 
 | | Default mode | `--aes67-defaults` | ST 2059-2 follower |
 |---|---|---|---|
-| Follower locked, from its start | 2.87 to 2.88 s (1.9 to 2.0 s before the first master had to qualify) | 4.89 s | 2.87 to 2.88 s |
-| Master lost, from the kill | 5.47 s, then serves, carrying the time on (5.1 to 5.4 s before) | 5.43 to 5.45 s | 2.46 s |
+| Follower locked, from its start | 2.87 to 2.88 s (1.9 to 2.0 s before the first leader had to qualify) | 4.89 s | 2.87 to 2.88 s |
+| Leader lost, from the kill | 5.47 s, then serves, carrying the time on (5.1 to 5.4 s before) | 5.43 to 5.45 s | 2.46 s |
 
 The server served 6.02 s after it started in every run. The follower's
 offset over 10 s after lock was a mean of -0.3 to +0.1 µs, largest 0.3
@@ -680,7 +680,7 @@ A port measures its path delay one of two ways (IEEE 1588-2019 11.3 and
 be implemented too):
 
 - **Delay request-response (E2E)**, the default: the follower sends
-  Delay_Req to its master and reads the Delay_Resp.
+  Delay_Req to its leader and reads the Delay_Resp.
 - **Peer delay (P2P)**, with `--ptp-delay-mechanism p2p`
   (`PtpConfig::delay_mechanism`) or under `--ptp-profile 1588-p2p`: the
   port measures the link to the port at its other end with
@@ -688,7 +688,7 @@ be implemented too):
   (IEEE 1588-2008 Annex D, Table D.2), event messages on port 319 and
   the follow-up on 320. It sends one every 2^`--ptp-pdelay-interval`
   seconds (portDS.logMinPdelayReqInterval: 0 by default, 0 to 5, IEEE
-  1588-2008 J.4.2 and AES67-2023 Table A.1), master or follower alike,
+  1588-2008 J.4.2 and AES67-2023 Table A.1), leader or follower alike,
   and answers every Pdelay_Req it hears, at most 256 a second.
   The follower takes the link delay as its path delay (11.4.2 f).
 
@@ -747,12 +747,12 @@ How the P2P port works, by clause:
     exchange.
 - A P2P port answers no Delay_Req and an E2E port no Pdelay_Req; each
   counts the other mechanism's messages (`PeerDelayStatus::other_mechanism`).
-  One mechanism a link: a P2P follower of an E2E master gets no path delay
-  and does not lock, nor does an E2E follower of a P2P master.
+  One mechanism a link: a P2P follower of an E2E leader gets no path delay
+  and does not lock, nor does an E2E follower of a P2P leader.
 - With hardware timestamps (Linux, a card that stamps), every event
   message is stamped on a P2P port, Pdelay_Req and Pdelay_Resp included;
   an exchange with a peer on the same machine, heard back over
-  loopback, is timed in software as the Delay_Req to a local master is.
+  loopback, is timed in software as the Delay_Req to a local leader is.
 - portDS through management: delayMechanism 2 (P2P, 2008 Table 21),
   peerMeanPathDelay (meanLinkDelay) and logMinPdelayReqInterval.
   While no link delay is kept (answers held, or a new peer not yet
@@ -816,7 +816,7 @@ keep their own values. What each one does:
 - logMinDelayReqInterval is stated in its Delay_Resps, and its
   followers' Delay_Reqs average one an interval (IEEE 1588-2019
   9.5.11.2).
-- announceReceiptTimeout sets how many of a master's intervals it is
+- announceReceiptTimeout sets how many of a leader's intervals it is
   kept after its last Announce, plus the random part (9.2.6.12). It
   also sets how long a clock that may serve listens before serving:
   that many of its own Announce intervals (9.2.6.12), and never less
@@ -837,7 +837,7 @@ a network namespace of its own, in CI; and a recorded exchange between
 two `ptp4l -P` clocks read and answered (`peer_delay::tests`). Measured
 on loopback (2026-12-21, Linux, software stamps, one run each): the
 two-clock test passed in 8.0 s from start to the checks, with the
-follower 574 ns from the master and a last link delay of 1.2 µs; against
+follower 574 ns from the leader and a last link delay of 1.2 µs; against
 ptp4l, our last link delays were 0.9 and 1.0 µs, ptp4l's
 peerMeanPathDelay of our answers 723 and 84 ns; the meanLinkDelay
 given was 0 (the least of the window, a software stamp's error making
@@ -847,7 +847,7 @@ tried: a hardware P2P device, or hardware timestamps on a P2P port.
 ### PTP by address
 
 PTP goes by multicast, and most routers pass none. For a machine on another
-subnet than its clock there is `--ptp-unicast-master ADDR`: it asks the clock
+subnet than its clock there is `--ptp-unicast-leader ADDR`: it asks the clock
 at that address for its messages (IEEE 1588-2019 16.1, unicast negotiation;
 17.4). Give it up to 8 times: the best of them is followed, as by multicast,
 and another takes over when it goes.
@@ -1065,7 +1065,7 @@ read-only and follows the rules from the review of SMPTE ER 1009:2023
   A request whose sender's address is not known gets no answer.
 - A clock that only follows (`--no-serve`, ST 2059-2, or a link that is
   Wi-Fi, of a kind not known, or absent, where it never serves) gives
-  clockClass 255 in DEFAULT_DATA_SET, the class of a slave-only clock
+  clockClass 255 in DEFAULT_DATA_SET, the class of a follow-only clock
   (2008 Table 5, 2019 Table 4), and sends no Announce.
 - At most 8 answers a second go to one address (bursts of 16), and 64 a
   second in all; the rest are dropped.

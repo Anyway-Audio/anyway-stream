@@ -13,7 +13,7 @@ pub enum Outcome {
     Pass,
     Fail,
     /// It could not finish: interrupted, the peer went away, or something
-    /// it needs was not there (no PTP master). What was measured is kept.
+    /// it needs was not there (no PTP leader). What was measured is kept.
     Stopped,
     /// An earlier step's result meant this one was not run.
     NotRun,

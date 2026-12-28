@@ -203,7 +203,7 @@ fn noisy_sends_words(jitter_ns: f64) -> String {
 /// What is printed, once, for `LateLock::TooNoisy`.
 pub fn late_lock_too_noisy(jitter_ns: f64, kept: CardClock) -> String {
     format!(
-        "A PTP master was heard, but its lock is too unsteady to follow (PTP jitter {:.1} ms; \
+        "A PTP leader was heard, but its lock is too unsteady to follow (PTP jitter {:.1} ms; \
          a wired network gives well under 1 ms): the card stays on {}.",
         jitter_ns / 1e6,
         clock_words(kept)
@@ -997,7 +997,7 @@ mod tests {
             ),
             (
                 Told::late_lock_too_noisy(2_500_000.0, CardClock::Stream),
-                "A PTP master was heard, but its lock is too unsteady to follow (PTP jitter 2.5 ms; \
+                "A PTP leader was heard, but its lock is too unsteady to follow (PTP jitter 2.5 ms; \
                  a wired network gives well under 1 ms): the card stays on a stream's own clock."
                     .to_string(),
             ),

@@ -28,15 +28,15 @@ Read them before running the command on a network that carries live audio.
   Sync, Delay_Req) and 320 (general: Announce, Follow_Up). With the peer
   delay mechanism (`--ptp-delay-mechanism p2p`, or `--ptp-profile
   1588-p2p`) Pdelay_Req, Pdelay_Resp (319) and Pdelay_Resp_Follow_Up
-  (320) go to 224.0.0.107 instead of Delay_Req, master and follower
+  (320) go to 224.0.0.107 instead of Delay_Req, leader and follower
   alike, and the command answers every Pdelay_Req it hears.
 * A command that follows PTP (`ptp`, `receive` of a stream that names a
   PTP clock, `send` without `--free-run`, `card`) **sends Delay_Req** to
-  the master it follows.
+  the leader it follows.
 * **By default these commands can also serve time, and the best clock
   leads.** A command that can serve listens 6 s (three Announce
   intervals); then, on a wired link only, it serves whenever its clock is
-  the best on the network by PTP's best master clock algorithm (IEEE
+  the best on the network by PTP's best timeTransmitter clock algorithm (IEEE
   1588-2019 9.3), and follows any better one. It announces priority1 250,
   priority2 128 and its true quality: clockClass 248 (no outside time
   reference), clockAccuracy unknown (0xFE), and offsetScaledLogVariance
@@ -68,11 +68,11 @@ Read them before running the command on a network that carries live audio.
 * `discover`, `interfaces`, `devices` and `doctor` never send PTP. `send
   --free-run` sends none either.
 
-| Command and flags | With a master heard | With no master heard | Errors |
+| Command and flags | With a leader heard | With no leader heard | Errors |
 |---|---|---|---|
 | `ptp` | follows a better clock (sends Delay_Req); serves if its own is better | after 6 s serves, domain `--domain` (default 0), if wired | none: it reports and goes on |
 | `ptp --no-serve` | follows | listens, never serves | none |
-| `ptp --grandmaster` | follows if the master is better at `--priority1`, else serves | after 6 s serves at `--priority1`, if wired | none |
+| `ptp --grandmaster` | follows if the leader is better at `--priority1`, else serves | after 6 s serves at `--priority1`, if wired | none |
 | `ptp --ptp-profile st2059-2` | follows | listens, never serves (`--no-serve` is implied) | `--grandmaster` is refused; a domain over 127 is refused under every profile |
 | `send` | follows a better clock, else serves | after 6 s serves, if wired, and the stream goes out on that time | on wifi or an unknown link: after 15 s, no time, error |
 | `send --no-serve` | follows | listens 15 s, then stops with an error that names `--grandmaster` and `--free-run` | yes, as stated |
@@ -114,7 +114,7 @@ come before or after the subcommand.
 
 Measured on our bench (`docs/hardware-testing.md`): a Dante AVIO in
 AES67 mode announces priority1 249, priority2 120, clockClass 248 and
-clockAccuracy unknown, the same quality as a computer. The best master
+clockAccuracy unknown, the same quality as a computer. The best timeTransmitter
 clock algorithm compares priority1 first (IEEE 1588-2019 9.3.4), so an
 Anyway clock at 250 ranks behind such a unit, and the unit leads; the
 computers follow it (simulated in the library's tests; not yet tried on
@@ -150,7 +150,7 @@ Follow_Up and Announce with controlField 0 is untried. For older gear that drops
 `--ptp-minor-version 0` (or `ptp_minor_version = 0` in `PtpConfig`,
 `PtpOptions` or the card bridge's `BridgeConfig`) sends 2.0 with the
 2008 edition's header values. The follower shows the version of the
-master it follows, `(v2.0)` or `(v2.1)`. (Up to 0.1.0-beta.4, `card`,
+leader it follows, `(v2.0)` or `(v2.1)`. (Up to 0.1.0-beta.4, `card`,
 the card bridge and `PtpService::start` sent 2.0.)
 
 ### Following an SMPTE ST 2059-2 grandmaster
@@ -158,15 +158,15 @@ the card bridge and `PtpService::start` sent 2.0.)
 Under an SMPTE ST 2059-2 grandmaster, `--ptp-profile st2059-2` (for
 `ptp`, `receive` and `send`; the default is `aes67`) follows by that
 profile: domain 127 unless `--domain` says otherwise (0 to 127 only), a
-master qualified by two Announces within four of its intervals before it
+leader qualified by two Announces within four of its intervals before it
 is followed, and dropped three to four of its stated Announce intervals
 after its last Announce (three, and a random part of up to one, as IEEE
 1588-2019 9.2.6.12 asks; log -3 to +1 taken as stated, no 6 s floor; a
-shorter interval than the one held, or than the 1 s default for a master
+shorter interval than the one held, or than the 1 s default for a leader
 just followed, only once stated in every Announce for a whole time-out).
 It only
 follows: `--grandmaster` is refused, and it never serves when alone.
-Delay_Req goes, on average, no faster than the master allows and at most
+Delay_Req goes, on average, no faster than the leader allows and at most
 8 a second, as under AES67. Its limits: tried only in simulation and on loopback
 against this program's own clock; no ST 2059-2 grandmaster has been
 tried, and the profile's synchronization metadata TLV is not read. PTP
@@ -181,12 +181,12 @@ target/release/anyway ptp --ptp-profile st2059-2     # follow an ST 2059-2 grand
 
 The commands' PTP defaults depart from AES67 Annex A in three values,
 on purpose: priority1 250 rather than 128, an Announce every second
-rather than every 2 s, and a master dropped after four of its Announce
+rather than every 2 s, and a leader dropped after four of its Announce
 intervals (never under 6 s) rather than three.
 `--aes67-defaults` (for `ptp`, `receive` and `send`) uses Annex A's
 values instead: priority1 128, also when serving by quality, so this
 machine competes with devices left at their defaults on quality and
-identity; an Announce every 2 s; a master dropped three of its stated
+identity; an Announce every 2 s; a leader dropped three of its stated
 intervals after its last, plus a random part of up to one. The
 departures and the measured lock times are in
 [how-it-works.md](how-it-works.md#ptp-where-the-defaults-depart-from-aes67-and-ieee-1588).
@@ -228,26 +228,26 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 | `--interface <ADDR>` | the first interface with an IPv4 address; the command says which | IPv4 address of the interface to use. `anyway interfaces` lists them. |
 | `--domain <N>` | 0; 127 with `--ptp-profile st2059-2` | **PTP.** PTP domain, 0 to 127 (128 to 255 are reserved by IEEE 1588-2019 7.1.4 and refused). Domain 0 is where AES67 devices usually are. **By default, without `--no-serve`, a wired machine serves whenever its clock is the best on the network** (priority1 250, its true quality: see above). `receive` uses the domain in the stream's description instead, and stops with the reason if that domain is 128 or more. |
 | `--grandmaster` | off | **PTP, serves time.** Serve as PTP grandmaster at `--priority1` when no better clock is on the network, on a wired link only, with an identity from the network card (the same each run). With `--priority1` 249 or less, taking over from any clock already serving steps the network's time to this machine's own. Without it, the command still serves whenever its clock is the best on the network, at priority1 250 (behind any clock announcing 249 or less, such as the Dante AVIO measured on our bench; simulated) with its true quality, on a wired link only. Conflicts with `--no-serve`. |
-| `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no master is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
+| `--no-serve` | off | **PTP.** Follow PTP only; never serve time, even when no leader is heard. For every command that runs PTP, `card` included. Conflicts with `--grandmaster`. |
 | `--priority1 <N>` | 250; 128 with `--aes67-defaults`, `--conformance strict` and `--ptp-profile 1588-e2e` or `1588-p2p` | **PTP.** Election priority (0 to 255) when `--grandmaster` is given. Lower wins. The default is a computer's: behind a Dante unit (249) and any device left at 128. 248 or less leads a Dante unit; 127 or less leads devices at 128 whatever their quality. |
 | `--priority2 <N>` | 128 | **PTP.** 0 to 255, for `ptp`, `receive` and `send` (IEEE 1588-2019 7.6.2.4): ranks clocks alike in priority1 and quality; lower wins. With `--ptp-profile st2059-2`, which only follows, it and `--priority1` are what the data sets say and weigh nothing. |
 | `--ptp-minor-version <0\|1>` | 1 | **PTP.** Minor version written in every PTP message sent, by every command that runs PTP (`ptp`, `receive`, `send`, `card`). 1 is IEEE 1588-2019 (PTP 2.1): header octet 1 is 0x12 and controlField is 0. 0 is IEEE 1588-2008 (PTP 2.0): octet 1 is 0x02 and controlField has the 2008 values, for older gear that drops 2.1. Messages of either are accepted whatever this is, and the best clock leads whatever its version. Each command says which it sends as it starts (`PTP: sends version 2.1 (IEEE 1588-2019) ...`), and the grandmaster line says it too: `PTP grandmaster (this machine) <id> (v2.1)`. `card` wrote 2.0 and refused 1 up to 0.1.0-beta.4. |
 | `--clock-id <ID>` | made from the network card's hardware address and the domain whenever this clock may serve (the next lasting one if another program here holds it): an ELI on the Administrator CID 3A-A3-F8 that does not show the address, keyed with this machine's ID (`/etc/machine-id`, the Mac's hardware UUID, Windows' `MachineGuid`), so that every account and service gets the same one. With no such ID, keyed with a secret kept for the account (`clock-identity.key` in its state directory: `$XDG_STATE_HOME/anyway` or `~/.local/state/anyway`, `~/Library/Application Support/anyway`, `%LOCALAPPDATA%\anyway`), and with neither, with a key everybody knows. `anyway ptp` says which. Made up for the run, at random, only when the system gives no card address, or the clock only follows. **Changed in this release**: every identity differs from the one before | **PTP.** This machine's PTP clock identity as eight hex bytes, for example `02-00-00-FF-FE-00-00-01`. Set it to run clocks that cannot see each other's lock files (other users, containers, a service with a private temp directory). **In a container** give it, or mount the host's `/etc/machine-id` read-only: most images have no machine ID, and a secret kept inside the container goes with it, so the clock would be a new one at each start. A container with a network card of its own whose address changes at each start needs `--clock-id` in any case. |
-| `--ptp-profile <aes67\|st2059-2\|1588-e2e\|1588-p2p>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses the others). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the master is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. `1588-e2e` and `1588-p2p` are IEEE 1588-2008's default profiles (J.3, J.4) at their defaults: domain 0, a Sync a second, Announces every 2 s, receipt time-out 3, priority1 128, and the delay request-response or the peer delay mechanism; see [how-it-works.md](how-it-works.md#ptps-two-delay-mechanisms-delay-request-response-and-peer-delay). |
-| `--ptp-delay-mechanism <e2e\|p2p>` | `e2e` (`p2p` under `1588-p2p`) | **PTP.** For `ptp`, `receive` and `send` (`card` refuses it): how the path delay is measured. `e2e` sends Delay_Req to the master; `p2p` measures the link to the peer with Pdelay_Req to 224.0.0.107, answers the peer's Pdelay_Req whether following or serving, and answers no Delay_Req. Every device on a link must use the same one: a `p2p` follower of an `e2e` master never locks. |
+| `--ptp-profile <aes67\|st2059-2\|1588-e2e\|1588-p2p>` | `aes67` | **PTP.** The profile to follow by, for `ptp`, `receive` and `send` (`card` refuses the others). `st2059-2` is SMPTE ST 2059-2: follow only (`--grandmaster` is refused), domain 127 by default, and the leader is dropped 3 of its stated Announce intervals after its last Announce. It has been tried on loopback only, not against an ST 2059-2 grandmaster. `1588-e2e` and `1588-p2p` are IEEE 1588-2008's default profiles (J.3, J.4) at their defaults: domain 0, a Sync a second, Announces every 2 s, receipt time-out 3, priority1 128, and the delay request-response or the peer delay mechanism; see [how-it-works.md](how-it-works.md#ptps-two-delay-mechanisms-delay-request-response-and-peer-delay). |
+| `--ptp-delay-mechanism <e2e\|p2p>` | `e2e` (`p2p` under `1588-p2p`) | **PTP.** For `ptp`, `receive` and `send` (`card` refuses it): how the path delay is measured. `e2e` sends Delay_Req to the leader; `p2p` measures the link to the peer with Pdelay_Req to 224.0.0.107, answers the peer's Pdelay_Req whether following or serving, and answers no Delay_Req. Every device on a link must use the same one: a `p2p` follower of an `e2e` leader never locks. |
 | `--ptp-pdelay-interval <LOG>` | 0; the Sync interval with `st2059-2` | **PTP.** With `p2p`: a Pdelay_Req every 2^LOG seconds, 0 (every second) to 5 (every 32 s), portDS.logMinPdelayReqInterval (IEEE 1588-2008 J.4.2, AES67-2023 Table A.1). With `st2059-2`: the Sync interval to 5 more, so -3 to 2 unless `--ptp-sync-interval` is given (6.5.2). |
 | `--ptp-announce-interval <LOG>` | the profile's | **PTP.** Announces every 2^LOG seconds when serving, 0 to 4, under `aes67` (AES67-2018 A.2.2) and `1588-e2e` or `1588-p2p` (J.3.2, J.4.2); with `st2059-2`, which only follows, -3 to 1: what its data sets say, and what strict counts time-outs in. |
 | `--ptp-sync-interval <LOG>` | the profile's | **PTP.** Syncs every 2^LOG seconds when serving: -4 to 1 under `aes67`, -1 to 1 under `1588-e2e` or `1588-p2p`. With `st2059-2`, -7 to -1, as `--ptp-announce-interval`. |
 | `--ptp-delay-req-interval <LOG>` | the profile's | **PTP.** The Delay_Req interval stated to followers when serving (logMinDelayReqInterval): -3 to 5, and from the Sync interval to 5 more, under `aes67`; 0 to 5 under `1588-e2e` or `1588-p2p`. |
-| `--ptp-announce-timeout <N>` | the profile's | **PTP.** A master is lost N of its Announce intervals after its last, and the command listens N of its own (at least 6 s) before it serves (announceReceiptTimeout), 2 to 10. |
+| `--ptp-announce-timeout <N>` | the profile's | **PTP.** A leader is lost N of its Announce intervals after its last, and the command listens N of its own (at least 6 s) before it serves (announceReceiptTimeout), 2 to 10. |
 | `--conformance <SPEC>` | `anyway` | How closely to keep to the standards, for every command: a level for all (`anyway` or `strict`), then overrides by standard (`aes67=strict`) or by departure (`ptp.serve-hold=on`), comma-separated. Overrides alone are over the default: `--conformance aes67=strict` makes AES67 strict, with IEEE 1588 that it builds on, and leaves the rest as it is (the same as `anyway,aes67=strict`); each standard can be made strict so. For `st2059-2` or a standard of ST 2110 give `--ptp-profile st2059-2` too: the PTP profile is a choice of its own, and without it PTP goes on under the AES67 profile (a warning at the start says so, under plain `strict` as well). Where a standard is strict and one it builds on is set to `anyway` (`--conformance aes67=strict,ptp=anyway`), a line and the status line say that it departs there. Under `strict`: the PTP election is IEEE 1588's (no follow-first, no serve hold, no wait for a second worse Announce), PTP runs with AES67 Annex A's default values (as `--aes67-defaults`), `send` says TSMODE and TSDELAY (not with `--card`), `receive --sync-failure` defaults to `report` and a stream that names PTP is not played without a lock (15 s, then an error), `send` skips a packet that would leave later than AES67-2023 7.5 allows (17 packet times, or 17 ms if less) instead of sending it late, `send` and `card` refuse a stream whose packets are larger than the interface takes (its MTU; SMPTE ST 2110-10 clause 6.3) instead of sending it in fragments with a warning, and a flag that departs (`--ptp-max-step`, `--ptp-management off`, `--name-grandmaster`, `--stream-clock`, `--free-run`, `--sync-failure retime`, `ptp sys` and its `--ptp-allowed-grandmaster`) is refused with exit status 2 and the override that allows it. `--ptp-delay-mechanism p2p` is taken, as AES67-2023 A.2.3 has it as an option, and the status line names it. When given, a status line says the setting, the departures in force and those strict cannot turn off yet. See [conformance/README.md](conformance/README.md) for each departure, its clause and its switch; the design of the setting is in Anyway Base, [docs/design/conformance.md](https://github.com/Anyway-Audio/anyway-base/blob/main/docs/design/conformance.md). |
-| `--aes67-defaults` | off | **Deprecated**: `--conformance anyway,aes67.priority1=off,aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off`, said as a warning. **PTP.** AES67 Annex A's exact default values, for `ptp`, `receive` and `send` (`card` and `--ptp-profile st2059-2` refuse it): priority1 128 (also when serving by quality), Announces every 2 s, a master dropped 3 of its stated Announce intervals after its last plus a random part of up to one (no 6 s floor), domain 0. Without it: priority1 250, Announces every second, a master dropped 4 intervals (at least 6 s) after its last plus the random part. See [how-it-works.md](how-it-works.md#ptp-where-the-defaults-depart-from-aes67-and-ieee-1588). |
+| `--aes67-defaults` | off | **Deprecated**: `--conformance anyway,aes67.priority1=off,aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off`, said as a warning. **PTP.** AES67 Annex A's exact default values, for `ptp`, `receive` and `send` (`card` and `--ptp-profile st2059-2` refuse it): priority1 128 (also when serving by quality), Announces every 2 s, a leader dropped 3 of its stated Announce intervals after its last plus a random part of up to one (no 6 s floor), domain 0. Without it: priority1 250, Announces every second, a leader dropped 4 intervals (at least 6 s) after its last plus the random part. See [how-it-works.md](how-it-works.md#ptp-where-the-defaults-depart-from-aes67-and-ieee-1588). |
 | `--ptp-management <on\|off>` | `on` | **PTP.** Answer PTP management messages, for `ptp`, `receive` and `send` (`card` refuses `off`). Read-only: data sets and the clock description are given, everything else (every SET and COMMAND but NULL_MANAGEMENT's, which changes nothing) is refused; answers go by unicast to the asker's address and port and are rate-limited. `off` for a network that blocks PTP management. See [how-it-works.md](how-it-works.md#ptp-management). |
-| `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a master routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
-| `--ptp-unicast-master <ADDR>` | none | **PTP, by address.** For `ptp`, `receive` and `send`: follow the clock at this address, on a network that passes no multicast. Up to 8 times, for a choice of clocks. This machine then gives no time to others, and no other PTP program may run beside it. See [how-it-works.md](how-it-works.md#ptp-by-address). |
+| `--ptp-on-link-only` | off | **PTP, receive side.** For `ptp`, `receive` and `send`: hear PTP only from addresses on the subnets of the interface's own addresses, or link-local ones. By default a leader routed from another subnet is heard. PTP that came in on another interface is never heard, with or without this. |
+| `--ptp-unicast-leader <ADDR>` | none | **PTP, by address.** For `ptp`, `receive` and `send`: follow the clock at this address, on a network that passes no multicast. Up to 8 times, for a choice of clocks. This machine then gives no time to others, and no other PTP program may run beside it. See [how-it-works.md](how-it-works.md#ptp-by-address). |
 | `--ptp-unicast-serve` | off | **PTP, by address.** For `ptp`, `receive` and `send`: while this machine's clock leads, give its time to machines that ask for it by address: those on its own subnet (up to 64), and those listed. Its multicast goes on beside it. No other PTP program may run on this machine. See [how-it-works.md](how-it-works.md#ptp-by-address). |
 | `--ptp-unicast-client <ADDR>` | none | **PTP, by address.** With `--ptp-unicast-serve`: serve the machine at this address too, beyond this machine's own subnet. Up to 32 times. |
-| `--ptp-max-step <MS>` | off | **PTP, step guard.** For `ptp`, `receive` and `send`: while the grandmaster followed stays the same, a jump in its time of more than this many milliseconds (1 to 3 600 000) is not followed. The time held runs on at the master's rate, and the command says `PTP: grandmaster <id>'s time jumped by ...; held, not followed`. The step is followed again if the master's time comes back within the limit, or when the grandmaster changes; to follow it otherwise, restart the command. Off by default, because a real grandmaster's step must be followed. A guard against a delay or replay attack (SMPTE ER 1009 5.12); see [trust-and-the-network.md](trust-and-the-network.md). |
+| `--ptp-max-step <MS>` | off | **PTP, step guard.** For `ptp`, `receive` and `send`: while the grandmaster followed stays the same, a jump in its time of more than this many milliseconds (1 to 3 600 000) is not followed. The time held runs on at the leader's rate, and the command says `PTP: grandmaster <id>'s time jumped by ...; held, not followed`. The step is followed again if the leader's time comes back within the limit, or when the grandmaster changes; to follow it otherwise, restart the command. Off by default, because a real grandmaster's step must be followed. A guard against a delay or replay attack (SMPTE ER 1009 5.12); see [trust-and-the-network.md](trust-and-the-network.md). |
 | `--ptp-hardware-timestamps <auto\|off\|required>` | `auto` | **PTP, timestamps.** For every command that runs PTP, on Linux: use the network card's own stamps of PTP event messages where it has a PTP hardware clock (`ethtool -T` shows one: the Raspberry Pi 5, CM4 and CM5 built-in ports, Intel i210 and i226). The card must be set up to stamp, which needs `cap_net_admin` unless it is set up already (by ptp4l, or `hwstamp_ctl -i IFACE -t 1 -r 12`), and its clock `/dev/ptpN` must be readable. `auto` falls back to software stamps and says why as it starts (`PTP: software timestamps: ...`); `required` does not start without them; `off` never uses them. On macOS, Windows and other systems, software stamps always. |
 | `--ptp-steer-card-clock` | off | **PTP, timestamps.** With hardware stamps, steer the card's clock to the time followed (a PI servo) and take the media clock from it once it is held there. Needs write access to `/dev/ptpN`. Not while ptp4l or phc2sys steers the same clock. |
 | `--dns-domain <DOMAIN>` | off (multicast discovery) | Find streams by asking a DNS server for the RAVENNA sessions of this domain. SAP and multicast DNS are then not used. |
@@ -331,7 +331,7 @@ GETs and that GET's managementId, is taken. Every answer heard within
 address, clock identity and PTP version) and under it by port (`port 1`;
 a clock with several ports answers for each), each field named as the data set names it (`priority1`,
 `grandmasterIdentity`, `portState`), enumerations with their names
-(`0x06 (MASTER)`, `0xA0 (INTERNAL_OSCILLATOR)`), TimeIntervals in
+(`0x06 (TIME_TRANSMITTER)`, `0xA0 (INTERNAL_OSCILLATOR)`), TimeIntervals in
 nanoseconds. A refusal (MANAGEMENT_ERROR_STATUS) is printed as
 `PRIORITY1: error NOT_SUPPORTED (0x0006)`, with its display text when it
 has one. With no answer at all it prints `error: no clock answered ...`
@@ -416,7 +416,7 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--packet-time <US>` | 1000 | Packet time in microseconds: 125, 250, 333, 1000 or 4000. |
 | `--tone <HZ>` | 1000 | Tone frequency. |
 | `--level <DBFS>` | -20 | Tone level in dBFS. |
-| `--free-run` | off | Send without a PTP master, timed by this machine's clock. |
+| `--free-run` | off | Send without a PTP leader, timed by this machine's clock. |
 | `--input` | off | Send the default sound card input instead of a tone. Opened at `--rate` when the input offers it, else at its own rate and resampled; it says which at start. Only an ALSA `hw:` input is said to convert nothing; for any other (a PipeWire or PulseAudio plug-in) it says a sound server may convert. Even at the same rate the card's drift is steered out, so the samples are not the card's own bit for bit. |
 | `--input-device <ID\|NAME>` | none | Send this input: an id, or part of a name that fits one device. |
 | `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size and the resampler's look-ahead of 48 card frames (1.09 ms at 44.1 kHz, 1.00 ms at 48 kHz; 32 frames, 0.33 to 0.36 ms less, up to 0.1.0-beta.2). A card at about 1.84 times the stream's rate or more is halved first and read further ahead: for a 44.1 or 48 kHz stream, 1.47 to 1.57 ms from a 96, 192, 384 or 768 kHz card, 2.01 to 2.12 ms from 88.2, 176.4, 352.8 or 705.6 kHz. |
@@ -436,7 +436,7 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--sdp-allow <PREFIX>` | none | With `--serve-sdp`, let this address or prefix connect too (such as `203.0.113.0/24`; /8 or longer), besides loopback and the interface's subnet. Repeatable. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
 
-Without a PTP master, `send` by default listens 6 s, then (on a wired link)
+Without a PTP leader, `send` by default listens 6 s, then (on a wired link)
 serves, as the best clock heard, and carries on. It waits up to 15 s for a
 time and stops with an error that names `--grandmaster` and `--free-run` only
 when it cannot serve: with `--no-serve`, `--ptp-profile st2059-2`, or on a
@@ -608,7 +608,7 @@ card address to use, takes one made up for the run.
 | `--send <NAME@CHANNELS>` | none | Send output channels as a stream, such as `NAME@1-2`. Repeatable. |
 | `--inputs <N>` | the card as it is, grown to fit | The card's input channels. |
 | `--outputs <N>` | the card as it is, grown to fit | The card's output channels. |
-| `--free-run` | off | Do not wait for a PTP master: sends are timed by this Mac's clock until PTP locks, then moved to PTP and announced again. |
+| `--free-run` | off | Do not wait for a PTP leader: sends are timed by this Mac's clock until PTP locks, then moved to PTP and announced again. |
 | `--stream-clock` | off | Time received streams from their own packets and ignore PTP. For Wi-Fi and receive-only use: with any `--send`, every receive stays silent. |
 | `--hold-delay` | off | With `--stream-clock`, follow changes in the network's delay ten times more slowly. |
 | `--link-offset-ms <MS>` | 10, or 250 when timed from the stream's packets | Delay from a received sample's timestamp to the card's input. At least 6: less is raised to 6, and said so. |
@@ -651,7 +651,7 @@ receive; and as on Windows the PTP sockets are opened shared
 | `--long` | off | Listen 130 s: an IGMP querier asks every 125 s by default, and devices repeat SAP announcements about every 30 s, so a short run often misses both. |
 | `--json` | off | Print the report as one JSON object on standard output instead of text (the notice of what is sent still goes to standard error). |
 
-It reads `--interface`, `--domain` (the domain whose master it judges;
+It reads `--interface`, `--domain` (the domain whose leader it judges;
 it hears every domain), and `--dns-domain` and `--dns-server` (where to
 look for sessions). Other global flags mean nothing to it.
 
@@ -664,11 +664,11 @@ The checks, always all of them, in this order:
 | `eee` | Energy-Efficient Ethernet on this port | WARN when on (and, on Linux, in use); its sleep and wake add varying delay |
 | `multicast` | the test group: joined, and its packets heard coming back; other machines running `doctor` heard | FAIL when the join is refused or nothing comes back. OK alone shows this machine's own multicast works, not the switch: it says so unless another machine was heard |
 | `igmp` | IGMP queries arriving on this interface (the socket is tied to it), with the querier's address and version | WARN when none is heard; on a run shorter than 125 s it says to use `--long` |
-| `ptp` | every PTP clock heard, on every domain; which leads on `--domain` by the best master clock comparison; the version each writes (2.0 or 2.1); followers heard | WARN when no master is heard, or when two clocks keep announcing as grandmaster; FAIL when masters are only on another domain (and it names the `--domain` to pass) |
+| `ptp` | every PTP clock heard, on every domain; which leads on `--domain` by the best timeTransmitter clock comparison; the version each writes (2.0 or 2.1); followers heard | WARN when no leader is heard, or when two clocks keep announcing as grandmaster; FAIL when leaders are only on another domain (and it names the `--domain` to pass) |
 | `ptp-identity` | one port identity (clock identity and port number) sent from more than one address | FAIL: two machines share an identity (a cloned image, or one `--clock-id`). One clock whose ports send from several addresses is fine, and said |
 | `dscp` | the DSCP the leader's Syncs arrive with; and, from another machine running `doctor`, whether its marked test packets keep their mark | OK when the leader's Syncs are marked (46, EF, as AES67 asks, or another mark, which is said), or a peer's 34 arrives as 34; WARN when they arrive unmarked (0) or a peer's mark is changed. From the leader alone it cannot tell a device that does not mark from a switch that clears marks, and says so |
 | `time` | whether this machine's clock is kept by a time service; on Linux, which time programs run (chronyd, ptp4l, phc2sys, ...); the leader's time against this machine's clock, its UTC offset and timescale flags | OK, with the fix as a note, when no time service keeps the clock (audio does not need one); SKIP when it cannot be told (macOS, or a clock kept by phc2sys); WARN when the leader states a UTC offset other than 37 s as valid, or when both say they keep true time on the PTP timescale and are more than a second apart |
-| `sessions` | the streams announced over SAP or listed by RAVENNA devices, and problems in their descriptions: two senders on one multicast address and port (FAIL), one name from two senders, no reference clock, a reference clock that is not the domain's leader or is on a domain with no master, an encoding outside AES67 (L20, F32), a stream left out (protected, or an encoding this build cannot read). One device announcing a stream over SAP and listing it for RAVENNA, or again after a restart, is one sender. Settings only some AES67 devices take (not 48 kHz, not 1 ms packets, more than 8 channels) are listed as notes, not graded | SKIP when none is heard on a run under 35 s; OK, saying so, when none is heard in 35 s or more |
+| `sessions` | the streams announced over SAP or listed by RAVENNA devices, and problems in their descriptions: two senders on one multicast address and port (FAIL), one name from two senders, no reference clock, a reference clock that is not the domain's leader or is on a domain with no leader, an encoding outside AES67 (L20, F32), a stream left out (protected, or an encoding this build cannot read). One device announcing a stream over SAP and listing it for RAVENNA, or again after a restart, is one sender. Settings only some AES67 devices take (not 48 kHz, not 1 ms packets, more than 8 channels) are listed as notes, not graded | SKIP when none is heard on a run under 35 s; OK, saying so, when none is heard in 35 s or more |
 | `ports` | UDP 319, 320, 5004, 9875 and 5353: free, shared with another program, or held by one that does not share | FAIL when held: on 319 or 320 that is another PTP program (ptp4l or a vendor's service), which matters if Anyway is to take part in PTP on this machine |
 | `firewall` | the firewall's settings, as far as they can be read without root | see the table below |
 | `permissions` | Linux only: whether this program may use ports 319 and 320 (`cap_net_bind_service`, or `net.ipv4.ip_unprivileged_port_start` at 319 or less) | FAIL without; the fix is the `setcap` line with this program's path. SKIP when run as root, which has every permission, with the `setcap` line; SKIP on other systems, which need none |
@@ -733,7 +733,7 @@ clock answering `ptp query`; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
 `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
 stream, `--sdp` or `--rtsp`; a description with no audio stream this build
-can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; no PTP master
+can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; no PTP leader
 within 15 s on `send` that cannot serve (`--no-serve`, `st2059-2`, wifi or
 unknown link; see the table); every packet failing to send; a
 receive that ends because its stream stopped ("stopped receiving: ...");
@@ -780,7 +780,7 @@ anyway discover --interface 192.0.2.10 \
     --dns-domain audio.example.com --dns-server 198.51.100.53
 
 # Send a tone to a unicast address, write its description for the receiver
-# (`--no-serve`: follows PTP, and without a master stops after 15 s)
+# (`--no-serve`: follows PTP, and without a leader stops after 15 s)
 anyway send --interface 192.0.2.10 --no-serve --dest 198.51.100.20 \
     --sdp-out tone.sdp --seconds 30
 

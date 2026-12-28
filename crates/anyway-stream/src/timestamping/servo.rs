@@ -6,7 +6,7 @@
 //! servo behind it.
 //!
 //! A servo is given, for each Sync measured, the card clock's offset from
-//! the master (the Sync's arrival on the card's clock, less its origin and
+//! the leader (the Sync's arrival on the card's clock, less its origin and
 //! corrections, less the path delay: IEEE 1588-2019 11.3 for the
 //! delay request-response mechanism), and answers with what to do to the
 //! card's clock: step it, set its frequency, or nothing. It does no I/O,
@@ -33,13 +33,13 @@ pub enum Steer {
 
 /// A servo for a card's clock.
 pub trait Servo: Send {
-    /// Takes one measurement: the card's clock less the master's time,
+    /// Takes one measurement: the card's clock less the leader's time,
     /// `offset_ns`, measured at local time `local_ns`; answers with what to
     /// do to the clock.
     fn sample(&mut self, offset_ns: i64, local_ns: i64) -> Steer;
-    /// Whether the clock is held to the master's time.
+    /// Whether the clock is held to the leader's time.
     fn locked(&self) -> bool;
-    /// Starts again (a new master, a step of its time, a sleep), keeping
+    /// Starts again (a new leader, a step of its time, a sleep), keeping
     /// the frequency it last asked for.
     fn reset(&mut self);
     /// The frequency adjustment it last asked for, ppb.
@@ -84,7 +84,7 @@ impl Default for PiConfig {
 }
 
 /// A proportional-integral servo. The first two measurements measure the
-/// clock's frequency error; the clock is then stepped onto the master's
+/// clock's frequency error; the clock is then stepped onto the leader's
 /// time (or not, when it is within [`PiConfig::step_ns`]) and steered.
 ///
 /// With `e` the offset at a measurement `T` seconds after the last, it
@@ -143,7 +143,7 @@ impl Servo for PiServo {
             self.frequency_ppb = self.integral_ppb;
             self.within = 0;
             if offset_ns.abs() > self.config.step_ns.min(20_000) {
-                // Onto the master's time at once on a start, where linuxptp
+                // Onto the leader's time at once on a start, where linuxptp
                 // steps beyond 20 µs too.
                 return Steer::Step {
                     by_ns: -offset_ns,
@@ -199,7 +199,7 @@ impl Servo for PiServo {
 mod tests {
     use super::*;
 
-    /// A card's clock against a perfect master: its own frequency error
+    /// A card's clock against a perfect leader: its own frequency error
     /// (ppb), the adjustment asked, and its offset.
     struct FakeCard {
         error_ppb: f64,
@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn a_master_step_beyond_a_millisecond_is_stepped_and_relocks() {
+    fn a_leader_step_beyond_a_millisecond_is_stepped_and_relocks() {
         let mut card = FakeCard {
             error_ppb: 5_000.0,
             adjust_ppb: 0.0,

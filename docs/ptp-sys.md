@@ -74,7 +74,7 @@ is not a finite number of milliseconds.
 `frequencyTraceable` alone is not enough: it says the leader's rate is
 traceable, not its time of day, and this program sets the time of day.
 
-A new leader (another grandmaster, or another master port) restarts the
+A new leader (another grandmaster, or another leader port) restarts the
 servo: its first decision steps the clock if it is more than 20 µs off,
 as at the start, under the rules above and the step guard below. The
 reading after each step is passed over (`passed_over`), as its
@@ -289,8 +289,8 @@ One line each update (each second by default), key=value pairs:
 `locking`, `locked`), `offset_ns` (the servo's: the system clock, or its
 copy, less the leader's time on UTC), `system_offset_ns`, `mean_ns` and
 `std_ns` (of the last 16 offsets), `freq_ppb`, `asked` or `would` (the
-servo's step and frequency), `delay_ns` (the path delay to the master),
-`leader` (the grandmaster's clock identity), `master` (the port
+servo's step and frequency), `delay_ns` (the path delay to the leader),
+`leader` (the grandmaster's clock identity), `leader_port` (the port
 followed), `class` and `accuracy` (its clockClass and clockAccuracy, as
 it announces them), `timescale` (`ptp` or `arb`), `leader_utc_offset`,
 `utc_offset` and `utc_offset_source` (the figure in use), `readings`,

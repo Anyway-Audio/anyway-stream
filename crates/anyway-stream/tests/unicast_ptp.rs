@@ -34,7 +34,7 @@ fn network(event_port: u16) -> TestNetwork {
 
 fn following() -> PtpConfig {
     let mut config = PtpConfig::follow(110);
-    config.unicast.masters = UnicastTable::new(&[IpAddr::V4(THERE)]).unwrap();
+    config.unicast.leaders = UnicastTable::new(&[IpAddr::V4(THERE)]).unwrap();
     config
 }
 
@@ -61,7 +61,7 @@ impl Server {
         let now = local_now_ns();
         clock.poll(now - 20_000_000_000);
         clock.poll(now);
-        assert_eq!(clock.status().role, Role::Master);
+        assert_eq!(clock.status().role, Role::Leader);
         let sockets = ports.map(|port| {
             let socket = UdpSocket::bind((THERE, port)).unwrap();
             socket.set_nonblocking(true).unwrap();
@@ -131,7 +131,7 @@ fn a_clock_is_followed_by_address_on_real_sockets_and_told_when_this_one_goes() 
     let status = service.unicast_status().unwrap();
     assert!(locked, "{status:?}");
     assert!(matches!(
-        status.masters[0].unwrap().state,
+        status.leaders[0].unwrap().state,
         UnicastState::Followed { .. }
     ));
     assert_eq!(service.status().role, Role::Follower);
@@ -190,9 +190,9 @@ fn what_cannot_work_is_refused_as_it_starts() {
     config.serve = Serve::ByQuality;
     assert!(refused(config).contains("gives no time to others"));
     let mut config = following();
-    config.unicast.masters = table(HERE);
+    config.unicast.leaders = table(HERE);
     assert!(refused(config).contains("own address"));
-    config.unicast.masters = table(Ipv4Addr::new(192, 0, 2, 1));
+    config.unicast.leaders = table(Ipv4Addr::new(192, 0, 2, 1));
     assert!(refused(config).contains("cannot be reached"));
     let mut config = following();
     config.unicast.duration_s = 5;

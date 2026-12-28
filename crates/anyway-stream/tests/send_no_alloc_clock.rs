@@ -12,7 +12,7 @@
 //! then sends on.
 //!
 //! Built only with the `test-hooks` feature, ignored by default, and does
-//! nothing unless `ANYWAY_STREAM_PTP_TESTS=1`, as `ptp_master.rs`:
+//! nothing unless `ANYWAY_STREAM_PTP_TESTS=1`, as `ptp_leader.rs`:
 //!
 //! `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-stream --features test-hooks --test send_no_alloc_clock -- --ignored --nocapture`
 //!

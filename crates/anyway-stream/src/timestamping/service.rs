@@ -83,7 +83,7 @@ pub struct HardwareStatus {
     /// Follow_Up then carries the software stamp of its send; a
     /// Delay_Req's measurement is dropped.
     pub tx_missed: u64,
-    /// Departures to a master on this machine, timed in software as its
+    /// Departures to a leader on this machine, timed in software as its
     /// Syncs are.
     pub tx_local_software: u64,
     /// Stamps not converted because a step of the card's clock came
@@ -107,7 +107,7 @@ pub struct HardwareStatus {
     pub steering: bool,
     /// Whether the servo holds it to the time followed.
     pub servo_locked: bool,
-    /// The card clock's offset from the master at the last Sync, ns.
+    /// The card clock's offset from the leader at the last Sync, ns.
     pub offset_ns: Option<i64>,
     /// The frequency adjustment the servo asks, ppb.
     pub frequency_ppb: f64,
@@ -151,7 +151,7 @@ pub(crate) enum ArrivalTime {
 pub(crate) enum DepartureTime {
     /// The card's stamp, on the local clock.
     Card(i64),
-    /// To be timed in software (fallen back, or to a master on this
+    /// To be timed in software (fallen back, or to a leader on this
     /// machine): by the kernel's stamp, on the wall clock, if it came, else
     /// by the middle of the send call.
     Software(Option<i64>),
@@ -450,12 +450,12 @@ impl Hardware {
         *recover(&self.local_addresses) = (addresses, i64::MAX / 2);
     }
 
-    /// Whether `master` (a sourcePortIdentity's ten octets) is a PTP clock
+    /// Whether `leader` (a sourcePortIdentity's ten octets) is a PTP clock
     /// on this machine, heard lately.
-    pub(crate) fn is_local_source(&self, master: [u8; 10], now_ns: i64) -> bool {
+    pub(crate) fn is_local_source(&self, leader: [u8; 10], now_ns: i64) -> bool {
         recover(&self.local_sources)
             .iter()
-            .any(|&(id, at)| id == master && now_ns.saturating_sub(at) < LOCAL_SOURCE_KEPT_NS)
+            .any(|&(id, at)| id == leader && now_ns.saturating_sub(at) < LOCAL_SOURCE_KEPT_NS)
     }
 
     /// Whether any PTP clock on this machine was heard lately.
@@ -609,14 +609,14 @@ impl Hardware {
     /// `sent_ns`, is to be timed: the card's stamp, waited for (up to
     /// [`TX_STAMP_TIMEOUT`]); the software stamp while fallen back (the
     /// card's not waited for but once every [`RETRY_NS`]) or for a
-    /// Delay_Req to a master on this machine (`to_local_master`).
+    /// Delay_Req to a leader on this machine (`to_local_leader`).
     pub(crate) fn departure_time(
         &self,
         socket: &UdpSocket,
         keys: &mut TxKeys,
         key: u32,
         sent_ns: i64,
-        to_local_master: bool,
+        to_local_leader: bool,
     ) -> DepartureTime {
         let fallen = self.fallen_back.load(Ordering::Relaxed);
         if fallen && !self.probe_due.swap(false, Ordering::Relaxed) {
@@ -630,7 +630,7 @@ impl Hardware {
                 .store(stamps.hardware_ns.is_some(), Ordering::Relaxed);
             return DepartureTime::Software(stamps.software_ns);
         }
-        if to_local_master {
+        if to_local_leader {
             self.tx_local_software.fetch_add(1, Ordering::Relaxed);
             return DepartureTime::Software(stamps.software_ns);
         }
@@ -702,7 +702,7 @@ impl Hardware {
         let Some(raw) = raw else {
             return;
         };
-        // The card's clock less the master's time at the arrival.
+        // The card's clock less the leader's time at the arrival.
         let offset = raw
             .saturating_sub(measurement.origin_ns)
             .saturating_sub(delay);
@@ -1130,10 +1130,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn steered_the_card_comes_to_the_master_and_gives_the_media_clock() {
-        // The master's time is local time plus 1e18 exactly; the card starts
+    fn steered_the_card_comes_to_the_leader_and_gives_the_media_clock() {
+        // The leader's time is local time plus 1e18 exactly; the card starts
         // 3 ms behind it and runs 25 ppm fast. Path delay 50 µs.
-        let master = |local: i64| 1_000_000_000_000_000 + local;
+        let leader = |local: i64| 1_000_000_000_000_000 + local;
         let (hardware, state) = card(1e15 - 3e6, 25e-6, true);
         let delay = 50_000;
         for n in 1..=400i64 {
@@ -1147,7 +1147,7 @@ pub(crate) mod tests {
             };
             hardware.measured(SyncMeasurement {
                 rx_local_ns: local,
-                origin_ns: master(arrival) - delay,
+                origin_ns: leader(arrival) - delay,
                 path_delay_ns: Some(delay),
             });
         }
@@ -1157,13 +1157,13 @@ pub(crate) mod tests {
         assert_eq!(recover(&state).steps.len(), 1);
         assert!((status.frequency_ppb + 25_000.0).abs() < 100.0);
         let now = recover(&state).now_local;
-        let followed = ClockModel::fixed(now, master(now));
+        let followed = ClockModel::fixed(now, leader(now));
         let media = hardware.media_model(Some(followed), now).unwrap();
         assert!(hardware.status().media_from_card);
-        assert!((media.ptp_ns(now) - master(now)).abs() < 1_000);
-        // A followed time that disagrees (a step held back, a new master)
+        assert!((media.ptp_ns(now) - leader(now)).abs() < 1_000);
+        // A followed time that disagrees (a step held back, a new leader)
         // is given as it is.
-        let other = ClockModel::fixed(now, master(now) + 1_000_000);
+        let other = ClockModel::fixed(now, leader(now) + 1_000_000);
         assert_eq!(hardware.media_model(Some(other), now), Some(other));
         assert!(!hardware.status().media_from_card);
         assert_eq!(hardware.media_model(None, now), None);
@@ -1383,7 +1383,7 @@ pub(crate) mod tests {
             hardware.arrival_time(&message(0, 1), Some(1_000), 1_000, OTHER, false);
         }
         assert!(hardware.status().fallen_back);
-        // A Delay_Req to a master on this machine: software, counted apart.
+        // A Delay_Req to a leader on this machine: software, counted apart.
         hardware.rearm();
         let key = keys.sent(1, 100, true);
         assert_eq!(
@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_step_says_unlocked_restarts_the_map_and_drops_stamps_taken_before_it() {
-        let master = |local: i64| 1_000_000_000_000_000 + local;
+        let leader = |local: i64| 1_000_000_000_000_000 + local;
         let (hardware, state) = card(1e15, 0.0, true);
         let delay = 0;
         let mut t = 0;
@@ -1404,14 +1404,14 @@ pub(crate) mod tests {
             if let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) {
                 hardware.measured(SyncMeasurement {
                     rx_local_ns: local,
-                    origin_ns: master(t) - delay,
+                    origin_ns: leader(t) - delay,
                     path_delay_ns: Some(delay),
                 });
             }
         }
         assert!(hardware.status().servo_locked);
         let epoch = hardware.epoch();
-        // The master steps 5 ms.
+        // The leader steps 5 ms.
         let jump = 5_000_000;
         t += 125_000_000;
         let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) else {
@@ -1421,7 +1421,7 @@ pub(crate) mod tests {
         let early = recover(&state).phc(t + 10);
         hardware.measured(SyncMeasurement {
             rx_local_ns: local,
-            origin_ns: master(t) + jump,
+            origin_ns: leader(t) + jump,
             path_delay_ns: Some(0),
         });
         let status = hardware.status();
@@ -1582,12 +1582,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_servo_step_smaller_than_the_map_notices_still_restarts_it() {
-        // The card is 50 µs ahead of the master: over the servo's 20 µs,
+        // The card is 50 µs ahead of the leader: over the servo's 20 µs,
         // under the map's own step threshold of 100 µs.
         let rate = 2e-6;
         let ahead = 50_000.0;
         assert!((ahead as i64) < PhcMap::STEP_NS);
-        let master = |local: i64| (1e12 + local as f64 * (1.0 + rate) - ahead).round() as i64;
+        let leader = |local: i64| (1e12 + local as f64 * (1.0 + rate) - ahead).round() as i64;
         let (hardware, state) = card(1e12, rate, true);
         // Each reading a microsecond after the one before, as on a card.
         recover(&state).tick_ns = 1_000;
@@ -1597,7 +1597,7 @@ pub(crate) mod tests {
             if let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) {
                 hardware.measured(SyncMeasurement {
                     rx_local_ns: local,
-                    origin_ns: master(t),
+                    origin_ns: leader(t),
                     path_delay_ns: Some(0),
                 });
             }

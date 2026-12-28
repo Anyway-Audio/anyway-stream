@@ -32,7 +32,7 @@
 //!   The amount the kernel adds comes from its persistent clock and may be
 //!   off (the wall clock is often a second or more wrong after a wake):
 //!   it serves only to notice the sleep, and to move on a time that is
-//!   served without a master; a follower measures afresh.
+//!   served without a leader; a follower measures afresh.
 //! - **macOS**: `CLOCK_MONOTONIC_RAW` less `CLOCK_UPTIME_RAW`. Apple's
 //!   documentation of `mach_continuous_time`: "a clock that increments
 //!   monotonically in tick units ..., including while the system is
@@ -75,7 +75,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 /// report costs a following clock a relock (about a second without a
 /// time, and a send holds that long). It costs a *serving* clock more: it
 /// goes silent for its 6 s listening period, so its followers, after their
-/// own receipt time-out (6 s and more), lose it as master, and those that
+/// own receipt time-out (6 s and more), lose it as leader, and those that
 /// may serve take over meanwhile; it then follows whoever serves and takes
 /// the role back without a step (see `OrdinaryClock::resumed`). So a false
 /// report is worth avoiding, and it is unlikely: it needs the preemptions

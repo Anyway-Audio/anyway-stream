@@ -108,7 +108,7 @@ fn pmc_reads_a_serving_clock() {
     config.identity = Some(ClockIdentity([0x02, 0, 0, 0xff, 0xfe, 0, 0, 0x42]));
     let service = start(config);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while service.status().role != Role::Master {
+    while service.status().role != Role::Leader {
         assert!(std::time::Instant::now() < deadline, "serves within 10 s");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -196,7 +196,7 @@ fn pmc_reads_a_serving_clock() {
 }
 
 /// ST 2059-2:2021 6.1 and 6.3: a follower under ST 2059-2 names that
-/// profile, and is slave-only.
+/// profile, and is follow-only.
 #[test]
 #[ignore]
 fn pmc_reads_an_st_2059_2_follower() {
@@ -222,7 +222,7 @@ fn pmc_reads_an_st_2059_2_follower() {
     assert_eq!(field(description, "profileId"), Some("68:97:e8:00:01:00"));
     let default = response(&text, me, "MANAGEMENT", "DEFAULT_DATA_SET").expect("DEFAULT_DATA_SET");
     assert_eq!(field(default, "slaveOnly"), Some("1"));
-    // A slave-only clock's class (IEEE 1588-2008 Table 5; 2019 Table 4).
+    // A follow-only clock's class (IEEE 1588-2008 Table 5; 2019 Table 4).
     assert_eq!(field(default, "clockClass"), Some("255"));
     assert_eq!(field(default, "domainNumber"), Some("127"));
     let port = response(&text, me, "MANAGEMENT", "PORT_DATA_SET").expect("PORT_DATA_SET");

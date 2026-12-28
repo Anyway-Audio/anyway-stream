@@ -80,7 +80,7 @@ use crate::ordinary_clock::Bucket;
 #[non_exhaustive]
 pub enum DelayMechanism {
     /// The delay request-response mechanism (E2E, 11.3): Delay_Req to the
-    /// master, Delay_Resp back. AES67's media profile's default (AES67-2023
+    /// leader, Delay_Resp back. AES67's media profile's default (AES67-2023
     /// A.2.3) and IEEE 1588-2008 J.3's.
     #[default]
     E2E,

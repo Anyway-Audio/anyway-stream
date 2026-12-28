@@ -135,7 +135,7 @@ fn number(item: &str) -> Option<u64> {
 pub struct PtpFigures {
     /// Whether the clock has a time to give.
     pub locked: bool,
-    /// `master`, `follower` or `listening`.
+    /// `leader`, `follower` or `listening`.
     pub role: String,
     pub grandmaster: Option<ClockIdentity>,
     pub domain: u8,
@@ -171,10 +171,10 @@ pub struct PtpFigures {
     pub arrival_ifindex: Option<u32>,
     pub expected_ifindex: Option<u32>,
     /// The follower's view: Syncs measured, its lock state in words, and
-    /// whether it holds a master and that master's Announce.
+    /// whether it holds a leader and that leader's Announce.
     pub sync_count: u64,
     pub lock_state: String,
-    pub has_master: bool,
+    pub has_leader: bool,
     pub has_announce: bool,
     /// Discarded for coming in on another interface, or off the link.
     pub rx_off_link: u64,
@@ -194,7 +194,15 @@ pub struct PtpFigures {
     pub last_refusal: Option<String>,
 }
 
-pub const ROLES: [&str; 3] = ["master", "follower", "listening"];
+pub const ROLES: [&str; 3] = ["leader", "follower", "listening"];
+
+/// The leader's role, whether a leader is held, and how often it was lost,
+/// as this protocol version writes them: a peer up to 0.1.0-beta.17 reads
+/// no other names. The names above are read too, so that a later version
+/// can write those.
+const WIRE_LEADER: &str = "master";
+const WIRE_HAS_LEADER: &str = "has_master";
+const WIRE_LEADER_LOST: &str = "master_lost";
 
 impl PtpFigures {
     /// Discards other than off-link ones, in all.
@@ -226,7 +234,7 @@ impl PtpFigures {
         format!(
             "{} received ({} accepted), {} discarded off-link, {} unchecked, other discards: {}, \
              {} announces heard ({} own), {} syncs, {} follow-ups, {} delay responses; last \
-             arrival on interface {}, expected {}; follower {} with {} syncs measured, master {}, \
+             arrival on interface {}, expected {}; follower {} with {} syncs measured, leader {}, \
              announce {}; last refusal: {}",
             self.rx_received,
             self.rx_accepted,
@@ -242,7 +250,7 @@ impl PtpFigures {
             self.expected_ifindex.map_or("?".into(), |i| i.to_string()),
             self.lock_state,
             self.sync_count,
-            if self.has_master { "held" } else { "none" },
+            if self.has_leader { "held" } else { "none" },
             if self.has_announce { "held" } else { "none" },
             self.last_refusal.as_deref().unwrap_or("none")
         )
@@ -255,6 +263,8 @@ impl PtpFigures {
                 "role",
                 if self.role.is_empty() {
                     "listening".to_string()
+                } else if self.role == "leader" {
+                    WIRE_LEADER.to_string()
                 } else {
                     self.role.clone()
                 },
@@ -293,7 +303,7 @@ impl PtpFigures {
             ("expected_ifindex", wire::opt(self.expected_ifindex)),
             ("sync_count", self.sync_count.to_string()),
             ("lock_state", wire::encode_text(&self.lock_state)),
-            ("has_master", (self.has_master as u8).to_string()),
+            (WIRE_HAS_LEADER, (self.has_leader as u8).to_string()),
             ("has_announce", (self.has_announce as u8).to_string()),
             (
                 "last_refusal",
@@ -319,7 +329,10 @@ impl PtpFigures {
         };
         let mut figures = PtpFigures {
             locked: f.flag("locked")?,
-            role: f.word("role", &ROLES)?,
+            role: match f.word("role", &[&ROLES[..], &[WIRE_LEADER]].concat())? {
+                role if role == WIRE_LEADER => "leader".into(),
+                role => role,
+            },
             grandmaster,
             domain: f.ranged("domain", 0, 255)? as u8,
             path_delay_ns: f.opt_i64("delay_ns")?,
@@ -351,7 +364,7 @@ impl PtpFigures {
         figures.expected_ifindex = f.opt_u32("expected_ifindex")?;
         figures.sync_count = f.u64("sync_count")?;
         figures.lock_state = f.text("lock_state")?;
-        figures.has_master = f.flag("has_master")?;
+        figures.has_leader = f.flag(f.either("has_leader", WIRE_HAS_LEADER))?;
         figures.has_announce = f.flag("has_announce")?;
         figures.last_refusal = text_or_none(f, "last_refusal")?;
         Ok(figures)
@@ -388,7 +401,7 @@ impl PtpFigures {
             expected_ifindex: Some(12),
             sync_count: 33,
             lock_state: "locking".into(),
-            has_master: true,
+            has_leader: true,
             has_announce: true,
             last_refusal: Some("came in on another interface".into()),
         }
@@ -401,12 +414,12 @@ impl PtpFigures {
 pub struct EventFigures {
     /// It became the grandmaster (took over).
     pub served: u64,
-    /// It began following a master (yielded to one, or found one).
+    /// It began following a leader (yielded to one, or found one).
     pub followed: u64,
-    /// It locked to the master's time (a second time: lock regained).
+    /// It locked to the leader's time (a second time: lock regained).
     pub locked: u64,
-    /// The master went quiet (lock lost).
-    pub master_lost: u64,
+    /// The leader went quiet (lock lost).
+    pub leader_lost: u64,
     pub slewed: u64,
     pub stepped: u64,
     pub stopped_serving: u64,
@@ -441,8 +454,8 @@ impl EventFigures {
                 PtpEvent::Serving { .. } => self.served += 1,
                 PtpEvent::Following { .. } => self.followed += 1,
                 PtpEvent::Locked { .. } => self.locked += 1,
-                // A master that announces but sends no Sync is lost too.
-                PtpEvent::MasterLost { .. } | PtpEvent::NoSync { .. } => self.master_lost += 1,
+                // A leader that announces but sends no Sync is lost too.
+                PtpEvent::LeaderLost { .. } | PtpEvent::NoSync { .. } => self.leader_lost += 1,
                 PtpEvent::Slewing { by_ns, .. } => {
                     self.slewed += 1;
                     self.largest_slew_ns = larger(self.largest_slew_ns, by_ns);
@@ -468,9 +481,9 @@ impl EventFigures {
     pub fn words(&self) -> String {
         let counts = [
             (self.served, "took over (served)"),
-            (self.followed, "followed a master"),
+            (self.followed, "followed a leader"),
             (self.locked, "locked"),
-            (self.master_lost, "lost its master"),
+            (self.leader_lost, "lost its leader"),
             (self.slewed, "slewed"),
             (self.stepped, "stepped"),
             (self.stopped_serving, "stopped serving"),
@@ -494,7 +507,7 @@ impl EventFigures {
             ("served", self.served.to_string()),
             ("followed", self.followed.to_string()),
             ("locked", self.locked.to_string()),
-            ("master_lost", self.master_lost.to_string()),
+            (WIRE_LEADER_LOST, self.leader_lost.to_string()),
             ("slewed", self.slewed.to_string()),
             ("stepped", self.stepped.to_string()),
             ("stopped_serving", self.stopped_serving.to_string()),
@@ -511,7 +524,7 @@ impl EventFigures {
             served: f.u64("served")?,
             followed: f.u64("followed")?,
             locked: f.u64("locked")?,
-            master_lost: f.u64("master_lost")?,
+            leader_lost: f.u64(f.either("leader_lost", WIRE_LEADER_LOST))?,
             slewed: f.u64("slewed")?,
             stepped: f.u64("stepped")?,
             stopped_serving: f.u64("stopped_serving")?,
@@ -529,7 +542,7 @@ impl EventFigures {
             served: 1,
             followed: 2,
             locked: 2,
-            master_lost: 1,
+            leader_lost: 1,
             slewed: 1,
             stepped: 1,
             stopped_serving: 1,
@@ -903,6 +916,40 @@ pub const LONG_KEPT: usize = 8;
 mod tests {
     use super::*;
 
+    /// A peer up to 0.1.0-beta.17 writes and reads only the old names; a
+    /// later one may write the new ones.
+    #[test]
+    fn the_wire_keeps_the_names_older_peers_read_and_both_are_taken() {
+        let figures = PtpFigures {
+            role: "leader".into(),
+            has_leader: true,
+            ..PtpFigures::example()
+        };
+        let events = EventFigures {
+            leader_lost: 3,
+            ..EventFigures::example()
+        };
+        let line = |fields: Vec<(&str, String)>| {
+            let fields: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!("X {}", fields.join(" "))
+        };
+        let read = |text: &str| Fields::new(wire::split(text.as_bytes()).unwrap());
+
+        let old = line(figures.fields());
+        assert!(old.contains(" role=master ") && old.contains(" has_master=1 "));
+        assert_eq!(PtpFigures::read(&mut read(&old)).unwrap(), figures);
+        let new = old
+            .replace("role=master", "role=leader")
+            .replace("has_master", "has_leader");
+        assert_eq!(PtpFigures::read(&mut read(&new)).unwrap(), figures);
+
+        let old = line(events.fields());
+        assert!(old.contains(" master_lost=3 "));
+        assert_eq!(EventFigures::read(&mut read(&old)).unwrap(), events);
+        let new = old.replace("master_lost", "leader_lost");
+        assert_eq!(EventFigures::read(&mut read(&new)).unwrap(), events);
+    }
+
     #[test]
     fn a_resume_after_a_sleep_is_counted_with_the_longest_sleep() {
         let at = |sequence, event| Timed {
@@ -964,7 +1011,7 @@ mod tests {
         );
         figures.take(
             &[
-                at(8, PtpEvent::MasterLost { grandmaster: gm }),
+                at(8, PtpEvent::LeaderLost { grandmaster: gm }),
                 at(9, PtpEvent::Serving { carried_on: true }),
                 at(10, PtpEvent::NotServing(NotServing::HeardBetterClock)),
             ],
@@ -976,7 +1023,7 @@ mod tests {
                 figures.followed,
                 figures.locked,
                 figures.stepped,
-                figures.master_lost
+                figures.leader_lost
             ),
             (1, 1, 3, 1)
         );
@@ -987,7 +1034,7 @@ mod tests {
         assert_eq!(figures.largest_step_ns, Some(-9_000));
         assert_eq!(
             figures.words(),
-            "1 took over (served), 1 followed a master, 1 locked, 1 lost its master, \
+            "1 took over (served), 1 followed a leader, 1 locked, 1 lost its leader, \
              3 stepped, 1 stopped serving, 2 not read in time"
         );
         assert_eq!(EventFigures::default().words(), "none");

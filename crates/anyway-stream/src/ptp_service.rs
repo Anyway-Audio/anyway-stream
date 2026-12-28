@@ -5,7 +5,7 @@
 //! one per PTP port to receive, and one to send what is due.
 //!
 //! [`PtpService::start_with`] takes a [`PtpConfig`], which says whether this
-//! clock may serve ([`Serve`]): by default a host follows the best master
+//! clock may serve ([`Serve`]): by default a host follows the best leader
 //! it hears and, on a wired link, serves time itself when it hears none
 //! ([`PtpConfig::serve_if_alone`]). [`PtpService::start`] takes the older
 //! [`PtpOptions`] and behaves as it always has, except that, as
@@ -31,7 +31,7 @@
 //! on the local clock as ever. An event message from another machine
 //! without the card's stamp is not used; one from another PTP program on
 //! this machine (heard back over loopback, which no card stamps) is timed
-//! in software, and so is a Delay_Req to such a master, counted apart;
+//! in software, and so is a Delay_Req to such a leader, counted apart;
 //! one the card's filter is not meant to stamp is timed in software and
 //! not counted. When the card stops stamping (8 in a row), its setting is
 //! read and set again if another program changed it; if it still does
@@ -57,7 +57,7 @@
 //! and later still on the wire, so the stamp is early by up to half the
 //! call's length plus the time from the call to the wire. A follower's
 //! offset carries that error. Measured on one Linux machine between two
-//! processes over loopback (`tests/ptp_master.rs`, 2026-12-13): `send_to`
+//! processes over loopback (`tests/ptp_leader.rs`, 2026-12-13): `send_to`
 //! of a Sync takes 2.4 to 3.0 µs (median), 4 to 6 µs (99th percentile),
 //! up to 69 µs, so a stamp is off by about 1 to 3 µs and rarely by 35 µs;
 //! the follower's offset stayed within 11 µs. A send that takes longer
@@ -81,7 +81,7 @@
 //! that pass [`PtpService::try_clock`] gives no time and the snapshot
 //! says not locked, until the clock has a time again (a follower relocks,
 //! about a second; a serving clock listens again for 6 s, follows any
-//! master it hears and takes the role back from a worse one carrying its
+//! leader it hears and takes the role back from a worse one carrying its
 //! time on, or, hearing none, serves its time moved on by the sleep);
 //! then the generation is one up. A false report of a sleep costs a
 //! serving clock those 6 s of silence: its followers lose it after their
@@ -223,14 +223,14 @@ impl PtpOptions {
 pub enum Serve {
     /// Follow only, never serve ([`NotServing::FollowOnly`]).
     Never,
-    /// Serve as a clock of last resort when no other master is heard
+    /// Serve as a clock of last resort when no other leader is heard
     /// ([`ClockConfig::last_resort`]: priority1 and priority2 255, so any
     /// configured clock outranks it), and only on a link known to be
     /// wired. On Wi-Fi ([`NotServing::Wireless`]), or a link whose kind
     /// cannot be told ([`NotServing::UnknownLink`]), it only follows.
     IfAlone,
     /// Serve with this priority1 (priority2 128) when no better clock is
-    /// heard: for a clock meant to be master, or to stand behind a chosen
+    /// heard: for a clock meant to be leader, or to stand behind a chosen
     /// one. Only on a link known to be wired, as for
     /// [`Serve::IfAlone`].
     Prefer {
@@ -238,7 +238,7 @@ pub enum Serve {
         priority1: u8,
     },
     /// Serve whenever this clock is the best the network has, by the best
-    /// master clock algorithm (IEEE 1588-2019 9.3), and follow any better
+    /// timeTransmitter clock algorithm (IEEE 1588-2019 9.3), and follow any better
     /// one ([`ClockConfig::by_quality`]): priority1 250, a computer's
     /// ([`crate::ordinary_clock::COMPUTER_PRIORITY1`]: behind a Dante
     /// unit's 249 and a disciplined grandmaster's 128), priority2 128, and
@@ -289,11 +289,11 @@ pub struct PtpConfig {
     /// card, so that two never share one. A clock that only follows takes
     /// an identity unique to its run.
     pub identity: Option<ClockIdentity>,
-    /// The time to serve on becoming master with no followed time to carry
+    /// The time to serve on becoming leader with no followed time to carry
     /// on from. By default the system clock on the PTP timescale (TAI, the
     /// system's UTC plus 37 s), read once at start and then run on the
-    /// local clock. A clock that took over from a master it followed
-    /// serves that master's time instead, so nothing jumps.
+    /// local clock. A clock that took over from a leader it followed
+    /// serves that leader's time instead, so nothing jumps.
     ///
     /// The UTC offset (currentUtcOffsetValid) is announced as valid only
     /// when serving the system's time and the system says its clock is
@@ -304,7 +304,7 @@ pub struct PtpConfig {
     /// kernel's leap second is believed on 30 June and 31 December only,
     /// and not against a list that has not expired: where they conflict
     /// none is announced, and the offset is not announced as valid. While
-    /// the time of a lost master is carried on and only this machine knows
+    /// the time of a lost leader is carried on and only this machine knows
     /// of the leap second, the offset changes up to 60 s after it.
     /// timeSource is INTERNAL_OSCILLATOR: the time is read once, and from
     /// then on no time service keeps it. Known limits: whether macOS reports its
@@ -333,7 +333,7 @@ pub struct PtpConfig {
     pub answers_management: bool,
     /// Hear PTP only from addresses on a subnet of the interface's own
     /// addresses (as they are now, read again each second) or link-local
-    /// ones. Off by default: AES67 lets a master be routed from another
+    /// ones. Off by default: AES67 lets a leader be routed from another
     /// subnet, and a device that fell back to a link-local address beside
     /// a host with a DHCP one is common. Whether on or off, only what came
     /// in on the service's interface is heard (where the system says;
@@ -376,7 +376,7 @@ pub struct PtpConfig {
     /// port joins the peer delay group 224.0.0.107 too, answers its
     /// peer's Pdelay_Reqs whether following or serving, and answers no
     /// Delay_Req; an E2E port answers no Pdelay_Req. One mechanism a link:
-    /// a P2P follower of an E2E master, or the reverse, gets no path delay
+    /// a P2P follower of an E2E leader, or the reverse, gets no path delay
     /// and does not lock.
     pub delay_mechanism: Option<DelayMechanism>,
     /// portDS.logMinPdelayReqInterval for a P2P port: `None` (the default)
@@ -404,7 +404,7 @@ pub struct PtpConfig {
     /// refused
     /// ([`PortIntervals::refusal`], [`PtpService::start_with`]).
     pub intervals: PortIntervals,
-    /// How the clock takes and gives up the master's role
+    /// How the clock takes and gives up the leader's role
     /// ([`Election::ANYWAY`] by default; [`Election::STANDARD`] under
     /// `--conformance strict`). See [`ClockConfig::election`].
     pub election: Election,
@@ -422,7 +422,7 @@ pub struct PtpConfig {
 }
 
 impl PtpConfig {
-    /// Follow the best master heard; never serve ([`Serve::Never`]).
+    /// Follow the best leader heard; never serve ([`Serve::Never`]).
     pub fn follow(domain: u8) -> Self {
         PtpConfig {
             domain,
@@ -447,7 +447,7 @@ impl PtpConfig {
         }
     }
 
-    /// Follow the best master heard, and serve whenever this clock is the
+    /// Follow the best leader heard, and serve whenever this clock is the
     /// best on the network, at a computer's priority1 (250) with its true
     /// quality, on a wired link only ([`Serve::ByQuality`]). What a host
     /// normally wants: the most accurate clock leads.
@@ -458,7 +458,7 @@ impl PtpConfig {
         }
     }
 
-    /// Follow the best master heard, and serve as a clock of last resort
+    /// Follow the best leader heard, and serve as a clock of last resort
     /// when none is, on a wired link only ([`Serve::IfAlone`]): at
     /// priority1 and priority2 255, it yields to any clock however poor.
     /// For a clock that must never lead another; a host that should let
@@ -589,7 +589,7 @@ impl Plan {
             log_min_pdelay_req_interval: config.log_min_pdelay_req_interval,
             intervals: config.intervals,
             election: config.election,
-            unicast_masters: config.unicast.masters,
+            unicast_leaders: config.unicast.leaders,
             unicast_duration_s: config.unicast.duration_s,
             unicast_serve: config.unicast.serve,
             unicast_clients: config.unicast.clients,
@@ -804,7 +804,7 @@ pub enum Refusal {
     /// For another PTP domain than the service's.
     OtherDomain,
     /// Not for a clock like this one (another transportSpecific, or from an
-    /// alternate master).
+    /// alternate timeTransmitter).
     NotForUs,
 }
 
@@ -1023,7 +1023,7 @@ pub struct StatusSnapshot {
     /// so a stream can tell whether the service has acted on the sleep it
     /// saw itself.
     /// From such a sleep until the clock has a time again, `locked` is
-    /// false, `generation` is unchanged, and `grandmaster` is the master a
+    /// false, `generation` is unchanged, and `grandmaster` is the leader a
     /// follower keeps (or `None` for a clock that was serving, which
     /// listens again); then `locked` comes back with `generation` one up.
     pub resumes: u64,
@@ -1344,7 +1344,7 @@ pub struct PtpService {
     by_address: Option<Arc<ByAddress>>,
 }
 
-/// How a clock describes itself to the best master clock algorithm when it
+/// How a clock describes itself to the best timeTransmitter clock algorithm when it
 /// serves (IEEE 1588-2019 9.3.4 compares priority1, then the quality, then
 /// priority2, then the identity): what [`PtpService::advertised`] gives.
 /// More fields may come.
@@ -1390,16 +1390,16 @@ pub struct ClockProperty {
     pub role: Role,
     /// This clock's identity.
     pub identity: ClockIdentity,
-    /// The last Announce of the master followed (its grandmaster's
+    /// The last Announce of the leader followed (its grandmaster's
     /// identity, priorities, quality and steps removed); `None` when not
     /// following.
     pub leader: Option<Announce>,
-    /// The port of the master followed.
-    pub master: Option<PortIdentity>,
+    /// The port of the leader followed.
+    pub leader_port: Option<PortIdentity>,
     /// How far the last Sync taken was from the time followed, ns
     /// ([`ClockStatus::offset_ns`]).
     pub offset_ns: Option<i64>,
-    /// The one-way network delay to the master, ns.
+    /// The one-way network delay to the leader, ns.
     pub path_delay_ns: Option<i64>,
     /// The scatter of Sync arrivals around the time followed, ns RMS.
     pub jitter_ns: Option<f64>,
@@ -1416,7 +1416,7 @@ impl Advertised {
     /// What a clock run as `config` announces, or `None` when it never
     /// serves (follow-only, by its configuration or its profile).
     fn of(config: &ClockConfig) -> Option<Advertised> {
-        (config.master_capable && !config.profile.follow_only()).then_some(Advertised {
+        (config.leader_capable && !config.profile.follow_only()).then_some(Advertised {
             priority1: config.priority1,
             priority2: config.priority2,
             quality: config.quality,
@@ -1928,12 +1928,12 @@ impl Sockets {
                         hardware.drain(socket, &mut keys);
                         continue;
                     };
-                    // A Delay_Req to a master on this machine, whose Syncs
+                    // A Delay_Req to a leader on this machine, whose Syncs
                     // are timed in software (heard back over loopback), is
                     // timed in software too, so that both ways are on one
                     // clock; so are a Pdelay_Req to a peer on this machine
                     // and a Pdelay_Resp to a requester on it.
-                    let to_local_master = !matches!(report, Sent::Sync(_))
+                    let to_local_leader = !matches!(report, Sent::Sync(_))
                         && hardware.any_local_source(after)
                         && clock
                             .with(|clock| clock.counterpart(report))
@@ -1943,7 +1943,7 @@ impl Sockets {
                                 id[8..].copy_from_slice(&other.port.to_be_bytes());
                                 hardware.is_local_source(id, after)
                             });
-                    match hardware.departure_time(socket, &mut keys, key, before, to_local_master) {
+                    match hardware.departure_time(socket, &mut keys, key, before, to_local_leader) {
                         DepartureTime::Card(left) => {
                             clock.departures.note_card();
                             next.extend(clock.with(|clock| clock.sent(report, left)))
@@ -2320,7 +2320,7 @@ impl PtpService {
         network: Network,
         monitor: &'static SleepMonitor,
     ) -> io::Result<Self> {
-        if !plan.clock.unicast_masters.is_empty() {
+        if !plan.clock.unicast_leaders.is_empty() {
             return by_address::launch_follower(interface, plan, network, monitor);
         }
         // Before the groups' own sockets hold the ports.
@@ -2376,7 +2376,7 @@ impl PtpService {
             // Every event message must be stamped, not only Syncs, by a
             // clock that may serve (Delay_Req) or uses the peer delay
             // mechanism (Pdelay_Req and Pdelay_Resp).
-            (plan.clock.master_capable && !plan.clock.profile.follow_only()) || p2p,
+            (plan.clock.leader_capable && !plan.clock.profile.follow_only()) || p2p,
             plan.steer_card_clock,
         ) {
             Ok(hardware) => (Some(Arc::new(hardware)), None),
@@ -2633,7 +2633,7 @@ impl PtpService {
     /// Whether the interface it runs on is away now (its address no longer
     /// the machine's): its groups are joined again once it is back (see
     /// [`crate::link`]). Meanwhile it hears nothing, and a follower loses
-    /// its master as it would on a quiet network.
+    /// its leader as it would on a quiet network.
     ///
     /// Back, its groups joined again, its sockets' sending interface is set
     /// again too ([`PtpService::interface_resets`]); it is away until that
@@ -2690,7 +2690,7 @@ impl PtpService {
     }
 
     /// The current map from local time to PTP time: once locked to a
-    /// master, or immediately when this machine is the grandmaster.
+    /// leader, or immediately when this machine is the grandmaster.
     pub fn clock(&self) -> Option<ClockModel> {
         ClockModel::from_words(self.clock.model.read())
     }
@@ -2716,7 +2716,7 @@ impl PtpService {
     /// `None` means a write was under way at that instant; carry on with
     /// the last answer and ask again (the next call finds it written: a
     /// write is a few stores). It is never `None` for any other reason: a
-    /// service that has no master gives `Some` with `grandmaster: None`.
+    /// service that has no leader gives `Some` with `grandmaster: None`.
     pub fn try_status_snapshot(&self) -> Option<StatusSnapshot> {
         self.clock.status.try_read().map(StatusSnapshot::from_words)
     }
@@ -2725,7 +2725,7 @@ impl PtpService {
     /// ([`ClockStatus::grandmaster_quality`]), read as
     /// [`PtpService::try_status_snapshot`] is: without waiting, safe on a
     /// real-time thread, `None` if it was being written just then, and
-    /// `Some(None)` when no master is followed (serving included).
+    /// `Some(None)` when no leader is followed (serving included).
     pub fn try_grandmaster_quality(&self) -> Option<Option<GrandmasterQuality>> {
         self.clock.quality.try_read().map(|[word]| quality_of(word))
     }
@@ -2814,7 +2814,7 @@ impl PtpService {
     }
 
     /// What happened to the clock since `*cursor` (serving, following,
-    /// locked, master lost, slewing, time stepped, not serving), oldest
+    /// locked, leader lost, slewing, time stepped, not serving), oldest
     /// first, moving `*cursor` past them; start a cursor at 0. Each reader
     /// keeps its own cursor and sees each event once; only the last
     /// [`crate::ordinary_clock::EVENTS_KEPT`] are kept. See
@@ -2886,7 +2886,7 @@ impl PtpService {
     /// that does, while it runs (Anyway Route's clock roles), and unpins
     /// it. A serving clock sends an Announce with it at its next pass (a
     /// pass runs every 10 ms); a follower this makes better than its
-    /// master takes the role over carrying the master's time on, so
+    /// leader takes the role over carrying the leader's time on, so
     /// nothing steps. [`OrdinaryClock::set_priority1`] gives the details;
     /// [`PtpEvent::Priority1Changed`](crate::ordinary_clock::PtpEvent::Priority1Changed)
     /// is said. [`PtpService::advertised`] gives the new value at once.
@@ -2905,10 +2905,10 @@ impl PtpService {
 
     /// Follows only the grandmasters in `list` from now on (this clock's
     /// own identity always counts as listed), without restarting PTP; `None`
-    /// turns the allow-list off. A master followed that the list refuses is
-    /// left at once, for the best listed master already qualified if there
+    /// turns the allow-list off. A leader followed that the list refuses is
+    /// left at once, for the best listed leader already qualified if there
     /// is one, else this clock serves (carrying the followed time on) once
-    /// it may, as when a master is lost; clocks it refuses no longer hold
+    /// it may, as when a leader is lost; clocks it refuses no longer hold
     /// this clock back from serving. Refused grandmasters are said
     /// ([`PtpEvent::GrandmasterRefused`](crate::ordinary_clock::PtpEvent::GrandmasterRefused))
     /// and listed ([`ClockStatus::refused_grandmasters`]).
@@ -3004,7 +3004,7 @@ impl PtpService {
             role: status.role,
             identity: status.identity,
             leader: status.follower.announce.filter(|_| following),
-            master: status.follower.master.filter(|_| following),
+            leader_port: status.follower.leader.filter(|_| following),
             offset_ns: status.offset_ns,
             path_delay_ns: status.follower.path_delay_ns.filter(|_| following),
             jitter_ns: following.then_some(status.follower.jitter_ns),
@@ -3440,7 +3440,7 @@ mod tests {
         };
         // The default: the arriving interface only. A device that fell
         // back to a link-local address beside a host with a DHCP one, or a
-        // master routed from another subnet, is heard.
+        // leader routed from another subnet, is heard.
         let here = Arrivals {
             index: Some(3),
             on_link_only: false,
@@ -3600,7 +3600,7 @@ mod tests {
             Some(None)
         );
         // An Announce of a traceable grandmaster, class 6, GNSS.
-        let master = PortIdentity {
+        let leader = PortIdentity {
             clock: ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, 1]),
             port: 1,
         };
@@ -3609,7 +3609,7 @@ mod tests {
             domain: 0,
             flags: 0x023c,
             correction: 0,
-            source: master,
+            source: leader,
             sequence_id: 1,
             log_interval: 0,
         };
@@ -3621,11 +3621,11 @@ mod tests {
             clock_accuracy: 0x21,
             variance: 0x4e5d,
             priority2: 128,
-            grandmaster: master.clock,
+            grandmaster: leader.clock,
             steps_removed: 0,
             time_source: 0x20,
         };
-        // Two Announces with distinct sequenceIds: the first master is
+        // Two Announces with distinct sequenceIds: the first leader is
         // followed once it qualifies (IEEE 1588-2019 9.3.2.5).
         for sequence_id in [1, 2] {
             let header = ptp::Header {
@@ -3642,7 +3642,7 @@ mod tests {
             .try_read()
             .map(|[w]| quality_of(w))
             .expect("not being written")
-            .expect("a master followed");
+            .expect("a leader followed");
         assert!(quality.time_traceable && quality.frequency_traceable);
         assert!(quality.ptp_timescale && quality.utc_offset_valid);
         assert_eq!(
@@ -4053,7 +4053,7 @@ mod tests {
         clock.poll(5_999_999_999);
         assert_eq!(clock.status().role, Role::Listening);
         clock.poll(6_000_000_000);
-        assert_eq!(clock.status().role, Role::Master);
+        assert_eq!(clock.status().role, Role::Leader);
     }
 
     #[test]
@@ -4065,7 +4065,7 @@ mod tests {
         let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
         assert_eq!(plan.clock.profile, PtpProfile::St2059_2);
         assert_eq!(plan.clock.domain, 127);
-        assert!(!plan.clock.master_capable);
+        assert!(!plan.clock.leader_capable);
         // Asked to serve, alone or by preference: refused, not run with
         // other parameters.
         for serve in [
@@ -4114,7 +4114,7 @@ mod tests {
             assert_eq!(plan.clock.priority1, priority1, "{profile:?}");
             assert_eq!(plan.clock.priority2, DEFAULT_PRIORITY, "{profile:?}");
             assert_eq!(plan.clock.domain, 0, "{profile:?}");
-            assert!(plan.clock.master_capable, "{profile:?}");
+            assert!(plan.clock.leader_capable, "{profile:?}");
             config.serve = Serve::Prefer { priority1: 100 };
             let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
             assert_eq!(plan.clock.priority1, 100, "{profile:?}");
@@ -4156,7 +4156,7 @@ mod tests {
             }
         };
         for profile in [PtpProfile::Ieee1588E2E, PtpProfile::Ieee1588P2P] {
-            for (config, slave_only) in [
+            for (config, follow_only) in [
                 (PtpConfig::serve_by_quality(0), false),
                 (PtpConfig::follow(0), true),
             ] {
@@ -4164,11 +4164,11 @@ mod tests {
                 assert_eq!(profile_refusal(&config), None);
                 let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
                 let default = read_back(plan.clock);
-                assert_eq!(default.slave_only, slave_only, "{profile:?}");
+                assert_eq!(default.slave_only, follow_only, "{profile:?}");
                 assert_eq!(
                     (default.priority1, default.priority2),
                     (128, 128),
-                    "{profile:?}, slave-only {slave_only}"
+                    "{profile:?}, follow-only {follow_only}"
                 );
             }
         }
@@ -4241,7 +4241,7 @@ mod tests {
         assert_eq!((config.domain, config.ptp_minor_version), (7, 1));
         assert_eq!(config.profile, PtpProfile::Aes67Media);
         let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
-        assert!(plan.clock.master_capable);
+        assert!(plan.clock.leader_capable);
         assert_eq!(plan.clock.domain, 7);
         assert_eq!(
             (plan.clock.priority1, plan.clock.priority2),
@@ -4270,7 +4270,7 @@ mod tests {
             (LinkKind::Absent, NotServing::UnknownLink),
         ] {
             let plan = Plan::new(&config, link, port_identity(3), true, TAI);
-            assert!(!plan.clock.master_capable, "{link:?}");
+            assert!(!plan.clock.leader_capable, "{link:?}");
             assert_eq!(plan.refused, Some(why));
             assert_eq!(Advertised::of(&plan.clock), None);
         }
@@ -4298,7 +4298,7 @@ mod tests {
         assert_eq!(config.serve, Serve::IfAlone);
         let plan = Plan::new(&config, LinkKind::Wired, port_identity(3), true, TAI);
         let last_resort = ClockConfig::last_resort(7, port_identity(3), true);
-        assert!(plan.clock.master_capable);
+        assert!(plan.clock.leader_capable);
         assert_eq!(plan.clock.domain, 7);
         assert_eq!(plan.clock.priority1, last_resort.priority1);
         assert_eq!(plan.clock.priority2, last_resort.priority2);
@@ -4319,7 +4319,7 @@ mod tests {
             (LinkKind::Unknown, NotServing::UnknownLink),
         ] {
             let plan = Plan::new(&config, link, port_identity(3), true, TAI);
-            assert!(!plan.clock.master_capable, "{link:?}");
+            assert!(!plan.clock.leader_capable, "{link:?}");
             assert_eq!(plan.refused, Some(why));
         }
         let prefer = Plan::new(
@@ -4329,7 +4329,7 @@ mod tests {
             false,
             TAI,
         );
-        assert!(!prefer.clock.master_capable);
+        assert!(!prefer.clock.leader_capable);
         assert_eq!(prefer.refused, Some(NotServing::UnknownLink));
         let prefer = Plan::new(
             &PtpConfig::prefer(0, 100),
@@ -4338,7 +4338,7 @@ mod tests {
             false,
             TAI,
         );
-        assert!(prefer.clock.master_capable);
+        assert!(prefer.clock.leader_capable);
         assert_eq!((prefer.clock.priority1, prefer.clock.priority2), (100, 128));
         let never = Plan::new(
             &PtpConfig::follow(0),
@@ -4347,7 +4347,7 @@ mod tests {
             true,
             TAI,
         );
-        assert!(!never.clock.master_capable);
+        assert!(!never.clock.leader_capable);
         // Configured so: the clock's own status says it.
         assert_eq!(never.refused, None);
     }
@@ -4356,11 +4356,11 @@ mod tests {
     fn old_options_keep_their_meaning() {
         let mut options = PtpOptions::follow(4);
         let plan = Plan::legacy(&options, port_identity(2));
-        assert!(!plan.clock.master_capable);
+        assert!(!plan.clock.leader_capable);
         options.grandmaster = true;
         options.priority1 = 254;
         let plan = Plan::legacy(&options, port_identity(2));
-        assert!(plan.clock.master_capable);
+        assert!(plan.clock.leader_capable);
         assert_eq!((plan.clock.priority1, plan.clock.priority2), (254, 128));
         assert!(plan.clock.utc_offset_valid);
         // Never refused by the link: the old way never asked.
@@ -4571,7 +4571,7 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_property_says_how_this_clock_stands_before_any_master() {
+    fn the_clock_property_says_how_this_clock_stands_before_any_leader() {
         let plan = Plan::new(
             &PtpConfig::serve_by_quality(0),
             LinkKind::Wired,
@@ -4585,7 +4585,7 @@ mod tests {
         let property = service.clock_property();
         assert_eq!(property.role, Role::Listening);
         assert_eq!(property.identity, port_identity(5).clock);
-        assert!(property.leader.is_none() && property.master.is_none());
+        assert!(property.leader.is_none() && property.leader_port.is_none());
         assert_eq!((property.offset_ns, property.jitter_ns), (None, None));
         assert_eq!(property.steadiness, Steadiness::default());
         assert_eq!(property.timestamping, Timestamping::Software);
@@ -4612,17 +4612,17 @@ mod tests {
         service.advertised = advertised;
         // A grandmaster at priority1 128, wired to the service by hand.
         let grandmaster = port_identity(1);
-        let mut master = OrdinaryClock::new(
+        let mut leader = OrdinaryClock::new(
             ClockConfig::preferred(0, grandmaster, 128, 128),
             ClockModel::fixed(0, 2_000_000_000_000),
         );
         let mut now = 0i64;
         let mut step = |now: i64| {
             let mut to_service: Vec<Vec<u8>> = Vec::new();
-            let mut due = master.poll(now);
+            let mut due = leader.poll(now);
             while let Some(transmit) = due.pop() {
                 if let Some(report) = transmit.report {
-                    due.extend(master.sent(report, now));
+                    due.extend(leader.sent(report, now));
                 }
                 to_service.push(transmit.bytes);
             }
@@ -4643,7 +4643,7 @@ mod tests {
                             .clock
                             .with_at(|| at, |c| c.sent_between(report, at, at + 4_000));
                     }
-                    for answer in master.handle_message(&reply.bytes, at + 100_000) {
+                    for answer in leader.handle_message(&reply.bytes, at + 100_000) {
                         let at = at + 200_000;
                         service
                             .clock
@@ -4662,7 +4662,7 @@ mod tests {
             property.leader.map(|a| a.grandmaster),
             Some(grandmaster.clock)
         );
-        assert_eq!(property.master, Some(grandmaster));
+        assert_eq!(property.leader_port, Some(grandmaster));
         assert!(property.path_delay_ns.is_some());
         assert!(property.jitter_ns.is_some() && property.offset_ns.is_some());
         // Locked, not yet measured for half a minute: not computed.
@@ -4994,7 +4994,7 @@ mod tests {
         };
         assert_eq!(asked, id::DEFAULT_DATA_SET);
         let default = DefaultDs::parse(data).unwrap();
-        // `PtpConfig::follow`: slave-only, so clockClass 255 (F70).
+        // `PtpConfig::follow`: follow-only, so clockClass 255 (F70).
         assert!(default.slave_only);
         assert_eq!(default.clock_class, 255);
 
@@ -5363,7 +5363,7 @@ mod tests {
             assert_eq!(seen, said_by(&service.status(), 0));
             seen
         };
-        // The first master too is followed once it qualifies, on its
+        // The first leader too is followed once it qualifies, on its
         // second Announce (IEEE 1588-2019 9.3.2.5).
         let unqualified = announce(&follower, 0x10, 100, 1);
         assert_eq!(unqualified.grandmaster, None);
@@ -5375,7 +5375,7 @@ mod tests {
         assert_eq!(held.grandmaster, Some(ClockIdentity([0x10; 8])));
         let two = announce(&follower, 0x20, 50, 2);
         assert_eq!(two.grandmaster, Some(ClockIdentity([0x20; 8])));
-        // The pass that loses the master (nothing heard for 10 s) says so.
+        // The pass that loses the leader (nothing heard for 10 s) says so.
         let mut at = now;
         for _ in 0..100 {
             at += 100_000_000;

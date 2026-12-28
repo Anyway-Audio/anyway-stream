@@ -158,8 +158,8 @@ enum OnOff {
 
 /// Set from `--ptp-on-link-only` once, before any PTP service starts.
 static PTP_ON_LINK_ONLY: AtomicBool = AtomicBool::new(false);
-/// Set from `--ptp-unicast-master` once, before any PTP service starts.
-static PTP_UNICAST_MASTERS: std::sync::OnceLock<UnicastTable> = std::sync::OnceLock::new();
+/// Set from `--ptp-unicast-leader` once, before any PTP service starts.
+static PTP_UNICAST_LEADERS: std::sync::OnceLock<UnicastTable> = std::sync::OnceLock::new();
 /// Set from `--ptp-unicast-serve` and `--ptp-unicast-client` once.
 static PTP_UNICAST_CLIENTS: std::sync::OnceLock<Option<UnicastClients>> =
     std::sync::OnceLock::new();
@@ -184,7 +184,7 @@ static PTP_INTERVALS: std::sync::OnceLock<PortIntervals> = std::sync::OnceLock::
 /// What `--ptp-delay-mechanism` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum DelayArg {
-    /// The delay request-response mechanism: Delay_Req to the master
+    /// The delay request-response mechanism: Delay_Req to the leader
     E2e,
     /// The peer delay mechanism: Pdelay_Req to the link's peer, on
     /// 224.0.0.107; answers the peer's whether following or serving
@@ -210,7 +210,7 @@ enum ProfileArg {
     /// machine's clock is the best on the network, or with --grandmaster
     Aes67,
     /// SMPTE ST 2059-2, follow only: domain 127 by default (0 to 127);
-    /// the master is dropped 3 of its stated Announce intervals after its
+    /// the leader is dropped 3 of its stated Announce intervals after its
     /// last Announce; tried on loopback only, not against an ST 2059-2
     /// grandmaster
     #[value(name = "st2059-2")]
@@ -289,7 +289,7 @@ struct Cli {
     /// see --no-serve
     #[arg(long, global = true)]
     grandmaster: bool,
-    /// Only follow PTP: never serve time, even when no master is heard
+    /// Only follow PTP: never serve time, even when no leader is heard
     #[arg(long, global = true, conflicts_with = "grandmaster")]
     no_serve: bool,
     /// Election priority when --grandmaster is given; lower wins. The
@@ -318,10 +318,10 @@ struct Cli {
     /// Use exactly the AES67 media profile's default values (AES67 Annex
     /// A; for `ptp`, `receive` and `send`): priority1 128 (also when
     /// serving by quality), Announces every 2 s (logAnnounceInterval 1),
-    /// a master dropped 3 of its stated Announce intervals after its last
+    /// a leader dropped 3 of its stated Announce intervals after its last
     /// (announceReceiptTimeout 3, no 6 s floor), domain 0, 8 Syncs a
     /// second, Delay_Req once a second. Without it this machine keeps its
-    /// own defaults: priority1 250, Announces every second, a master
+    /// own defaults: priority1 250, Announces every second, a leader
     /// dropped 4 intervals and at least 6 s after its last
     ///
     /// Deprecated: it is `--conformance anyway,aes67.priority1=off,
@@ -353,7 +353,7 @@ struct Cli {
     ptp_management: OnOff,
     /// Hear PTP only from addresses on the subnets of the interface's own
     /// addresses, or link-local ones (for `ptp`, `receive` and `send`).
-    /// Off by default: a master routed from another subnet is heard. PTP
+    /// Off by default: a leader routed from another subnet is heard. PTP
     /// that came in on another interface is never heard
     #[arg(long, global = true)]
     ptp_on_link_only: bool,
@@ -364,8 +364,9 @@ struct Cli {
     /// must be open to and from it. This machine then neither hears nor
     /// sends PTP multicast, gives no time to other devices, and needs both
     /// PTP ports to itself: no other Anyway program or ptp4l beside it
-    #[arg(long, global = true, value_name = "ADDR")]
-    ptp_unicast_master: Vec<std::net::IpAddr>,
+    // The name up to 0.1.0-beta.17 is still taken.
+    #[arg(long, alias = "ptp-unicast-master", global = true, value_name = "ADDR")]
+    ptp_unicast_leader: Vec<std::net::IpAddr>,
     /// Give time to machines that ask for it by address, for a network
     /// that passes no multicast (for `ptp`, `receive` and `send`): while
     /// this machine's clock leads, those on its own subnet are served when
@@ -403,9 +404,9 @@ struct Cli {
     #[arg(long, global = true)]
     ptp_steer_card_clock: bool,
     /// How PTP measures the path delay (for `ptp`, `receive` and `send`):
-    /// e2e asks the master (Delay_Req), p2p measures the link to the peer
+    /// e2e asks the leader (Delay_Req), p2p measures the link to the peer
     /// (Pdelay_Req) and answers the peer's. Every device on a link must
-    /// use the same one: a p2p follower of an e2e master never locks
+    /// use the same one: a p2p follower of an e2e leader never locks
     /// [default: e2e; p2p with --ptp-profile 1588-p2p]
     #[arg(long, global = true, value_enum)]
     ptp_delay_mechanism: Option<DelayArg>,
@@ -433,7 +434,7 @@ struct Cli {
     /// 1588-p2p [default: the profile's]
     #[arg(long, global = true, value_name = "LOG", allow_negative_numbers = true)]
     ptp_delay_req_interval: Option<i8>,
-    /// A master is lost N of its Announce intervals after its last, and
+    /// A leader is lost N of its Announce intervals after its last, and
     /// this machine listens N of its own before it serves
     /// (announceReceiptTimeout), 2 to 10 [default:
     /// the profile's]
@@ -702,7 +703,7 @@ enum Command {
         /// Tone level in dBFS
         #[arg(long, default_value_t = -20.0, allow_negative_numbers = true)]
         level: f64,
-        /// Send without a PTP master, timed by this machine's clock
+        /// Send without a PTP leader, timed by this machine's clock
         #[arg(long)]
         free_run: bool,
         /// Send the default sound card input instead of a tone. It is
@@ -865,7 +866,7 @@ enum Command {
         /// The card's output channels (default: as it is, grown to fit)
         #[arg(long)]
         outputs: Option<u32>,
-        /// Run without waiting for a PTP master: sends are timed by this
+        /// Run without waiting for a PTP leader: sends are timed by this
         /// Mac's clock until PTP locks, then the card moves to PTP and the
         /// sends are announced again with the PTP clock
         #[arg(long)]
@@ -873,7 +874,7 @@ enum Command {
         /// Time received streams from their own packets and ignore PTP: for
         /// Wi-Fi, and for receive-only use: with any --send the card is on
         /// PTP or this Mac's clock and every receive stays silent. PTP stays
-        /// off (unless sends need it), so a master that appears later does
+        /// off (unless sends need it), so a leader that appears later does
         /// not take the card's clock
         #[arg(long)]
         stream_clock: bool,
@@ -1256,7 +1257,7 @@ fn run(mut cli: Cli) -> Result<()> {
     store_profile(profile);
     PTP_MANAGEMENT.store(cli.ptp_management == OnOff::On, Ordering::Relaxed);
     PTP_ON_LINK_ONLY.store(cli.ptp_on_link_only, Ordering::Relaxed);
-    let _ = PTP_UNICAST_MASTERS.set(UnicastTable::new(&cli.ptp_unicast_master)?);
+    let _ = PTP_UNICAST_LEADERS.set(UnicastTable::new(&cli.ptp_unicast_leader)?);
     let clients = UnicastClients::new(&cli.ptp_unicast_client)?;
     let _ = PTP_UNICAST_CLIENTS.set(cli.ptp_unicast_serve.then_some(clients));
     PTP_MAX_STEP_MS.store(cli.ptp_max_step.unwrap_or(0), Ordering::Relaxed);
@@ -1603,12 +1604,12 @@ fn ptp_line(status: &ClockStatus) -> String {
         .grandmaster()
         .map(|g| g.to_string())
         .unwrap_or_default();
-    // The followed master's PTP version, from its Announce, when known.
+    // The followed leader's PTP version, from its Announce, when known.
     let version = status
-        .master_minor_version
+        .leader_minor_version
         .map(|minor| format!("v2.{minor}"));
     match (status.role, follower.state) {
-        (Role::Master, _) => format!(
+        (Role::Leader, _) => format!(
             "PTP grandmaster (this machine) {grandmaster} (v2.{})",
             status.ptp_minor_version
         ),
@@ -1624,7 +1625,7 @@ fn ptp_line(status: &ClockStatus) -> String {
                     ""
                 }
             ),
-            None => "PTP no master".to_string(),
+            None => "PTP no leader".to_string(),
         },
         (Role::Follower, LockState::Locked) => format!(
             "PTP locked {grandmaster}{}  delay {:.1} µs  jitter {:.1} µs  drift {:+.2} ppm",
@@ -1824,7 +1825,7 @@ fn profile_flags_refused(cli: &Cli, profile: PtpProfile, domain: u8) -> Option<S
     domain_refused(profile, domain)
 }
 
-/// Why `--ptp-unicast-master` does not go with the other flags.
+/// Why `--ptp-unicast-leader` does not go with the other flags.
 fn unicast_flags_refused(cli: &Cli) -> Option<&'static str> {
     if cli.ptp_unicast_serve {
         if matches!(cli.command, Command::Card { .. }) {
@@ -1833,9 +1834,9 @@ fn unicast_flags_refused(cli: &Cli) -> Option<&'static str> {
                  take it: its PTP serves by multicast",
             );
         }
-        if !cli.ptp_unicast_master.is_empty() {
+        if !cli.ptp_unicast_leader.is_empty() {
             return Some(
-                "--ptp-unicast-serve and --ptp-unicast-master do not go together: a clock \
+                "--ptp-unicast-serve and --ptp-unicast-leader do not go together: a clock \
                  given the addresses of the clocks to follow gives no time to others",
             );
         }
@@ -1846,24 +1847,24 @@ fn unicast_flags_refused(cli: &Cli) -> Option<&'static str> {
             );
         }
     }
-    if cli.ptp_unicast_master.is_empty() {
+    if cli.ptp_unicast_leader.is_empty() {
         return None;
     }
     if matches!(cli.command, Command::Card { .. }) {
         return Some(
-            "--ptp-unicast-master is for `ptp`, `receive` and `send`. `card` does not take \
+            "--ptp-unicast-leader is for `ptp`, `receive` and `send`. `card` does not take \
              it: its PTP follows by multicast",
         );
     }
     if cli.grandmaster {
         return Some(
-            "--ptp-unicast-master and --grandmaster do not go together: a clock given the \
+            "--ptp-unicast-leader and --grandmaster do not go together: a clock given the \
              addresses of the clocks to follow gives no time to others",
         );
     }
     if cli.ptp_on_link_only {
         return Some(
-            "--ptp-unicast-master and --ptp-on-link-only do not go together: only the \
+            "--ptp-unicast-leader and --ptp-on-link-only do not go together: only the \
              addresses given are heard, on this link or beyond it",
         );
     }
@@ -1889,10 +1890,10 @@ fn ptp_config_with_profile(
     minor_version: u8,
     profile: PtpProfile,
 ) -> PtpConfig {
-    let masters = PTP_UNICAST_MASTERS.get().copied().unwrap_or_default();
-    let follows_only = no_serve || profile.follow_only() || !masters.is_empty();
+    let leaders = PTP_UNICAST_LEADERS.get().copied().unwrap_or_default();
+    let follows_only = no_serve || profile.follow_only() || !leaders.is_empty();
     let mut config = ptp_config(options, follows_only, minor_version);
-    config.unicast.masters = masters;
+    config.unicast.leaders = leaders;
     if let Some(Some(clients)) = PTP_UNICAST_CLIENTS.get() {
         config.unicast.serve = true;
         config.unicast.clients = *clients;
@@ -1957,15 +1958,15 @@ struct UnicastNarration {
 
 impl UnicastNarration {
     fn lines(&mut self, status: Option<UnicastStatus>) -> Vec<String> {
-        let masters: Vec<_> = status
+        let leaders: Vec<_> = status
             .iter()
-            .flat_map(|status| status.masters)
+            .flat_map(|status| status.leaders)
             .flatten()
             .collect();
-        self.said.resize(masters.len(), None);
+        self.said.resize(leaders.len(), None);
         let mut lines = Vec::new();
-        for (said, master) in self.said.iter_mut().zip(masters) {
-            let state = match master.state {
+        for (said, leader) in self.said.iter_mut().zip(leaders) {
+            let state = match leader.state {
                 UnicastState::NoAnswer { .. } => UnicastState::NoAnswer { for_s: 0 },
                 UnicastState::Followed {
                     too_far,
@@ -1979,10 +1980,10 @@ impl UnicastNarration {
                 other => other,
             };
             // A first request on its way is no news yet.
-            let waiting = master.state == UnicastState::NoAnswer { for_s: 0 };
+            let waiting = leader.state == UnicastState::NoAnswer { for_s: 0 };
             if *said != Some(state) && !waiting {
                 *said = Some(state);
-                lines.push(format!("  clock {master}"));
+                lines.push(format!("  clock {leader}"));
             }
         }
         lines
@@ -2061,8 +2062,8 @@ fn follow_only_words(st2059_2: bool) -> &'static str {
 /// link that [`net::link_kind`] read as `link`.
 fn why_not_serving(why: NotServing, link: LinkKind) -> &'static str {
     match why {
-        NotServing::FollowOnly if PTP_UNICAST_MASTERS.get().is_some_and(|t| !t.is_empty()) => {
-            "--ptp-unicast-master given"
+        NotServing::FollowOnly if PTP_UNICAST_LEADERS.get().is_some_and(|t| !t.is_empty()) => {
+            "--ptp-unicast-leader given"
         }
         NotServing::FollowOnly => follow_only_words(stored_profile().follow_only()),
         NotServing::Wireless => "the interface is on Wi-Fi",
@@ -2168,10 +2169,10 @@ fn wait_for_lock(ptp: &PtpService, seconds: u64) -> Option<ClockModel> {
             ),
             _ => match status.not_serving {
                 Some(why) => format!(
-                    "PTP: listening for a master (not serving: {})...",
+                    "PTP: listening for a leader (not serving: {})...",
                     why_not_serving(why, ptp.link())
                 ),
-                None => "PTP: listening for a master...".to_string(),
+                None => "PTP: listening for a leader...".to_string(),
             },
         };
         if line != last {
@@ -2529,13 +2530,13 @@ impl OffsetAdvice {
     }
 }
 
-/// How long PTP must have stayed locked to one master on a wired link with
+/// How long PTP must have stayed locked to one leader on a wired link with
 /// its jitter above [`JITTER_HINT_NS`] before the hint is said. Both come
 /// from one network (a wired link whose switch mishandled PTP showed 11 to
 /// 18 µs, and 1 to 3 µs once its AES67 profile was on; on a healthy network
 /// the figure sat at 11 to 16 µs for over 30 s after a change of
 /// grandmaster, then fell to 1 to 2 µs, hence 60 s) and are UNVERIFIED on
-/// any other. The count restarts when the master changes or PTP relocks.
+/// any other. The count restarts when the leader changes or PTP relocks.
 const JITTER_HINT_AFTER_S: u32 = 60;
 const JITTER_HINT_NS: f64 = 10_000.0;
 
@@ -2545,12 +2546,12 @@ const JITTER_HINT_NS: f64 = 10_000.0;
 struct JitterHint {
     high_s: u32,
     told: bool,
-    master: Option<String>,
+    leader: Option<String>,
 }
 
 impl JitterHint {
     /// Takes one second of PTP: the follower's jitter if this machine is
-    /// locked to a master, the link kind, and whether the platform is one
+    /// locked to a leader, the link kind, and whether the platform is one
     /// the hint is given on (Linux only: on a Mac with a USB adapter 14 to
     /// 77 µs is normal on a correct switch).
     fn second(&mut self, jitter_ns: Option<f64>, link: LinkKind, linux: bool) -> Option<String> {
@@ -2578,9 +2579,9 @@ impl JitterHint {
     /// As [`JitterHint::second`], from a clock's status.
     fn status(&mut self, status: &ClockStatus, link: LinkKind) -> Option<String> {
         let following = status.role == Role::Follower && status.follower.state == LockState::Locked;
-        let master = status.grandmaster().map(|g| g.to_string());
-        if master != self.master {
-            self.master = master;
+        let leader = status.grandmaster().map(|g| g.to_string());
+        if leader != self.leader {
+            self.leader = leader;
             self.high_s = 0;
         }
         self.second(
@@ -3022,7 +3023,7 @@ fn ptp_counted_line(status: &ClockStatus) -> Option<String> {
         ),
         (status.path_delay_changes, "path delay changes"),
         (status.delay_reqs_refused, "Delay_Reqs unanswered"),
-        (status.master_contested, "times the master was contested"),
+        (status.leader_contested, "times the leader was contested"),
         (
             status.peer_delay.responses_missing,
             "Pdelay_Reqs with no answer",
@@ -3104,7 +3105,7 @@ impl PtpNarration {
             }
             PtpEvent::Following { grandmaster } => format!("PTP: following {grandmaster}"),
             PtpEvent::Locked { grandmaster } => format!("PTP: locked to {grandmaster}"),
-            PtpEvent::MasterLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
+            PtpEvent::LeaderLost { grandmaster } => format!("PTP: lost grandmaster {grandmaster}"),
             PtpEvent::LockFailed {
                 grandmaster,
                 off_by_ns,
@@ -3113,10 +3114,10 @@ impl PtpNarration {
                  until relocked",
                 signed_time(off_by_ns)
             ),
-            PtpEvent::MasterContested { master } => format!(
-                "PTP: another host seems to be sending Syncs as master {} port {}; PTP is \
+            PtpEvent::LeaderContested { leader } => format!(
+                "PTP: another host seems to be sending Syncs as leader {} port {}; PTP is \
                  unauthenticated and the time given can be pulled by it: find it on the network",
-                master.clock, master.port
+                leader.clock, leader.port
             ),
             PtpEvent::PathDelayChanged {
                 grandmaster,
@@ -3139,7 +3140,7 @@ impl PtpNarration {
                 grandmaster,
                 barred_ns: Some(barred_ns),
             } => format!(
-                "PTP: grandmaster {grandmaster} announces but sends no Sync; another master is \
+                "PTP: grandmaster {grandmaster} announces but sends no Sync; another leader is \
                  followed, and it is not for {} s",
                 barred_ns / 1_000_000_000
             ),
@@ -3152,11 +3153,11 @@ impl PtpNarration {
                 format!("PTP: time stepped by {}", signed_time(by_ns))
             }
             PtpEvent::AnnounceIntervalDiffers {
-                master,
+                leader,
                 stated_log,
                 own_log,
             } => format!(
-                "PTP: warning: {master} announces every {} s and this machine expects every {} s, \
+                "PTP: warning: {leader} announces every {} s and this machine expects every {} s, \
                  which strict counts its time-outs in: give both the same interval \
                  (--ptp-announce-interval {stated_log}){}",
                 2f64.powi(stated_log.into()),
@@ -3167,8 +3168,8 @@ impl PtpNarration {
                     ""
                 },
             ),
-            PtpEvent::UtcOffsetDisputed { masters_s, host_s } => format!(
-                "PTP: serving the time of the grandmaster that went, with its UTC offset, {masters_s} \
+            PtpEvent::UtcOffsetDisputed { leaders_s, host_s } => format!(
+                "PTP: serving the time of the grandmaster that went, with its UTC offset, {leaders_s} \
                  s, though this machine has {host_s} s; not announced as valid"
             ),
             PtpEvent::NotServing(why) => {
@@ -3822,7 +3823,7 @@ fn receive(
                 ),
                 _ if stream_timed => "stream-timed, settling".to_string(),
                 (Some(ptp), Some(_)) => match ptp.status().role {
-                    Role::Master => "PTP grandmaster".to_string(),
+                    Role::Leader => "PTP grandmaster".to_string(),
                     _ => format!(
                         "PTP locked, jitter {:.0} µs",
                         ptp.status().follower.jitter_ns / 1e3
@@ -5148,7 +5149,7 @@ fn send(
     };
     let model = match &ptp {
         Some(ptp) => wait_for_lock(ptp, 15).ok_or(
-            "no PTP master on this network; AES67 receivers need one. \
+            "no PTP leader on this network; AES67 receivers need one. \
              Add --grandmaster to serve the clock from this machine (on a \
              wired link), or \
              --free-run to send without one",
@@ -5567,7 +5568,7 @@ fn held_status(held: u64) -> String {
 }
 
 /// Why a send holding after a sleep may wait for good: the clock service
-/// has not acted on the sleep (its threads have stopped), or no master is
+/// has not acted on the sleep (its threads have stopped), or no leader is
 /// heard and this machine may not serve. `None` otherwise.
 fn still_waiting_why(ptp: &PtpService) -> Option<String> {
     let status = ptp.status();
@@ -5577,12 +5578,12 @@ fn still_waiting_why(ptp: &PtpService) -> Option<String> {
                 .to_string(),
         );
     }
-    if status.follower.state != LockState::NoMaster {
+    if status.follower.state != LockState::NoLeader {
         return None;
     }
     let why = status.not_serving?;
     Some(format!(
-        "no PTP master heard since the machine slept, and this machine does not serve ({})",
+        "no PTP leader heard since the machine slept, and this machine does not serve ({})",
         why_not_serving(why, ptp.link())
     ))
 }
@@ -5732,7 +5733,7 @@ fn failed_summary(sent: u64, failed: u64) -> Option<String> {
 }
 
 /// Every packet that was tried failed. Like the other conditions that stop
-/// the command from doing what it was asked (no PTP master, an interface
+/// the command from doing what it was asked (no PTP leader, an interface
 /// that cannot be used), that ends it with an error and status 1; some
 /// packets failing, as a link comes and goes, does not.
 fn send_failed_entirely(sent: u64, failed: u64) -> bool {
@@ -5901,7 +5902,7 @@ mod tests {
             anyway_stream::clock::ClockModel::fixed(0, 0),
         );
         let mut status = clock.status();
-        status.role = Role::Master;
+        status.role = Role::Leader;
         assert!(ptp_serve_line(&status, LinkKind::Wired).ends_with("(serving)"));
         status.late_sync_stamps = 3;
         let line = ptp_serve_line(&status, LinkKind::Wired);
@@ -5933,7 +5934,7 @@ mod tests {
             anyway_stream::clock::ClockModel::fixed(0, 0),
         );
         let mut status = clock.status();
-        assert_eq!(ptp_line(&status), "PTP no master");
+        assert_eq!(ptp_line(&status), "PTP no leader");
         let mut lesser = anyway_stream::proto::ptp::Announce {
             origin_ns: 0,
             utc_offset: 37,
@@ -6141,10 +6142,10 @@ mod tests {
             Some("Holding after the machine slept: waiting for PTP.")
         );
         assert_eq!(holds.after(true, 2, 2 * S, none), None);
-        // A master comes back, or this machine may serve: nothing more.
+        // A leader comes back, or this machine may serve: nothing more.
         assert_eq!(holds.after(true, 3, 12 * S, || None), None);
-        let why = || Some("no PTP master heard".to_string());
-        let still = "Still holding after 12 s: no PTP master heard.";
+        let why = || Some("no PTP leader heard".to_string());
+        let still = "Still holding after 12 s: no PTP leader heard.";
         assert_eq!(holds.after(true, 4, 13 * S, why).as_deref(), Some(still));
         // At most once a minute.
         for t in 14..73 {
@@ -6190,7 +6191,7 @@ mod tests {
             },
         );
         say(&mut said, PtpEvent::Locked { grandmaster: gm });
-        say(&mut said, PtpEvent::MasterLost { grandmaster: gm });
+        say(&mut said, PtpEvent::LeaderLost { grandmaster: gm });
         say(
             &mut said,
             PtpEvent::NoSync {
@@ -6230,7 +6231,7 @@ mod tests {
         say(
             &mut said,
             PtpEvent::AnnounceIntervalDiffers {
-                master: gm,
+                leader: gm,
                 stated_log: 3,
                 own_log: 1,
             },
@@ -6246,7 +6247,7 @@ mod tests {
                 "PTP: grandmaster 10-10-10-10-10-10-10-10 announces but sends no Sync; \
                  still followed, no lock, until its Syncs return",
                 "PTP: grandmaster 10-10-10-10-10-10-10-10 announces but sends no Sync; \
-                 another master is followed, and it is not for 20 s",
+                 another leader is followed, and it is not for 20 s",
                 "PTP: took over as grandmaster, carrying on the time it followed",
                 "PTP: resumed after sleeping 276.000 s; stopped serving, listening again",
                 "PTP: time stepped by +276.000 s",
@@ -6551,16 +6552,28 @@ mod tests {
     fn clock_addresses_are_off_unless_given_and_do_not_go_with_serving() {
         let cli = |args: &[&str]| Cli::try_parse_from([&["anyway"], args].concat());
         let why = |args: &[&str]| unicast_flags_refused(&cli(args).unwrap());
-        assert!(cli(&["ptp"]).unwrap().ptp_unicast_master.is_empty());
-        assert!(cli(&["ptp", "--ptp-unicast-master", "clock.example"]).is_err());
+        assert!(cli(&["ptp"]).unwrap().ptp_unicast_leader.is_empty());
+        assert!(cli(&["ptp", "--ptp-unicast-leader", "clock.example"]).is_err());
         let given = [
             "ptp",
-            "--ptp-unicast-master",
+            "--ptp-unicast-leader",
             "192.0.2.1",
-            "--ptp-unicast-master",
+            "--ptp-unicast-leader",
             "192.0.2.2",
         ];
-        assert_eq!(cli(&given).unwrap().ptp_unicast_master.len(), 2);
+        assert_eq!(cli(&given).unwrap().ptp_unicast_leader.len(), 2);
+        // The old name is taken, beside the new one too, and not shown.
+        let mut old = given;
+        old[1] = "--ptp-unicast-master";
+        assert_eq!(
+            cli(&old).unwrap().ptp_unicast_leader,
+            cli(&given).unwrap().ptp_unicast_leader
+        );
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--ptp-unicast-leader"));
+        assert!(!help.contains("unicast-master"));
         assert_eq!(why(&given), None);
         let with = |more: &[&str]| why(&[&given, more].concat()).unwrap();
         assert!(with(&["--grandmaster"]).contains("gives no time to others"));
@@ -6578,7 +6591,7 @@ mod tests {
             port: 1,
         };
         let mut config = ClockConfig::follow_only(110, identity);
-        config.unicast_masters = UnicastTable::new(&["192.0.2.1".parse().unwrap()]).unwrap();
+        config.unicast_leaders = UnicastTable::new(&["192.0.2.1".parse().unwrap()]).unwrap();
         let mut clock = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
         let mut said = UnicastNarration::default();
         let mut lines = Vec::new();
@@ -6608,7 +6621,7 @@ mod tests {
         let with = |more: &[&str]| why(&[&serve, more].concat()).unwrap();
         assert!(with(&["--no-serve"]).contains("may serve"));
         assert!(with(&["--ptp-profile", "st2059-2"]).contains("may serve"));
-        assert!(with(&["--ptp-unicast-master", "192.0.2.1"]).contains("do not go together"));
+        assert!(with(&["--ptp-unicast-leader", "192.0.2.1"]).contains("do not go together"));
     }
 
     #[test]
@@ -6914,7 +6927,7 @@ mod tests {
     }
 
     #[test]
-    fn a_followed_masters_ptp_version_is_shown_once() {
+    fn a_followed_leaders_ptp_version_is_shown_once() {
         use anyway_stream::ordinary_clock::{ClockConfig, OrdinaryClock};
         use anyway_stream::proto::ptp::PortIdentity;
         let own = PortIdentity {
@@ -6929,13 +6942,13 @@ mod tests {
         status.role = Role::Follower;
         status.follower.state = LockState::Locking;
         status.follower.grandmaster = Some(ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, 9]));
-        status.master_minor_version = Some(1);
+        status.leader_minor_version = Some(1);
         assert_eq!(
             ptp_line(&status),
             "PTP locking to 02-00-00-FF-FE-00-00-09 (v2.1, 0 syncs)"
         );
         status.follower.state = LockState::Locked;
-        status.master_minor_version = Some(0);
+        status.leader_minor_version = Some(0);
         let line = ptp_line(&status);
         assert!(
             line.starts_with("PTP locked 02-00-00-FF-FE-00-00-09 (v2.0)  delay"),
@@ -6943,7 +6956,7 @@ mod tests {
         );
         assert_eq!(line.matches("v2.").count(), 1, "{line}");
         // Not known (no Announce read yet): nothing said.
-        status.master_minor_version = None;
+        status.leader_minor_version = None;
         assert!(!ptp_line(&status).contains("v2."));
     }
 
@@ -6967,13 +6980,13 @@ mod tests {
             sends.contains("sends version 2.0 (IEEE 1588-2008)"),
             "{sends}"
         );
-        // While serving: its own version, as a follower shows its master's.
+        // While serving: its own version, as a follower shows its leader's.
         for minor in [0, 1] {
             let mut config = ClockConfig::by_quality(0, own, false);
             config.ptp_minor_version = minor;
             let clock = OrdinaryClock::new(config, anyway_stream::clock::ClockModel::fixed(0, 0));
             let mut status = clock.status();
-            status.role = Role::Master;
+            status.role = Role::Leader;
             let line = ptp_line(&status);
             assert!(
                 line.starts_with("PTP grandmaster (this machine) "),

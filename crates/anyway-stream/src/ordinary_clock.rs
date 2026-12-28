@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Chase Fiore
 
-//! A PTPv2 ordinary clock: follows the best master on the network, and
+//! A PTPv2 ordinary clock: follows the best leader on the network, and
 //! when allowed, becomes the grandmaster if there is none better.
 //!
-//! The rule that decides (the best master clock algorithm, reduced to one
+//! The rule that decides (the best timeTransmitter clock algorithm, reduced to one
 //! port) is: compare this clock's own description with the best one
-//! announced by anyone else, and be master only if this one wins. So a
+//! announced by anyone else, and be leader only if this one wins. So a
 //! clock listens first, steps down once a better clock has qualified (two
 //! Announces within four of its announce intervals, so that one stray
-//! message unseats nothing; a follower too follows a master, the first
+//! message unseats nothing; a follower too follows a leader, the first
 //! one included, only once it has qualified: IEEE 1588-2019 9.3.2.5), and
-//! takes over when the master it was following goes quiet for four
+//! takes over when the leader it was following goes quiet for four
 //! announce intervals (at least 6 s) plus a random part of up to one
 //! interval (9.2.6.12), and no better clock heard lately may still be
 //! there, or announces worse than this one in two Announces in a row.
 //! On taking over it carries on from the time it had been following, so
 //! streams in progress do not see the clock jump. On yielding it slews to
-//! the new master's time when the two are close ([`SLEW_LIMIT_NS`]) and
+//! the new leader's time when the two are close ([`SLEW_LIMIT_NS`]) and
 //! steps when they are not, and says which in its [`PtpEvent`]s. A clock
 //! that hears another using its own identity stops serving while it hears
 //! it ([`NotServing::IdentityClash`]).
@@ -45,13 +45,13 @@ use crate::ptp_unicast::{
 };
 
 /// The AES67 media profile's default announce interval, 2 s: AES67-2023
-/// A.2.2 gives a default portDS.logAnnounceInterval of 1. A real master may
+/// A.2.2 gives a default portDS.logAnnounceInterval of 1. A real leader may
 /// announce this slowly.
 const PROFILE_ANNOUNCE_INTERVAL_NS: i64 = 2_000_000_000;
-/// How long to listen for a better clock before becoming master: three
+/// How long to listen for a better clock before becoming leader: three
 /// announce intervals, of this clock's or the profile default's, whichever
 /// is longer (6 s). Three, so that one or two lost Announces from a real
-/// master announcing at the default rate do not make this clock serve
+/// leader announcing at the default rate do not make this clock serve
 /// beside it, and then step when it yields.
 const LISTEN_NS: i64 = 3 * if ANNOUNCE_INTERVAL_NS > PROFILE_ANNOUNCE_INTERVAL_NS {
     ANNOUNCE_INTERVAL_NS
@@ -92,7 +92,7 @@ const DELAY_REQ_BURST_RESERVED: i64 = 4;
 /// this long before.
 const DELAY_REQ_ESTABLISHED_NS: i64 = 500_000_000;
 /// A requester not answered for this long is forgotten, established or
-/// not: twice the slowest Delay_Req interval a master may allow (32 s).
+/// not: twice the slowest Delay_Req interval a leader may allow (32 s).
 /// Requests refused do not count, so a record cannot be kept alive by
 /// requests that are not answered: an established follower refused for
 /// this long loses its record and reserve, and is established afresh by
@@ -109,7 +109,7 @@ const DELAY_REQ_IDLE_NS: i64 = 64_000_000_000;
 /// Past this, of those not established the one answered longest ago gives
 /// way (its next request starts afresh, within the total); an established
 /// one is never pushed out, only forgotten once idle. A requester that
-/// finds all 256 established (a master with more than 256 followers, or
+/// finds all 256 established (a leader with more than 256 followers, or
 /// records a forger established) is answered from the shared total alone,
 /// untracked: a flood of spoofed requests can starve it.
 const DELAY_REQ_REQUESTERS: usize = 256;
@@ -417,7 +417,7 @@ const FLAG_LEAP59: u16 = 0x0002;
 /// A UTC day, ns.
 const DAY_NS: i64 = 86_400_000_000_000;
 /// A leap second still announced this long after midnight is the one just
-/// gone, not one for the next: a master may take a few Announces to drop the
+/// gone, not one for the next: a leader may take a few Announces to drop the
 /// flag (IEEE 1588-2019 9.4).
 const LEAP_OVER_NS: i64 = 3_600_000_000_000;
 /// How long after a leap second the host may take to know the new offset: it
@@ -466,12 +466,12 @@ enum OwnLeap {
     Made { until: i64, before: i16 },
 }
 
-/// The UTC offset of the master followed, kept while this clock carries that
-/// master's time on (IEEE 1588-2019 9.4).
+/// The UTC offset of the leader followed, kept while this clock carries that
+/// leader's time on (IEEE 1588-2019 9.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CarriedUtc {
     offset: i16,
-    /// The leap second the master announced: the PTP time from which the
+    /// The leap second the leader announced: the PTP time from which the
     /// offset is another, ns, and by how much.
     leap: Option<(i64, i16)>,
     /// Local time until which the host may still have the offset from before
@@ -479,7 +479,7 @@ struct CarriedUtc {
     host_late_until: Option<i64>,
     /// The host knows another offset.
     disputed: bool,
-    /// The master announced a leap second on a day none is on: what it says
+    /// The leader announced a leap second on a day none is on: what it says
     /// of UTC is not to be trusted.
     doubtful: bool,
     /// Which has been said.
@@ -549,14 +549,14 @@ fn announce_for_tests() -> Option<(u16, u8)> {
 
 /// TAI − UTC, unchanged since 2017.
 const UTC_OFFSET_S: i16 = 37;
-/// clockClass for a clock that may be master but has no outside reference:
-/// the class to use when no other applies, 255 being slave-only
+/// clockClass for a clock that may be leader but has no outside reference:
+/// the class to use when no other applies, 255 being follow-only
 /// (IEEE 1588-2019 7.6.2.5, Table 4; 1588-2008 Table 5).
 const CLASS_DEFAULT: u8 = crate::proto::ptp::quality::CLASS_DEFAULT;
-/// clockClass of a slave-only clock (IEEE 1588-2008 7.6.2.4, Table 5;
+/// clockClass of a follow-only clock (IEEE 1588-2008 7.6.2.4, Table 5;
 /// 1588-2019 7.6.2.5, Table 4): what a clock that only follows
-/// ([`ClockConfig::master_capable`] false) reports of itself.
-const CLASS_SLAVE_ONLY: u8 = crate::proto::ptp::quality::CLASS_SLAVE_ONLY;
+/// ([`ClockConfig::leader_capable`] false) reports of itself.
+const CLASS_FOLLOW_ONLY: u8 = crate::proto::ptp::quality::CLASS_SLAVE_ONLY;
 /// clockAccuracy "unknown", for when no estimate can be made (IEEE
 /// 1588-2019 7.6.2.6, Table 5; 1588-2008 Table 6).
 const ACCURACY_UNKNOWN: u8 = crate::proto::ptp::quality::ACCURACY_UNKNOWN;
@@ -568,7 +568,7 @@ const VARIANCE_UNKNOWN: u16 = crate::proto::ptp::quality::VARIANCE_UNKNOWN;
 const TIME_SOURCE_INTERNAL_OSCILLATOR: u8 = 0xa0;
 
 /// How good a clock says its time is, in its Announce: the clockQuality
-/// fields the best master clock algorithm compares after priority1
+/// fields the best timeTransmitter clock algorithm compares after priority1
 /// (IEEE 1588-2019 9.3.4: clockClass, then clockAccuracy, then
 /// offsetScaledLogVariance, lower winning each), and the timeSource it
 /// states (not compared). More fields may come.
@@ -597,8 +597,8 @@ impl ClockQuality {
     /// measures once it has followed a better clock, see
     /// [`OrdinaryClock::quality`]), time source internal oscillator
     /// (0xA0). It says
-    /// the same after carrying on from a master it followed: such a clock
-    /// is not designed to hold that master's quality. Any clock that knows
+    /// the same after carrying on from a leader it followed: such a clock
+    /// is not designed to hold that leader's quality. Any clock that knows
     /// better, a GPS-locked grandmaster (class 6) above all, outranks it
     /// at equal priority1.
     pub const fn free_running() -> Self {
@@ -619,7 +619,7 @@ impl Default for ClockQuality {
 }
 
 /// The largest difference, between the time this clock was giving and the
-/// time of a master it has just locked to, that is closed by slewing rather
+/// time of a leader it has just locked to, that is closed by slewing rather
 /// than by stepping: 1 ms.
 ///
 /// Why 1 ms: it is one packet time at AES67's default 48 samples per
@@ -629,7 +629,7 @@ impl Default for ClockQuality {
 /// it, a receiver would drop or misplace packets anyway, and the Anyway Stream
 /// bridge already resynchronises its line on any jump over 48 frames
 /// (1 ms at 48 kHz), so stepping at once, and saying so, costs nothing more.
-/// Two clocks that both followed one master, or a last resort seeded from
+/// Two clocks that both followed one leader, or a last resort seeded from
 /// an NTP-kept system clock, are usually well inside it; a free-running
 /// clock that never followed anything is far outside it.
 pub const SLEW_LIMIT_NS: i64 = 1_000_000;
@@ -638,15 +638,15 @@ pub const SLEW_LIMIT_NS: i64 = 1_000_000;
 /// per million, so the largest slew ([`SLEW_LIMIT_NS`]) takes 10 s.
 ///
 /// Why 100 ppm: while slewing, the time given runs this much fast or slow
-/// against the master's, which to anything downstream looks like a clock a
+/// against the leader's, which to anything downstream looks like a clock a
 /// little off rate, of the order of an ordinary crystal's tolerance and a
-/// fifth of the largest drift [`crate::follower`] accepts from a master
-/// (500 ppm). Slower would leave streams off the master's time for
+/// fifth of the largest drift [`crate::follower`] accepts from a leader
+/// (500 ppm). Slower would leave streams off the leader's time for
 /// minutes; much faster would look like a rate no real clock has.
 ///
 /// What it costs: while a slew lasts, this machine's sends leave, and
 /// carry RTP timestamps, by a time that moves at up to 100 ppm against the
-/// master's and stays up to [`SLEW_LIMIT_NS`] off it until the slew ends.
+/// leader's and stays up to [`SLEW_LIMIT_NS`] off it until the slew ends.
 /// How a Dante receiver takes that has not been measured (a bench item).
 pub const SLEW_RATE: f64 = 100e-6;
 
@@ -680,7 +680,7 @@ const CLASH_CLEAR_NS: i64 = 3 * ANNOUNCE_INTERVAL_NS;
 /// while it is still listening, and that one stays quiet.
 const CLASH_BACKOFF_STEPS: u64 = 8;
 
-/// Why a clock is not serving time, and will not become master (or, for
+/// Why a clock is not serving time, and will not become leader (or, for
 /// [`NotServing::HeardBetterClock`], not yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -693,10 +693,10 @@ pub enum NotServing {
     /// announce intervals; then it listens again, and serves only if the
     /// other is still silent. Give one of them its own identity.
     IdentityClash,
-    /// It was configured to follow only ([`ClockConfig::master_capable`]
+    /// It was configured to follow only ([`ClockConfig::leader_capable`]
     /// false).
     FollowOnly,
-    /// It has no master, and not yet: a better clock was heard lately and
+    /// It has no leader, and not yet: a better clock was heard lately and
     /// may still be there (one that has just taken over, or one whose
     /// Announces come irregularly or less often than it says). It waits,
     /// after that clock's last Announce, for four of the largest of its
@@ -706,7 +706,7 @@ pub enum NotServing {
     /// [`PtpEvent::Following`] or [`PtpEvent::Serving`] ends it. Only a
     /// clock that could serve waits so; following is not held back.
     HeardBetterClock,
-    /// The interface is on Wi-Fi, or built on it: a master there would give
+    /// The interface is on Wi-Fi, or built on it: a leader there would give
     /// wired followers milliseconds of offset (Wi-Fi delays packets by tens
     /// to hundreds of milliseconds), so this clock only follows. Never set
     /// by an [`OrdinaryClock`] itself: `PtpService` says it, from
@@ -740,23 +740,23 @@ pub enum PtpEvent {
         /// True if it serves the time it had been following.
         carried_on: bool,
     },
-    /// A master qualified and is now followed. Its time is not known until
+    /// A leader qualified and is now followed. Its time is not known until
     /// [`PtpEvent::Locked`]; meanwhile [`OrdinaryClock::clock`] gives none,
     /// and hosts carry on with the last model they had.
     Following {
-        /// The identity of the grandmaster the master names.
+        /// The identity of the grandmaster the leader names.
         grandmaster: ClockIdentity,
     },
-    /// The followed master's time is now given. If a time was given
+    /// The followed leader's time is now given. If a time was given
     /// before, a [`PtpEvent::Slewing`] or [`PtpEvent::TimeStepped`] comes
     /// just before this, saying how the two met.
     Locked {
         /// The identity of the grandmaster whose time is now given.
         grandmaster: ClockIdentity,
     },
-    /// The master followed went quiet for the receipt time-out.
-    MasterLost {
-        /// The identity of the grandmaster the master had named.
+    /// The leader followed went quiet for the receipt time-out.
+    LeaderLost {
+        /// The identity of the grandmaster the leader had named.
         grandmaster: ClockIdentity,
     },
     /// The lock just claimed (within 16 s) was a false one: two Syncs in a
@@ -774,29 +774,29 @@ pub enum PtpEvent {
         off_by_ns: i64,
     },
     /// Without the option of IEEE 1588a-2023 17.8 ([`Election::stated_interval`]
-    /// off, as under `--conformance strict`): a better master states another
+    /// off, as under `--conformance strict`): a better leader states another
     /// Announce interval than this clock's own, which its time-outs are
     /// counted in. One that announces less often is lost and found again, and
     /// this clock serves in between, for as long as the two differ. Said once
-    /// for each master and interval, and at most once a minute.
+    /// for each leader and interval, and at most once a minute.
     AnnounceIntervalDiffers {
-        /// The master, by its clock identity.
-        master: ClockIdentity,
+        /// The leader, by its clock identity.
+        leader: ClockIdentity,
         /// The logAnnounceInterval it states.
         stated_log: i8,
         /// This clock's own.
         own_log: i8,
     },
-    /// This clock serves the time of a master it followed, with the UTC offset
-    /// that master gave, and the host knows another. The master's is kept, not
+    /// This clock serves the time of a leader it followed, with the UTC offset
+    /// that leader gave, and the host knows another. The leader's is kept, not
     /// announced as valid. Said once each time this clock takes over.
     UtcOffsetDisputed {
         /// The offset announced, TAI less UTC, s.
-        masters_s: i16,
+        leaders_s: i16,
         /// The offset the host knows.
         host_s: i16,
     },
-    /// The path delay to the master followed moved from `from_ns` to
+    /// The path delay to the leader followed moved from `from_ns` to
     /// `to_ns`, by more than the lock bound. The lock is withdrawn with it
     /// ([`OrdinaryClock::clock`] gives none) and claimed again on the next
     /// Syncs, joined to the time given before by the usual rule, so the
@@ -809,17 +809,17 @@ pub enum PtpEvent {
         /// The path delay now, in nanoseconds.
         to_ns: i64,
     },
-    /// Messages came under the port identity of the master followed that
-    /// no single master sends (one sequenceId with two contents, two
+    /// Messages came under the port identity of the leader followed that
+    /// no single leader sends (one sequenceId with two contents, two
     /// numberings advancing at once, or many numberings begun), so another
     /// host is likely sending in its name. Detection only: PTP is
-    /// unauthenticated, which is the master's cannot be told, and the
+    /// unauthenticated, which is the leader's cannot be told, and the
     /// time given may be pulled by the other (`docs/robustness.md`). Said
-    /// at most once a minute; [`ClockStatus::master_contested`] counts
+    /// at most once a minute; [`ClockStatus::leader_contested`] counts
     /// each.
-    MasterContested {
+    LeaderContested {
         /// The port identity messages were seen under.
-        master: PortIdentity,
+        leader: PortIdentity,
     },
     /// Another clock was heard using this clock's identity, and this clock
     /// took a new one, with random bits ([`ClockConfig::renew_identity`]),
@@ -832,22 +832,22 @@ pub enum PtpEvent {
         /// The identity taken.
         to: ClockIdentity,
     },
-    /// The master followed went on announcing itself, but its Syncs (or
+    /// The leader followed went on announcing itself, but its Syncs (or
     /// the Follow_Ups that give their times) did not come for 8 of its Sync
     /// intervals: its stated one (held to 62.5 ms to 2 s), or the longest
     /// of its last four gaps if longer, 1 s before its first Sync, and at
-    /// least 2 s (2 s for the media profile's 8 a second, 8 s for a master
+    /// least 2 s (2 s for the media profile's 8 a second, 8 s for a leader
     /// that never sends one), after which an Announce of it came, and still
     /// none for two Sync intervals (at least 1 s) after that Announce. So
     /// 3 to 4 s after its last Sync at the profile's rates with Announces
-    /// once a second, and 9 to 11 s after it was followed for a master that
-    /// never sends one. A master whose Announces stop with its Syncs has
-    /// gone, and is [`PtpEvent::MasterLost`] at its receipt time-out as
+    /// once a second, and 9 to 11 s after it was followed for a leader that
+    /// never sends one. A leader whose Announces stop with its Syncs has
+    /// gone, and is [`PtpEvent::LeaderLost`] at its receipt time-out as
     /// before; one back from such an outage sends its Sync soon after its
     /// first Announce and is kept. This clock gives no time from it, and
     /// does not count it locked, from then until a Sync is measured.
     ///
-    /// With `barred_ns` `None`, no other qualified master was known: it is
+    /// With `barred_ns` `None`, no other qualified leader was known: it is
     /// still followed, its last fit held, and nothing else changes (a clock
     /// that could serve does not, while it announces). The first Sync
     /// measured locks again with no fresh start if it came within 16 s of
@@ -856,26 +856,26 @@ pub enum PtpEvent {
     /// to [`SLEW_LIMIT_NS`]); after a longer gap it is measured afresh,
     /// eight Syncs before it locks.
     ///
-    /// With `barred_ns` `Some`, another qualified master was there, and is
+    /// With `barred_ns` `Some`, another qualified leader was there, and is
     /// followed instead (a [`PtpEvent::Following`] comes with it). This one
     /// is barred so long: 10 s, doubling each time it is barred again
     /// within 10 minutes of its last bar ending, up to 60 s. Its Announces
     /// are not heard meanwhile, nor hold back a clock that could serve;
     /// then it is heard afresh, and must qualify again before it is
     /// followed. [`ClockStatus::no_sync`] counts both kinds. No
-    /// [`PtpEvent::MasterLost`] comes with it.
+    /// [`PtpEvent::LeaderLost`] comes with it.
     NoSync {
         /// The identity of the grandmaster whose Syncs stopped.
         grandmaster: ClockIdentity,
-        /// How long the master is barred, in nanoseconds; `None` if it was kept.
+        /// How long the leader is barred, in nanoseconds; `None` if it was kept.
         barred_ns: Option<i64>,
     },
-    /// The new master's time differs from the time given before by `by_ns`
+    /// The new leader's time differs from the time given before by `by_ns`
     /// (new minus old), at most [`SLEW_LIMIT_NS`]. The time given starts
-    /// where it was and moves to the master's at [`SLEW_RATE`], arriving
+    /// where it was and moves to the leader's at [`SLEW_RATE`], arriving
     /// after `duration_ns`. Nothing jumps and the generation is unchanged:
     /// running sends and receives carry on. Until it ends, what they send
-    /// is up to `by_ns` off the master's time (see [`SLEW_RATE`]). Only a
+    /// is up to `by_ns` off the leader's time (see [`SLEW_RATE`]). Only a
     /// followed time is slewed; a served one never is.
     Slewing {
         /// The difference, new minus old, in nanoseconds.
@@ -903,7 +903,7 @@ pub enum PtpEvent {
     /// clearing: the status stops saying it, and [`PtpEvent::Serving`]
     /// follows if the clock wins the election again.
     /// [`NotServing::HeardBetterClock`] is sent when the wait starts
-    /// (just after [`PtpEvent::MasterLost`], when a master was lost), and
+    /// (just after [`PtpEvent::LeaderLost`], when a leader was lost), and
     /// ends with the [`PtpEvent::Following`] or [`PtpEvent::Serving`] that
     /// comes next.
     NotServing(NotServing),
@@ -916,12 +916,12 @@ pub enum PtpEvent {
     ///
     /// From then on the clock gives no time ([`OrdinaryClock::clock`] gives
     /// `None`, [`ClockStatus::locked`] is false) until it has a time again:
-    /// a follower once relocked (it keeps its master and measures afresh,
+    /// a follower once relocked (it keeps its leader and measures afresh,
     /// about a second), a serving clock after listening again for 6 s as at
-    /// start: it follows any master heard meanwhile, and takes the role
+    /// start: it follows any leader heard meanwhile, and takes the role
     /// back from a worse one carrying its time on, so no clock steps; if it
     /// hears none it serves its own time moved on by the sleep.
-    /// A follower shows [`Role::Follower`] with its master, not locked; a
+    /// A follower shows [`Role::Follower`] with its leader, not locked; a
     /// serving clock shows [`Role::Listening`]. The first time given after
     /// is always a [`PtpEvent::TimeStepped`], and
     /// [`ClockStatus::generation`] goes up by one then, however small the
@@ -968,9 +968,9 @@ pub enum PtpEvent {
     /// The time of the grandmaster followed moved by `by_ns` (new minus
     /// old) while its identity stayed the same, beyond the step guard
     /// ([`ClockConfig::max_step_ns`]), and is not followed: this clock
-    /// gives the time it gave before, run on at the master's rate
+    /// gives the time it gave before, run on at the leader's rate
     /// (holdover), until the host accepts the step
-    /// ([`OrdinaryClock::accept_step`]), the master's time comes back within
+    /// ([`OrdinaryClock::accept_step`]), the leader's time comes back within
     /// the limit, or the grandmaster changes (SMPTE ER 1009 5.12). Said
     /// once for each step held; [`ClockStatus::step_held`] stands
     /// meanwhile.
@@ -1096,7 +1096,7 @@ const REFUSED_NS: i64 = 60_000_000_000;
 pub const REFUSED_SAID_PER_MINUTE: usize = 8;
 
 /// Worse Announces in a row (distinct sequenceIds, no better one between)
-/// from the master followed before a clock that may serve takes the role
+/// from the leader followed before a clock that may serve takes the role
 /// over from it, and Announces in a row naming a grandmaster the
 /// allow-list refuses before it is left: 2, so that one stray or forged
 /// Announce changes nothing (SMPTE ER 1009 5.11).
@@ -1223,9 +1223,9 @@ pub struct ClockConfig {
     pub domain: u8,
     /// This clock's port identity: its clock identity and port number.
     pub identity: PortIdentity,
-    /// Whether this clock may become master. When false it only follows.
-    pub master_capable: bool,
-    /// First tie-breaker between candidate masters; lower wins. Devices
+    /// Whether this clock may become leader. When false it only follows.
+    pub leader_capable: bool,
+    /// First tie-breaker between candidate leaders; lower wins. Devices
     /// default to 128, so a higher number makes this a clock of last resort.
     pub priority1: u8,
     /// Second tie-breaker, after priority1 and the clock quality; lower wins.
@@ -1273,7 +1273,7 @@ pub struct ClockConfig {
     /// The profile it follows by ([`PtpProfile::Aes67Media`] by default).
     /// A profile that is follow-only ([`PtpProfile::follow_only`], as
     /// ST 2059-2 is here) makes the clock follow only, as if
-    /// [`ClockConfig::master_capable`] were false, and its status says
+    /// [`ClockConfig::leader_capable`] were false, and its status says
     /// [`NotServing::FollowOnly`]; [`crate::ptp_service::PtpService`]
     /// refuses to be asked to serve under it, rather than not serving.
     pub profile: PtpProfile,
@@ -1284,8 +1284,8 @@ pub struct ClockConfig {
     /// better clock.
     ///
     /// A clockClass of 1 to 127 is not carried through to IEEE 1588-2019's
-    /// state decision: such a clock is to be PASSIVE while a better master
-    /// is there (9.3.3, figure 33), and this one follows that master
+    /// state decision: such a clock is to be PASSIVE while a better leader
+    /// is there (9.3.3, figure 33), and this one follows that leader
     /// instead, also under [`Election::STANDARD`]. With 128 or more, as
     /// every constructor and [`crate::ptp_service`] give, PASSIVE is never
     /// asked of a clock with one port.
@@ -1294,7 +1294,7 @@ pub struct ClockConfig {
     /// naming any other is refused ([`PtpEvent::GrandmasterRefused`]), so
     /// that clock never qualifies, is not followed, and does not hold this
     /// clock back from serving. This clock's own identity always counts as
-    /// listed. A master followed that names an unlisted grandmaster in
+    /// listed. A leader followed that names an unlisted grandmaster in
     /// two Announces in a row is left. `None` (the
     /// default) allows every clock: the best clock leads, as ever. An
     /// opt-in control against a rogue leader (SMPTE ER 1009 5.2, 5.11);
@@ -1328,15 +1328,15 @@ pub struct ClockConfig {
     /// [`crate::ptp_service::PtpService`]; out of the profile's range here,
     /// a value is clamped to it.
     pub intervals: PortIntervals,
-    /// How this clock takes and gives up the master's role:
+    /// How this clock takes and gives up the leader's role:
     /// [`Election::ANYWAY`] by default, [`Election::STANDARD`] for the
     /// IEEE 1588-2019 state decision as written (`--conformance strict`).
     pub election: Election,
     /// The clocks to follow by address ([`crate::ptp_unicast`]). With any,
     /// this clock only follows, whatever
-    /// [`ClockConfig::master_capable`] says, hears only them, and sends to
+    /// [`ClockConfig::leader_capable`] says, hears only them, and sends to
     /// no group. Empty, the default: the PTP groups, as ever.
-    pub unicast_masters: UnicastTable,
+    pub unicast_leaders: UnicastTable,
     /// For how many seconds it asks them for messages at a time, held to
     /// [`ptp_unicast::DURATION_RANGE_S`].
     pub unicast_duration_s: u32,
@@ -1362,17 +1362,17 @@ pub struct ClockConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Election {
-    /// A better clock joining follows the current master until locked,
+    /// A better clock joining follows the current leader until locked,
     /// then takes over carrying its time, so nothing steps (also after a
     /// sleep, and when its priority1 is lowered while it runs). Off: it
-    /// does not follow a worse master; once it has listened it serves its
+    /// does not follow a worse leader; once it has listened it serves its
     /// own time, and the clocks following step to it.
     pub follow_first: bool,
-    /// A clock that heard a better master lately waits for it to come
+    /// A clock that heard a better leader lately waits for it to come
     /// back (48 to 64 s) before it serves. Off: it serves when the
     /// receipt time-out expires.
     pub serve_hold: bool,
-    /// The master followed must announce worse than this clock twice in a
+    /// The leader followed must announce worse than this clock twice in a
     /// row before this clock takes over (SMPTE ER 1009 5.11). Off: at the
     /// first such Announce.
     pub second_worse: bool,
@@ -1385,23 +1385,23 @@ pub struct Election {
     /// [`PtpProfile::Aes67Defaults`]. Every other profile has the second,
     /// whatever is given.
     pub foreign_window_floor: Option<bool>,
-    /// A better master is followed at its first Sync, the one before kept
+    /// A better leader is followed at its first Sync, the one before kept
     /// till then, and one that announces and sends no Sync is left alone for
     /// 10 to 60 s while another is known. Off: the best by its Announces is
     /// followed at once and for as long as it is the best, with no time
     /// from it while it sends no Sync (IEEE 1588-2019 9.3.2.3 weighs
     /// Announces alone).
     pub needs_sync: bool,
-    /// The masters weighed and not chosen are remembered (16 at most, for
-    /// 64 s): when the master goes, the best of them is followed at once,
+    /// The leaders weighed and not chosen are remembered (16 at most, for
+    /// 64 s): when the leader goes, the best of them is followed at once,
     /// and a new one takes the place of the oldest that has not qualified.
     /// Off: they are deleted (IEEE 1588-2019 9.3.2.3 b), so a clock that
-    /// may serve serves when its master is lost, and an Announce from a
-    /// new master is discarded while the list is full (9.5.3 b). A flood of
-    /// made-up masters then keeps a real one out for as long as it goes on.
+    /// may serve serves when its leader is lost, and an Announce from a
+    /// new leader is discarded while the list is full (9.5.3 b). A flood of
+    /// made-up leaders then keeps a real one out for as long as it goes on.
     pub keeps_records: bool,
-    /// The receipt time-out and the foreign-master window are counted in
-    /// the Announce interval the master states: the option of IEEE
+    /// The receipt time-out and the foreign-leader window are counted in
+    /// the Announce interval the leader states: the option of IEEE
     /// 1588a-2023 17.8. Off: in this clock's own (9.2.6.12, 9.3.2.4.5), so
     /// every clock of the domain must have the same one.
     pub stated_interval: bool,
@@ -1410,7 +1410,7 @@ pub struct Election {
     /// random part of up to one more (9.2.6.12).
     pub listen_floor: bool,
     /// Until a first path delay is held, a Delay_Req goes every second,
-    /// also to a master that has said it allows fewer. Off: no more often,
+    /// also to a leader that has said it allows fewer. Off: no more often,
     /// on average, than it says (9.5.11.2). Not of the election, but one of
     /// the same rows.
     pub early_delay_req: bool,
@@ -1507,7 +1507,7 @@ impl Default for Election {
 
 impl ClockConfig {
     /// A clock that serves whenever it is the best clock the network has,
-    /// by the best master clock algorithm (IEEE 1588-2019 9.3), and follows
+    /// by the best timeTransmitter clock algorithm (IEEE 1588-2019 9.3), and follows
     /// any better one: priority1 [`COMPUTER_PRIORITY1`] (250), priority2
     /// [`DEFAULT_PRIORITY`] (128), and its true quality
     /// ([`ClockQuality::free_running`]: class 248, accuracy unknown,
@@ -1530,7 +1530,7 @@ impl ClockConfig {
         }
     }
 
-    /// A clock that serves only when it hears no other master, and yields
+    /// A clock that serves only when it hears no other leader, and yields
     /// to any that it does hear: priority1 and priority2 are
     /// [`LAST_RESORT_PRIORITY`], and it describes itself as an
     /// unsynchronised clock (class 248, accuracy and variance unknown,
@@ -1541,37 +1541,37 @@ impl ClockConfig {
     /// Known limits, by design or not yet fixed (figures from the
     /// simulation in this module's tests, deterministic, unless said):
     /// - **Following is as in 0.1.0-alpha.4, but for four differences**
-    ///   (the tests in `against_alpha4` pin alpha.4's figures). A master is
+    ///   (the tests in `against_alpha4` pin alpha.4's figures). A leader is
     ///   dropped four of its stated intervals, and at least 6 s, after its
     ///   last Announce (6.0 s at 0.25 s and 1 s, 8.0 s at 2 s, 16.0 s at
     ///   4 s); the lock is kept through 5 lost Announces at 1 s and 3 at
-    ///   2 s; a better master is followed on its first Announce. What
+    ///   2 s; a better leader is followed on its first Announce. What
     ///   differs: (1) the largest of its last four measured gaps (at most
-    ///   16 s) counts as its interval if longer, and a master dropped
+    ///   16 s) counts as its interval if longer, and a leader dropped
     ///   before two gaps of it were known is judged by the gap that brings
-    ///   it back. That buys: a master that says 1 s and sends every 4, 8 or
+    ///   it back. That buys: a leader that says 1 s and sends every 4, 8 or
     ///   16 s is never dropped in 600 s (measured; qualified on its second
     ///   Announce, by when its gap is known), where alpha.4 drops one
     ///   sending every 8 s 19 times; every 30 s not measured since
     ///   qualification (it was dropped once in 600 s before). It costs,
     ///   and this is the one way a follower can do worse than alpha.4: a
-    ///   dead master whose gaps are not yet known, or that understated its
+    ///   dead leader whose gaps are not yet known, or that understated its
     ///   interval, is held longer than 6 s. One heard once that returns
     ///   after a gap of G s and then dies is held 4 x G (12, 28, 40 s for
     ///   3, 7, 10 s), 64 s for any G from 16 to 64 s, and 6 s from 65 s on;
     ///   one stating 1 s and sending every 8, 16 or 30 s that dies is held
-    ///   32, 64, 64 s; a new device that reuses a slow master's port
+    ///   32, 64, 64 s; a new device that reuses a slow leader's port
     ///   identity within 64 s inherits its record (held up to 64 s); these
     ///   holds are before the random part of up to one interval. The
     ///   bound is 64 s (4 x 16 s). While it lasts a follow-only clock gives
-    ///   extrapolated time and does not fail over. (2) When the master
+    ///   extrapolated time and does not fail over. (2) When the leader
     ///   times out, a better clock that has qualified and still announces
     ///   is followed at once, not on its next Announce. (3) Gaps known to
-    ///   be short are not lengthened by an outage: a 1 s master back after
+    ///   be short are not lengthened by an outage: a 1 s leader back after
     ///   10 to 200 s is still dropped 6 to 7 s after its last Announce
     ///   (6.29 to 6.60 s measured). (4) The time-out has a random part of
     ///   up to one interval (IEEE 1588-2019 9.2.6.12; measured 6.955 s at
-    ///   0.25 s and 1 s, 9.905 s at 2 s, 19.81 s at 4 s), and a master, the
+    ///   0.25 s and 1 s, 9.905 s at 2 s, 19.81 s at 4 s), and a leader, the
     ///   first one included, is followed only once it has qualified
     ///   (9.3.2.5). The costs below fall only on a clock that would serve.
     /// - **A stray better Announce every 7 s** (from a device that never
@@ -1580,17 +1580,17 @@ impl ClockConfig {
     ///   alpha.4; the Sync rule in docs/STATUS.md should bound it (not
     ///   tested).
     /// - **Waiting to serve** ([`NotServing::HeardBetterClock`]). With no
-    ///   master, this clock does not start serving while any better clock
+    ///   leader, this clock does not start serving while any better clock
     ///   heard lately may still be there: as long as a follower would hold
     ///   it (four of the largest of its stated interval and last four gaps,
     ///   each held to 16 s, at least 6 s), or 48 s while fewer than two
     ///   gaps of it are known; a record is forgotten 64 s after its last
     ///   Announce, each plus the random part of up to one interval.
-    ///   Measured: a regular master that stops is served after in 5.46 s
+    ///   Measured: a regular leader that stops is served after in 5.46 s
     ///   at 1 s (6.46 s after its last Announce) and 8.115 s at 2 s; with
     ///   two or three clocks of last resort, the next serves 6.14 s after
     ///   the winner's last Announce and the third follows it without a
-    ///   step; a master heard three times a second apart, 6.29 s after its
+    ///   step; a leader heard three times a second apart, 6.29 s after its
     ///   last; one heard once or twice (a cable pulled just after it
     ///   appeared, a stray Announce), 48 s after its last, so one stray
     ///   better Announce heard while listening has this clock serve at
@@ -1599,39 +1599,39 @@ impl ClockConfig {
     ///   outage), as for a clock first heard after 65 s or more (48 s with
     ///   one gap since, 6 to 7 s with two or three: 6.29 and 6.455 s
     ///   measured). In these corners the
-    ///   network has no master for up to 64 s, while every follower has
+    ///   network has no leader for up to 64 s, while every follower has
     ///   failed over as it always did. A clock already serving yields to a
     ///   better clock as soon as it qualifies, and the same wait then
     ///   decides when it may serve again.
-    /// - **After one long gap.** A regular 1 s master loses 14 Announces
+    /// - **After one long gap.** A regular 1 s leader loses 14 Announces
     ///   in a row (a 15 s gap; this clock serves beside it for 9 s of it,
     ///   then yields again). If it dies within its next four Announces,
     ///   followers lose it 5.5 s after it stops, as always, but this clock
     ///   waits 59.5 s to serve (5.5 s from the fifth on; tested).
     /// - **Irregular announcers.** Gaps of 1 s and 7, 15 or 31 s in turn,
     ///   2 s and 14 s, or three of 1 s and one of 13 s, over 600 s: this
-    ///   clock, once it has heard the master, starts or stops serving at
+    ///   clock, once it has heard the leader, starts or stops serving at
     ///   most 3 times and serves at most once (1, 1, 1, 13: once in its
     ///   first long gap, 9 s). Joining mid-gap adds the serve before it
-    ///   hears the master at all: 2 serves and 14.2 s at 1, 1, 1, 13, and
+    ///   hears the leader at all: 2 serves and 14.2 s at 1, 1, 1, 13, and
     ///   25 s in a 31 s gap. With random gaps from 0.5 to 12 s it never
-    ///   served, but was beside the master for 0 to 22.7 s over 80 runs
-    ///   before the master qualified (review saw 31.1 s on other runs; not
+    ///   served, but was beside the leader for 0 to 22.7 s over 80 runs
+    ///   before the leader qualified (review saw 31.1 s on other runs; not
     ///   a bound). Following, it (and a follow-only clock) loses such a
-    ///   master once, in its first long gap, or not at all; at 1, 1, 1, 13
+    ///   leader once, in its first long gap, or not at all; at 1, 1, 1, 13
     ///   the short gaps are known first and each 13 s gap is taken for an
     ///   outage: 37 losses in 600 s, as alpha.4's rule gives.
-    /// - **A master announcing less often than the profile allows** (it
+    /// - **A leader announcing less often than the profile allows** (it
     ///   stops at 16 s). At 50 s between Announces, which the longest
-    ///   time-out (64 s) still covers, about 50 to 150 s of two masters in
+    ///   time-out (64 s) still covers, about 50 to 150 s of two leaders in
     ///   600, depending on phase (52 to 149 s measured), all before it
     ///   first qualifies. Less often
     ///   than every 64 s, it is dropped in every gap and served beside most
     ///   of the time (not measured).
-    /// - **Heavy Announce loss.** A real master whose Announces are lost
+    /// - **Heavy Announce loss.** A real leader whose Announces are lost
     ///   may be taken for gone, and this clock serve beside it until it
     ///   qualifies again, without stepping if the two are close. With each
-    ///   Announce lost at random: 0 s of two masters in 600 at 30% loss,
+    ///   Announce lost at random: 0 s of two leaders in 600 at 30% loss,
     ///   0 s and 2 s at 50% (two random sequences each).
     /// - **A better clock that announces but never sends Sync** is followed
     ///   and gives no time, and this clock never serves while it announces
@@ -1654,8 +1654,8 @@ impl ClockConfig {
     ///   lower priority1, `--grandmaster`) still brings its own time, and
     ///   the network steps to it. Before 0.1.0-beta.4 it served its own
     ///   time at once and the network stepped.
-    /// - **Joining a network whose master announces less often than this
-    ///   clock listens (6 s)**, it may serve before it hears that master,
+    /// - **Joining a network whose leader announces less often than this
+    ///   clock listens (6 s)**, it may serve before it hears that leader,
     ///   then yield on its second Announce (its third, if it states a
     ///   shorter interval than it keeps), stepping if their times are more
     ///   than [`SLEW_LIMIT_NS`] apart.
@@ -1665,13 +1665,13 @@ impl ClockConfig {
     ///   joins a twin already serving never serves. Two started in the same
     ///   instant with the same [`ClockConfig::sequence_seed`] send
     ///   identical Announces and are never told apart (114 s of two
-    ///   masters in 120); with different seeds, 1 s. With a random seed
+    ///   leaders in 120); with different seeds, 1 s. With a random seed
     ///   each, equal first Announce numbers are about 1 in 65,536.
     pub fn last_resort(domain: u8, identity: PortIdentity, utc_offset_valid: bool) -> Self {
         ClockConfig {
             domain,
             identity,
-            master_capable: true,
+            leader_capable: true,
             priority1: LAST_RESORT_PRIORITY,
             priority2: LAST_RESORT_PRIORITY,
             utc_offset_valid,
@@ -1686,7 +1686,7 @@ impl ClockConfig {
             log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
-            unicast_masters: UnicastTable::default(),
+            unicast_leaders: UnicastTable::default(),
             unicast_duration_s: ptp_unicast::DEFAULT_DURATION_S,
             unicast_serve: false,
             unicast_clients: UnicastClients::default(),
@@ -1696,7 +1696,7 @@ impl ClockConfig {
     }
 
     /// A clock that may serve, with the priorities given, for when it is
-    /// meant to be master or to stand behind a chosen one (1 to 127 to
+    /// meant to be leader or to stand behind a chosen one (1 to 127 to
     /// win over devices at their default of 128; 254 to rank behind any
     /// configured clock but ahead of a [`ClockConfig::last_resort`]). Its
     /// description is otherwise a last resort's. The UTC offset is not
@@ -1706,7 +1706,7 @@ impl ClockConfig {
         ClockConfig {
             domain,
             identity,
-            master_capable: true,
+            leader_capable: true,
             priority1,
             priority2,
             utc_offset_valid: false,
@@ -1721,7 +1721,7 @@ impl ClockConfig {
             log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
-            unicast_masters: UnicastTable::default(),
+            unicast_leaders: UnicastTable::default(),
             unicast_duration_s: ptp_unicast::DEFAULT_DURATION_S,
             unicast_serve: false,
             unicast_clients: UnicastClients::default(),
@@ -1736,7 +1736,7 @@ impl ClockConfig {
         ClockConfig {
             domain,
             identity,
-            master_capable: false,
+            leader_capable: false,
             // It never competes; what it says of itself is the default of
             // every profile (IEEE 1588-2019 I.3.2, ST 2059-2 6.5.2).
             priority1: DEFAULT_PRIORITY,
@@ -1753,7 +1753,7 @@ impl ClockConfig {
             log_min_pdelay_req_interval: None,
             intervals: PortIntervals::default(),
             election: Election::ANYWAY,
-            unicast_masters: UnicastTable::default(),
+            unicast_leaders: UnicastTable::default(),
             unicast_duration_s: ptp_unicast::DEFAULT_DURATION_S,
             unicast_serve: false,
             unicast_clients: UnicastClients::default(),
@@ -1889,7 +1889,7 @@ pub enum Role {
     /// ([`ClockStatus::not_serving`] says why).
     Listening,
     /// This clock is the grandmaster.
-    Master,
+    Leader,
     /// Following another clock.
     Follower,
 }
@@ -2030,7 +2030,7 @@ pub struct ClockStatus {
     /// [`PtpEvent::TimeStepped`] for the thresholds Anyway Stream uses), not by
     /// the change alone.
     pub generation: u64,
-    /// Why this clock will not become master, or not yet, if so.
+    /// Why this clock will not become leader, or not yet, if so.
     pub not_serving: Option<NotServing>,
     /// The peer delay mechanism: the delay mechanism the port uses, and
     /// on a P2P port the link delay to its peer, the neighbor rate ratio
@@ -2079,7 +2079,7 @@ pub struct ClockStatus {
     /// it cannot be told. Said by `PtpService`; false from an
     /// [`OrdinaryClock`] itself.
     pub another_program: bool,
-    /// Masters this clock stopped following because they announced but
+    /// Leaders this clock stopped following because they announced but
     /// their Syncs did not come ([`PtpEvent::NoSync`]); starts at 0.
     pub no_sync: u64,
     /// A clock this one ranks above, heard announcing within the last 6 s
@@ -2087,33 +2087,33 @@ pub struct ClockStatus {
     /// one): its announced description, which names it
     /// ([`Announce::grandmaster`]). `None` when none was heard lately.
     /// A host shows it while the role is [`Role::Listening`], so that
-    /// "no master" is not said of a network that has a lesser one.
+    /// "no leader" is not said of a network that has a lesser one.
     pub lesser_heard: Option<Announce>,
-    /// minorVersionPTP of the master followed, from its last Announce: 0
+    /// minorVersionPTP of the leader followed, from its last Announce: 0
     /// for IEEE 1588-2008, 1 for 1588-2019. `None` when not following, or
-    /// until a newly followed master's first Announce after it is followed.
-    pub master_minor_version: Option<u8>,
+    /// until a newly followed leader's first Announce after it is followed.
+    pub leader_minor_version: Option<u8>,
     /// minorVersionPTP this clock writes in every message it sends
     /// ([`ClockConfig::ptp_minor_version`]): 1 for IEEE 1588-2019 (PTP 2.1,
     /// the default), 0 for 1588-2008 (PTP 2.0).
     pub ptp_minor_version: u8,
-    /// Syncs from the master followed dropped unmeasured since the start:
+    /// Syncs from the leader followed dropped unmeasured since the start:
     /// beyond a bucket of 512 measurements and 512 exact copies a second,
     /// a bound on the work only
     /// ([`crate::follower::Follower::syncs_refused`]).
     pub syncs_refused: u64,
-    /// Exact copies of a Sync from the master followed (the same
+    /// Exact copies of a Sync from the leader followed (the same
     /// sequenceId and content), processed and counted
     /// ([`crate::follower::Follower::duplicate_syncs`]).
     pub duplicate_syncs: u64,
-    /// Delay_Resps from the master followed not used: a path delay over
+    /// Delay_Resps from the leader followed not used: a path delay over
     /// 10 ms or under -1 ms, or an answer over 1 s after its request
     /// ([`crate::follower::Follower::delay_resps_refused`]).
     pub delay_resps_refused: u64,
-    /// Times the master followed was found contested: Syncs under its
-    /// one port identity that no single master sends
-    /// ([`PtpEvent::MasterContested`]).
-    pub master_contested: u64,
+    /// Times the leader followed was found contested: Syncs under its
+    /// one port identity that no single leader sends
+    /// ([`PtpEvent::LeaderContested`]).
+    pub leader_contested: u64,
     /// Announces dropped because they carry this clock's identity after it
     /// drew that at random ([`PtpEvent::IdentityRenewed`]): nobody else has
     /// it, so they are forged. The clock goes on as if they had not come.
@@ -2122,7 +2122,7 @@ pub struct ClockStatus {
     /// the lock ([`PtpEvent::PathDelayChanged`], at most one in 10 s): a
     /// climbing count means a path delay that wanders (some Wi-Fi).
     pub path_delay_changes: u64,
-    /// What the Announce of the master followed says of its grandmaster's
+    /// What the Announce of the leader followed says of its grandmaster's
     /// time (traceability, timescale, UTC offset, class, accuracy, time
     /// source); `None` when not following one.
     pub grandmaster_quality: Option<crate::follower::GrandmasterQuality>,
@@ -2142,13 +2142,13 @@ pub struct ClockStatus {
     /// The quality this clock announces now ([`OrdinaryClock::quality`]):
     /// the offsetScaledLogVariance is measured once the clock has followed
     /// a better clock for half a minute. A clock that only follows
-    /// announces nothing; its clockClass here is 255 (slave-only).
+    /// announces nothing; its clockClass here is 255 (follow-only).
     pub quality: ClockQuality,
     /// How steady this machine's clock is, as measured.
     pub steadiness: Steadiness,
     /// How far the last Sync taken was from the time followed, ns: the
     /// scatter of one measurement, mostly noise around 0, not a servo's
-    /// offset from master ([`crate::follower::Follower::last_offset_ns`]);
+    /// offset from leader ([`crate::follower::Follower::last_offset_ns`]);
     /// `None` when not following.
     pub offset_ns: Option<i64>,
     /// Grandmasters the allow-list refused ([`PtpEvent::GrandmasterRefused`])
@@ -2157,36 +2157,36 @@ pub struct ClockStatus {
     /// allow-list is set.
     pub refused_grandmasters: [Option<RefusedGrandmaster>; REFUSED_KEPT],
     /// The step held by the step guard ([`PtpEvent::StepHeld`]): how far
-    /// the master's time is now from the time given, new minus old, in
+    /// the leader's time is now from the time given, new minus old, in
     /// nanoseconds. `None` when none is held.
     pub step_held: Option<i64>,
-    /// Delay_Reqs this clock sent to the masters it followed, since it
+    /// Delay_Reqs this clock sent to the leaders it followed, since it
     /// started.
     pub delay_reqs_sent: u64,
     /// Of those, the ones that got no Delay_Resp within 1 s (SMPTE ER 1009
-    /// 5.6: a master that leaves its followers' requests unanswered).
+    /// 5.6: a leader that leaves its followers' requests unanswered).
     /// Counted 1 s after each was sent. A request sent just before the
-    /// master changed counts as missing unless the old master's answer
-    /// still came, so a change of master can add one.
+    /// leader changed counts as missing unless the old leader's answer
+    /// still came, so a change of leader can add one.
     pub delay_resps_missing: u64,
-    /// Syncs from the port of the master followed (whichever it was when
+    /// Syncs from the port of the leader followed (whichever it was when
     /// they came) since the start, before any check of their content or
-    /// rate. Compared over time with [`ClockStatus::master_sync_log_interval`],
+    /// rate. Compared over time with [`ClockStatus::leader_sync_log_interval`],
     /// a rate well over the stated one is a sign of forged Syncs (SMPTE
     /// ER 1009 5.4, 5.5).
-    pub master_syncs: u64,
-    /// Announces from the port of the master followed since the start, as
-    /// [`ClockStatus::master_syncs`], those this clock did not act on
+    pub leader_syncs: u64,
+    /// Announces from the port of the leader followed since the start, as
+    /// [`ClockStatus::leader_syncs`], those this clock did not act on
     /// (worse than it, or naming an unlisted grandmaster) included.
-    pub master_announces: u64,
-    /// logMessageInterval the master followed states in its Syncs (log2
+    pub leader_announces: u64,
+    /// logMessageInterval the leader followed states in its Syncs (log2
     /// of seconds: -3 is 8 a second), from its last Sync; `None` when not
     /// following, or before its first.
-    pub master_sync_log_interval: Option<i8>,
-    /// logMessageInterval the master followed states in its Announces,
+    pub leader_sync_log_interval: Option<i8>,
+    /// logMessageInterval the leader followed states in its Announces,
     /// from its last; `None` when not following, or before its first
     /// after it was followed.
-    pub master_announce_log_interval: Option<i8>,
+    pub leader_announce_log_interval: Option<i8>,
 }
 
 /// How steady this machine's own clock is: its PTP variance at τ = 1 s
@@ -2196,7 +2196,7 @@ pub struct ClockStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct Steadiness {
-    /// The receive path's, against the master followed now, whatever it
+    /// The receive path's, against the leader followed now, whatever it
     /// is ([`crate::follower::Follower::variance_s2`]); `None` until half a
     /// minute locked to it.
     pub variance_s2: Option<f64>,
@@ -2214,14 +2214,14 @@ pub struct Steadiness {
 impl ClockStatus {
     /// True when this clock is the grandmaster, serving time.
     pub fn serving(&self) -> bool {
-        self.role == Role::Master
+        self.role == Role::Leader
     }
 
     /// The clock the network's time comes from, if one is established:
-    /// this one when master.
+    /// this one when leader.
     pub fn grandmaster(&self) -> Option<ClockIdentity> {
         match self.role {
-            Role::Master => Some(self.identity),
+            Role::Leader => Some(self.identity),
             Role::Follower => self.follower.grandmaster,
             Role::Listening => None,
         }
@@ -2230,7 +2230,7 @@ impl ClockStatus {
     /// True when [`OrdinaryClock::clock`] has a time to give.
     pub fn locked(&self) -> bool {
         match self.role {
-            Role::Master => true,
+            Role::Leader => true,
             Role::Follower => self.follower.state == LockState::Locked,
             Role::Listening => false,
         }
@@ -2265,7 +2265,7 @@ pub struct OrdinaryClock {
     /// answers the peer; counts what it ignores on an E2E port.
     peer_delay: PeerDelay,
     role: Role,
-    /// This clock's own time, used when master.
+    /// This clock's own time, used when leader.
     own_time: ClockModel,
     /// The last time followed, to carry on from when taking over.
     followed_time: Option<ClockModel>,
@@ -2274,7 +2274,7 @@ pub struct OrdinaryClock {
     carried_utc: Option<CarriedUtc>,
     /// See [`OrdinaryClock::set_known_leap`].
     own_leap: Option<OwnLeap>,
-    /// The master and interval last said to differ, and when.
+    /// The leader and interval last said to differ, and when.
     interval_said: Option<((PortIdentity, i8), i64)>,
     /// The UTC offset the host last knew, and whether it knows it now
     /// ([`OrdinaryClock::set_known_utc_offset`]).
@@ -2292,7 +2292,7 @@ pub struct OrdinaryClock {
     step_on_lock: bool,
     /// Set at the start (for a clock at priority1 [`COMPUTER_PRIORITY1`]
     /// or more) and by a sleep, for a clock that may serve: it
-    /// follows any master it hears, worse ones too, and takes the role
+    /// follows any leader it hears, worse ones too, and takes the role
     /// from a worse one only by carrying its time on (see
     /// [`OrdinaryClock::resumed`]), so that a better clock joining never
     /// steps the network's time.
@@ -2308,8 +2308,8 @@ pub struct OrdinaryClock {
     /// The receive path's variance (s²) under the variance stated, when
     /// that was measured with sends the kernel stamped.
     stated_with_stamps: Option<f64>,
-    /// The master and grandmaster followed when last looked at.
-    seen_master: Option<(PortIdentity, ClockIdentity)>,
+    /// The leader and grandmaster followed when last looked at.
+    seen_leader: Option<(PortIdentity, ClockIdentity)>,
     events: VecDeque<Timed>,
     event_sequence: u64,
     /// The last Announces sent: number, and a hash of the message without
@@ -2330,7 +2330,7 @@ pub struct OrdinaryClock {
     clash: bool,
     /// Better clocks heard, for when this one may start serving.
     guard: ServeGuard,
-    /// Set while the guard keeps this clock, with no master, from serving;
+    /// Set while the guard keeps this clock, with no leader, from serving;
     /// see [`NotServing::HeardBetterClock`].
     held: bool,
     /// Clashes that have cleared, which varies the wait after the next.
@@ -2359,9 +2359,9 @@ pub struct OrdinaryClock {
     refused: Vec<(RefusedGrandmaster, i64)>,
     /// When [`PtpEvent::GrandmasterRefused`] was said in the last minute.
     refused_said: VecDeque<i64>,
-    /// Worse Announces in a row from the master followed.
+    /// Worse Announces in a row from the leader followed.
     worse_in_a_row: Option<InARow>,
-    /// Announces in a row from the master followed naming an unlisted
+    /// Announces in a row from the leader followed naming an unlisted
     /// grandmaster.
     unlisted_in_a_row: Option<InARow>,
     /// The same for Announces naming this clock as grandmaster
@@ -2374,10 +2374,10 @@ pub struct OrdinaryClock {
     step_accepted: bool,
     /// The grandmaster of the time last given.
     given_grandmaster: Option<ClockIdentity>,
-    /// Announces from the master followed not handed to the follower
+    /// Announces from the leader followed not handed to the follower
     /// (worse, or naming an unlisted grandmaster), for
-    /// [`ClockStatus::master_announces`].
-    master_announces_withheld: u64,
+    /// [`ClockStatus::leader_announces`].
+    leader_announces_withheld: u64,
     /// Set while a port of this clock leads another network.
     led: Option<Box<Led>>,
 }
@@ -2473,15 +2473,15 @@ pub(crate) fn mix(mut x: u64) -> u64 {
 
 impl OrdinaryClock {
     /// `own_time` maps local time to the PTP time this clock will serve if
-    /// it becomes master with nothing to carry on from; normally the system
+    /// it becomes leader with nothing to carry on from; normally the system
     /// clock.
     pub fn new(config: ClockConfig, own_time: ClockModel) -> Self {
         let config = ClockConfig {
-            master_capable: config.master_capable
+            leader_capable: config.leader_capable
                 && !config.profile.follow_only()
-                && config.unicast_masters.is_empty(),
+                && config.unicast_leaders.is_empty(),
             // Of a clock by address, no peer is known.
-            delay_mechanism: if config.unicast_masters.is_empty() {
+            delay_mechanism: if config.unicast_leaders.is_empty() {
                 config.delay_mechanism
             } else {
                 Some(DelayMechanism::E2E)
@@ -2499,10 +2499,10 @@ impl OrdinaryClock {
         follower.set_own_interval(
             (!config.election.stated_interval).then(|| config.log_announce_interval()),
         );
-        let unicast = (!config.unicast_masters.is_empty()).then(|| {
+        let unicast = (!config.unicast_leaders.is_empty()).then(|| {
             follower.set_delay_contract(None);
             Box::new(Asker::new(
-                &config.unicast_masters,
+                &config.unicast_leaders,
                 config.identity,
                 config.domain,
                 config.profile,
@@ -2519,7 +2519,7 @@ impl OrdinaryClock {
                 mix(config.sequence_seed ^ u64::from_be_bytes(config.identity.clock.0)),
             ))
         });
-        let grantor = (config.unicast_serve && config.master_capable).then(|| {
+        let grantor = (config.unicast_serve && config.leader_capable).then(|| {
             Box::new(Grantor::new(
                 config.identity,
                 config.domain,
@@ -2559,7 +2559,7 @@ impl OrdinaryClock {
             // role from a worse one only by carrying its time on, as after
             // a sleep. A clock given a lower priority1 (served by
             // preference) brings its own time, as before.
-            rejoining: config.master_capable
+            rejoining: config.leader_capable
                 && config.priority1 >= COMPUTER_PRIORITY1
                 && config.election.follow_first,
             steadiness: None,
@@ -2571,7 +2571,7 @@ impl OrdinaryClock {
             port_addresses: (None, None),
             message_source: None,
             message_source_port: None,
-            seen_master: None,
+            seen_leader: None,
             events: VecDeque::new(),
             event_sequence: 0,
             announced: VecDeque::new(),
@@ -2603,7 +2603,7 @@ impl OrdinaryClock {
             step_hold: None,
             step_accepted: false,
             given_grandmaster: None,
-            master_announces_withheld: 0,
+            leader_announces_withheld: 0,
             led: None,
         }
     }
@@ -2689,7 +2689,7 @@ impl OrdinaryClock {
         self.renewed = true;
         self.twin_heard.clear();
         self.announced.clear();
-        if self.role == Role::Master {
+        if self.role == Role::Leader {
             self.role = Role::Listening;
         }
         self.listen_until = Some(now_ns.saturating_add(self.listen_ns()));
@@ -2785,7 +2785,7 @@ impl OrdinaryClock {
     /// measured against a better clock it followed (see
     /// [`crate::steadiness`] and [`ClockStatus::steadiness`]).
     ///
-    /// A clock that only follows ([`ClockConfig::master_capable`] false,
+    /// A clock that only follows ([`ClockConfig::leader_capable`] false,
     /// as under `--no-serve` or a follow-only profile) announces nothing,
     /// and its clockClass is 255 whatever was configured (IEEE 1588-2008
     /// 7.6.2.4, Table 5; 1588-2019 7.6.2.5, Table 4): so its
@@ -2796,14 +2796,14 @@ impl OrdinaryClock {
         if quality.offset_scaled_log_variance == crate::steadiness::NOT_COMPUTED {
             quality.offset_scaled_log_variance = self.reported_variance.value();
         }
-        if !self.config.master_capable {
-            quality.clock_class = CLASS_SLAVE_ONLY;
+        if !self.config.leader_capable {
+            quality.clock_class = CLASS_FOLLOW_ONLY;
         }
         quality
     }
 
-    /// While locked to a master better than this clock on everything the
-    /// best master clock algorithm compares before the variance
+    /// While locked to a leader better than this clock on everything the
+    /// best timeTransmitter clock algorithm compares before the variance
     /// (priority1, clockClass, clockAccuracy: a suitable reference, IEEE
     /// 1588-2019 7.6.3.5), takes the steadiness measured against it as
     /// this clock's own. Measured against a peer it says as much about
@@ -2814,14 +2814,14 @@ impl OrdinaryClock {
         if self.role != Role::Follower || !self.follower.locked() {
             return;
         }
-        let Some(master) = self.follower.status().announce else {
+        let Some(leader) = self.follower.status().announce else {
             return;
         };
         let own = self.own_announce();
-        // A clock that cannot serve ranks behind every master, whatever its
+        // A clock that cannot serve ranks behind every leader, whatever its
         // priority1 says.
-        let better = !self.config.master_capable
-            || (master.priority1, master.clock_class, master.clock_accuracy)
+        let better = !self.config.leader_capable
+            || (leader.priority1, leader.clock_class, leader.clock_accuracy)
                 < (own.priority1, own.clock_class, own.clock_accuracy);
         if !better {
             return;
@@ -2829,7 +2829,7 @@ impl OrdinaryClock {
         if let Some(receive) = self.follower.variance_s2() {
             self.stated_with_stamps = self.departures.any_stamped().then_some(receive);
             let stated = crate::steadiness::stated_variance(receive, self.departures.variance_s2());
-            self.steadiness = Some((stated, master.grandmaster));
+            self.steadiness = Some((stated, leader.grandmaster));
             self.reported_variance.update(stated);
         }
     }
@@ -2948,13 +2948,13 @@ impl OrdinaryClock {
             AES67_PROFILE, DEFAULT_E2E_PROFILE, DEFAULT_P2P_PROFILE, ST2059_2_PROFILE,
         };
         let quality = self.quality();
-        // As the clock is now: a slave-only clock's class is 255.
+        // As the clock is now: a follow-only clock's class is 255.
         let own = Announce {
             clock_class: quality.clock_class,
             ..self.own_announce()
         };
         let followed = match self.role {
-            Role::Follower => self.follower.master_announce(),
+            Role::Follower => self.follower.leader_announce(),
             _ => None,
         };
         let status = self.follower.status();
@@ -2975,7 +2975,7 @@ impl OrdinaryClock {
             },
         };
         let state = match self.role {
-            Role::Master => port_state::MASTER,
+            Role::Leader => port_state::MASTER,
             Role::Follower if self.follower.locked() => port_state::SLAVE,
             Role::Follower => port_state::UNCALIBRATED,
             Role::Listening => port_state::LISTENING,
@@ -2984,7 +2984,7 @@ impl OrdinaryClock {
             default: DefaultDs {
                 // Every Sync sent is two-step.
                 two_step: true,
-                slave_only: !self.config.master_capable,
+                slave_only: !self.config.leader_capable,
                 number_ports: 1,
                 priority1: self.config.priority1,
                 clock_class: quality.clock_class,
@@ -3156,23 +3156,23 @@ impl OrdinaryClock {
         match message {
             Message::Announce(announce) => {
                 let status = self.follower.status();
-                let from_master = status.master == Some(header.source);
+                let from_leader = status.leader == Some(header.source);
                 if announce.grandmaster == self.config.identity.clock {
-                    self.named_as_grandmaster(&header, from_master, rx_local_ns);
+                    self.named_as_grandmaster(&header, from_leader, rx_local_ns);
                     self.update_role(rx_local_ns);
                     return out;
                 }
                 if !self.allowed(announce.grandmaster) {
-                    if from_master {
-                        self.master_announces_withheld += 1;
+                    if from_leader {
+                        self.leader_announces_withheld += 1;
                     }
                     self.refuse(&header, announce, rx_local_ns);
-                    // The master followed, or the one waiting to take
+                    // The leader followed, or the one waiting to take
                     // over, naming an unlisted grandmaster: left at the
                     // second such Announce in a row, so that one forged
                     // Announce changes nothing.
                     let waiting = self.follower.candidate_port() == Some(header.source);
-                    if (from_master || waiting)
+                    if (from_leader || waiting)
                         && count_in_a_row(
                             &mut self.unlisted_in_a_row,
                             header.source,
@@ -3180,8 +3180,8 @@ impl OrdinaryClock {
                         ) >= ANNOUNCES_IN_A_ROW
                     {
                         self.unlisted_in_a_row = None;
-                        if from_master {
-                            self.leave_master(rx_local_ns);
+                        if from_leader {
+                            self.leave_leader(rx_local_ns);
                         } else {
                             self.follower.forget_candidate();
                         }
@@ -3204,58 +3204,58 @@ impl OrdinaryClock {
                 // A clock no better than this one is not worth following;
                 // it will hear this clock's announcements and yield.
                 let worse = !self.better_than_own(&announce, header.source);
-                if !worse || !self.config.master_capable {
+                if !worse || !self.config.leader_capable {
                     self.note_leaders_interval(&header, rx_local_ns);
                 }
-                // The master followed, better than this clock until now,
+                // The leader followed, better than this clock until now,
                 // announcing worse: only the second such Announce in a row
                 // counts, so that one stray or forged one changes nothing
                 // (SMPTE ER 1009 5.11).
                 let was_better = status
                     .announce
                     .is_some_and(|a| self.better_than_own(&a, header.source));
-                if from_master
+                if from_leader
                     && worse
                     && was_better
-                    && self.config.master_capable
+                    && self.config.leader_capable
                     && self.config.election.second_worse
                 {
                     let count =
                         count_in_a_row(&mut self.worse_in_a_row, header.source, header.sequence_id);
                     if count < ANNOUNCES_IN_A_ROW {
-                        self.master_announces_withheld += 1;
+                        self.leader_announces_withheld += 1;
                         self.update_role(rx_local_ns);
                         return out;
                     }
                     self.worse_in_a_row = None;
-                } else if from_master {
+                } else if from_leader {
                     self.worse_in_a_row = None;
                 }
-                // A master barred for sending no Sync is not waited for.
+                // A leader barred for sending no Sync is not waited for.
                 let barred = self.follower.barred(header.source, rx_local_ns);
-                if self.config.master_capable && worse {
+                if self.config.leader_capable && worse {
                     self.lesser_heard = Some((announce, rx_local_ns));
                     // A clock that announced better and now announces worse
                     // (lowered while it runs) holds this one back no longer.
                     self.guard.forget_port(header.source);
-                    // The master followed now announces worse than this
+                    // The leader followed now announces worse than this
                     // clock: take the role over carrying its time, as soon
                     // as locked, rather than drop it at the receipt
                     // time-out and serve an unrelated time.
-                    if self.follower.status().master == Some(header.source) {
+                    if self.follower.status().leader == Some(header.source) {
                         self.rejoining = true;
                     }
                 }
-                if self.config.master_capable && !worse && !barred {
+                if self.config.leader_capable && !worse && !barred {
                     self.guard
                         .heard(header.source, &announce, header.log_interval, rx_local_ns);
                 }
                 // Back from a sleep, a clock follows whoever serves, worse
                 // or not, to take the role back without a step.
-                if !(self.config.master_capable && worse) || self.rejoining {
+                if !(self.config.leader_capable && worse) || self.rejoining {
                     self.follower.handle_message(buf, rx_local_ns);
-                } else if from_master {
-                    self.master_announces_withheld += 1;
+                } else if from_leader {
+                    self.leader_announces_withheld += 1;
                 }
             }
             // A P2P port answers no Delay_Req, serving or not: the
@@ -3302,11 +3302,11 @@ impl OrdinaryClock {
             }
             Message::DelayReq { .. } if self.answers_client(&header, rx_local_ns, &mut out) => {}
             Message::DelayReq { .. }
-                if self.role == Role::Master
+                if self.role == Role::Leader
                     && !self
                         .delay_reqs
                         .admit(header.source, self.message_source, rx_local_ns) => {}
-            Message::DelayReq { .. } if self.role == Role::Master => {
+            Message::DelayReq { .. } if self.role == Role::Leader => {
                 let mut reply = self.header(
                     ptp::DELAY_RESP,
                     0,
@@ -3400,18 +3400,18 @@ impl OrdinaryClock {
             led.paths.retain(|(port, _)| *port != header.source);
             if led.paths.len() >= PATHS_KEPT {
                 // Not the leader's, however many others come.
-                let master = self.follower.status().master;
-                let oldest = led.paths.iter().position(|(port, _)| Some(*port) != master);
+                let leader = self.follower.status().leader;
+                let oldest = led.paths.iter().position(|(port, _)| Some(*port) != leader);
                 led.paths.remove(oldest.unwrap_or(0));
             }
             led.paths.push_back((header.source, path));
             return false;
         }
-        let from_master = self.follower.status().master == Some(header.source);
-        if from_master {
+        let from_leader = self.follower.status().leader == Some(header.source);
+        if from_leader {
             led.circle_ns = Some(now_ns);
         }
-        self.named_as_grandmaster(header, from_master, now_ns);
+        self.named_as_grandmaster(header, from_leader, now_ns);
         true
     }
 
@@ -3420,10 +3420,10 @@ impl OrdinaryClock {
     pub(crate) fn home_word(&self, now_ns: i64) -> HomeWord {
         let status = self.follower.status();
         let led = self.led.as_deref();
-        let (sync_ns, sync_every_ns) = self.follower.master_sync().unwrap_or((now_ns, 0));
+        let (sync_ns, sync_every_ns) = self.follower.leader_sync().unwrap_or((now_ns, 0));
         let leader = self
             .follower
-            .master_announce()
+            .leader_announce()
             .filter(|_| self.role == Role::Follower)
             .map(|(port, announce, flags)| HomeLeader {
                 port,
@@ -3445,7 +3445,7 @@ impl OrdinaryClock {
         let slewing = self.slew.map_or(0, |slew| slew.left_ns(now_ns));
         HomeWord {
             identity: self.config.identity.clock,
-            serving: self.role == Role::Master,
+            serving: self.role == Role::Leader,
             time,
             drift: match self.follower.clock() {
                 Some(followed) if self.role == Role::Follower => followed.drift,
@@ -3518,7 +3518,7 @@ impl OrdinaryClock {
     fn followed(&self, now_ns: i64) -> ptp_unicast::Followed {
         let status = self.follower.status();
         ptp_unicast::Followed {
-            master: status.master,
+            leader: status.leader,
             waiting: self.follower.candidate_port(),
             locked: status.state == LockState::Locked,
             delay_age_ns: self
@@ -3535,11 +3535,11 @@ impl OrdinaryClock {
     /// clock that granted to answer them.
     fn poll_by_address(&mut self, now_ns: i64) -> Vec<Transmit> {
         let mut out = Vec::new();
-        let master = self.follower.status().master;
-        if let (Some(unicast), Some(master)) = (self.unicast.as_mut(), master) {
+        let leader = self.follower.status().leader;
+        if let (Some(unicast), Some(leader)) = (self.unicast.as_mut(), leader) {
             self.follower
-                .set_delay_contract(unicast.delay_req_log(master, now_ns));
-            if let Some(last) = unicast.delay_sequence(master, self.follower.delay_sequence()) {
+                .set_delay_contract(unicast.delay_req_log(leader, now_ns));
+            if let Some(last) = unicast.delay_sequence(leader, self.follower.delay_sequence()) {
                 self.follower.set_delay_sequence(last);
             }
             // Make before break: the better clock takes over once it is
@@ -3552,13 +3552,13 @@ impl OrdinaryClock {
             self.follower.hold_candidate(holds);
         }
         let request = self.follower.poll_delay_req(now_ns);
-        // The poll may have left that master for another, which has granted
+        // The poll may have left that leader for another, which has granted
         // nothing yet: then this request goes nowhere.
-        let kept = master.filter(|_| self.follower.status().master == master);
-        if let (Some(unicast), Some((bytes, sequence)), Some(master)) =
+        let kept = leader.filter(|_| self.follower.status().leader == leader);
+        if let (Some(unicast), Some((bytes, sequence)), Some(leader)) =
             (self.unicast.as_mut(), request, kept)
         {
-            if let Some(to) = unicast.delay_req_goes(master) {
+            if let Some(to) = unicast.delay_req_goes(leader) {
                 out.push(Transmit {
                     report: Some(Sent::DelayReq(sequence)),
                     ..self.to_address(Destination::given(to), Port::Event, bytes)
@@ -3593,7 +3593,7 @@ impl OrdinaryClock {
     fn asked_by_address(&mut self, buf: &[u8], now_ns: i64) -> Vec<Transmit> {
         // Whether it leads is judged as of now, not as of the last poll.
         self.update_role(now_ns);
-        let leads = self.role == Role::Master;
+        let leads = self.role == Role::Leader;
         let from = self.message_source.map(std::net::IpAddr::V4);
         let answer = match (self.grantor.as_mut(), ptp::signaling::parse(buf)) {
             (Some(grantor), Ok(message)) => grantor.signaling(&message, from, leads, now_ns),
@@ -3609,7 +3609,7 @@ impl OrdinaryClock {
     /// alone, at the rate granted, whatever others ask. `false` when
     /// nothing was granted, for the ways every other Delay_Req is answered.
     fn answers_client(&mut self, header: &Header, rx_ns: i64, out: &mut Vec<Transmit>) -> bool {
-        if self.role != Role::Master {
+        if self.role != Role::Leader {
             return false;
         }
         let from = self.message_source.map(std::net::IpAddr::V4);
@@ -3640,7 +3640,7 @@ impl OrdinaryClock {
     /// each its own Announces and Syncs, with the content of the multicast
     /// ones; and, once it no longer leads, the cancels.
     fn poll_clients(&mut self, now_ns: i64, out: &mut Vec<Transmit>) {
-        let leads = self.role == Role::Master;
+        let leads = self.role == Role::Leader;
         let Some(grantor) = self.grantor.as_mut() else {
             return;
         };
@@ -3735,16 +3735,16 @@ impl OrdinaryClock {
     /// An Announce from another port naming this clock as grandmaster: a
     /// boundary clock that follows it, or a forgery. Never followed, for
     /// the clock would follow itself, whether or not it may serve and
-    /// whatever the allow-list. The master followed, or the one waiting to
+    /// whatever the allow-list. The leader followed, or the one waiting to
     /// take over, saying so is left: at the second in a row, so that one
     /// forged Announce changes nothing (SMPTE ER 1009 5.11), or at the
     /// first where the election acts at the first.
-    fn named_as_grandmaster(&mut self, header: &Header, from_master: bool, now_ns: i64) {
+    fn named_as_grandmaster(&mut self, header: &Header, from_leader: bool, now_ns: i64) {
         self.guard.forget_port(header.source);
-        if from_master {
-            self.master_announces_withheld += 1;
+        if from_leader {
+            self.leader_announces_withheld += 1;
         }
-        if !from_master && self.follower.candidate_port() != Some(header.source) {
+        if !from_leader && self.follower.candidate_port() != Some(header.source) {
             return;
         }
         let in_a_row = count_in_a_row(
@@ -3756,8 +3756,8 @@ impl OrdinaryClock {
             return;
         }
         self.naming_us_in_a_row = None;
-        if from_master {
-            self.leave_master(now_ns);
+        if from_leader {
+            self.leave_leader(now_ns);
         } else {
             self.follower.forget_candidate();
         }
@@ -3783,12 +3783,12 @@ impl OrdinaryClock {
     }
 
     /// The port at the other end of the exchange `what` belongs to, when
-    /// known: the master for a Delay_Req, the peer for a Pdelay_Req, the
+    /// known: the leader for a Delay_Req, the peer for a Pdelay_Req, the
     /// requester for a Pdelay_Resp; for a host to time it as the other end
     /// times it (in software, when that is another program on this machine).
     pub(crate) fn counterpart(&self, what: Sent) -> Option<PortIdentity> {
         match what {
-            Sent::DelayReq(_) => self.follower.status().master,
+            Sent::DelayReq(_) => self.follower.status().leader,
             Sent::PdelayReq(_) => self.peer_delay.peer(),
             Sent::PdelayResp(sequence) => self.peer_delay.requester_of(sequence),
             Sent::Sync(_) | Sent::UnicastSync { .. } => None,
@@ -3798,8 +3798,8 @@ impl OrdinaryClock {
     fn update_role(&mut self, now_ns: i64) {
         let before = self.role;
         // The listening period runs from the first look, whether or not a
-        // master is followed meanwhile: a clock that follows from the
-        // start has listened by the time it loses its master.
+        // leader is followed meanwhile: a clock that follows from the
+        // start has listened by the time it loses its leader.
         let listen_ns = self.listen_ns();
         self.listen_until.get_or_insert(now_ns + listen_ns);
         if self
@@ -3812,29 +3812,29 @@ impl OrdinaryClock {
         self.forget_refused(now_ns);
         self.finish_rejoining(now_ns);
         self.make_own_leap(now_ns);
-        let following = self.follower.status().state != LockState::NoMaster;
+        let following = self.follower.status().state != LockState::NoLeader;
         if following {
             self.note_leaders_utc(now_ns);
         } else {
             self.carry_utc_on(now_ns);
         }
         // A better clock heard lately may have just taken over from a
-        // master that went, or be one that announces irregularly: wait for
+        // leader that went, or be one that announces irregularly: wait for
         // it rather than serve beside it. A clock already serving goes on
         // until a better one qualifies.
         let was_held = self.held;
-        self.held = self.config.master_capable
+        self.held = self.config.leader_capable
             && self.config.election.serve_hold
             && !following
             && !self.clash
-            && self.role != Role::Master
+            && self.role != Role::Leader
             && self.guard.holds(now_ns);
         let role = if following {
             Role::Follower
-        } else if !self.config.master_capable
+        } else if !self.config.leader_capable
             || self.clash
             || self.held
-            || (self.role != Role::Master && self.twin_heard_lately(now_ns))
+            || (self.role != Role::Leader && self.twin_heard_lately(now_ns))
         {
             // Likewise a twin: the one that hears the other first stays
             // quiet.
@@ -3844,14 +3844,14 @@ impl OrdinaryClock {
             if self.listen_until.is_some_and(|until| now_ns < until) {
                 Role::Listening
             } else {
-                Role::Master
+                Role::Leader
             }
         };
         let mut carried_on = false;
-        if role == Role::Master {
+        if role == Role::Leader {
             self.rejoining = false;
         }
-        if role == Role::Master && self.role != Role::Master {
+        if role == Role::Leader && self.role != Role::Leader {
             // Carry on from the time that was being followed, if any, so
             // nothing downstream sees a jump.
             if let Some(time) = self.followed_time.take() {
@@ -3888,9 +3888,9 @@ impl OrdinaryClock {
     /// a newly locked time meets the one given before.
     fn observe(&mut self, now_ns: i64, before: Role, carried_on: bool) {
         let status = self.follower.status();
-        let master = status.master.zip(status.grandmaster);
+        let leader = status.leader.zip(status.grandmaster);
         if let Some(grandmaster) = self.follower.take_lost() {
-            self.push(now_ns, PtpEvent::MasterLost { grandmaster });
+            self.push(now_ns, PtpEvent::LeaderLost { grandmaster });
         }
         if let Some((grandmaster, off_by_ns)) = self.follower.take_failed_lock() {
             self.push(
@@ -3901,8 +3901,8 @@ impl OrdinaryClock {
                 },
             );
         }
-        if let Some(master) = self.follower.take_contested() {
-            self.push(now_ns, PtpEvent::MasterContested { master });
+        if let Some(leader) = self.follower.take_contested() {
+            self.push(now_ns, PtpEvent::LeaderContested { leader });
         }
         if let Some((from_ns, to_ns)) = self.follower.take_path_delay_change() {
             self.path_delay_changes += 1;
@@ -3930,14 +3930,14 @@ impl OrdinaryClock {
                 },
             );
         }
-        if master != self.seen_master {
-            if let Some((_, grandmaster)) = master {
+        if leader != self.seen_leader {
+            if let Some((_, grandmaster)) = leader {
                 self.lesser_heard = None;
                 self.push(now_ns, PtpEvent::Following { grandmaster });
             }
-            self.seen_master = master;
+            self.seen_leader = leader;
         }
-        if self.role == Role::Master && before != Role::Master {
+        if self.role == Role::Leader && before != Role::Leader {
             self.push(now_ns, PtpEvent::Serving { carried_on });
         }
 
@@ -3952,7 +3952,7 @@ impl OrdinaryClock {
             let following = self.role == Role::Follower;
             // The step guard: the same grandmaster's time moved beyond
             // the limit is held, not followed. Not after a sleep (the
-            // local clock stopped, not the master's), nor once accepted.
+            // local clock stopped, not the leader's), nor once accepted.
             let guarded = self.config.max_step_ns.filter(|_| {
                 following
                     && !self.step_on_lock
@@ -4002,7 +4002,7 @@ impl OrdinaryClock {
             self.given = now_giving;
             self.step_on_lock = false;
             self.given_grandmaster = match self.role {
-                Role::Master => Some(self.config.identity.clock),
+                Role::Leader => Some(self.config.identity.clock),
                 _ => status.grandmaster,
             };
         }
@@ -4011,9 +4011,9 @@ impl OrdinaryClock {
 
     /// While a step is held: lets it go when it no longer stands (this
     /// clock no longer follows, the grandmaster changed, the guard was
-    /// turned off, or the master's time came back within the limit), so
+    /// turned off, or the leader's time came back within the limit), so
     /// that the time followed is joined to the time held as usual: a slew
-    /// or a step, said as ever. Otherwise notes how far the master's time
+    /// or a step, said as ever. Otherwise notes how far the leader's time
     /// is now from the time held.
     fn judge_step_hold(&mut self, now_ns: i64, grandmaster: Option<ClockIdentity>) {
         let Some(hold) = self.step_hold.as_mut() else {
@@ -4105,11 +4105,11 @@ impl OrdinaryClock {
         }
     }
 
-    /// Leaves the master followed (no longer allowed), carrying its time
+    /// Leaves the leader followed (no longer allowed), carrying its time
     /// on should this clock take the role.
-    fn leave_master(&mut self, now_ns: i64) {
+    fn leave_leader(&mut self, now_ns: i64) {
         self.note_followed(now_ns);
-        self.follower.leave_master(now_ns);
+        self.follower.leave_leader(now_ns);
         self.worse_in_a_row = None;
     }
 
@@ -4121,10 +4121,10 @@ impl OrdinaryClock {
     /// Sets the allow-list ([`ClockConfig::allowed_grandmasters`]) from now
     /// on, without starting over. Clocks heard that it refuses are
     /// forgotten at once (they no longer hold this clock back from
-    /// serving); a master followed that it refuses is left at once, for
-    /// the best other listed master already qualified, if one is (followed
+    /// serving); a leader followed that it refuses is left at once, for
+    /// the best other listed leader already qualified, if one is (followed
     /// at once, measured afresh), or else this clock serves, carrying the
-    /// followed time on if it was locked, once it may (as when a master is
+    /// followed time on if it was locked, once it may (as when a leader is
     /// lost). `None` turns it off: every clock is heard again, and must
     /// qualify again before it is followed.
     pub fn set_allowed_grandmasters(&mut self, list: Option<AllowedGrandmasters>, now_ns: i64) {
@@ -4147,7 +4147,7 @@ impl OrdinaryClock {
             .grandmaster
             .is_some_and(|grandmaster| !allowed(grandmaster))
         {
-            self.leave_master(now_ns);
+            self.leave_leader(now_ns);
         }
         self.update_role(now_ns);
     }
@@ -4160,7 +4160,7 @@ impl OrdinaryClock {
         self.update_role(now_ns);
     }
 
-    /// Accepts the step held ([`PtpEvent::StepHeld`]): the master's time
+    /// Accepts the step held ([`PtpEvent::StepHeld`]): the leader's time
     /// is followed from now on, joined to the time held as any step is
     /// ([`PtpEvent::TimeStepped`], the generation up by one), at once if
     /// this clock is locked, else when it next is. Does nothing when no
@@ -4203,20 +4203,20 @@ impl OrdinaryClock {
     /// the measurements behind it are wrong by about `slept_ns`.
     ///
     /// The clock then:
-    /// - drops its follower's measurements and keeps its master, so it
+    /// - drops its follower's measurements and keeps its leader, so it
     ///   gives no time until relocked: 6 of 8 Syncs measured after the
     ///   wake that agree within 1 ms, and a path delay measured after them;
     /// - if serving, stops at once (no Announce, Sync or Follow_Up leaves
     ///   with the old time) and listens again for the full listening
-    ///   period, as at start, since another master may have taken over;
-    /// - if it may serve, follows any master it hears from then on, worse
+    ///   period, as at start, since another leader may have taken over;
+    /// - if it may serve, follows any leader it hears from then on, worse
     ///   than itself or not, until locked. A better one it goes on
     ///   following. From a worse one it takes the role back once it has
-    ///   listened, carrying that master's time on, so nothing on the
+    ///   listened, carrying that leader's time on, so nothing on the
     ///   network steps: the worse one yields and meets the same time. The
-    ///   order of masters is the usual one in the end;
+    ///   order of leaders is the usual one in the end;
     /// - moves its own time, and the followed time it would carry on from,
-    ///   on by `slept_ns`. That is served only if no master is heard while
+    ///   on by `slept_ns`. That is served only if no leader is heard while
     ///   it listens: it continues the time served before as if the clock
     ///   had run through the sleep, off by the error in `slept_ns` (the
     ///   kernel's measure of a suspend may come from a clock that counts
@@ -4242,12 +4242,12 @@ impl OrdinaryClock {
         // A step held is let go: the time held stopped with the local
         // clock, and the next time given is a step whatever its size.
         self.step_hold = None;
-        if self.role == Role::Master {
+        if self.role == Role::Leader {
             self.role = Role::Listening;
         }
         self.listen_until = Some(now_ns.saturating_add(self.listen_ns()));
         self.step_on_lock = true;
-        self.rejoining = self.config.master_capable && self.config.election.follow_first;
+        self.rejoining = self.config.leader_capable && self.config.election.follow_first;
         self.resumes += 1;
         self.push(now_ns, PtpEvent::Resumed { slept_ns });
         // Notices that no time is given now, so the next one is compared.
@@ -4275,10 +4275,10 @@ impl OrdinaryClock {
         }
     }
 
-    /// After a sleep: once locked to a worse master and done listening,
+    /// After a sleep: once locked to a worse leader and done listening,
     /// stops following it, so that this clock serves its time carried on
     /// ([`PtpEvent::Serving`] with `carried_on`); the worse one yields to
-    /// it and meets the same time. A better master is followed as ever.
+    /// it and meets the same time. A better leader is followed as ever.
     fn finish_rejoining(&mut self, now_ns: i64) {
         if !self.rejoining {
             return;
@@ -4288,8 +4288,8 @@ impl OrdinaryClock {
             return;
         };
         let worse = status
-            .master
-            .is_none_or(|master| !self.better_than_own(&announce, master));
+            .leader
+            .is_none_or(|leader| !self.better_than_own(&announce, leader));
         if !worse {
             self.rejoining = false;
             return;
@@ -4297,7 +4297,7 @@ impl OrdinaryClock {
         let listened = self.listen_until.is_some_and(|until| now_ns >= until);
         if listened && self.follower.locked() {
             self.note_followed(now_ns);
-            self.follower.forget_master();
+            self.follower.forget_leader();
             self.rejoining = false;
         }
     }
@@ -4326,12 +4326,12 @@ impl OrdinaryClock {
     ///   anywhere; both serve the same time for that moment (simulated:
     ///   taken over 1.0 s after the change when locked, at one Announce a
     ///   second; both serving for 1.0 s).
-    /// - **Following a master this now outranks**: it takes the role over
+    /// - **Following a leader this now outranks**: it takes the role over
     ///   carrying the followed time on ([`PtpEvent::Serving`] with
     ///   `carried_on`), as a clock back from a sleep does, at the next poll
-    ///   if it is locked and has listened, else once it has; the old master
+    ///   if it is locked and has listened, else once it has; the old leader
     ///   hears the better Announce and yields to the same time. No step.
-    /// - **Following a master still better**: it goes on following.
+    /// - **Following a leader still better**: it goes on following.
     ///
     /// So a host whose pinned leader comes back while another clock serves
     /// should start it at its automatic priority1, wait for
@@ -4345,11 +4345,11 @@ impl OrdinaryClock {
     /// ([`NotServing::HeardBetterClock`]) that it now outranks are
     /// forgotten, and so is the last worse clock heard
     /// ([`ClockStatus::lesser_heard`]) if it is no longer worse. A clock that
-    /// only follows ([`ClockConfig::master_capable`] false) announces
+    /// only follows ([`ClockConfig::leader_capable`] false) announces
     /// nothing, so this does nothing to it (no event either).
     pub fn set_priority1(&mut self, priority1: u8, now_ns: i64) {
         let from = self.config.priority1;
-        if priority1 == from || !self.config.master_capable {
+        if priority1 == from || !self.config.leader_capable {
             return;
         }
         self.config.priority1 = priority1;
@@ -4365,7 +4365,7 @@ impl OrdinaryClock {
         if priority1 < from && self.config.election.follow_first {
             self.rejoining = true;
         }
-        if self.role == Role::Master {
+        if self.role == Role::Leader {
             self.next_announce = now_ns;
         }
         self.push(
@@ -4386,7 +4386,7 @@ impl OrdinaryClock {
 
     /// The UTC offset announced from now on ([`ClockConfig::utc_offset`]):
     /// for a host that reads its sources again. Another one than before
-    /// replaces also the offset kept from a master whose time this clock
+    /// replaces also the offset kept from a leader whose time this clock
     /// carries on; the same one again does not.
     pub fn set_utc_offset(&mut self, seconds: i16) {
         self.host_utc.get_or_insert(self.config.utc_offset);
@@ -4398,9 +4398,9 @@ impl OrdinaryClock {
     /// while it knows none: call it as often as the host looks.
     ///
     /// Announced on this clock's own time. While it carries on the time of a
-    /// master it followed, that master's offset stays, for it is known to go
+    /// leader it followed, that leader's offset stays, for it is known to go
     /// with that time, until what the host knows changes: a leap second. A
-    /// host that knows another than the master's is said once
+    /// host that knows another than the leader's is said once
     /// ([`PtpEvent::UtcOffsetDisputed`]), and the offset is then not
     /// announced as valid.
     pub fn set_known_utc_offset(&mut self, known: Option<i16>) {
@@ -4430,7 +4430,7 @@ impl OrdinaryClock {
     /// Announced on this clock's own time, from 12 h before that midnight
     /// (IEEE 1588-2019 9.4), while the UTC offset is announced as valid; the
     /// offset changes at the midnight. While this clock carries on the time
-    /// of a master it followed, that master's word stands.
+    /// of a leader it followed, that leader's word stands.
     pub fn set_known_leap(&mut self, leap: Option<HostLeap>, now_ns: i64) {
         // One whose time has come first: after midnight none is ahead.
         self.make_own_leap(now_ns);
@@ -4486,10 +4486,10 @@ impl OrdinaryClock {
         }
     }
 
-    /// Takes the followed master's UTC offset and the leap second it
+    /// Takes the followed leader's UTC offset and the leap second it
     /// announces.
     fn note_leaders_utc(&mut self, now_ns: i64) {
-        let Some((_, announce, flags)) = self.follower.master_announce() else {
+        let Some((_, announce, flags)) = self.follower.leader_announce() else {
             return;
         };
         let valid = flags & FLAG_UTC_OFFSET_VALID != 0;
@@ -4511,11 +4511,11 @@ impl OrdinaryClock {
         });
     }
 
-    /// Applies the leap second a master announced when its time comes, and
-    /// says when the host knows another offset than the master gave.
+    /// Applies the leap second a leader announced when its time comes, and
+    /// says when the host knows another offset than the leader gave.
     fn carry_utc_on(&mut self, now_ns: i64) {
         let time = match self.role {
-            Role::Master => Some(self.own_time),
+            Role::Leader => Some(self.own_time),
             _ => self.followed_time,
         };
         let Some(carried) = self.carried_utc.as_mut() else {
@@ -4533,13 +4533,13 @@ impl OrdinaryClock {
         }
         let host = self.host_utc.filter(|_| self.host_knows_utc);
         carried.disputed = host.is_some_and(|host| host != carried.offset);
-        if carried.said || self.role != Role::Master {
+        if carried.said || self.role != Role::Leader {
             return;
         }
         if let (true, Some(host_s)) = (carried.disputed, host) {
             carried.said = true;
-            let masters_s = carried.offset;
-            self.push(now_ns, PtpEvent::UtcOffsetDisputed { masters_s, host_s });
+            let leaders_s = carried.offset;
+            self.push(now_ns, PtpEvent::UtcOffsetDisputed { leaders_s, host_s });
         }
     }
 
@@ -4576,8 +4576,8 @@ impl OrdinaryClock {
         (own & !disputed) | leap
     }
 
-    /// Without the option of 17.8, says a better master whose Announce
-    /// interval is not this clock's: once for each master and interval, and
+    /// Without the option of 17.8, says a better leader whose Announce
+    /// interval is not this clock's: once for each leader and interval, and
     /// at most once a minute, whatever is heard.
     fn note_leaders_interval(&mut self, header: &Header, now_ns: i64) {
         let own_log = self.config.log_announce_interval();
@@ -4596,7 +4596,7 @@ impl OrdinaryClock {
         self.push(
             now_ns,
             PtpEvent::AnnounceIntervalDiffers {
-                master: header.source.clock,
+                leader: header.source.clock,
                 stated_log: header.log_interval,
                 own_log,
             },
@@ -4613,14 +4613,14 @@ impl OrdinaryClock {
     /// Whether it is the grandmaster, serving time
     /// ([`ClockStatus::serving`]).
     pub(crate) fn serves(&self) -> bool {
-        self.role == Role::Master
+        self.role == Role::Leader
     }
 
     /// When [`OrdinaryClock::poll`] next has a message to send, local time,
     /// for a caller that would sleep until then; `None` with none planned.
     /// Time-outs are not in it, so poll a few times a second at least.
     pub fn next_due_ns(&self) -> Option<i64> {
-        let own = (self.role == Role::Master).then(|| self.next_sync.min(self.next_announce));
+        let own = (self.role == Role::Leader).then(|| self.next_sync.min(self.next_announce));
         [
             own,
             self.follower.delay_req_due_ns(),
@@ -4646,7 +4646,7 @@ impl OrdinaryClock {
             return out;
         }
         let mut out = Vec::new();
-        // Also notices a master that has gone quiet.
+        // Also notices a leader that has gone quiet.
         if let Some((bytes, sequence)) = self.follower.poll_delay_req(now_ns) {
             out.push(Transmit {
                 port: Port::Event,
@@ -4670,7 +4670,7 @@ impl OrdinaryClock {
         self.take_link_delay();
         self.note_followed(now_ns);
         self.update_role(now_ns);
-        if self.role != Role::Master {
+        if self.role != Role::Leader {
             self.poll_clients(now_ns, &mut out);
             return out;
         }
@@ -4790,7 +4790,7 @@ impl OrdinaryClock {
                 .collect(),
             // A Sync that left before the clock stopped serving (it slept
             // in between, say) gets no Follow_Up: its time is not known.
-            Sent::Sync(_) | Sent::UnicastSync { .. } if self.role != Role::Master => Vec::new(),
+            Sent::Sync(_) | Sent::UnicastSync { .. } if self.role != Role::Leader => Vec::new(),
             Sent::UnicastSync { client, sequence } => {
                 let served = self.grantor.as_ref().and_then(|g| g.client(client));
                 let header = self.header(ptp::FOLLOW_UP, 0, sequence, NO_INTERVAL);
@@ -4823,7 +4823,7 @@ impl OrdinaryClock {
         }
     }
 
-    /// The last Sync of the master followed measured since this was last
+    /// The last Sync of the leader followed measured since this was last
     /// asked, for a servo steering the network card's clock: only while
     /// following, locked, and not holding a step back
     /// ([`ClockConfig::max_step_ns`]), so that the card is steered to the
@@ -4834,7 +4834,7 @@ impl OrdinaryClock {
             .then_some(measurement)
     }
 
-    /// The map from local time to PTP time: this clock's own when master,
+    /// The map from local time to PTP time: this clock's own when leader,
     /// the followed clock's once locked, otherwise nothing. While a slew is
     /// under way ([`PtpEvent::Slewing`]) it is the followed clock's less
     /// what is left of the slew; ask again at least every few milliseconds
@@ -4842,7 +4842,7 @@ impl OrdinaryClock {
     /// overshoots at [`SLEW_RATE`].
     pub fn clock(&self) -> Option<ClockModel> {
         match self.role {
-            Role::Master => Some(self.own_time),
+            Role::Leader => Some(self.own_time),
             Role::Follower if self.step_hold.is_some() => self.step_hold.map(|hold| hold.model),
             Role::Follower if self.follower.locked() => {
                 let followed = self.follower.clock()?;
@@ -4856,7 +4856,7 @@ impl OrdinaryClock {
     pub fn status(&self) -> ClockStatus {
         let counts = self.follower.counts();
         let logs = match self.role {
-            Role::Follower => self.follower.master_log_intervals(),
+            Role::Follower => self.follower.leader_log_intervals(),
             _ => (None, None),
         };
         ClockStatus {
@@ -4871,15 +4871,15 @@ impl OrdinaryClock {
             stale_discarded: 0,
             no_sync: self.no_sync,
             lesser_heard: self.lesser_heard.map(|(announce, _)| announce),
-            master_minor_version: match self.role {
-                Role::Follower => self.follower.master_minor_version(),
+            leader_minor_version: match self.role {
+                Role::Follower => self.follower.leader_minor_version(),
                 _ => None,
             },
             ptp_minor_version: self.config.ptp_minor_version & 0x0f,
             syncs_refused: self.follower.syncs_refused(),
             duplicate_syncs: self.follower.duplicate_syncs(),
             delay_resps_refused: self.follower.delay_resps_refused(),
-            master_contested: self.follower.master_contested(),
+            leader_contested: self.follower.leader_contested(),
             forged_announces: self.forged_announces,
             path_delay_changes: self.path_delay_changes,
             grandmaster_quality: match self.role {
@@ -4914,14 +4914,14 @@ impl OrdinaryClock {
             step_held: self.step_hold.map(|hold| hold.by_ns),
             delay_reqs_sent: counts.delay_reqs_sent,
             delay_resps_missing: counts.delay_resps_missing,
-            master_syncs: counts.master_syncs,
-            master_announces: counts.master_announces + self.master_announces_withheld,
-            master_sync_log_interval: logs.0,
-            master_announce_log_interval: logs.1,
+            leader_syncs: counts.leader_syncs,
+            leader_announces: counts.leader_announces + self.leader_announces_withheld,
+            leader_sync_log_interval: logs.0,
+            leader_announce_log_interval: logs.1,
             peer_delay: self.peer_delay.status(),
             not_serving: if self.clash {
                 Some(NotServing::IdentityClash)
-            } else if !self.config.master_capable {
+            } else if !self.config.leader_capable {
                 Some(NotServing::FollowOnly)
             } else if self.held {
                 Some(NotServing::HeardBetterClock)
@@ -4945,12 +4945,12 @@ mod tests {
     const TICK_NS: i64 = 5_000_000;
     const PATH_NS: i64 = 80_000;
 
-    fn config(last: u8, master_capable: bool, priority1: u8) -> ClockConfig {
+    fn config(last: u8, leader_capable: bool, priority1: u8) -> ClockConfig {
         let identity = PortIdentity {
             clock: ClockIdentity([0xaa, 0, 0, 0xff, 0xfe, 0, 0, last]),
             port: 1,
         };
-        let mut config = if master_capable {
+        let mut config = if leader_capable {
             ClockConfig::preferred(0, identity, priority1, 128)
         } else {
             ClockConfig::follow_only(0, identity)
@@ -5090,7 +5090,7 @@ mod tests {
     /// announceReceiptTimeout 3 (8.2.15.4). The default mode announces
     /// every second.
     #[test]
-    fn under_the_annex_a_defaults_a_master_announces_every_2_s() {
+    fn under_the_annex_a_defaults_a_leader_announces_every_2_s() {
         use ptp::management::{id, PortDs};
         for (profile, log, every) in [
             (PtpProfile::Aes67Defaults, 1i8, 2_000_000_000i64),
@@ -5111,7 +5111,7 @@ mod tests {
                 }
                 now += 125_000_000;
             }
-            assert_eq!(clock.status().role, Role::Master, "{profile:?}");
+            assert_eq!(clock.status().role, Role::Leader, "{profile:?}");
             assert!(announced.len() > 5, "{profile:?}");
             for pair in announced.windows(2) {
                 assert_eq!(pair[1] - pair[0], every, "{profile:?}");
@@ -5168,7 +5168,7 @@ mod tests {
     /// 0); AES67-2023 A.2.1 and ST 2059-2:2021 6.1 (the profile identifier
     /// in CLOCK_DESCRIPTION).
     #[test]
-    fn management_reads_the_data_sets_of_a_follower_and_of_a_master() {
+    fn management_reads_the_data_sets_of_a_follower_and_of_a_leader() {
         use ptp::management::{
             id, parse_clock_description, port_state, CurrentDs, DefaultDs, ParentDs, PortDs,
             TimePropertiesDs, AES67_PROFILE, ST2059_2_PROFILE,
@@ -5177,8 +5177,8 @@ mod tests {
             Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
         network.run(20.0);
         let now = network.now;
-        let (master, follower) = network.clocks.split_at_mut(1);
-        let (master, follower) = (&mut master[0], &mut follower[0]);
+        let (leader, follower) = network.clocks.split_at_mut(1);
+        let (leader, follower) = (&mut leader[0], &mut follower[0]);
         assert_eq!(follower.status().role, Role::Follower);
         assert!(follower.status().locked());
 
@@ -5234,12 +5234,12 @@ mod tests {
             AES67_PROFILE
         );
 
-        // The master: its own data sets.
-        let port = PortDs::parse(&ask(master, id::PORT_DATA_SET)).unwrap();
+        // The leader: its own data sets.
+        let port = PortDs::parse(&ask(leader, id::PORT_DATA_SET)).unwrap();
         assert_eq!(port.state, port_state::MASTER);
-        let parent = ParentDs::parse(&ask(master, id::PARENT_DATA_SET)).unwrap();
+        let parent = ParentDs::parse(&ask(leader, id::PARENT_DATA_SET)).unwrap();
         assert_eq!(parent.parent, identity(1));
-        let current = CurrentDs::parse(&ask(master, id::CURRENT_DATA_SET)).unwrap();
+        let current = CurrentDs::parse(&ask(leader, id::CURRENT_DATA_SET)).unwrap();
         assert_eq!(current.steps_removed, 0);
 
         // A follower under ST 2059-2 names that profile.
@@ -5329,7 +5329,7 @@ mod tests {
             Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
         network.run(20.0);
         let now = network.now;
-        for (index, role) in [(0, Role::Master), (1, Role::Follower)] {
+        for (index, role) in [(0, Role::Leader), (1, Role::Follower)] {
             assert_eq!(network.role(index), role);
             let reply =
                 network.clocks[index].handle_message(&management_get(0, id::PARENT_DATA_SET), now);
@@ -5351,7 +5351,7 @@ mod tests {
                 on(mechanism, clock(1, true, 128, 1_000)),
                 on(mechanism, clock(2, false, 128, 5_000)),
             ]);
-            // The rollover of the two kinds a master originates is met
+            // The rollover of the two kinds a leader originates is met
             // within the run.
             network.clocks[0].announce_sequence = 0xfffa;
             network.clocks[0].sync_sequence = 0xffc0;
@@ -5406,8 +5406,8 @@ mod tests {
     }
 
     /// IEEE 1588-2019 9.5.6: a Delay_Req is answered by a port in the
-    /// MASTER state and discarded in any other: listening, following, and
-    /// slave-only.
+    /// TIME_TRANSMITTER state and discarded in any other: listening, following, and
+    /// follow-only.
     #[test]
     fn a_delay_req_is_answered_only_while_serving() {
         let asks = |clock: &mut OrdinaryClock, at| clock.handle_message(&delay_req(7, 5), at);
@@ -5428,7 +5428,7 @@ mod tests {
             assert!(network.clocks[index].status().locked());
             assert!(asks(&mut network.clocks[index], now).is_empty(), "{index}");
         }
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         let answer = asks(&mut network.clocks[0], now);
         assert_eq!(answer.len(), 1);
         assert_eq!(answer[0].bytes[0] & 0x0f, ptp::DELAY_RESP);
@@ -5436,24 +5436,24 @@ mod tests {
         // The one that followed answers once it serves in its place.
         network.running[0] = false;
         network.run(80.0);
-        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.role(1), Role::Leader);
         assert_eq!(asks(&mut network.clocks[1], network.now).len(), 1);
     }
 
     /// IEEE 1588-2019 9.5.1: requests to send are carried out in the order
     /// they were made (Delay_Reqs that arrive together are answered in the
     /// order they came), and a change of the data sets is whole: read at
-    /// every step while masters come and go, what management gives is
-    /// always wholly one master's, or wholly this clock's own.
+    /// every step while leaders come and go, what management gives is
+    /// always wholly one leader's, or wholly this clock's own.
     #[test]
     fn answers_go_in_the_order_asked_and_the_data_sets_change_whole() {
         use ptp::management::port_state;
-        let mut master = serving();
+        let mut leader = serving();
         let asked: Vec<(u8, u16)> = (0..40).map(|n| (7 + (n % 3) as u8, 900 - n)).collect();
         let answered: Vec<(PortIdentity, u16)> = asked
             .iter()
             .flat_map(|&(who, sequence)| {
-                master.handle_message(&delay_req(who, sequence), LISTEN_NS + 1_000)
+                leader.handle_message(&delay_req(who, sequence), LISTEN_NS + 1_000)
             })
             .map(|t| match ptp::parse(&t.bytes).unwrap() {
                 (header, Message::DelayResp { requesting, .. }) => (requesting, header.sequence_id),
@@ -5527,7 +5527,7 @@ mod tests {
         assert_eq!(whose.last(), Some(&2), "{whose:?}");
     }
 
-    /// IEEE 1588-2019 9.4: the UTC offset a master announces changes at a
+    /// IEEE 1588-2019 9.4: the UTC offset a leader announces changes at a
     /// leap second. While it serves its own time, the first Announce after
     /// the host's figure changes has the new one; the service reads that
     /// figure once a second.
@@ -5535,7 +5535,7 @@ mod tests {
     fn a_new_utc_offset_is_in_the_next_announce_of_a_clock_on_its_own_time() {
         let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
         network.run(20.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         let changed = network.sent.len();
         network.clocks[0].set_utc_offset(38);
         network.run(5.0);
@@ -5552,7 +5552,7 @@ mod tests {
         assert_eq!(offsets(after), [38; 5]);
     }
 
-    /// What a master sends first: its Announce, header and body.
+    /// What a leader sends first: its Announce, header and body.
     fn first_announce(clock: &mut OrdinaryClock) -> (Header, Announce) {
         assert!(clock.poll(0).is_empty());
         let due = clock.poll(LISTEN_NS);
@@ -5735,9 +5735,9 @@ mod tests {
     }
 
     /// A clock whose own time starts at `epoch_s` seconds.
-    fn clock(last: u8, master_capable: bool, priority1: u8, epoch_s: i64) -> OrdinaryClock {
+    fn clock(last: u8, leader_capable: bool, priority1: u8, epoch_s: i64) -> OrdinaryClock {
         OrdinaryClock::new(
-            config(last, master_capable, priority1),
+            config(last, leader_capable, priority1),
             ClockModel::fixed(0, epoch_s * 1_000_000_000),
         )
     }
@@ -5800,37 +5800,37 @@ mod tests {
     }
 
     #[test]
-    fn a_single_stray_announce_does_not_unseat_a_master() {
+    fn a_single_stray_announce_does_not_unseat_a_leader() {
         let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
         network.run(7.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
 
         // One Announce from a better clock, then nothing more from it.
         let now = network.now;
         network.clocks[0].handle_message(&foreign_announce(9, 100, 1), now);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         network.run(4.5);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         // A second one, but more than four announce intervals after the
         // first, does not qualify it either.
         let now = network.now;
         network.clocks[0].handle_message(&foreign_announce(9, 100, 2), now);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         network.run(2.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
     }
 
     #[test]
-    fn a_better_master_qualifies_after_two_announces() {
+    fn a_better_leader_qualifies_after_two_announces() {
         let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
         network.run(7.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
 
         let now = network.now;
         network.clocks[0].handle_message(&foreign_announce(9, 100, 1), now);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         network.run(1.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         // The second, one interval later: it qualifies, and is followed.
         let now = network.now;
         network.clocks[0].handle_message(&foreign_announce(9, 100, 2), now);
@@ -5843,7 +5843,7 @@ mod tests {
     }
 
     #[test]
-    fn a_better_master_is_followed_whatever_interval_it_states() {
+    fn a_better_leader_is_followed_whatever_interval_it_states() {
         for stated in [-128i8, -3, 0, 1, 4, 127] {
             for every in [1u32, 2] {
                 let case = format!("stated log {stated}, one Announce every {every} s");
@@ -5853,13 +5853,13 @@ mod tests {
                 network.misstate = Some((1, stated, every));
                 network.running[1] = false;
                 network.run(8.0);
-                assert_eq!(network.role(0), Role::Master, "{case}");
+                assert_eq!(network.role(0), Role::Leader, "{case}");
                 network.running[1] = true;
                 let mut yielded = false;
                 for _ in 0..(40_000_000_000 / TICK_NS) {
                     network.run(TICK_NS as f64 / 1e9);
                     match network.role(0) {
-                        Role::Master => {
+                        Role::Leader => {
                             assert!(!yielded, "{case}: served again at {}", network.now)
                         }
                         _ => yielded = true,
@@ -5868,7 +5868,7 @@ mod tests {
                 assert!(yielded, "{case}: never yielded");
                 assert_eq!(
                     (network.role(0), network.role(1)),
-                    (Role::Follower, Role::Master),
+                    (Role::Follower, Role::Leader),
                     "{case}"
                 );
                 assert!(network.clocks[0].status().locked(), "{case}");
@@ -5884,7 +5884,7 @@ mod tests {
                     network.run(TICK_NS as f64 / 1e9);
                     assert_ne!(
                         network.role(0),
-                        Role::Master,
+                        Role::Leader,
                         "{case}: served at {}",
                         network.now
                     );
@@ -5895,22 +5895,22 @@ mod tests {
     }
 
     /// Runs `seconds`, and returns how long clocks 0 and 1 were both
-    /// master, how many times clock 0 started or stopped serving, and how
-    /// many times it started. (Losing and finding a master again, between
+    /// leader, how many times clock 0 started or stopped serving, and how
+    /// many times it started. (Losing and finding a leader again, between
     /// `Follower` and `Listening`, is not counted.)
     fn run_counting(network: &mut Network, seconds: i64) -> (i64, usize, usize) {
         let (mut both_ns, mut changes, mut serves) = (0, 0, 0);
         let mut role = network.role(0);
         for _ in 0..(seconds * 1_000_000_000 / TICK_NS) {
             network.run(TICK_NS as f64 / 1e9);
-            if network.role(0) == Role::Master && network.role(1) == Role::Master {
+            if network.role(0) == Role::Leader && network.role(1) == Role::Leader {
                 both_ns += TICK_NS;
             }
             if network.role(0) != role {
-                if network.role(0) == Role::Master || role == Role::Master {
+                if network.role(0) == Role::Leader || role == Role::Leader {
                     changes += 1;
                 }
-                if network.role(0) == Role::Master {
+                if network.role(0) == Role::Leader {
                     serves += 1;
                 }
                 role = network.role(0);
@@ -5919,7 +5919,7 @@ mod tests {
         (both_ns, changes, serves)
     }
 
-    /// How long after a confirmed master announcing every `every` s
+    /// How long after a confirmed leader announcing every `every` s
     /// (saying log `stated`) stops, a clock that followed it serves.
     fn takeover_after(stated: i8, every: u32) -> i64 {
         let mut network =
@@ -5929,14 +5929,14 @@ mod tests {
         assert_eq!(network.role(1), Role::Follower);
         network.running[0] = false;
         let stopped = network.now;
-        while network.role(1) != Role::Master {
+        while network.role(1) != Role::Leader {
             network.run(TICK_NS as f64 / 1e9);
             assert!(network.now - stopped < 120_000_000_000, "never served");
         }
         network.now - stopped
     }
 
-    /// How long a follow-only clock takes to lock to a master announcing
+    /// How long a follow-only clock takes to lock to a leader announcing
     /// every `every` s (saying log `stated`) that is already serving.
     fn follow_only_lock_after(stated: i8, every: u32) -> i64 {
         let mut network = Network::new(vec![
@@ -5968,8 +5968,8 @@ mod tests {
     }
 
     #[test]
-    fn a_regular_masters_loss_and_lock_take_what_they_always_have() {
-        // Pinned: for a master that announces regularly, the time-outs of
+    fn a_regular_leaders_loss_and_lock_take_what_they_always_have() {
+        // Pinned: for a leader that announces regularly, the time-outs of
         // 0.1.0-alpha.4 (6 s and 8 s after its last Announce, which left
         // 0.5 s and 1 s before it stopped), and the lock times measured
         // before this branch: 1.380 s then, 5 ms more now that the path
@@ -5986,7 +5986,7 @@ mod tests {
         );
         assert_within_one_interval(at_1_s, 5_010_000_000, S, "takeover at 1 s");
         assert_within_one_interval(at_2_s, 7_010_000_000, 2 * S, "takeover at 2 s");
-        // The first master now qualifies before it is followed (9.3.2.5):
+        // The first leader now qualifies before it is followed (9.3.2.5):
         // its second Announce, one interval after the first, starts the
         // lock, which then takes what it always has.
         assert_eq!(lock_2_s, 1_385_000_000 + 2 * S);
@@ -5994,12 +5994,12 @@ mod tests {
     }
 
     #[test]
-    fn after_one_long_gap_a_masters_death_is_noticed_as_soon_but_served_after_later() {
-        // A regular 1 s master loses one run of 14 Announces (a 15 s gap;
+    fn after_one_long_gap_a_leaders_death_is_noticed_as_soon_but_served_after_later() {
+        // A regular 1 s leader loses one run of 14 Announces (a 15 s gap;
         // we serve beside it for 9 s of that, then yield again), then
         // announces every second. Following, its death is noticed 6 s after
         // its last Announce as always: the 15 s gap was an outage of a
-        // master known to announce every second, not one of its gaps.
+        // leader known to announce every second, not one of its gaps.
         // Serving waits for the guard, which judges it by the largest of its
         // last four gaps: 4 x 15 s while the long one is among them, within
         // its next four Announces.
@@ -6019,10 +6019,10 @@ mod tests {
             let mut cursor = 0;
             network.clocks[1].events(&mut cursor);
             let mut lost = None;
-            while network.role(1) != Role::Master {
+            while network.role(1) != Role::Leader {
                 network.run(TICK_NS as f64 / 1e9);
                 for timed in network.clocks[1].events(&mut cursor) {
-                    if let PtpEvent::MasterLost { .. } = timed.event {
+                    if let PtpEvent::LeaderLost { .. } = timed.event {
                         lost.get_or_insert(timed.at_local_ns - stopped);
                     }
                 }
@@ -6074,7 +6074,7 @@ mod tests {
 
         /// Each scripted Announce is followed at once by a one-step Sync
         /// from the same clock: these tests are of Announce timing, and a
-        /// master that announces but sends no Sync is dropped for that
+        /// leader that announces but sends no Sync is dropped for that
         /// ([`PtpEvent::NoSync`]), which is tested on its own.
         fn step(&mut self) {
             while self.next < self.script.len() && self.script[self.next].0 <= self.now {
@@ -6135,7 +6135,7 @@ mod tests {
     const S: i64 = 1_000_000_000;
 
     #[test]
-    fn a_master_that_dies_after_two_announces_is_lost_as_in_alpha4() {
+    fn a_leader_that_dies_after_two_announces_is_lost_as_in_alpha4() {
         // Announces from a better clock 9; 0.25 s states log -2, which is
         // held to 1 s.
         // The loss lands up to one interval (as held: 1 s for log -2) past
@@ -6154,7 +6154,7 @@ mod tests {
                 assert_eq!(alone.clock.status().role, Role::Follower, "{case}");
                 alone.run_until(last + 60 * S);
                 let gone = |e: &PtpEvent| {
-                    *e == PtpEvent::MasterLost {
+                    *e == PtpEvent::LeaderLost {
                         grandmaster: foreign_identity(9),
                     }
                 };
@@ -6162,7 +6162,7 @@ mod tests {
                 eprintln!("measured: {case}: lost {lost} ns after the last Announce");
                 assert_within_one_interval(lost, lost_after, held_ns, &case);
                 if kind == "last resort" {
-                    // No master and not serving yet, saying so; then
+                    // No leader and not serving yet, saying so; then
                     // serving 48 s after the dead one's last Announce, as
                     // only one gap of it is known.
                     let held = alone
@@ -6191,7 +6191,7 @@ mod tests {
         let heard = clock.status().lesser_heard.expect("heard");
         assert_eq!(heard.grandmaster, foreign_identity(9));
         assert_eq!(heard.priority1, 255);
-        assert_eq!(clock.status().follower.state, LockState::NoMaster);
+        assert_eq!(clock.status().follower.state, LockState::NoLeader);
         clock.poll(S + 5 * S);
         assert!(clock.status().lesser_heard.is_some());
         clock.poll(S + 7 * S);
@@ -6199,7 +6199,7 @@ mod tests {
     }
 
     #[test]
-    fn held_by_the_guard_it_says_it_has_no_master_and_is_not_serving() {
+    fn held_by_the_guard_it_says_it_has_no_leader_and_is_not_serving() {
         let mut alone = Alone::new(
             last_resort_clock(),
             vec![(10 * S, 9, 100, 0), (11 * S, 9, 100, 0)],
@@ -6209,7 +6209,7 @@ mod tests {
         alone.run_until(11 * S + 7_005_000_000 + TICK_NS);
         let status = alone.clock.status();
         assert_eq!(status.role, Role::Listening);
-        assert_eq!(status.follower.state, LockState::NoMaster);
+        assert_eq!(status.follower.state, LockState::NoLeader);
         assert_eq!(status.grandmaster(), None);
         assert!(!status.locked() && !status.serving());
         assert_eq!(status.not_serving, Some(NotServing::HeardBetterClock));
@@ -6220,7 +6220,7 @@ mod tests {
         assert_eq!(
             tail,
             vec![
-                PtpEvent::MasterLost {
+                PtpEvent::LeaderLost {
                     grandmaster: foreign_identity(9)
                 },
                 PtpEvent::NotServing(NotServing::HeardBetterClock),
@@ -6234,10 +6234,10 @@ mod tests {
     }
 
     /// IEEE 1588-2019 9.2.6.12, as written (`ptp.serve-hold` off): a clock
-    /// that lost its master serves when the receipt time-out expires, not
+    /// that lost its leader serves when the receipt time-out expires, not
     /// 48 to 64 s on.
     #[test]
-    fn under_the_standard_election_a_lost_master_is_not_waited_for() {
+    fn under_the_standard_election_a_lost_leader_is_not_waited_for() {
         let mut config = ClockConfig::last_resort(0, identity(2), true);
         config.election = Election::STANDARD;
         let mut alone = Alone::new(
@@ -6246,13 +6246,13 @@ mod tests {
         );
         alone.run_until(11 * S + 7_005_000_000 + TICK_NS);
         let status = alone.clock.status();
-        assert_eq!(status.follower.state, LockState::NoMaster);
+        assert_eq!(status.follower.state, LockState::NoLeader);
         assert!(status.serving(), "{:?}", status.not_serving);
         assert_eq!(status.not_serving, None);
     }
 
     #[test]
-    fn a_master_back_from_an_outage_that_dies_soon_is_lost_in_6_s() {
+    fn a_leader_back_from_an_outage_that_dies_soon_is_lost_in_6_s() {
         // Clock 9 announces every second from 0 to 20 s, is silent for
         // `outage` s, announces `more` times a second apart, and dies.
         for outage in [10i64, 63, 65, 200] {
@@ -6271,10 +6271,10 @@ mod tests {
                     let last = back + (more - 1) * S;
                     let mut alone = Alone::new(clock, script);
                     alone.run_until(last + 70 * S);
-                    let gone = |e: &PtpEvent| matches!(e, PtpEvent::MasterLost { .. });
+                    let gone = |e: &PtpEvent| matches!(e, PtpEvent::LeaderLost { .. });
                     let Some(lost) = alone.first(back, gone) else {
                         // Back with one Announce after the record of it
-                        // has gone (its foreign-master window is four
+                        // has gone (its foreign-leader window is four
                         // intervals): not qualified, so not followed, and
                         // so not lost (IEEE 1588-2019 9.3.2.5).
                         assert!(more == 1 && !serving_kind, "{case}: never lost");
@@ -6308,13 +6308,13 @@ mod tests {
     }
 
     #[test]
-    fn a_better_master_that_dies_soon_gives_way_at_once_to_the_one_before() {
+    fn a_better_leader_that_dies_soon_gives_way_at_once_to_the_one_before() {
         // A (clock 1) serves; the clock under test follows it. B (clock 3,
         // better) joins, unheard by A, announces twice and dies. The clock
         // under test follows B, and when B times out follows A again at
         // once, as A is still announcing.
-        for master_capable in [false, true] {
-            let tested = if master_capable {
+        for leader_capable in [false, true] {
+            let tested = if leader_capable {
                 last_resort_clock()
             } else {
                 clock(2, false, 128, 5_000)
@@ -6340,10 +6340,10 @@ mod tests {
             network.clocks[0].events(&mut cursor);
             for _ in 0..(60 * S / TICK_NS) {
                 network.run(TICK_NS as f64 / 1e9);
-                assert_ne!(network.role(0), Role::Master);
+                assert_ne!(network.role(0), Role::Leader);
                 events.extend(network.clocks[0].events(&mut cursor));
             }
-            let case = format!("master capable {master_capable}");
+            let case = format!("leader capable {leader_capable}");
             let at = |wanted: PtpEvent| {
                 events
                     .iter()
@@ -6351,7 +6351,7 @@ mod tests {
                     .map(|t| t.at_local_ns)
                     .unwrap_or_else(|| panic!("{case}: no {wanted:?}: {events:?}"))
             };
-            let lost = at(PtpEvent::MasterLost {
+            let lost = at(PtpEvent::LeaderLost {
                 grandmaster: identity(3).clock,
             });
             let again = at(PtpEvent::Following {
@@ -6381,8 +6381,8 @@ mod tests {
         changes: usize,
         /// Times it started serving after that.
         serves: usize,
-        /// Time it served after that: the better clock is master all along,
-        /// so this is time with two masters.
+        /// Time it served after that: the better clock is leader all along,
+        /// so this is time with two leaders.
         both_ns: i64,
         /// Times it lost the better clock and found it again.
         lost: usize,
@@ -6411,12 +6411,12 @@ mod tests {
             alone.step();
             let now_role = alone.clock.status().role;
             if alone.now > first {
-                if now_role == Role::Master {
+                if now_role == Role::Leader {
                     outcome.both_ns += TICK_NS;
                 }
-                if now_role != role && (now_role == Role::Master || role == Role::Master) {
+                if now_role != role && (now_role == Role::Leader || role == Role::Leader) {
                     outcome.changes += 1;
-                    if now_role == Role::Master {
+                    if now_role == Role::Leader {
                         outcome.serves += 1;
                     }
                 }
@@ -6426,7 +6426,7 @@ mod tests {
         outcome.lost = alone
             .events
             .iter()
-            .filter(|(at, e)| *at > first && matches!(e, PtpEvent::MasterLost { .. }))
+            .filter(|(at, e)| *at > first && matches!(e, PtpEvent::LeaderLost { .. }))
             .count();
         outcome
     }
@@ -6486,7 +6486,7 @@ mod tests {
     }
 
     #[test]
-    fn a_master_with_irregular_gaps_is_yielded_to_once() {
+    fn a_leader_with_irregular_gaps_is_yielded_to_once() {
         for stated in [-3i8, 0] {
             // 1 s then 31 s is over the 16 s cap on a gap, but 3 x 16 s
             // still outlasts 31 s: it is bounded too.
@@ -6519,29 +6519,29 @@ mod tests {
                     let (both_ns, changes, serves) = run_counting(&mut network, 600);
                     assert!(
                         both_ns <= bound_ns,
-                        "{case}: two masters for {} s",
+                        "{case}: two leaders for {} s",
                         both_ns as f64 / 1e9
                     );
                     assert!(
                         changes <= max_changes && serves <= 1,
                         "{case}: flapped ({changes}, {serves})"
                     );
-                    // It may be between losing the master in a long gap
+                    // It may be between losing the leader in a long gap
                     // and finding it again, but it is not serving.
-                    assert_ne!(network.role(0), Role::Master, "{case}");
+                    assert_ne!(network.role(0), Role::Leader, "{case}");
                 }
             }
         }
     }
 
     #[test]
-    fn a_slow_master_that_understates_its_interval_is_yielded_to_once() {
+    fn a_slow_leader_that_understates_its_interval_is_yielded_to_once() {
         for stated in [-3i8, 0] {
             for gap_s in [4i64, 8, 16] {
-                // Two masters at once only until its third Announce to reach
+                // Two leaders at once only until its third Announce to reach
                 // us (the first two show its real interval, the third is
                 // judged by it), and before its first: no clock can know of
-                // a master it has not heard. So at most three of its
+                // a leader it has not heard. So at most three of its
                 // intervals, plus a margin for delivery and ticks.
                 let bound_ns = 3 * gap_s * 1_000_000_000 + 1_000_000_000;
                 for it_joins in [true, false] {
@@ -6560,11 +6560,11 @@ mod tests {
                     let (both_ns, changes, serves) = run_counting(&mut network, 200);
                     assert!(
                         both_ns <= bound_ns,
-                        "{case}: two masters for {} s",
+                        "{case}: two leaders for {} s",
                         both_ns as f64 / 1e9
                     );
                     if it_joins {
-                        assert_eq!(before, Role::Master, "{case}");
+                        assert_eq!(before, Role::Leader, "{case}");
                         assert_eq!((changes, serves), (1, 0), "{case}: flapped");
                     } else {
                         assert!(
@@ -6574,7 +6574,7 @@ mod tests {
                     }
                     assert_eq!(
                         (network.role(0), network.role(1)),
-                        (Role::Follower, Role::Master),
+                        (Role::Follower, Role::Leader),
                         "{case}"
                     );
                     assert!(network.clocks[0].status().locked(), "{case}");
@@ -6584,8 +6584,8 @@ mod tests {
     }
 
     #[test]
-    fn an_honest_slow_master_heard_while_listening_is_never_served_beside() {
-        // Log 3 (every 8 s) and log 4 (every 16 s). The master starts at 0,
+    fn an_honest_slow_leader_heard_while_listening_is_never_served_beside() {
+        // Log 3 (every 8 s) and log 4 (every 16 s). The leader starts at 0,
         // serves from 6 s, and its Announces reach us at 6 + n - 1 s, then
         // every n s; we start a few seconds before one of them.
         for (stated, every, we_start) in [(3i8, 8u32, 10.0), (4, 16, 18.0)] {
@@ -6603,7 +6603,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_another_clock_when_the_master_goes_says_it_was_lost() {
+    fn switching_to_another_clock_when_the_leader_goes_says_it_was_lost() {
         // 0 serves; 1 follows it, and also hears clock 9 (worse than 0,
         // better than 1) announce once a second.
         let mut network =
@@ -6624,7 +6624,7 @@ mod tests {
         network.running[0] = false;
         while network.now < 20_000_000_000 {
             tick(&mut network, &mut sequence);
-            assert_ne!(network.role(1), Role::Master);
+            assert_ne!(network.role(1), Role::Leader);
         }
         let other = ClockIdentity([0x02, 0x11, 0x22, 0xff, 0xfe, 0, 0, 9]);
         assert_eq!(network.clocks[1].status().follower.grandmaster, Some(other));
@@ -6632,16 +6632,16 @@ mod tests {
         let lost = events
             .iter()
             .position(|e| {
-                *e == PtpEvent::MasterLost {
+                *e == PtpEvent::LeaderLost {
                     grandmaster: identity(1).clock,
                 }
             })
-            .unwrap_or_else(|| panic!("no MasterLost: {events:?}"));
+            .unwrap_or_else(|| panic!("no LeaderLost: {events:?}"));
         assert_eq!(events[lost + 1], PtpEvent::Following { grandmaster: other });
     }
 
     #[test]
-    fn losing_the_master_does_not_serve_if_a_better_clock_was_heard() {
+    fn losing_the_leader_does_not_serve_if_a_better_clock_was_heard() {
         // 0 serves; 1 (better than 2) and 2 follow it. When 0 goes, 1 times
         // out first and is heard, so 2 waits for it. Each time-out has its
         // own random part (IEEE 1588-2019 9.2.6.12), drawn from a generator
@@ -6656,7 +6656,7 @@ mod tests {
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1), network.role(2)),
-            (Role::Master, Role::Follower, Role::Follower)
+            (Role::Leader, Role::Follower, Role::Follower)
         );
         let mut cursors = [0, 0];
         for (index, cursor) in [1, 2].into_iter().zip(cursors.iter_mut()) {
@@ -6666,10 +6666,10 @@ mod tests {
         network.running[0] = false;
         for _ in 0..(15_000_000_000 / TICK_NS) {
             network.run(TICK_NS as f64 / 1e9);
-            assert_ne!(network.role(2), Role::Master, "served at {}", network.now);
+            assert_ne!(network.role(2), Role::Leader, "served at {}", network.now);
             for (k, index) in [1, 2].into_iter().enumerate() {
                 for timed in network.clocks[index].events(&mut cursors[k]) {
-                    if matches!(timed.event, PtpEvent::MasterLost { .. }) {
+                    if matches!(timed.event, PtpEvent::LeaderLost { .. }) {
                         lost[k].get_or_insert(timed.at_local_ns);
                     }
                 }
@@ -6682,19 +6682,19 @@ mod tests {
         assert!(first < second, "1 times out first");
         assert_eq!(
             (network.role(1), network.role(2)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         let status = network.clocks[2].status();
         assert!(status.locked());
         assert_eq!(status.grandmaster(), Some(identity(2).clock));
-        // It carried the old master's time across: no step.
+        // It carried the old leader's time across: no step.
         assert_eq!(status.generation, 0);
     }
 
     #[test]
     fn hostile_timestamps_do_not_panic() {
         // Following (it has a worse priority), and serving (it is better and
-        // has been master a while) when they arrive.
+        // has been leader a while) when they arrive.
         for priority1 in [200, 10] {
             let mut clock = clock(1, true, priority1, 1_000);
             let mut now = 0;
@@ -6702,11 +6702,11 @@ mod tests {
                 clock.poll(now);
                 now += TICK_NS;
             }
-            let master = PortIdentity {
+            let leader = PortIdentity {
                 clock: ClockIdentity([0, 0x1d, 0xc1, 0xff, 0xfe, 0, 0, 1]),
                 port: 1,
             };
-            for bytes in crate::follower::tests::hostile_messages(master) {
+            for bytes in crate::follower::tests::hostile_messages(leader) {
                 for transmit in clock.handle_message(&bytes, now) {
                     let _ = transmit;
                 }
@@ -6726,11 +6726,11 @@ mod tests {
     }
 
     #[test]
-    fn a_last_resort_master_announces_255_248_fe_ffff_255_a0() {
+    fn a_last_resort_leader_announces_255_248_fe_ffff_255_a0() {
         for (valid, flags) in [(false, 0x0008), (true, 0x0008 | 0x0004)] {
             let config = ClockConfig::last_resort(0, identity(1), valid);
-            let mut master = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
-            let (header, announce) = first_announce(&mut master);
+            let mut leader = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+            let (header, announce) = first_announce(&mut leader);
             // ptpTimescale, and currentUtcOffsetValid only when the host
             // says so; never traceable, never a leap second.
             assert_eq!(header.flags, flags, "utc_offset_valid {valid}");
@@ -6765,12 +6765,12 @@ mod tests {
         let mut network = Network::new(vec![last_resort, avio]);
         network.running[1] = false;
         network.run(8.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         network.running[1] = true;
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
         assert!(network.clocks[0].status().locked());
         assert!((network.time(0) - network.time(1)).abs() < 100);
@@ -6800,10 +6800,10 @@ mod tests {
         assert_eq!(ClockQuality::default(), free);
         for (valid, flags) in [(false, 0x0008), (true, 0x0008 | 0x0004)] {
             let config = ClockConfig::by_quality(4, identity(1), valid);
-            assert!(config.master_capable);
+            assert!(config.leader_capable);
             assert_eq!((config.domain, config.quality), (4, free));
-            let mut master = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
-            let (header, announce) = first_announce(&mut master);
+            let mut leader = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+            let (header, announce) = first_announce(&mut leader);
             assert_eq!((header.flags, header.domain), (flags, 4));
             assert_eq!(
                 (
@@ -6864,25 +6864,25 @@ mod tests {
         assert_eq!(network.role(1), Role::Follower);
         network.running[0] = false;
         network.run(80.0);
-        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.role(1), Role::Leader);
         assert_eq!(next_announce(&mut network, 1).utc_offset, 36);
     }
 
     #[test]
     fn the_utc_offset_validity_follows_the_host_as_it_changes() {
-        let mut master = OrdinaryClock::new(
+        let mut leader = OrdinaryClock::new(
             ClockConfig::by_quality(0, identity(1), true),
             ClockModel::fixed(0, 0),
         );
-        let (header, _) = first_announce(&mut master);
+        let (header, _) = first_announce(&mut leader);
         assert_eq!(header.flags, 0x0008 | 0x0004);
         // The system clock stopped being kept: the next Announce says so.
-        master.set_utc_offset_valid(false);
+        leader.set_utc_offset_valid(false);
         let mut flags = None;
         let mut now = LISTEN_NS;
         while flags.is_none() {
             now += TICK_NS;
-            for transmit in master.poll(now) {
+            for transmit in leader.poll(now) {
                 if let Ok((header, Message::Announce(_))) = ptp::parse(&transmit.bytes) {
                     flags = Some(header.flags);
                 }
@@ -6900,8 +6900,8 @@ mod tests {
             offset_scaled_log_variance: 0x4e5d,
             time_source: 0x20,
         };
-        let mut master = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
-        let (_, announce) = first_announce(&mut master);
+        let mut leader = OrdinaryClock::new(config, ClockModel::fixed(0, 0));
+        let (_, announce) = first_announce(&mut leader);
         assert_eq!(
             (
                 announce.clock_class,
@@ -6929,12 +6929,12 @@ mod tests {
         let mut network = Network::new(vec![by_quality(1, 1_000), gps]);
         network.running[1] = false;
         network.run(8.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         network.running[1] = true;
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
         assert!(network.clocks[0].status().locked());
         // The computer joining later never leads: it hears the grandmaster
@@ -6948,9 +6948,9 @@ mod tests {
         network.running[0] = true;
         for _ in 0..40 {
             network.run(0.5);
-            assert_ne!(network.role(0), Role::Master);
+            assert_ne!(network.role(0), Role::Leader);
         }
-        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.role(1), Role::Leader);
     }
 
     #[test]
@@ -6960,7 +6960,7 @@ mod tests {
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
         // At the same priority1, a better stated quality beats the lower
         // identity.
@@ -6971,7 +6971,7 @@ mod tests {
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         // An older engine's clock of last resort (255/255) follows one
         // serving by quality, even with the lower identity.
@@ -6983,7 +6983,7 @@ mod tests {
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
     }
 
@@ -7022,16 +7022,16 @@ mod tests {
         // steadiness it measured.
         network.running[0] = false;
         network.run(30.0);
-        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.role(1), Role::Leader);
         assert_eq!(network.clocks[1].own_announce().variance, measured);
         assert_eq!(network.clocks[1].status().steadiness.kept_s2, Some(kept));
         assert_eq!(network.clocks[1].status().offset_ns, None);
     }
 
-    /// A clock that only follows measures it against the master it follows,
+    /// A clock that only follows measures it against the leader it follows,
     /// here a computer at priority1 250, though it reports 128 itself.
     #[test]
-    fn a_clock_that_only_follows_measures_its_steadiness_against_any_master() {
+    fn a_clock_that_only_follows_measures_its_steadiness_against_any_leader() {
         let mut follower = OrdinaryClock::new(
             ClockConfig::follow_only(0, identity(9)),
             ClockModel::fixed(0, 3_000_000_000_000),
@@ -7075,7 +7075,7 @@ mod tests {
         network.run(40.0);
         assert_eq!(
             (network.role(1), network.role(2), network.role(3)),
-            (Role::Follower, Role::Master, Role::Follower)
+            (Role::Follower, Role::Leader, Role::Follower)
         );
         let follower = network.clocks[3].status();
         assert_eq!(follower.grandmaster(), Some(identity(3).clock));
@@ -7089,7 +7089,7 @@ mod tests {
         // value, and the leader's is frozen.
         for _ in 0..10 {
             network.run(30.0);
-            assert_eq!(network.role(2), Role::Master);
+            assert_eq!(network.role(2), Role::Leader);
             assert_eq!(network.role(1), Role::Follower);
             assert_eq!(
                 network.clocks[1].quality().offset_scaled_log_variance,
@@ -7112,12 +7112,12 @@ mod tests {
         network.run(90.0);
         assert_eq!(network.role(1), Role::Follower);
         let status = network.clocks[1].status();
-        // Measured, as it is against any master, but no evidence that it
+        // Measured, as it is against any leader, but no evidence that it
         // is the steadier of the two: not announced.
         assert!(status.steadiness.variance_s2.is_some());
         assert_eq!(status.steadiness.kept_s2, None);
         assert_eq!(status.quality.offset_scaled_log_variance, 0xffff);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
     }
 
     /// A computer that measured its steadiness with the kernel's stamps,
@@ -7177,7 +7177,7 @@ mod tests {
         ]);
         network.running[2] = false;
         network.run(15.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         assert!(network.clocks[1].status().locked());
         let before = network.clocks[1].status().generation;
         network.running[2] = true;
@@ -7187,7 +7187,7 @@ mod tests {
         network.run(30.0);
         assert_eq!(
             (network.role(0), network.role(1), network.role(2)),
-            (Role::Follower, Role::Follower, Role::Master)
+            (Role::Follower, Role::Follower, Role::Leader)
         );
         // Nobody stepped: the follow-only clock kept its generation, and
         // all three give one time.
@@ -7215,7 +7215,7 @@ mod tests {
         ]);
         network.running[2] = false;
         network.run(15.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         let before = network.clocks[1].status().generation;
         network.running[2] = true;
         let mut followed = false;
@@ -7226,7 +7226,7 @@ mod tests {
         assert!(!followed, "it followed the worse incumbent first");
         assert_eq!(
             (network.role(0), network.role(1), network.role(2)),
-            (Role::Follower, Role::Follower, Role::Master)
+            (Role::Follower, Role::Follower, Role::Leader)
         );
         network.run(20.0);
         let follower = network.clocks[1].status();
@@ -7251,12 +7251,12 @@ mod tests {
         let mut network = Network::new(vec![by_quality(1, 1_000), avio()]);
         network.running[1] = false;
         network.run(8.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         network.running[1] = true;
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
         assert!(network.clocks[0].status().locked());
         // Joining a network the AVIO leads, it never leads.
@@ -7266,9 +7266,9 @@ mod tests {
         network.running[0] = true;
         for _ in 0..40 {
             network.run(0.5);
-            assert_ne!(network.role(0), Role::Master);
+            assert_ne!(network.role(0), Role::Leader);
         }
-        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.role(1), Role::Leader);
     }
 
     #[test]
@@ -7285,12 +7285,12 @@ mod tests {
         let mut network = Network::new(vec![avio, gps]);
         network.running[1] = false;
         network.run(8.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         network.running[1] = true;
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
     }
 
@@ -7324,7 +7324,7 @@ mod tests {
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
     }
 
@@ -7374,13 +7374,13 @@ mod tests {
                     }
                 }
             }
-            if network.role(leader) == Role::Master {
+            if network.role(leader) == Role::Leader {
                 took_over_ms.get_or_insert(step * 5);
             }
-            let masters = (0..network.clocks.len())
-                .filter(|&i| network.role(i) == Role::Master)
+            let leaders = (0..network.clocks.len())
+                .filter(|&i| network.role(i) == Role::Leader)
                 .count();
-            if masters > 1 {
+            if leaders > 1 {
                 both_ms += 5;
             }
         }
@@ -7441,7 +7441,7 @@ mod tests {
             seed,
         )]);
         network.run(8.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         // The seed itself, not a copy rebased somewhere.
         assert_eq!(network.clocks[0].clock(), Some(seed));
         assert_eq!(network.time(0), seed.ptp_ns(network.now));
@@ -7454,7 +7454,7 @@ mod tests {
 
     #[test]
     fn yielding_emits_one_time_step_of_the_true_size() {
-        // A last resort serving 1,000 s; a better master at 5,000 s joins.
+        // A last resort serving 1,000 s; a better leader at 5,000 s joins.
         let last_resort = OrdinaryClock::new(
             ClockConfig::last_resort(0, identity(1), false),
             ClockModel::fixed(0, 1_000_000_000_000),
@@ -7494,19 +7494,19 @@ mod tests {
 
     #[test]
     fn a_yield_within_the_slew_limit_slews_and_beyond_it_steps() {
-        let master_epoch = 5_000_000_000_000;
+        let leader_epoch = 5_000_000_000_000;
         for (offset_ns, slews) in [
             (SLEW_LIMIT_NS - 100_000, true),
             (-(SLEW_LIMIT_NS - 100_000), true),
             (SLEW_LIMIT_NS + 100_000, false),
             (-(SLEW_LIMIT_NS + 100_000), false),
         ] {
-            // The last resort runs `offset_ns` behind the better master.
+            // The last resort runs `offset_ns` behind the better leader.
             let last_resort = OrdinaryClock::new(
                 ClockConfig::last_resort(0, identity(1), false),
-                ClockModel::fixed(0, master_epoch - offset_ns),
+                ClockModel::fixed(0, leader_epoch - offset_ns),
             );
-            let mut network = Network::new(vec![last_resort, ns_clock(2, 100, master_epoch)]);
+            let mut network = Network::new(vec![last_resort, ns_clock(2, 100, leader_epoch)]);
             network.running[1] = false;
             network.run(8.0);
             network.running[1] = true;
@@ -7546,7 +7546,7 @@ mod tests {
                 );
                 assert_eq!(status.generation, 1);
             }
-            // Either way it ends on the master's time.
+            // Either way it ends on the leader's time.
             assert!(
                 (network.time(0) - network.time(1)).abs() < 100,
                 "offset {offset_ns}: {} ns apart",
@@ -7557,14 +7557,14 @@ mod tests {
 
     #[test]
     fn a_served_time_is_never_slewed() {
-        // A last resort 0.9 ms behind a better master yields and slews; the
-        // better master leaves while the slew is under way.
-        let master_epoch = 5_000_000_000_000;
+        // A last resort 0.9 ms behind a better leader yields and slews; the
+        // better leader leaves while the slew is under way.
+        let leader_epoch = 5_000_000_000_000;
         let last_resort = OrdinaryClock::new(
             ClockConfig::last_resort(0, identity(1), false),
-            ClockModel::fixed(0, master_epoch - 900_000),
+            ClockModel::fixed(0, leader_epoch - 900_000),
         );
-        let mut network = Network::new(vec![last_resort, ns_clock(2, 100, master_epoch)]);
+        let mut network = Network::new(vec![last_resort, ns_clock(2, 100, leader_epoch)]);
         network.running[1] = false;
         network.run(8.0);
         network.running[1] = true;
@@ -7577,7 +7577,7 @@ mod tests {
         }
         network.run(1.0);
         network.running[1] = false;
-        while network.role(0) != Role::Master {
+        while network.role(0) != Role::Leader {
             network.run(TICK_NS as f64 / 1e9);
         }
         // Serving now, part-way through what was a 9 s slew: the time served
@@ -7593,7 +7593,7 @@ mod tests {
     }
 
     #[test]
-    fn retaking_after_the_better_master_leaves_carries_its_time() {
+    fn retaking_after_the_better_leader_leaves_carries_its_time() {
         let last_resort = OrdinaryClock::new(
             ClockConfig::last_resort(0, identity(1), false),
             ClockModel::fixed(0, 1_000_000_000_000),
@@ -7607,7 +7607,7 @@ mod tests {
 
         network.running[1] = false;
         let jump = run_watching(&mut network, 0, 7.0);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         let better_time = 5_000_000_000_000 + network.now;
         assert!(
             (network.time(0) - better_time).abs() < 200,
@@ -7620,7 +7620,7 @@ mod tests {
         assert_eq!(
             events[events.len() - 2..],
             [
-                PtpEvent::MasterLost { grandmaster },
+                PtpEvent::LeaderLost { grandmaster },
                 PtpEvent::Serving { carried_on: true },
             ]
         );
@@ -7665,9 +7665,9 @@ mod tests {
         bytes
     }
 
-    fn masters(network: &Network) -> usize {
+    fn leaders(network: &Network) -> usize {
         (0..network.clocks.len())
-            .filter(|&i| network.running[i] && network.role(i) == Role::Master)
+            .filter(|&i| network.running[i] && network.role(i) == Role::Leader)
             .count()
     }
 
@@ -7684,14 +7684,14 @@ mod tests {
         seconds: i64,
         change: impl Fn(&mut Vec<u8>),
     ) -> (OrdinaryClock, i64, Vec<u16>) {
-        let mut master = clock(1, true, 128, 1_000);
+        let mut leader = clock(1, true, 128, 1_000);
         let mut announced = Vec::new();
         let mut now = 0;
         while now < seconds * 1_000_000_000 {
-            let mut queue = master.poll(now);
+            let mut queue = leader.poll(now);
             while let Some(transmit) = queue.pop() {
                 if let Some(report) = transmit.report {
-                    queue.extend(master.sent(report, now));
+                    queue.extend(leader.sent(report, now));
                 }
                 if let Ok((header, Message::Announce(_))) = ptp::parse(&transmit.bytes) {
                     announced.push(header.sequence_id);
@@ -7700,12 +7700,12 @@ mod tests {
                     let at = now + 10_000 * (copy as i64 + 1);
                     let mut bytes = transmit.bytes.clone();
                     change(&mut bytes);
-                    queue.extend(master.handle_message(&bytes, at));
+                    queue.extend(leader.handle_message(&bytes, at));
                 }
             }
             now += TICK_NS;
         }
-        (master, now, announced)
+        (leader, now, announced)
     }
 
     /// Runs a lone clock on for `for_ns`, polling every tick.
@@ -7737,9 +7737,9 @@ mod tests {
     fn our_own_announce_heard_three_times_is_no_clash() {
         // Two interfaces on one network, a bridge, or a loop: each Announce
         // comes back three times. It is still this clock's own.
-        let (master, _, announced) = serve_hearing_itself(3, 20);
+        let (leader, _, announced) = serve_hearing_itself(3, 20);
         assert!(announced.len() >= 14);
-        let status = master.status();
+        let status = leader.status();
         assert!(status.serving());
         assert_eq!(status.not_serving, None);
     }
@@ -7748,28 +7748,28 @@ mod tests {
     fn our_own_announce_changed_on_the_way_is_no_sign_of_a_twin() {
         // A transparent clock adds to the correction field; something on
         // the way flips a flag bit.
-        let (master, _, announced) = serve_hearing_itself_changed(2, 20, |bytes| {
+        let (leader, _, announced) = serve_hearing_itself_changed(2, 20, |bytes| {
             bytes[8..16].copy_from_slice(&(12_345i64 << 16).to_be_bytes());
             bytes[7] ^= 0x20;
         });
         assert!(announced.len() >= 14);
-        assert!(master.twin_heard.is_empty());
-        assert!(master.status().serving());
+        assert!(leader.twin_heard.is_empty());
+        assert!(leader.status().serving());
     }
 
     #[test]
     fn our_own_announces_replayed_late_are_no_clash() {
-        let mut master = clock(1, true, 128, 1_000);
+        let mut leader = clock(1, true, 128, 1_000);
         let mut sent = Vec::new();
         let mut now = 0;
         while now < 40_000_000_000 {
             now += TICK_NS;
-            for transmit in master.poll(now) {
+            for transmit in leader.poll(now) {
                 if let Some(report) = transmit.report {
-                    master.sent(report, now);
+                    leader.sent(report, now);
                 }
                 if let Ok((_, Message::Announce(_))) = ptp::parse(&transmit.bytes) {
-                    master.handle_message(&transmit.bytes, now + 10_000);
+                    leader.handle_message(&transmit.bytes, now + 10_000);
                     sent.push((now, transmit.bytes));
                 }
             }
@@ -7780,66 +7780,66 @@ mod tests {
                 .map(|(_, bytes)| bytes.clone())
                 .collect();
             for bytes in late {
-                master.handle_message(&bytes, now);
+                leader.handle_message(&bytes, now);
             }
         }
         // Well past the 16 s of Announces kept byte for byte.
         assert!(sent.len() >= 30);
-        assert!(master.twin_heard.is_empty());
-        let status = master.status();
+        assert!(leader.twin_heard.is_empty());
+        let status = leader.status();
         assert!(status.serving());
         assert_eq!(status.not_serving, None);
     }
 
     #[test]
     fn one_forged_announce_with_our_identity_is_no_clash() {
-        let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
+        let (mut leader, mut now, announced) = serve_hearing_itself(1, 13);
         let other = announced.last().unwrap().wrapping_add(1_000);
-        master.handle_message(&announce_as(identity(1), other), now);
-        assert!(master.status().serving());
-        idle(&mut master, &mut now, 17_000_000_000);
-        let status = master.status();
+        leader.handle_message(&announce_as(identity(1), other), now);
+        assert!(leader.status().serving());
+        idle(&mut leader, &mut now, 17_000_000_000);
+        let status = leader.status();
         assert!(status.serving());
         assert_eq!(status.not_serving, None);
-        assert!(!all_events(&master)
+        assert!(!all_events(&leader)
             .iter()
             .any(|e| matches!(e, PtpEvent::NotServing(_))));
     }
 
     #[test]
     fn a_flood_of_forged_announces_with_our_identity_is_held_in_a_few_words() {
-        let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
+        let (mut leader, mut now, announced) = serve_hearing_itself(1, 13);
         let first = announced.last().unwrap().wrapping_add(1_000);
         // 100,000 in a second, each a number it never sent.
         for k in 0..100_000u32 {
             let sequence = first.wrapping_add((k % 30_000) as u16);
-            master.handle_message(&announce_as(identity(1), sequence), now);
+            leader.handle_message(&announce_as(identity(1), sequence), now);
             now += 10_000;
-            assert!(master.twin_heard.len() <= CLASH_EVIDENCE);
+            assert!(leader.twin_heard.len() <= CLASH_EVIDENCE);
         }
         // A clash, as two would make.
-        assert_eq!(master.status().not_serving, Some(NotServing::IdentityClash));
+        assert_eq!(leader.status().not_serving, Some(NotServing::IdentityClash));
     }
 
     #[test]
     fn an_announce_with_our_identity_we_did_not_send_stops_serving() {
-        let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
-        assert!(master.status().serving());
+        let (mut leader, mut now, announced) = serve_hearing_itself(1, 13);
+        assert!(leader.status().serving());
         let mut cursor = 0;
-        master.events(&mut cursor);
+        leader.events(&mut cursor);
 
         // A twin: Announces with this clock's identity, numbered apart from
         // its own, once a second.
         let other = announced.last().unwrap().wrapping_add(1_000);
-        master.handle_message(&announce_as(identity(1), other), now);
-        idle(&mut master, &mut now, 1_000_000_000);
-        master.handle_message(&announce_as(identity(1), other.wrapping_add(1)), now);
-        let status = master.status();
-        assert_ne!(status.role, Role::Master);
+        leader.handle_message(&announce_as(identity(1), other), now);
+        idle(&mut leader, &mut now, 1_000_000_000);
+        leader.handle_message(&announce_as(identity(1), other.wrapping_add(1)), now);
+        let status = leader.status();
+        assert_ne!(status.role, Role::Leader);
         assert!(!status.serving());
         assert_eq!(status.not_serving, Some(NotServing::IdentityClash));
-        assert!(master.clock().is_none());
-        let events: Vec<PtpEvent> = master
+        assert!(leader.clock().is_none());
+        let events: Vec<PtpEvent> = leader
             .events(&mut cursor)
             .into_iter()
             .map(|t| t.event)
@@ -7851,13 +7851,13 @@ mod tests {
 
         // Content that differs from what it sent under the same number is
         // a twin too.
-        let (mut master, now, announced) = serve_hearing_itself(1, 13);
+        let (mut leader, now, announced) = serve_hearing_itself(1, 13);
         let last = *announced.last().unwrap();
         let mut forged = announce_as(identity(1), last);
-        master.handle_message(&forged, now);
+        leader.handle_message(&forged, now);
         forged = announce_as(identity(1), last.wrapping_sub(1));
-        master.handle_message(&forged, now + 500_000_000);
-        assert_eq!(master.status().not_serving, Some(NotServing::IdentityClash));
+        leader.handle_message(&forged, now + 500_000_000);
+        assert_eq!(leader.status().not_serving, Some(NotServing::IdentityClash));
 
         // A clock that has sent nothing yet does not start serving while
         // it hears one.
@@ -7923,17 +7923,17 @@ mod tests {
     fn its_own_other_port_heard_at_home_is_no_twin_while_it_leads() {
         let port_2 = |own: PortIdentity| PortIdentity { port: 2, ..own };
         for leads in [true, false] {
-            let (mut master, mut now, _) = serve_hearing_itself(1, 13);
-            master.config.renew_identity = true;
-            master.set_leads(leads.then_some(true));
-            let own = master.identity();
+            let (mut leader, mut now, _) = serve_hearing_itself(1, 13);
+            leader.config.renew_identity = true;
+            leader.set_leads(leads.then_some(true));
+            let own = leader.identity();
             for n in 0..4u16 {
-                master.handle_message(&announce_as(port_2(own), 40_000 + n), now);
-                idle(&mut master, &mut now, 500_000_000);
+                leader.handle_message(&announce_as(port_2(own), 40_000 + n), now);
+                idle(&mut leader, &mut now, 500_000_000);
             }
             // Without a leading port it is a twin, as before.
-            assert_eq!(master.identity() == own, leads);
-            assert_eq!(master.home_word(now).own_port_ns.is_some(), leads);
+            assert_eq!(leader.identity() == own, leads);
+            assert_eq!(leader.home_word(now).own_port_ns.is_some(), leads);
         }
     }
 
@@ -7952,9 +7952,9 @@ mod tests {
             assert_eq!(leader.path.clocks().len(), usize::from(leads));
             home.handle_message(&announce_through(9, 3, &[9, 5, 7]), now);
             // One such Announce changes nothing.
-            assert!(home.status().follower.master.is_some());
+            assert!(home.status().follower.leader.is_some());
             home.handle_message(&announce_through(9, 4, &[9, 5, 7]), now + S);
-            assert_eq!(home.status().follower.master.is_none(), leads);
+            assert_eq!(home.status().follower.leader.is_none(), leads);
             assert_eq!(home.home_word(now + S).circle_ns.is_some(), leads);
         }
     }
@@ -8042,20 +8042,20 @@ mod tests {
 
     #[test]
     fn a_twin_makes_a_clock_take_a_new_identity_once() {
-        let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
-        master.config.renew_identity = true;
-        let old = master.identity();
+        let (mut leader, mut now, announced) = serve_hearing_itself(1, 13);
+        leader.config.renew_identity = true;
+        let old = leader.identity();
         let mut cursor = 0;
-        master.events(&mut cursor);
+        leader.events(&mut cursor);
         let other = announced.last().unwrap().wrapping_add(1_000);
-        master.handle_message(&announce_as(old, other), now);
-        idle(&mut master, &mut now, 500_000_000);
-        master.handle_message(&announce_as(old, other.wrapping_add(1)), now);
-        let new = master.identity();
+        leader.handle_message(&announce_as(old, other), now);
+        idle(&mut leader, &mut now, 500_000_000);
+        leader.handle_message(&announce_as(old, other.wrapping_add(1)), now);
+        let new = leader.identity();
         assert_ne!(new, old);
         // The old one was on no Administrator CID: the default one.
         assert_eq!(new.clock.0[..3], [0x3a, 0xa3, 0xf8]);
-        let events: Vec<PtpEvent> = master
+        let events: Vec<PtpEvent> = leader
             .events(&mut cursor)
             .into_iter()
             .map(|t| t.event)
@@ -8069,15 +8069,15 @@ mod tests {
         );
         // The old identity forged on: no clash now. It serves again.
         for k in 0..20u16 {
-            master.handle_message(&announce_as(old, other.wrapping_add(2 + k)), now);
-            idle(&mut master, &mut now, 1_000_000_000);
+            leader.handle_message(&announce_as(old, other.wrapping_add(2 + k)), now);
+            idle(&mut leader, &mut now, 1_000_000_000);
         }
         assert!(
-            master.status().serving(),
+            leader.status().serving(),
             "{:?}",
-            master.status().not_serving
+            leader.status().not_serving
         );
-        assert_eq!(master.identity(), new);
+        assert_eq!(leader.identity(), new);
 
         // A forger that follows the new identity too, an Announce a second
         // for two hours (review of #160, B2: this kept the clock out for
@@ -8087,12 +8087,12 @@ mod tests {
         let start = now;
         while now - start < 7_200_000_000_000 {
             sequence = sequence.wrapping_add(1);
-            master.handle_message(&announce_as(new, sequence), now);
-            idle(&mut master, &mut now, 1_000_000_000);
-            assert!(master.status().serving(), "after {} s", (now - start) / S);
+            leader.handle_message(&announce_as(new, sequence), now);
+            idle(&mut leader, &mut now, 1_000_000_000);
+            assert!(leader.status().serving(), "after {} s", (now - start) / S);
         }
-        assert_eq!(master.identity(), new);
-        assert_eq!(master.status().forged_announces, 7_200);
+        assert_eq!(leader.identity(), new);
+        assert_eq!(leader.status().forged_announces, 7_200);
         // Off (an identity given), or with an allow-list: today's rule, no
         // change.
         for listed in [false, true] {
@@ -8125,7 +8125,7 @@ mod tests {
         assert_eq!(network.role(1), Role::Follower);
         network.running[0] = false;
         network.run(80.0);
-        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.role(1), Role::Leader);
         assert!(!all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true }));
         assert_eq!(announced(&network.clocks[1]), UTC_OFFSET_S);
 
@@ -8144,7 +8144,7 @@ mod tests {
     const LEAP_DAY_END: i64 = 20_819;
 
     /// A follower that takes over in the last minutes of a UTC day, the
-    /// master having stated `flags` more: what it announces then, UTC offset
+    /// leader having stated `flags` more: what it announces then, UTC offset
     /// and flags, at each of so many `seconds`.
     fn announced_over_midnight(
         flags: u16,
@@ -8160,8 +8160,8 @@ mod tests {
         network.clocks[1].set_known_utc_offset(host);
         network.clocks[1].set_utc_offset_valid(host.is_some());
         network.run(20.0);
-        assert_eq!(network.role(0), Role::Master);
-        // The master announces the leap second as one that carries it does.
+        assert_eq!(network.role(0), Role::Leader);
+        // The leader announces the leap second as one that carries it does.
         network.clocks[0].carried_utc =
             leap_ahead(flags, 37, start_s * 1_000_000_000).map(|leap| CarriedUtc {
                 offset: 37,
@@ -8174,7 +8174,7 @@ mod tests {
         network.run(20.0);
         assert_eq!(network.role(1), Role::Follower);
         network.running[0] = false;
-        while network.role(1) != Role::Master {
+        while network.role(1) != Role::Leader {
             network.run(1.0);
         }
         let announced = (0..seconds)
@@ -8190,12 +8190,12 @@ mod tests {
         (announced, network.clocks.remove(1))
     }
 
-    /// The master had announced a leap second for the midnight: the clock
+    /// The leader had announced a leap second for the midnight: the clock
     /// that carries its time on announces it too, and at that midnight the
     /// offset is the next one and the flag goes, though the host knows
     /// nothing. Without a flag nothing changes.
     #[test]
-    fn a_leap_second_the_lost_master_announced_is_applied_at_its_midnight() {
+    fn a_leap_second_the_lost_leader_announced_is_applied_at_its_midnight() {
         for (flag, after) in [(FLAG_LEAP61, 38), (FLAG_LEAP59, 36)] {
             let (announced, clock) = announced_over_midnight(flag, None, 240);
             let base = FLAG_PTP_TIMESCALE;
@@ -8252,7 +8252,7 @@ mod tests {
         }
     }
 
-    /// The offset of the master followed goes with its time until what the
+    /// The offset of the leader followed goes with its time until what the
     /// host knows changes. The service says what the host knows every
     /// second, changed or not and known or not; and one that knows another
     /// from the start replaces nothing: said once, not announced as valid.
@@ -8267,7 +8267,7 @@ mod tests {
                 network.clocks[1].set_known_utc_offset(known);
                 network.run(40.0);
             }
-            assert_eq!(network.role(1), Role::Master);
+            assert_eq!(network.role(1), Role::Leader);
             let clock = network.clocks.remove(1);
             let valid = clock.announce_flags(0) & FLAG_UTC_OFFSET_VALID != 0;
             let said = all_events(&clock)
@@ -8290,7 +8290,7 @@ mod tests {
     }
 
     /// The UTC offset announced follows the host's at a leap second, on this
-    /// clock's own time and on that of a master it followed (IEEE 1588-2019
+    /// clock's own time and on that of a leader it followed (IEEE 1588-2019
     /// 9.4).
     #[test]
     fn the_utc_offset_announced_changes_at_a_leap_second() {
@@ -8313,7 +8313,7 @@ mod tests {
         assert_eq!(announced(&mut network), Some(37));
         network.clocks[1].set_utc_offset(38);
         assert_eq!(announced(&mut network), Some(38));
-        // On the time of a master it followed.
+        // On the time of a leader it followed.
         let mut network = Network::new(clocks());
         network.run(20.0);
         network.running[0] = false;
@@ -8325,29 +8325,29 @@ mod tests {
 
     #[test]
     fn a_clash_clears_once_the_twin_goes() {
-        let (mut master, mut now, announced) = serve_hearing_itself(1, 13);
+        let (mut leader, mut now, announced) = serve_hearing_itself(1, 13);
         let other = announced.last().unwrap().wrapping_add(1_000);
         for k in 0..5u16 {
-            master.handle_message(&announce_as(identity(1), other.wrapping_add(k)), now);
-            idle(&mut master, &mut now, 1_000_000_000);
+            leader.handle_message(&announce_as(identity(1), other.wrapping_add(k)), now);
+            idle(&mut leader, &mut now, 1_000_000_000);
         }
-        assert_eq!(master.status().not_serving, Some(NotServing::IdentityClash));
+        assert_eq!(leader.status().not_serving, Some(NotServing::IdentityClash));
         // The twin is gone (its last came 1 s ago): after three announce
         // intervals without it the clock elects itself again, listening
         // first.
-        idle(&mut master, &mut now, 1_500_000_000);
-        assert_eq!(master.status().not_serving, Some(NotServing::IdentityClash));
-        idle(&mut master, &mut now, 1_000_000_000);
-        assert_eq!(master.status().not_serving, None);
-        assert_eq!(master.status().role, Role::Listening);
-        idle(&mut master, &mut now, 16_500_000_000);
-        assert!(master.status().serving());
+        idle(&mut leader, &mut now, 1_500_000_000);
+        assert_eq!(leader.status().not_serving, Some(NotServing::IdentityClash));
+        idle(&mut leader, &mut now, 1_000_000_000);
+        assert_eq!(leader.status().not_serving, None);
+        assert_eq!(leader.status().role, Role::Listening);
+        idle(&mut leader, &mut now, 16_500_000_000);
+        assert!(leader.status().serving());
     }
 
     #[test]
-    fn a_clash_never_leaves_two_masters() {
+    fn a_clash_never_leaves_two_leaders() {
         // (seed of the first, seed of the second, when the second starts):
-        // the second joining a running master; both at once.
+        // the second joining a running leader; both at once.
         for (seed_a, seed_b, b_starts) in
             [(1_000, 5_000, 7.0), (1_000, 5_000, 0.0), (1_234, 987, 0.0)]
         {
@@ -8366,24 +8366,24 @@ mod tests {
             // Two may serve at once until each has heard two Announces
             // from the other; after that, never.
             network.run(LISTEN_NS as f64 / 1e9 + 3.0);
-            let mut one_master_since = None;
+            let mut one_leader_since = None;
             for _ in 0..(60_000_000_000 / TICK_NS) {
                 network.run(TICK_NS as f64 / 1e9);
-                let masters = masters(&network);
-                assert!(masters <= 1, "{case}: two masters at {} ns", network.now);
-                if masters == 1 {
-                    one_master_since.get_or_insert(network.now);
+                let leaders = leaders(&network);
+                assert!(leaders <= 1, "{case}: two leaders at {} ns", network.now);
+                if leaders == 1 {
+                    one_leader_since.get_or_insert(network.now);
                 } else {
-                    one_master_since = None;
+                    one_leader_since = None;
                 }
             }
             // And the network is not left without one: one of the two
             // serves, and stays serving, while the other stands aside.
-            let since = one_master_since.unwrap_or_else(|| panic!("{case}: no master at the end"));
+            let since = one_leader_since.unwrap_or_else(|| panic!("{case}: no leader at the end"));
             assert!(network.now - since > 20_000_000_000, "{case}");
             if b_starts > 0.0 {
                 // The one already serving carries on.
-                assert_eq!(network.role(0), Role::Master, "{case}");
+                assert_eq!(network.role(0), Role::Leader, "{case}");
             } else {
                 // Both stopped, and one came back.
                 for (index, clock) in network.clocks.iter().enumerate() {
@@ -8407,43 +8407,43 @@ mod tests {
     #[test]
     fn alone_it_listens_then_becomes_grandmaster() {
         // Six seconds: three of the AES67 default announce interval (2 s),
-        // so one lost Announce from a real master is not enough to serve
+        // so one lost Announce from a real leader is not enough to serve
         // beside it.
         let mut network = Network::new(vec![clock(1, true, 128, 1_000)]);
         network.run(5.9);
         assert_eq!(network.role(0), Role::Listening);
         assert!(network.clocks[0].clock().is_none());
         network.run(0.2);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         let status = network.clocks[0].status();
         assert!(status.locked());
         assert_eq!(status.grandmaster(), Some(status.identity));
         assert_eq!(network.time(0), 1_000_000_000_000 + network.now);
     }
 
-    /// `buf` with the sdoId nibble (octet 0 high) or alternateMasterFlag
+    /// `buf` with the sdoId nibble (octet 0 high) or alternateTimeTransmitterFlag
     /// (octet 0 bit 0, so the high byte of flagField) set.
     fn with_sdo(mut buf: Vec<u8>) -> Vec<u8> {
         buf[0] |= 0x10;
         buf
     }
 
-    fn with_alternate_master(mut buf: Vec<u8>) -> Vec<u8> {
+    fn with_alternate_time_transmitter(mut buf: Vec<u8>) -> Vec<u8> {
         buf[6] |= 0x01;
         buf
     }
 
     #[test]
-    fn messages_of_another_sdo_or_marked_alternate_master_are_not_used() {
+    fn messages_of_another_sdo_or_marked_alternate_time_transmitter_are_not_used() {
         // Two Announces with distinct sequenceIds, a second apart: the
-        // first master qualifies before it is followed (IEEE 1588-2019
+        // first leader qualifies before it is followed (IEEE 1588-2019
         // 9.3.2.5).
         let announces = [foreign_announce(7, 100, 1), foreign_announce(7, 100, 2)];
         let sync = foreign_sync(7, 1, 0);
         for (case, mark) in [
             ("plain", (|b| b) as fn(Vec<u8>) -> Vec<u8>),
             ("sdo", with_sdo),
-            ("alternate", with_alternate_master),
+            ("alternate", with_alternate_time_transmitter),
         ] {
             let heard = case == "plain";
             let sync = mark(sync.clone());
@@ -8452,8 +8452,8 @@ mod tests {
             for (k, announce) in announces.iter().enumerate() {
                 c.handle_message(&mark(announce.clone()), k as i64 * S);
             }
-            assert_eq!(c.status().follower.master.is_some(), heard, "{case}");
-            // A Sync of a master followed is not measured either.
+            assert_eq!(c.status().follower.leader.is_some(), heard, "{case}");
+            // A Sync of a leader followed is not measured either.
             let mut c = clock(1, false, 128, 1_000);
             for (k, announce) in announces.iter().enumerate() {
                 c.handle_message(announce, k as i64 * S);
@@ -8466,12 +8466,16 @@ mod tests {
     }
 
     #[test]
-    fn a_worse_announce_of_another_sdo_or_marked_alternate_master_is_not_remembered() {
+    fn a_worse_announce_of_another_sdo_or_marked_alternate_time_transmitter_is_not_remembered() {
         let worse = foreign_announce(7, 255, 1);
         for (case, bytes, heard) in [
             ("plain", worse.clone(), true),
             ("sdo", with_sdo(worse.clone()), false),
-            ("alternate", with_alternate_master(worse.clone()), false),
+            (
+                "alternate",
+                with_alternate_time_transmitter(worse.clone()),
+                false,
+            ),
         ] {
             let mut c = clock(1, true, 100, 1_000);
             c.handle_message(&bytes, 0);
@@ -8480,7 +8484,7 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_only_clock_never_becomes_master() {
+    fn a_follow_only_clock_never_becomes_leader() {
         let mut network = Network::new(vec![clock(1, false, 128, 1_000)]);
         network.run(20.0);
         assert_eq!(network.role(0), Role::Listening);
@@ -8488,14 +8492,14 @@ mod tests {
     }
 
     /// IEEE 1588-2008 7.6.2.4 Table 5 and 9.2.2; 1588-2019 7.6.2.5 Table
-    /// 4 (backlog F70): a slave-only clock (`--no-serve`, and any clock
-    /// under the ST 2059-2 slave-only profile) reports clockClass 255 in
+    /// 4 (backlog F70): a follow-only clock (`--no-serve`, and any clock
+    /// under the ST 2059-2 follow-only profile) reports clockClass 255 in
     /// its DEFAULT_DATA_SET, in its PARENT_DATA_SET while it follows no
     /// one, and in its status; and it never sends an Announce, alone or
     /// following. A clock that may serve keeps its configured 248. Its
     /// priority1 and priority2 are the profiles' 128 (1588-2019 I.3.2).
     #[test]
-    fn a_slave_only_clock_reports_class_255_and_never_announces() {
+    fn a_follow_only_clock_reports_class_255_and_never_announces() {
         use ptp::management::{id, DefaultDs, ParentDs};
         let ask = |clock: &mut OrdinaryClock, asked, now| {
             let reply = clock.handle_message(&management_get(0, asked), now);
@@ -8513,7 +8517,7 @@ mod tests {
             assert_eq!(parent.grandmaster_class, 255, "{case}");
             assert_eq!(alone.status().quality.clock_class, 255, "{case}");
 
-            // Alone, then following a master: nothing it sends is an
+            // Alone, then following a leader: nothing it sends is an
             // Announce.
             let mut network = Network::new(vec![OrdinaryClock::new(
                 config,
@@ -8537,7 +8541,7 @@ mod tests {
             let default =
                 DefaultDs::parse(&ask(&mut network.clocks[0], id::DEFAULT_DATA_SET, now)).unwrap();
             assert_eq!(default.clock_class, 255, "{case}");
-            // Following, its parent's quality is the master's.
+            // Following, its parent's quality is the leader's.
             let parent =
                 ParentDs::parse(&ask(&mut network.clocks[0], id::PARENT_DATA_SET, now)).unwrap();
             assert_eq!(parent.grandmaster_class, 248, "{case}");
@@ -8567,47 +8571,47 @@ mod tests {
 
     /// A clock serving, from `LISTEN_NS`.
     fn serving() -> OrdinaryClock {
-        let mut master = clock(1, true, 128, 1_000);
-        master.poll(0);
-        master.poll(LISTEN_NS);
-        assert_eq!(master.status().role, Role::Master);
-        master
+        let mut leader = clock(1, true, 128, 1_000);
+        leader.poll(0);
+        leader.poll(LISTEN_NS);
+        assert_eq!(leader.status().role, Role::Leader);
+        leader
     }
 
     #[test]
     fn delay_reqs_at_128_a_second_are_all_answered() {
         // The fastest either profile lets a follower ask (ST 2059-2's
         // logMinDelayReqInterval at its least, -7), for 10 s.
-        let mut master = serving();
+        let mut leader = serving();
         let step = 1_000_000_000 / 128;
         let mut answered = 0;
         for n in 0..1280u16 {
             let at = LISTEN_NS + i64::from(n) * step;
-            master.poll(at);
-            answered += master.handle_message(&delay_req(7, n), at).len();
+            leader.poll(at);
+            answered += leader.handle_message(&delay_req(7, n), at).len();
         }
         assert_eq!(answered, 1280);
-        assert_eq!(master.status().delay_reqs_refused, 0);
+        assert_eq!(leader.status().delay_reqs_refused, 0);
     }
 
     #[test]
     fn delay_reqs_beyond_the_rate_are_not_answered() {
         // One requester asking 10 000 times in a second.
-        let mut master = serving();
+        let mut leader = serving();
         let mut answered = 0;
         for n in 0..10_000u16 {
             let at = LISTEN_NS + i64::from(n) * 100_000;
-            master.poll(at);
-            answered += master.handle_message(&delay_req(7, n), at).len();
+            leader.poll(at);
+            answered += leader.handle_message(&delay_req(7, n), at).len();
         }
         assert!(answered <= 128 + 32, "{answered} answered");
-        assert_eq!(master.status().delay_reqs_refused, 10_000 - answered as u64);
+        assert_eq!(leader.status().delay_reqs_refused, 10_000 - answered as u64);
 
         // 200 requesters asking 50 times a second each, for 2 s: 20 000
         // in all, at most 1024 a second (and 256 at once) answered from
         // the shared total, and as each becomes established, at most 2 a
         // second (and 4 at once) more from its own reserve.
-        let mut master = serving();
+        let mut leader = serving();
         let mut answered = 0;
         for n in 0..100u16 {
             for requester in 0..200u16 {
@@ -8616,8 +8620,8 @@ mod tests {
                 let mut bytes = delay_req(last, n);
                 // A distinct port number for each requester.
                 bytes[28..30].copy_from_slice(&(requester + 1).to_be_bytes());
-                master.poll(at);
-                answered += master.handle_message(&bytes, at).len();
+                leader.poll(at);
+                answered += leader.handle_message(&bytes, at).len();
             }
         }
         let reserves = 200 * (DELAY_REQ_BURST_RESERVED + 2 * DELAY_REQ_RATE_RESERVED) as usize;
@@ -8629,19 +8633,19 @@ mod tests {
     fn a_host_changing_identity_at_each_request_cannot_starve_another() {
         // From one address, 10 000 requests a second, each from a new port
         // identity; beside it a follower at 128 a second from another.
-        let mut master = serving();
+        let mut leader = serving();
         let forger = Some(Ipv4Addr::new(192, 0, 2, 66));
         let follower = Some(Ipv4Addr::new(192, 0, 2, 7));
         let mut answered = 0;
         for n in 0..10_000u32 {
             let at = LISTEN_NS + i64::from(n) * 100_000;
-            master.poll(at);
+            leader.poll(at);
             let mut bytes = delay_req(9, n as u16);
             bytes[28..30].copy_from_slice(&(n as u16).to_be_bytes());
             bytes[27] = (n >> 16) as u8;
-            master.handle_message_from(&bytes, at, forger);
+            leader.handle_message_from(&bytes, at, forger);
             if n % 78 == 0 {
-                answered += master
+                answered += leader
                     .handle_message_from(&delay_req(7, n as u16), at, follower)
                     .len();
             }
@@ -8654,40 +8658,40 @@ mod tests {
     /// one total, so a follower already answered was refused.
     #[test]
     fn a_flood_from_spoofed_addresses_and_identities_cannot_starve_an_established_follower() {
-        let mut master = serving();
+        let mut leader = serving();
         let follower = Some(Ipv4Addr::new(192, 0, 2, 7));
         let mut sequence = 0u16;
-        let mut ask = |master: &mut OrdinaryClock, at: i64| {
+        let mut ask = |leader: &mut OrdinaryClock, at: i64| {
             sequence = sequence.wrapping_add(1);
-            master
+            leader
                 .handle_message_from(&delay_req(7, sequence), at, follower)
                 .len()
         };
         // Established: answered once a second for 3 s.
         for k in 0..3 {
             let at = LISTEN_NS + k * 1_000_000_000;
-            master.poll(at);
-            assert_eq!(ask(&mut master, at), 1);
+            leader.poll(at);
+            assert_eq!(ask(&mut leader, at), 1);
         }
         // Then 10 s of the flood, the follower still asking once a second.
         let start = LISTEN_NS + 3_000_000_000;
         let (mut answered, mut flood_answered) = (0, 0);
         for n in 0..100_000u32 {
             let at = start + i64::from(n) * 100_000;
-            master.poll(at);
+            leader.poll(at);
             let mut bytes = delay_req(9, n as u16);
             bytes[28..30].copy_from_slice(&(n as u16).to_be_bytes());
             bytes[27] = (n >> 16) as u8;
             let spoofed = Ipv4Addr::from(0x0a00_0000 | n);
-            flood_answered += master.handle_message_from(&bytes, at, Some(spoofed)).len();
+            flood_answered += leader.handle_message_from(&bytes, at, Some(spoofed)).len();
             if n % 10_000 == 5_000 {
-                answered += ask(&mut master, at);
+                answered += ask(&mut leader, at);
             }
         }
         assert_eq!(answered, 10);
         // The flood still had no more than the shared total.
         assert!(flood_answered <= 10 * 1024 + 256, "{flood_answered}");
-        assert!(master.status().delay_reqs_refused > 80_000);
+        assert!(leader.status().delay_reqs_refused > 80_000);
     }
 
     fn limit_identity(n: u16) -> PortIdentity {
@@ -8782,16 +8786,16 @@ mod tests {
     /// requester is the identity from one address now.
     #[test]
     fn requests_under_a_followers_identity_from_another_address_do_not_starve_it() {
-        let mut master = serving();
+        let mut leader = serving();
         let follower = Some(Ipv4Addr::new(192, 0, 2, 7));
         let forger = Some(Ipv4Addr::new(192, 0, 2, 66));
         let mut sequence = 0u16;
         let mut answered = 0;
         for k in 0..3 {
             let at = LISTEN_NS + k * 1_000_000_000;
-            master.poll(at);
+            leader.poll(at);
             sequence = sequence.wrapping_add(1);
-            answered += master
+            answered += leader
                 .handle_message_from(&delay_req(7, sequence), at, follower)
                 .len();
         }
@@ -8801,13 +8805,13 @@ mod tests {
         answered = 0;
         for n in 0..256i64 {
             let at = start + n * (1_000_000_000 / 250);
-            master.poll(at);
+            leader.poll(at);
             sequence = sequence.wrapping_add(1);
-            master.handle_message_from(&delay_req(7, sequence), at, forger);
+            leader.handle_message_from(&delay_req(7, sequence), at, forger);
             if n % 32 == 31 {
                 sequence = sequence.wrapping_add(1);
                 asked += 1;
-                answered += master
+                answered += leader
                     .handle_message_from(&delay_req(7, sequence), at + 1, follower)
                     .len();
             }
@@ -8815,12 +8819,12 @@ mod tests {
         assert_eq!((asked, answered), (8, 8));
     }
 
-    /// Review round 1, I-4: with 64 records, a master with 200 followers
+    /// Review round 1, I-4: with 64 records, a leader with 200 followers
     /// protected 64 of them; the other 136, untracked, went unanswered in
     /// a flood from spoofed addresses. All 200 are established now.
     #[test]
     fn two_hundred_established_followers_are_all_answered_through_a_flood() {
-        let mut master = serving();
+        let mut leader = serving();
         let followers = 200u32;
         let request = |n: u32, sequence: u16| {
             let mut bytes = delay_req(7, sequence);
@@ -8832,8 +8836,8 @@ mod tests {
         for k in 0..3u16 {
             for n in 0..followers {
                 let at = LISTEN_NS + i64::from(k) * 1_000_000_000 + i64::from(n) * 4_000_000;
-                master.poll(at);
-                let answers = master.handle_message_from(&request(n, k), at, address(n));
+                leader.poll(at);
+                let answers = leader.handle_message_from(&request(n, k), at, address(n));
                 assert_eq!(answers.len(), 1, "{k} {n}");
             }
         }
@@ -8843,17 +8847,17 @@ mod tests {
         let mut answered = 0;
         for i in 0..20_000u32 {
             let at = start + i64::from(i) * 100_000;
-            master.poll(at);
+            leader.poll(at);
             let mut bytes = delay_req(9, i as u16);
             bytes[28..30].copy_from_slice(&(i as u16).to_be_bytes());
             bytes[27] = (i >> 16) as u8;
             let spoofed = Ipv4Addr::from(0x0a00_0000 | i);
-            master.handle_message_from(&bytes, at, Some(spoofed));
+            leader.handle_message_from(&bytes, at, Some(spoofed));
             // Follower n asks at 4n ms into each second.
             if i % 40 == 1 {
                 let n = (i / 40) % 250;
                 if n < followers {
-                    answered += master
+                    answered += leader
                         .handle_message_from(&request(n, 100 + (i / 10_000) as u16), at, address(n))
                         .len();
                 }
@@ -8869,15 +8873,15 @@ mod tests {
     /// address's bucket now.
     #[test]
     fn spoofing_a_followers_address_under_other_identities_does_not_starve_it() {
-        let mut master = serving();
+        let mut leader = serving();
         let victim = Some(Ipv4Addr::new(192, 0, 2, 7));
         let mut sequence = 0u16;
         for k in 0..3 {
             let at = LISTEN_NS + k * 1_000_000_000;
-            master.poll(at);
+            leader.poll(at);
             sequence = sequence.wrapping_add(1);
             assert_eq!(
-                master
+                leader
                     .handle_message_from(&delay_req(7, sequence), at, victim)
                     .len(),
                 1
@@ -8888,20 +8892,20 @@ mod tests {
         // 6 s of it; the follower asks once a second, as it would.
         for n in 0..2_400u32 {
             let at = start + i64::from(n) * (1_000_000_000 / 400);
-            master.poll(at);
+            leader.poll(at);
             let mut bytes = delay_req(9, n as u16);
             bytes[28..30].copy_from_slice(&(n as u16).to_be_bytes());
-            master.handle_message_from(&bytes, at, victim);
+            leader.handle_message_from(&bytes, at, victim);
             if n % 400 == 399 {
                 sequence = sequence.wrapping_add(1);
                 asked += 1;
-                answered += master
+                answered += leader
                     .handle_message_from(&delay_req(7, sequence), at + 1, victim)
                     .len();
             }
         }
         assert_eq!((asked, answered), (6, 6));
-        assert!(master.status().delay_reqs_refused > 0);
+        assert!(leader.status().delay_reqs_refused > 0);
     }
 
     /// At most 8 requesters are recorded for one address; with all 8
@@ -9050,10 +9054,10 @@ mod tests {
     }
 
     #[test]
-    fn what_a_master_sends_is_well_formed() {
-        let mut master = clock(1, true, 128, 1_000);
-        assert!(master.poll(0).is_empty());
-        let due = master.poll(LISTEN_NS);
+    fn what_a_leader_sends_is_well_formed() {
+        let mut leader = clock(1, true, 128, 1_000);
+        assert!(leader.poll(0).is_empty());
+        let due = leader.poll(LISTEN_NS);
         assert_eq!(due.len(), 2);
 
         let (header, message) = ptp::parse(&due[0].bytes).unwrap();
@@ -9081,8 +9085,8 @@ mod tests {
             panic!("Sync must be reported")
         };
 
-        // The Follow_Up carries the departure time on the master's clock.
-        let follow_up = master.sent(Sent::Sync(sequence), LISTEN_NS + 40_000);
+        // The Follow_Up carries the departure time on the leader's clock.
+        let follow_up = leader.sent(Sent::Sync(sequence), LISTEN_NS + 40_000);
         let (header, message) = ptp::parse(&follow_up[0].bytes).unwrap();
         assert_eq!(header.sequence_id, sequence);
         assert_eq!(
@@ -9107,7 +9111,7 @@ mod tests {
             &Message::DelayReq { origin_ns: 0 },
         )
         .unwrap();
-        let reply = master.handle_message(&request, LISTEN_NS + 1_000_000);
+        let reply = leader.handle_message(&request, LISTEN_NS + 1_000_000);
         let (header, message) = ptp::parse(&reply[0].bytes).unwrap();
         assert_eq!((reply[0].port, header.sequence_id), (Port::General, 99));
         assert_eq!(
@@ -9118,8 +9122,8 @@ mod tests {
             }
         );
         // Sync repeats eight times a second, Announce once.
-        assert_eq!(master.poll(LISTEN_NS + 124_000_000).len(), 0);
-        assert_eq!(master.poll(LISTEN_NS + 125_000_000).len(), 1);
+        assert_eq!(leader.poll(LISTEN_NS + 124_000_000).len(), 0);
+        assert_eq!(leader.poll(LISTEN_NS + 125_000_000).len(), 1);
     }
 
     #[test]
@@ -9131,7 +9135,7 @@ mod tests {
         network.run(10.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         let status = network.clocks[1].status();
         assert!(status.locked());
@@ -9160,11 +9164,11 @@ mod tests {
             .collect()
     }
 
-    /// IEEE 1588-2019 11.4: two clocks on P2P ports, a master and a
+    /// IEEE 1588-2019 11.4: two clocks on P2P ports, a leader and a
     /// follower, each measure the link (80 µs) by Pdelay exchanges, the
     /// follower locks with it as its path delay (11.4.2 f) and gives the
-    /// master's time, and no Delay_Req goes (9.5.11: only an E2E port
-    /// sends one). Both answer, master and follower alike (11.4.1).
+    /// leader's time, and no Delay_Req goes (9.5.11: only an E2E port
+    /// sends one). Both answer, leader and follower alike (11.4.1).
     #[test]
     fn two_clocks_on_p2p_ports_measure_the_link_and_lock() {
         let mut network = Network::new(vec![
@@ -9174,7 +9178,7 @@ mod tests {
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         let follower = network.clocks[1].status();
         assert!(follower.locked());
@@ -9280,9 +9284,9 @@ mod tests {
     }
 
     /// One mechanism a link (IEEE 1588-2008 J.3.3, J.4.3; AES67-2023
-    /// A.2.3, notes): a P2P follower of an E2E master is not answered and
-    /// never locks; the master answers no Pdelay_Req and counts them, and
-    /// a P2P master answers no Delay_Req.
+    /// A.2.3, notes): a P2P follower of an E2E leader is not answered and
+    /// never locks; the leader answers no Pdelay_Req and counts them, and
+    /// a P2P leader answers no Delay_Req.
     #[test]
     fn ports_of_the_two_mechanisms_do_not_measure_each_other() {
         let mut network = Network::new(vec![
@@ -9406,10 +9410,10 @@ mod tests {
         let ask = |clock: &mut OrdinaryClock, asked| {
             management_data(&clock.handle_message(&management_get(0, asked), now), asked)
         };
-        let master = PortDs::parse(&ask(&mut network.clocks[0], id::PORT_DATA_SET)).unwrap();
-        assert_eq!(master.delay_mechanism, DELAY_MECHANISM_P2P);
-        assert_eq!(master.mean_link_delay, PATH_NS << 16);
-        assert_eq!(master.log_min_pdelay_req_interval, 0);
+        let leader = PortDs::parse(&ask(&mut network.clocks[0], id::PORT_DATA_SET)).unwrap();
+        assert_eq!(leader.delay_mechanism, DELAY_MECHANISM_P2P);
+        assert_eq!(leader.mean_link_delay, PATH_NS << 16);
+        assert_eq!(leader.log_min_pdelay_req_interval, 0);
         let follower = PortDs::parse(&ask(&mut network.clocks[1], id::PORT_DATA_SET)).unwrap();
         assert_eq!(follower.delay_mechanism, DELAY_MECHANISM_P2P);
         assert_eq!(follower.mean_link_delay, PATH_NS << 16);
@@ -9424,7 +9428,7 @@ mod tests {
     /// the intervals configured and the messages go at them; portDS gives
     /// them through management; a clock that may serve listens
     /// announceReceiptTimeout of its own Announce intervals first; the
-    /// follower keeps to the Delay_Req interval the master states.
+    /// follower keeps to the Delay_Req interval the leader states.
     #[test]
     fn the_ieee_1588_default_profiles_take_their_ranges_at_each_end() {
         use ptp::management::{id, PortDs};
@@ -9436,8 +9440,8 @@ mod tests {
             (PtpProfile::Ieee1588P2P, (0, -1, 0, 2)),
             (PtpProfile::Ieee1588P2P, (4, 1, 5, 10)),
         ] {
-            let configured = |last, master_capable| {
-                let mut config = config(last, master_capable, 128);
+            let configured = |last, leader_capable| {
+                let mut config = config(last, leader_capable, 128);
                 config.profile = profile;
                 config.intervals.log_announce_interval = Some(announce);
                 config.intervals.log_sync_interval = Some(sync);
@@ -9453,11 +9457,11 @@ mod tests {
             network.run((listen - 50_000_000) as f64 / 1e9);
             assert_ne!(
                 network.role(0),
-                Role::Master,
+                Role::Leader,
                 "{what}: listened {listen} ns"
             );
             network.run(0.1);
-            assert_eq!(network.role(0), Role::Master, "{what}");
+            assert_eq!(network.role(0), Role::Leader, "{what}");
             // Followed and locked within 160 s; then measured over 320 s.
             network.run(160.0);
             assert!(network.clocks[1].status().locked(), "{what}: locked");
@@ -9603,8 +9607,8 @@ mod tests {
                 PROFILE_1588_2019_P2P,
             ),
         ] {
-            let configured = |last, master_capable| {
-                let mut config = config(last, master_capable, 128);
+            let configured = |last, leader_capable| {
+                let mut config = config(last, leader_capable, 128);
                 config.profile = profile;
                 OrdinaryClock::new(config, ClockModel::fixed(0, 1_000_000_000_000))
             };
@@ -9687,27 +9691,27 @@ mod tests {
             Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
         network.running[0] = false;
         network.run(8.0);
-        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.role(1), Role::Leader);
 
         network.running[0] = true;
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         assert!(network.clocks[1].status().locked());
         assert!((network.time(1) - network.time(0)).abs() < 100);
     }
 
     #[test]
-    fn equal_clocks_settle_on_one_master() {
+    fn equal_clocks_settle_on_one_leader() {
         let mut network =
             Network::new(vec![clock(1, true, 128, 1_000), clock(2, true, 128, 5_000)]);
         network.run(12.0);
-        // Identity breaks the tie: the lower one is master.
+        // Identity breaks the tie: the lower one is leader.
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         assert!((network.time(1) - network.time(0)).abs() < 100);
     }
@@ -9716,7 +9720,7 @@ mod tests {
     fn the_only_grandmaster_with_a_5_s_sync_gap_is_not_barred_nor_replaced_and_resumes() {
         // Clock 0 serves at priority 100; clock 1 is of last resort (255,
         // 255) and clock 2 only follows. Both follow clock 0, and no other
-        // master announces.
+        // leader announces.
         let mut network = Network::new(vec![
             clock(1, true, 100, 1_000),
             OrdinaryClock::new(
@@ -9775,7 +9779,7 @@ mod tests {
             assert!(network.clocks[index].clock().is_none(), "clock {index}");
             assert!(!events
                 .iter()
-                .any(|(_, e)| matches!(e, PtpEvent::MasterLost { .. } | PtpEvent::Serving { .. })));
+                .any(|(_, e)| matches!(e, PtpEvent::LeaderLost { .. } | PtpEvent::Serving { .. })));
             assert_eq!(network.clocks[index].status().no_sync, 1);
         }
 
@@ -9812,16 +9816,16 @@ mod tests {
             assert_eq!(status.no_sync, 1);
             assert!((network.time(index) - network.time(0)).abs() < 1_000);
         }
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
     }
 
     #[test]
-    fn a_follower_takes_over_without_a_jump_when_the_master_dies() {
+    fn a_follower_takes_over_without_a_jump_when_the_leader_dies() {
         let mut network =
             Network::new(vec![clock(1, true, 100, 1_000), clock(2, true, 200, 5_000)]);
         network.run(10.0);
         assert_eq!(network.role(1), Role::Follower);
-        let master_time = |now: i64| 1_000_000_000_000 + now;
+        let leader_time = |now: i64| 1_000_000_000_000 + now;
 
         network.running[0] = false;
         // Its last Announce left at 9 s, so it is dropped four announce
@@ -9829,22 +9833,22 @@ mod tests {
         // of up to one interval (IEEE 1588-2019 9.2.6.12): from 15 s to
         // 16 s.
         network.run(4.9);
-        // Still holding the old master's time while waiting for it.
+        // Still holding the old leader's time while waiting for it.
         assert_eq!(network.role(1), Role::Follower);
-        while network.role(1) != Role::Master {
+        while network.role(1) != Role::Leader {
             network.run(TICK_NS as f64 / 1e9);
             assert!(network.now <= 16_100_000_000, "not served by 16.1 s");
         }
         eprintln!("measured: served at {} ns", network.now);
         // It serves the time it had been following, not its own 5,000 s epoch.
-        assert!((network.time(1) - master_time(network.now)).abs() < 200);
+        assert!((network.time(1) - leader_time(network.now)).abs() < 200);
 
-        // And the old master, returning, takes the role back.
+        // And the old leader, returning, takes the role back.
         network.running[0] = true;
         network.run(12.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
     }
 
@@ -9879,10 +9883,10 @@ mod tests {
             }
             assert!(network.clocks[1].status().locked(), "{count} clocks");
             network.running[0] = false;
-            while network.role(1) != Role::Master {
+            while network.role(1) != Role::Leader {
                 network.run(TICK_NS as f64 / 1e9);
                 if count == 3 {
-                    assert_ne!(network.role(2), Role::Master);
+                    assert_ne!(network.role(2), Role::Leader);
                 }
             }
             let served = network.now - TICK_NS;
@@ -9899,7 +9903,7 @@ mod tests {
                 &format!("{count} clocks"),
             );
             network.run(20.0);
-            assert_eq!(masters(&network), 1, "{count} clocks");
+            assert_eq!(leaders(&network), 1, "{count} clocks");
             if count == 3 {
                 assert_eq!(network.role(2), Role::Follower);
                 assert_eq!(network.clocks[2].status().generation, 0);
@@ -9911,7 +9915,7 @@ mod tests {
     fn a_serving_clock_announces_a_new_priority1_at_the_next_poll() {
         let mut network = Network::new(vec![clock(1, true, COMPUTER_PRIORITY1, 1_000)]);
         network.run(8.5);
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         // Mid-interval: the last Announce went less than a second ago.
         let now = network.now;
         network.clocks[0].set_priority1(2, now);
@@ -9936,7 +9940,7 @@ mod tests {
     }
 
     #[test]
-    fn a_follower_pinned_above_its_master_takes_over_carrying_its_time() {
+    fn a_follower_pinned_above_its_leader_takes_over_carrying_its_time() {
         // Two computers by quality: the lower identity leads.
         let mut network = Network::new(vec![
             clock(1, true, COMPUTER_PRIORITY1, 1_000),
@@ -9945,21 +9949,21 @@ mod tests {
         network.run(20.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         let generation = network.clocks[0].status().generation;
 
         let now = network.now;
         network.clocks[1].set_priority1(2, now);
         // Locked and done listening: it leads at the next poll, without
-        // waiting out the old master it now outranks.
+        // waiting out the old leader it now outranks.
         let jump_1 = run_watching(&mut network, 1, 0.1);
-        assert_eq!(network.role(1), Role::Master);
+        assert_eq!(network.role(1), Role::Leader);
         assert!(all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true }));
         let jump_0 = run_watching(&mut network, 0, 15.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
         assert!(
             jump_0.abs() < 1_000 && jump_1.abs() < 1_000,
@@ -9980,26 +9984,26 @@ mod tests {
         network.run(20.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         let generations = [0, 1].map(|i| network.clocks[i].status().generation);
         let now = network.now;
         // Behind the other now, whatever the identities.
         network.clocks[0].set_priority1(251, now);
-        // The follower hears its master announce worse than itself and,
+        // The follower hears its leader announce worse than itself and,
         // locked, takes over at once carrying the time on; the old leader
         // yields once that clock's Announces qualify.
         let (jumps, took_over_ms, both_ms) = run_handing_over(&mut network, 1, 30.0);
         let took_over_ms = took_over_ms.expect("it took over");
         // Measured: taken over at the second worse Announce, 1 s after
         // the change (one stray worse Announce changes nothing, SMPTE ER
-        // 1009 5.11), two masters for 1.0 s (until the old leader's
+        // 1009 5.11), two leaders for 1.0 s (until the old leader's
         // qualification of the new one).
         assert!(took_over_ms <= 1_100, "taken over after {took_over_ms} ms");
-        assert!(both_ms <= 1_500, "two masters for {both_ms} ms");
+        assert!(both_ms <= 1_500, "two leaders for {both_ms} ms");
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
         assert!(all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true }));
         assert!(jumps.iter().all(|j| j.abs() < 1_000), "{jumps:?}");
@@ -10024,18 +10028,18 @@ mod tests {
             ran += 0.05;
             assert!(ran < 20.0, "never followed");
         }
-        assert_eq!(network.role(0), Role::Master);
+        assert_eq!(network.role(0), Role::Leader);
         let now = network.now;
         network.clocks[0].set_priority1(251, now);
         let (jumps, took_over_ms, both_ms) = run_handing_over(&mut network, 1, 40.0);
         let took_over_ms = took_over_ms.expect("it took over");
         // Measured: taken over 830 ms after the change (once locked), two
-        // masters for 1.0 s.
+        // leaders for 1.0 s.
         assert!(took_over_ms <= 3_000, "taken over after {took_over_ms} ms");
-        assert!(both_ms <= 1_500, "two masters for {both_ms} ms");
+        assert!(both_ms <= 1_500, "two leaders for {both_ms} ms");
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Follower, Role::Master)
+            (Role::Follower, Role::Leader)
         );
         // It went on following until locked, then carried the time on: the
         // old leader, and so everything that followed it, never stepped.
@@ -10058,7 +10062,7 @@ mod tests {
         ]);
         network.run(20.0);
         let roles = |n: &Network| (0..4).map(|i| n.role(i)).collect::<Vec<_>>();
-        use Role::{Follower as F, Master as M};
+        use Role::{Follower as F, Leader as M};
         assert_eq!(roles(&network), [F, F, F, M]);
         // The primary goes: the backup leads, carrying its time.
         network.running[3] = false;
@@ -10115,7 +10119,7 @@ mod tests {
         let (jumps, ..) = run_handing_over(&mut network, 0, 30.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         assert!(jumps.iter().all(|j| j.abs() < 1_000), "{jumps:?}");
         assert_eq!(network.clocks[0].status().generation, 0);
@@ -10134,8 +10138,8 @@ mod tests {
             network.run(0.001);
         }
         let (jumps, ..) = run_handing_over(&mut network, 0, 30.0);
-        let masters = (0..2).filter(|&i| network.role(i) == Role::Master).count();
-        assert_eq!(masters, 1, "{:?}", (network.role(0), network.role(1)));
+        let leaders = (0..2).filter(|&i| network.role(i) == Role::Leader).count();
+        assert_eq!(leaders, 1, "{:?}", (network.role(0), network.role(1)));
         assert!(jumps.iter().all(|j| j.abs() < 1_000), "{jumps:?}");
         assert!((network.time(0) - network.time(1)).abs() < 1_000);
         assert_eq!(
@@ -10160,20 +10164,20 @@ mod tests {
         network.run(15.0);
         assert_eq!(
             (network.role(0), network.role(1)),
-            (Role::Master, Role::Follower)
+            (Role::Leader, Role::Follower)
         );
         assert!(announced_priority1(&network, 0, 2).is_empty());
     }
 
     /// A follow-only clock, compared with the follower published in
     /// 0.1.0-alpha.4 (main at 25ec4fb, tested on hardware). The comments
-    /// give the figure the review measured on that commit, with a master
+    /// give the figure the review measured on that commit, with a leader
     /// sending Sync every 0.125 s. Anything that changes these changes
     /// what a follow-only user sees.
     mod against_alpha4 {
         use super::*;
 
-        /// A master (clock 1, priority 100) whose Announces say log `log`
+        /// A leader (clock 1, priority 100) whose Announces say log `log`
         /// and are delivered with `gaps` between them (in Announces sent,
         /// one a second), and a follow-only clock 2 that
         /// follows it from the start.
@@ -10188,7 +10192,7 @@ mod tests {
         }
 
         /// Runs `seconds` and returns how many times clock 2 lost its
-        /// master and how long it gave no time after it first locked.
+        /// leader and how long it gave no time after it first locked.
         fn watch(network: &mut Network, seconds: i64) -> (usize, i64) {
             let mut cursor = 0;
             network.clocks[1].events(&mut cursor);
@@ -10204,14 +10208,14 @@ mod tests {
                 lost += network.clocks[1]
                     .events(&mut cursor)
                     .iter()
-                    .filter(|t| matches!(t.event, PtpEvent::MasterLost { .. }))
+                    .filter(|t| matches!(t.event, PtpEvent::LeaderLost { .. }))
                     .count();
             }
             (lost, unlocked_ns)
         }
 
         #[test]
-        fn a_master_is_lost_four_intervals_after_its_last_announce_and_at_least_6_s() {
+        fn a_leader_is_lost_four_intervals_after_its_last_announce_and_at_least_6_s() {
             // alpha.4: 6.0 s at 0.25 s and 1 s, 8.0 s at 2 s, 16.0 s at 4 s.
             // Now up to one interval (as held: 1 s for log -2) more, the
             // time-out's random part (IEEE 1588-2019 9.2.6.12).
@@ -10227,7 +10231,7 @@ mod tests {
                 let last = script[9].0;
                 let mut alone = Alone::new(clock(2, false, 128, 5_000), script);
                 alone.run_until(last + 30 * S);
-                let gone = |e: &PtpEvent| matches!(e, PtpEvent::MasterLost { .. });
+                let gone = |e: &PtpEvent| matches!(e, PtpEvent::LeaderLost { .. });
                 let case = format!("every {interval_ns} ns");
                 let lost = alone.first(0, gone).expect("lost") - last;
                 eprintln!("measured: {case}: lost {lost} ns after the last Announce");
@@ -10254,7 +10258,7 @@ mod tests {
         }
 
         #[test]
-        fn a_master_that_says_1_s_and_sends_less_often_is_kept() {
+        fn a_leader_that_says_1_s_and_sends_less_often_is_kept() {
             // alpha.4, sending every 4 s: 0 drops in 600 s. Every 8 s and
             // 16 s (not measured on alpha.4, which dropped them in each
             // gap): it was dropped once, at the first gap, when it was
@@ -10281,7 +10285,7 @@ mod tests {
         }
 
         #[test]
-        fn a_better_master_is_followed_once_it_qualifies() {
+        fn a_better_leader_is_followed_once_it_qualifies() {
             // alpha.4: A stops as B (better) appears; B was followed on its
             // first Announce. Now B must qualify first (two Announces in
             // its window), so that a better identity heard once unseats
@@ -10444,15 +10448,15 @@ mod tests {
 
         const S: i64 = 1_000_000_000;
 
-        /// A master (priority1 100) and a follow-only clock, writing
-        /// minorVersionPTP `master_minor` and `follower_minor`.
-        fn pair(master_minor: u8, follower_minor: u8) -> Network {
-            let mut master = config(1, true, 100);
-            master.ptp_minor_version = master_minor;
+        /// A leader (priority1 100) and a follow-only clock, writing
+        /// minorVersionPTP `leader_minor` and `follower_minor`.
+        fn pair(leader_minor: u8, follower_minor: u8) -> Network {
+            let mut leader = config(1, true, 100);
+            leader.ptp_minor_version = leader_minor;
             let mut follower = config(2, false, 128);
             follower.ptp_minor_version = follower_minor;
             Network::new(vec![
-                OrdinaryClock::new(master, ClockModel::fixed(0, 1_000 * S)),
+                OrdinaryClock::new(leader, ClockModel::fixed(0, 1_000 * S)),
                 OrdinaryClock::new(follower, ClockModel::fixed(0, 0)),
             ])
         }
@@ -10514,7 +10518,7 @@ mod tests {
                 assert_eq!(bytes[32], control, "{what}");
                 // flagField (13.3.2.8, Table 37): octet 0 bit 7 (the 2008
                 // security bit, now reserved), the profile-specific bits
-                // 5 and 6 and alternateMasterFlag are FALSE; only
+                // 5 and 6 and alternateTimeTransmitterFlag are FALSE; only
                 // twoStepFlag (Sync) and unicastFlag are ever set there.
                 // Octet 1 is for Announce only, and of it
                 // synchronizationUncertain (bit 6, new in 2019, optional
@@ -10619,14 +10623,14 @@ mod tests {
                 network.run(20.0);
                 assert_eq!(
                     (network.role(0), network.role(1), network.role(2)),
-                    (Role::Master, Role::Follower, Role::Follower),
+                    (Role::Leader, Role::Follower, Role::Follower),
                     "{what}"
                 );
                 for index in [1, 2] {
                     let status = network.clocks[index].status();
                     assert!(status.locked(), "{what}: clock {index}");
                     assert_eq!(status.grandmaster(), Some(identity(1).clock), "{what}");
-                    assert_eq!(status.master_minor_version, Some(first), "{what}");
+                    assert_eq!(status.leader_minor_version, Some(first), "{what}");
                 }
                 assert!((network.time(1) - network.time(0)).abs() < 1_000, "{what}");
                 assert!((network.time(2) - network.time(0)).abs() < 1_000, "{what}");
@@ -10634,17 +10638,17 @@ mod tests {
                 // the time on, and the follower follows it at its version.
                 let (before, stopped) = (network.time(2), network.now);
                 network.running[0] = false;
-                while network.role(1) != Role::Master {
+                while network.role(1) != Role::Leader {
                     network.run(TICK_NS as f64 / 1e9);
                     assert!(network.now - stopped < 120 * S, "{what}: never served");
                 }
                 network.run(10.0);
-                assert_eq!(network.role(1), Role::Master, "{what}");
+                assert_eq!(network.role(1), Role::Leader, "{what}");
                 let status = network.clocks[2].status();
                 assert_eq!(status.role, Role::Follower, "{what}");
                 assert!(status.locked(), "{what}");
                 assert_eq!(status.grandmaster(), Some(identity(2).clock), "{what}");
-                assert_eq!(status.master_minor_version, Some(second), "{what}");
+                assert_eq!(status.leader_minor_version, Some(second), "{what}");
                 let carried = network.time(2) - before - (network.now - stopped);
                 assert!(carried.abs() < 1_000_000, "{what}: stepped {carried} ns");
                 assert!((network.time(2) - network.time(1)).abs() < 1_000, "{what}");
@@ -10680,35 +10684,35 @@ mod tests {
                     .push(OrdinaryClock::new(better, ClockModel::fixed(0, 7_000 * S)));
                 network.running.push(false);
                 network.run(20.0);
-                assert_eq!(network.role(0), Role::Master, "{what}");
+                assert_eq!(network.role(0), Role::Leader, "{what}");
                 network.running[3] = true;
                 network.run(30.0);
-                assert_eq!(network.role(3), Role::Master, "{what}");
+                assert_eq!(network.role(3), Role::Leader, "{what}");
                 for (index, clock) in network.clocks.iter().take(3).enumerate() {
                     let status = clock.status();
                     assert_eq!(status.role, Role::Follower, "{what}: clock {index}");
                     assert!(status.locked(), "{what}: clock {index}");
                     assert_eq!(status.grandmaster(), Some(identity(9).clock), "{what}");
-                    assert_eq!(status.master_minor_version, Some(joiner), "{what}");
+                    assert_eq!(status.leader_minor_version, Some(joiner), "{what}");
                 }
             }
         }
 
         #[test]
         fn clocks_of_either_minor_version_follow_each_other() {
-            for (master, follower) in [(1, 0), (0, 1)] {
-                let mut network = pair(master, follower);
+            for (leader, follower) in [(1, 0), (0, 1)] {
+                let mut network = pair(leader, follower);
                 network.run(10.0);
                 let status = network.clocks[1].status();
                 assert_eq!(status.role, Role::Follower);
-                assert!(status.locked(), "master {master}, follower {follower}");
-                assert_eq!(status.master_minor_version, Some(master));
+                assert!(status.locked(), "leader {leader}, follower {follower}");
+                assert_eq!(status.leader_minor_version, Some(leader));
             }
         }
 
         #[test]
         fn any_minor_version_of_ptp_2_is_accepted_and_other_versions_are_not() {
-            // The first master is followed once qualified (IEEE 1588-2019
+            // The first leader is followed once qualified (IEEE 1588-2019
             // 9.3.2.5): two Announces with distinct sequenceIds.
             for (octet, followed) in [
                 (0x02, true),
@@ -10733,7 +10737,7 @@ mod tests {
                     "octet 1 = {octet:#04x}"
                 );
                 let minor = followed.then_some(octet >> 4);
-                assert_eq!(status.master_minor_version, minor, "{octet:#04x}");
+                assert_eq!(status.leader_minor_version, minor, "{octet:#04x}");
             }
         }
     }
@@ -10757,7 +10761,7 @@ mod tests {
             network.run(20.0);
             assert_eq!(
                 (network.role(0), network.role(1)),
-                (Role::Master, Role::Follower)
+                (Role::Leader, Role::Follower)
             );
             assert!(network.clocks[1].status().locked());
             network
@@ -10809,7 +10813,7 @@ mod tests {
         }
 
         #[test]
-        fn one_stray_worse_announce_from_the_master_changes_nothing() {
+        fn one_stray_worse_announce_from_the_leader_changes_nothing() {
             let mut network = leader_and_follower();
             deliver_to(&mut network, 1, &worse_from_leader(0x7000));
             network.run(5.0);
@@ -10820,7 +10824,7 @@ mod tests {
             deliver_to(&mut network, 1, &worse_from_leader(0x7100));
             network.run(5.0);
             assert!(!served(&network, 1));
-            // A better Announce from the master between two worse ones
+            // A better Announce from the leader between two worse ones
             // starts the count again.
             deliver_to(&mut network, 1, &worse_from_leader(0x7200));
             network.run(1.1);
@@ -10832,12 +10836,12 @@ mod tests {
         }
 
         #[test]
-        fn two_worse_announces_in_a_row_from_the_master_hand_over_carrying_the_time() {
+        fn two_worse_announces_in_a_row_from_the_leader_hand_over_carrying_the_time() {
             let mut network = leader_and_follower();
             deliver_to(&mut network, 1, &worse_from_leader(0x7000));
             assert_eq!(network.role(1), Role::Follower);
             deliver_to(&mut network, 1, &worse_from_leader(0x7001));
-            assert_eq!(network.role(1), Role::Master);
+            assert_eq!(network.role(1), Role::Leader);
             assert!(
                 all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true })
             );
@@ -10856,7 +10860,7 @@ mod tests {
             for steps in [0u16, 1, 5] {
                 let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
                 network.run(7.0);
-                assert_eq!(network.role(0), Role::Master);
+                assert_eq!(network.role(0), Role::Leader);
                 let relay = PortIdentity {
                     clock: foreign_identity(9),
                     port: 1,
@@ -10875,7 +10879,7 @@ mod tests {
                     );
                     network.run(1.0);
                 }
-                assert_eq!(network.role(0), Role::Master, "steps {steps}");
+                assert_eq!(network.role(0), Role::Leader, "steps {steps}");
                 assert!(network.clocks[0].status().serving());
             }
         }
@@ -10920,7 +10924,7 @@ mod tests {
                         let own = clock.identity().clock;
                         let status = clock.follower.status();
                         assert_ne!(
-                            status.master.map(|m| m.clock),
+                            status.leader.map(|m| m.clock),
                             Some(own),
                             "{world} {at} {i}"
                         );
@@ -10967,7 +10971,7 @@ mod tests {
                     network.run(draw(10) as f64 / 10.0);
                     check(&network, &format!("step {step}"));
                     followed_a_forgery += u32::from(network.clocks.iter().any(|c| {
-                        c.follower.status().master.is_some_and(|m| {
+                        c.follower.status().leader.is_some_and(|m| {
                             network.clocks.iter().all(|other| other.identity() != m)
                         })
                     }));
@@ -10975,11 +10979,11 @@ mod tests {
                 // Quiet: every hold and time-out ends, then one leads.
                 network.run(200.0);
                 check(&network, "after");
-                assert_eq!(masters(&network), 1, "world {world}: {election:?}");
-                let leader = usize::from(network.role(1) == Role::Master);
+                assert_eq!(leaders(&network), 1, "world {world}: {election:?}");
+                let leader = usize::from(network.role(1) == Role::Leader);
                 assert_eq!(network.role(1 - leader), Role::Follower, "world {world}");
                 assert_eq!(
-                    network.clocks[1 - leader].follower.status().master,
+                    network.clocks[1 - leader].follower.status().leader,
                     Some(network.clocks[leader].identity()),
                     "world {world}"
                 );
@@ -10989,7 +10993,7 @@ mod tests {
         }
 
         /// IEEE 1588-2019 9.3.3, as written (`ptp.two-worse-announces`
-        /// off): the first worse Announce from the master is a state
+        /// off): the first worse Announce from the leader is a state
         /// decision, and the follower takes over at once, carrying the
         /// time on.
         #[test]
@@ -11004,7 +11008,7 @@ mod tests {
             assert_eq!(network.role(1), Role::Follower);
             assert!(network.clocks[1].status().locked());
             deliver_to(&mut network, 1, &worse_from_leader(0x7000));
-            assert_eq!(network.role(1), Role::Master);
+            assert_eq!(network.role(1), Role::Leader);
             assert!(
                 all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true })
             );
@@ -11016,7 +11020,7 @@ mod tests {
             ]);
             network.run(20.0);
             deliver_to(&mut network, 1, &worse_from_leader(0x7000));
-            assert_eq!(network.role(1), Role::Master);
+            assert_eq!(network.role(1), Role::Leader);
         }
 
         #[test]
@@ -11025,7 +11029,7 @@ mod tests {
             network.clocks[0].set_allowed_grandmasters(allow(&[]), 0);
             network.run(7.0);
             // Its own identity counts as listed: it serves.
-            assert_eq!(network.role(0), Role::Master);
+            assert_eq!(network.role(0), Role::Leader);
             let stranger = foreign_identity(9);
             let mut sequence = 0;
             let mut announce_for = |network: &mut Network, seconds: u16| {
@@ -11037,7 +11041,7 @@ mod tests {
                 }
             };
             announce_for(&mut network, 30);
-            assert_eq!(network.role(0), Role::Master);
+            assert_eq!(network.role(0), Role::Leader);
             assert_eq!(refused_said(&network.clocks[0], stranger), 1);
             let status = network.clocks[0].status();
             let shown: Vec<RefusedGrandmaster> = status
@@ -11068,7 +11072,7 @@ mod tests {
             let mut network = Network::new(vec![clock(1, true, 200, 1_000)]);
             network.clocks[0].set_allowed_grandmasters(allow(&[foreign_identity(9)]), 0);
             network.run(7.0);
-            assert_eq!(network.role(0), Role::Master);
+            assert_eq!(network.role(0), Role::Leader);
             for sequence in 1..=2 {
                 let now = network.now;
                 network.clocks[0].handle_message(&foreign_announce(9, 100, sequence), now);
@@ -11100,7 +11104,7 @@ mod tests {
                 .filter(|e| matches!(e, PtpEvent::GrandmasterRefused { .. }))
                 .count();
             assert!(said <= REFUSED_SAID_PER_MINUTE, "{said}");
-            assert_eq!(network.role(0), Role::Master);
+            assert_eq!(network.role(0), Role::Leader);
         }
 
         #[test]
@@ -11134,15 +11138,15 @@ mod tests {
         }
 
         #[test]
-        fn a_followed_master_no_longer_listed_is_left_carrying_its_time() {
+        fn a_followed_leader_no_longer_listed_is_left_carrying_its_time() {
             let mut network = leader_and_follower();
             let generation = network.clocks[1].status().generation;
             let now = network.now;
             network.clocks[1].set_allowed_grandmasters(allow(&[]), now);
-            assert_eq!(network.role(1), Role::Master);
+            assert_eq!(network.role(1), Role::Leader);
             let jump = run_watching(&mut network, 1, 10.0);
             assert!(jump.abs() < 1_000, "{jump}");
-            assert_eq!(network.role(1), Role::Master);
+            assert_eq!(network.role(1), Role::Leader);
             assert!(
                 all_events(&network.clocks[1]).contains(&PtpEvent::Serving { carried_on: true })
             );
@@ -11151,13 +11155,13 @@ mod tests {
         }
 
         #[test]
-        fn a_master_naming_an_unlisted_grandmaster_twice_in_a_row_is_left() {
+        fn a_leader_naming_an_unlisted_grandmaster_twice_in_a_row_is_left() {
             let mut network = leader_and_follower();
             let now = network.now;
             network.clocks[1].set_allowed_grandmasters(allow(&[identity(1).clock]), now);
             assert_eq!(network.role(1), Role::Follower);
             let stranger = foreign_identity(9);
-            // One, then the master's own: nothing changes.
+            // One, then the leader's own: nothing changes.
             deliver_to(
                 &mut network,
                 1,
@@ -11175,8 +11179,8 @@ mod tests {
                 );
             }
             let status = network.clocks[1].status();
-            assert_eq!(status.follower.master, None);
-            assert_ne!(status.role, Role::Master);
+            assert_eq!(status.follower.leader, None);
+            assert_ne!(status.role, Role::Leader);
             // Held back from serving: the listed grandmaster that port
             // announced may still be there.
             assert_eq!(status.not_serving, Some(NotServing::HeardBetterClock));
@@ -11295,11 +11299,11 @@ mod tests {
         }
 
         #[test]
-        fn announces_of_the_master_not_acted_on_are_counted_too() {
+        fn announces_of_the_leader_not_acted_on_are_counted_too() {
             let mut network = leader_and_follower();
-            let before = network.clocks[1].status().master_announces;
+            let before = network.clocks[1].status().leader_announces;
             deliver_to(&mut network, 1, &worse_from_leader(0x7000));
-            assert_eq!(network.clocks[1].status().master_announces, before + 1);
+            assert_eq!(network.clocks[1].status().leader_announces, before + 1);
         }
 
         #[test]
@@ -11339,25 +11343,25 @@ mod tests {
         }
 
         #[test]
-        fn the_counters_say_what_the_master_sends_and_what_it_leaves_unanswered() {
+        fn the_counters_say_what_the_leader_sends_and_what_it_leaves_unanswered() {
             let mut network = leader_and_follower();
             let before = network.clocks[1].status();
             assert!(before.delay_reqs_sent >= 10, "{}", before.delay_reqs_sent);
             assert_eq!(before.delay_resps_missing, 0);
-            assert_eq!(before.master_sync_log_interval, Some(SYNC_LOG_INTERVAL));
+            assert_eq!(before.leader_sync_log_interval, Some(SYNC_LOG_INTERVAL));
             assert_eq!(
-                before.master_announce_log_interval,
+                before.leader_announce_log_interval,
                 Some(network.clocks[0].announce_log_interval())
             );
             network.run(10.0);
             let after = network.clocks[1].status();
             // 8 Syncs a second and one Announce, as stated.
-            let syncs = after.master_syncs - before.master_syncs;
-            let announces = after.master_announces - before.master_announces;
+            let syncs = after.leader_syncs - before.leader_syncs;
+            let announces = after.leader_announces - before.leader_announces;
             assert!((79..=81).contains(&syncs), "{syncs}");
             assert!((9..=11).contains(&announces), "{announces}");
             assert_eq!(after.delay_resps_missing, 0);
-            // The master stops answering.
+            // The leader stops answering.
             network.no_delay_resp.push(0);
             network.run(10.0);
             let unanswered = network.clocks[1].status();
@@ -11368,10 +11372,10 @@ mod tests {
                 missing + 1 >= sent && missing <= sent,
                 "{missing} of {sent}"
             );
-            // A clock serving states no master's intervals.
+            // A clock serving states no leader's intervals.
             let leader = network.clocks[0].status();
-            assert_eq!(leader.master_sync_log_interval, None);
-            assert_eq!(leader.master_announce_log_interval, None);
+            assert_eq!(leader.leader_sync_log_interval, None);
+            assert_eq!(leader.leader_announce_log_interval, None);
         }
     }
 }
@@ -11591,7 +11595,7 @@ mod sleep_tests {
         let generation = sim.clocks[1].status().generation;
         sim.sleep(1, SLEPT, Some(SLEPT));
 
-        // At once: not locked, no time, master kept, generation unchanged.
+        // At once: not locked, no time, leader kept, generation unchanged.
         let status = sim.clocks[1].status();
         assert_eq!(sim.clocks[1].clock(), None);
         assert!(!status.locked());
@@ -11814,7 +11818,7 @@ mod sleep_tests {
                 .collect();
             assert_eq!(
                 roles,
-                [Role::Master, Role::Follower, Role::Follower],
+                [Role::Leader, Role::Follower, Role::Follower],
                 "{error}"
             );
             assert!(sim.clocks[2].status().locked());

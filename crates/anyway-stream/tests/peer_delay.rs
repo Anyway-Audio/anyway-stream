@@ -73,8 +73,8 @@ fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 
 /// Two clocks on P2P ports in one process: the follower locks with the
 /// link delay as its path delay (11.4.2 f), both measure the link and
-/// answer each other (11.4.1: whether master or slave), no Delay_Req goes,
-/// and the follower gives the master's time.
+/// answer each other (11.4.1: whether leader or follower), no Delay_Req goes,
+/// and the follower gives the leader's time.
 #[test]
 #[ignore = "two clocks serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
 fn two_clocks_on_p2p_ports_lock_on_loopback() {
@@ -91,15 +91,15 @@ fn two_clocks_on_p2p_ports_lock_on_loopback() {
         PtpService::start_for_test(Ipv4Addr::LOCALHOST, config, network)
             .expect("a test clock starts on loopback")
     };
-    let master = start(p2p(PtpConfig::prefer(DOMAIN, 100), 0x10));
+    let leader = start(p2p(PtpConfig::prefer(DOMAIN, 100), 0x10));
     let follower = start(p2p(PtpConfig::follow(DOMAIN), 0xe0));
     assert!(
         until(Duration::from_secs(20), || follower.clock().is_some()),
         "the follower locks within 20 s: {:?}",
         follower.status().peer_delay
     );
-    assert_eq!(master.status().role, Role::Master);
-    for (name, service, peer) in [("master", &master, 0xe0), ("follower", &follower, 0x10)] {
+    assert_eq!(leader.status().role, Role::Leader);
+    for (name, service, peer) in [("leader", &leader, 0xe0), ("follower", &follower, 0x10)] {
         let status = service.status();
         let peer_delay = status.peer_delay;
         eprintln!("{name}: {peer_delay:?}");
@@ -123,8 +123,8 @@ fn two_clocks_on_p2p_ports_lock_on_loopback() {
     assert!((0..1_000_000).contains(&path), "{path}");
     // One process, one local clock: the two times compared at one instant.
     let now = local_now_ns();
-    let offset = follower.clock().unwrap().ptp_ns(now) - master.clock().unwrap().ptp_ns(now);
-    eprintln!("follower - master: {offset} ns, path delay {path} ns");
+    let offset = follower.clock().unwrap().ptp_ns(now) - leader.clock().unwrap().ptp_ns(now);
+    eprintln!("follower - leader: {offset} ns, path delay {path} ns");
     assert!(offset.abs() < 500_000, "{offset} ns");
 }
 
@@ -331,7 +331,7 @@ fn ptp4l_serving_and_this_clock_following_measure_each_other() {
 }
 
 /// This clock serving on a P2P port, `ptp4l -P -s` following: ptp4l
-/// takes it as master (SLAVE or UNCALIBRATED; with free_running it never
+/// takes it as leader (TIME_RECEIVER or UNCALIBRATED; with free_running it never
 /// steps the clock to the 37 s apart the two timescales are) with a link
 /// delay measured from this clock's answers; this clock measures ptp4l's.
 #[test]
@@ -345,7 +345,7 @@ fn this_clock_serving_and_ptp4l_following_measure_each_other() {
     let ours = start_ours(config);
     assert!(
         until(Duration::from_secs(15), || ours.status().role
-            == Role::Master),
+            == Role::Leader),
         "serves within 15 s"
     );
     let ptp4l = Ptp4l::start("following", &["-s"]);

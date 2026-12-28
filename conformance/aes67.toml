@@ -1182,7 +1182,7 @@ level = "may"
 feature = "Other profiles than the default and the media ones"
 answer = "yes"
 value = "SMPTE ST 2059-2, following only"
-evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
+evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_leader_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
 
 [[section]]
 clause = "G.3.11.1"
@@ -1324,7 +1324,7 @@ feature = "announceReceiptTimeout 3 by default"
 answer = "no"
 strict = "yes"
 evidence = [
-  "test:under_the_annex_a_defaults_a_master_is_lost_three_stated_intervals_after",
+  "test:under_the_annex_a_defaults_a_leader_is_lost_three_stated_intervals_after",
   "test:the_annex_a_defaults_profile_states_its_values",
 ]
 departures = ["aes67.announce-timeout"]
@@ -1338,7 +1338,7 @@ value = "no wider"
 evidence = [
   "test:port_intervals_are_taken_within_their_profiles_ranges",
   "test:port_intervals_apply_under_the_aes67_and_ieee_1588_default_profiles",
-  "test:a_configured_receipt_timeout_sets_when_the_master_is_lost",
+  "test:a_configured_receipt_timeout_sets_when_the_leader_is_lost",
 ]
 
 [[section.statement]]
@@ -1500,7 +1500,7 @@ id = "A.2.2-35"
 level = "information"
 feature = "clockClass 255, for a clock that only follows"
 answer = "yes"
-evidence = ["test:a_slave_only_clock_reports_class_255_and_never_announces"]
+evidence = ["test:a_follow_only_clock_reports_class_255_and_never_announces"]
 
 [[section]]
 clause = "G.3.11.4"
@@ -1512,7 +1512,7 @@ id = "A.2.3-1"
 level = "may"
 feature = "Options of IEEE 1588-2008 clause 17"
 answer = "yes"
-value = "unicast discovery (17.5; 17.4 in the 2019 edition): `--ptp-unicast-master`"
+value = "unicast discovery (17.5; 17.4 in the 2019 edition): `--ptp-unicast-leader`"
 evidence = ["test:the_better_of_two_is_followed_and_the_other_takes_over"]
 note = "For a network that passes no multicast"
 
@@ -1536,7 +1536,7 @@ evidence = [
   "test:a_clock_on_the_groups_sends_and_decides_as_before",
   "code:crates/anyway-stream/src/ptp_unicast.rs",
 ]
-note = "Without `--ptp-unicast-master` or `--ptp-unicast-serve` nothing changes on the wire"
+note = "Without `--ptp-unicast-leader` or `--ptp-unicast-serve` nothing changes on the wire"
 
 [[section.statement]]
 id = "A.2.3-4"
@@ -1555,7 +1555,7 @@ note = "Data sets are read; nothing can be set but by a NULL_MANAGEMENT, which c
 [[section.statement]]
 id = "A.2.3-5"
 level = "shall"
-feature = "The best master clock algorithm is that of IEEE 1588-2008 9.3.2"
+feature = "The best timeTransmitter clock algorithm is that of IEEE 1588-2008 9.3.2"
 answer = "partial"
 strict = "yes"
 evidence = [
@@ -1563,11 +1563,11 @@ evidence = [
   "test:figure_34_two_grandmasters_each_step_decides_in_order",
   "test:figure_35_steps_removed_more_than_one_apart",
   "test:an_announce_naming_this_clock_as_grandmaster_never_unseats_it",
-  "test:under_the_standard_election_a_master_not_chosen_leaves_no_record",
-  "test:under_the_standard_election_a_clock_serves_when_its_master_is_lost",
+  "test:under_the_standard_election_a_leader_not_chosen_leaves_no_record",
+  "test:under_the_standard_election_a_clock_serves_when_its_leader_is_lost",
 ]
 departures = ["ptp.foreign-window-floor", "ptp.follow-then-take-over", "ptp.serve-hold", "ptp.two-worse-announces", "ptp.sync-required", "ptp.records-kept", "ptp.stated-interval"]
-note = "Clocks are compared as 9.3.2 and 9.3.4 say in every mode. As delivered the departures are in which masters are kept and for how long, and in when this clock acts on the result (9.3.3). Under strict none of them is left; what a clock of class 1 to 127 would need is in [ptp.md](ptp.md), 9.3.3-a"
+note = "Clocks are compared as 9.3.2 and 9.3.4 say in every mode. As delivered the departures are in which leaders are kept and for how long, and in when this clock acts on the result (9.3.3). Under strict none of them is left; what a clock of class 1 to 127 would need is in [ptp.md](ptp.md), 9.3.3-a"
 
 [[section.statement]]
 id = "A.2.3-6"

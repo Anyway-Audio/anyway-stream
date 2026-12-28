@@ -312,6 +312,15 @@ impl Fields {
         }
     }
 
+    /// `new` when a value came under it, else `old`: for a key renamed.
+    pub fn either<'a>(&self, new: &'a str, old: &'a str) -> &'a str {
+        if self.items.iter().any(|(key, _)| key == new) {
+            new
+        } else {
+            old
+        }
+    }
+
     pub fn flag(&mut self, key: &str) -> Result<bool> {
         match self.required(key)?.as_str() {
             "0" => Ok(false),

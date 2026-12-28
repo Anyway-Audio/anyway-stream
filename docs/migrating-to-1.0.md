@@ -281,14 +281,14 @@ need a look. Each is described in the CHANGELOG.
 
 ### D4. beta.5 to beta.6
 
-- **The first PTP master qualifies.** In the default AES67 mode a master
+- **The first PTP leader qualifies.** In the default AES67 mode a leader
   is followed only after two Announces (IEEE 1588-2019 9.3.2.5), the first
   one too, and the Announce receipt time-out has a random part of up to
   one interval: a follower locks about 1 s later than before (2.9 s on
-  loopback, was 1.9 to 2.0 s), and a 1 s master is lost 6 to 7 s after
+  loopback, was 1.9 to 2.0 s), and a 1 s leader is lost 6 to 7 s after
   its last Announce.
 - **A takeover needs two worse Announces.** A clock that may serve takes
-  over from a master that announces worse than it at the second such
+  over from a leader that announces worse than it at the second such
   Announce in a row, not the first: a leader lowered with
   `set_priority1` is taken over about one announce interval later (1.0 s
   simulated, about 2 s under `--aes67-defaults`; was within 5 ms when the
@@ -313,7 +313,7 @@ need a look. Each is described in the CHANGELOG.
   (`PtpConfig::hardware_timestamps`, `--ptp-hardware-timestamps
   auto|off|required`); otherwise software stamps, as before. `off` keeps
   the old behaviour.
-- **A slave-only clock reports clockClass 255** in its data sets and in
+- **A follow-only clock reports clockClass 255** in its data sets and in
   `ClockStatus::quality` (was its configured class, 248). Nothing on the
   wire changes.
 - **PTP management** answers go to the request's UDP port (were port

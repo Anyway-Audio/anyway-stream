@@ -13,7 +13,7 @@ use anyway_stream::conformance::{
 use anyway_stream::ptp_service::{Election, PtpProfile};
 
 /// What `--aes67-defaults` stands for, now deprecated: the three rows of
-/// AES67's Annex A defaults, and the foreign-master window, off.
+/// AES67's Annex A defaults, and the foreign-leader window, off.
 pub(crate) const AES67_DEFAULTS_SPEC: &str = "anyway,aes67.priority1=off,\
     aes67.announce-interval=off,aes67.announce-timeout=off,ptp.foreign-window-floor=off";
 
@@ -556,7 +556,7 @@ mod tests {
 
     /// PTP is strict too when a standard that builds on it is.
     #[test]
-    fn a_better_master_needs_no_syncs_while_ptp_is_strict() {
+    fn a_better_leader_needs_no_syncs_while_ptp_is_strict() {
         for (text, needed) in [
             ("anyway", true),
             ("strict", false),
@@ -621,7 +621,7 @@ mod tests {
         }
     }
 
-    /// The floor on the foreign-master window is IEEE 1588's, and goes with
+    /// The floor on the foreign-leader window is IEEE 1588's, and goes with
     /// `ptp`, not with AES67's Annex A.
     #[test]
     fn the_foreign_window_floor_switches_by_itself() {

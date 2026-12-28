@@ -131,7 +131,7 @@ fn bridge_words(error: BridgeError) -> String {
         | BridgeError::Ptp(text)
         | BridgeError::Send(text)
         | BridgeError::Spawn(text) => text,
-        BridgeError::NoMaster => "no PTP clock on this network, and this machine serves \
+        BridgeError::NoLeader => "no PTP clock on this network, and this machine serves \
                                   none (it serves only on a wired link, and not with \
                                   --no-serve); AES67 receivers need one. Use a wired link, \
                                   or --free-run to send without one"
@@ -648,9 +648,9 @@ mod tests {
             resize((16, 18), true),
             "the card did not grow to 16 in, 18 out within 5 s"
         );
-        let no_master = bridge_words(BridgeError::NoMaster);
-        assert!(no_master.starts_with("no PTP clock on this network, and this machine serves none"));
-        assert!(no_master.contains("--no-serve") && no_master.contains("--free-run"));
+        let no_leader = bridge_words(BridgeError::NoLeader);
+        assert!(no_leader.starts_with("no PTP clock on this network, and this machine serves none"));
+        assert!(no_leader.contains("--no-serve") && no_leader.contains("--free-run"));
         // Not installed: the words name the repository and both commands.
         let words = bridge_words(BridgeError::NotInstalled);
         assert!(words.starts_with("The Anyway Card is not installed."));
