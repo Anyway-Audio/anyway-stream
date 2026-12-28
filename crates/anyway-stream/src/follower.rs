@@ -2172,9 +2172,15 @@ pub(crate) struct SyncMeasurement {
     /// The path delay measured last, if one has been.
     pub path_delay_ns: Option<i64>,
     /// The leader's time by this Sync less the time followed, which many Syncs
-    /// made; `None` unless that is locked and sure of itself.
+    /// made; `None` unless that is locked, sure of itself and made of Syncs that
+    /// scatter by [`STEADY_SCATTER_NS`] at most.
     pub from_followed_ns: Option<i64>,
 }
+
+/// Scatter of the Syncs up to which one of them is judged by the time that all
+/// of them made ([`SyncMeasurement::from_followed_ns`]): 50 µs. False ones that
+/// get into it make it many times that.
+const STEADY_SCATTER_NS: f64 = 50_000.0;
 
 /// Delay_Reqs whose answers are watched for at once: more than are sent
 /// in [`DELAY_RESP_WINDOW_NS`] at the fastest rate asked (8 a second, with
@@ -2379,7 +2385,10 @@ impl Follower {
     /// The last Sync measured since this was last asked, if any.
     pub(crate) fn take_measurement(&mut self) -> Option<SyncMeasurement> {
         let (rx_local_ns, origin_ns) = self.last_measurement.take()?;
-        let followed = self.clock().filter(|_| self.locked() && !self.unsure());
+        // One whose Syncs scatter widely is a line between false ones and true.
+        let sure = self.locked() && !self.unsure();
+        let steady = self.fit.is_some_and(|fit| fit.rms_ns <= STEADY_SCATTER_NS);
+        let followed = self.clock().filter(|_| sure && steady);
         let by_this = self.delay_ns.map(|delay| origin_ns.saturating_add(delay));
         Some(SyncMeasurement {
             rx_local_ns,
@@ -6851,6 +6860,39 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(follower.take_failed_lock(), None);
+    }
+
+    /// What a card's clock is set by beside a forger: a true Sync is told from
+    /// a false one by the time followed, or by nothing, and never the wrong way.
+    #[test]
+    fn a_measurement_says_how_far_it_is_from_the_time_followed() {
+        for (false_ns, every, told) in [
+            (5_000_000_000, 3, true),
+            (-5_000_000_000, 3, true),
+            // These get into the line, so nobody is judged by it.
+            (7_000_000, 3, false),
+            (3_000_000, 2, false),
+            (700_000, 2, false),
+        ] {
+            let mut network = Network::new(port(1));
+            let mut follower = Follower::new(0, port(9));
+            let mut now = locked_at_a_window_start(&mut network, &mut follower);
+            let mut agreed = 0;
+            for n in 1..=300 {
+                follower.take_measurement();
+                let by_ns = if n % every == 0 { false_ns } else { 0 };
+                let origin = network.ptp_at(now) + by_ns;
+                sync_pair(&mut network, &mut follower, origin, now + DELAY_NS);
+                now += 125_000_000;
+                let measured = follower.take_measurement();
+                let from_ns = measured.and_then(|measured| measured.from_followed_ns);
+                if from_ns.is_some_and(|ns| ns.abs() <= 100_000) {
+                    assert_eq!(by_ns, 0, "{false_ns}, {n}: {from_ns:?}");
+                    agreed += 1;
+                }
+            }
+            assert_eq!(agreed >= 150, told, "{false_ns}: {agreed}");
+        }
     }
 
     #[test]
