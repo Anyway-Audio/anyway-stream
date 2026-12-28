@@ -115,6 +115,7 @@ switched on in Dante Controller.
     anyway discover                       # streams announced over SAP or listed by RAVENNA devices
     anyway receive "name" --play          # play a stream on the default output
     anyway receive "name" --wav out.wav   # record a stream, report its health
+    anyway record show --all              # record every stream, each channel a track
     anyway send                           # announce and send a 1 kHz tone
     anyway link call ADDRESS --play       # audio from another site, over a VPN
 
