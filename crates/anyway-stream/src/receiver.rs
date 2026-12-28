@@ -825,12 +825,13 @@ impl Receiver {
 
         // A sender that paused, and goes on with the next timestamp: what it
         // sent before the pause was heard long ago, and is not to be heard
-        // again just before what comes now. (Or a network that stood still
-        // that long: then what was before is past too.)
+        // again just before what comes now, whatever its sequence numbers. (Or a
+        // network that stood still that long: then what was before is past too.)
         if let Some((last_ns, last_timestamp)) = self.last_arrival {
             let sent = i64::from(timestamp.wrapping_sub(last_timestamp) as i32) * 1_000_000_000
                 / i64::from(self.config.sample_rate);
-            if arrival_local_ns - last_ns - sent >= PAUSED_NS && arrival == Arrival::InOrder {
+            let goes_on = matches!(arrival, Arrival::InOrder | Arrival::Restart) && sent >= 0;
+            if goes_on && arrival_local_ns - last_ns - sent >= PAUSED_NS {
                 self.ring.note_resumed(timestamp);
             }
         }
