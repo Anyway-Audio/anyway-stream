@@ -61,14 +61,14 @@ if [ "${1:-}" = --inside ]; then
     in_switch ip link add sw type bridge mcast_snooping 1 mcast_querier 0 mcast_query_interval 12500 $tree
     in_switch ip link set cable master sw
     in_switch ip link set up0 master sw
-    in_switch ip link set up0 type bridge_slave mcast_router 2
+    in_switch bridge link set dev up0 mcast_router 2
     for l in lo cable up0 sw; do in_switch ip link set "$l" up; done
     # Who asks, every 125 s: a bridge on the sender's card.
     in_sender ip link add ask type bridge stp_state 0 mcast_snooping 1 mcast_querier 1 \
         mcast_query_interval 12500 mcast_query_use_ifaddr 1
     in_sender ip addr add 192.0.2.1/24 dev ask
     in_sender ip link set far master ask
-    in_sender ip link set far type bridge_slave mcast_router 2
+    in_sender bridge link set dev far mcast_router 2
     ip addr add 192.0.2.10/24 dev e0
     ip link set e0 up
     # Asked first when the way there is open, or the switch passes on to all.
