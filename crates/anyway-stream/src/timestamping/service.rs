@@ -1403,6 +1403,36 @@ pub(crate) mod tests {
         assert_eq!(hardware.status().steps, before.0);
     }
 
+    /// A leader whose rate jumps is followed all the same: what the gate holds
+    /// back at first does not keep the card from it.
+    #[test]
+    fn a_leader_that_runs_faster_from_now_on_is_followed() {
+        for ppm in [20.0, 100.0, 400.0] {
+            let (hardware, state) = card(1e15, 5e-6, true);
+            let (mut t, mut leader) = (0, 1_000_000_000_000_000_f64);
+            let mut sync = |ppm: f64| {
+                t += 125_000_000;
+                leader += 125_000_000.0 * (1.0 + ppm * 1e-6);
+                if let ArrivalTime::At(local) = arrive(&hardware, &state, t, true, OTHER) {
+                    hardware.measured(SyncMeasurement {
+                        rx_local_ns: local,
+                        origin_ns: leader.round() as i64,
+                        path_delay_ns: Some(0),
+                    });
+                }
+                hardware.status_at(t)
+            };
+            for _ in 0..80 {
+                sync(0.0);
+            }
+            assert!(sync(0.0).held);
+            let after: Vec<bool> = (0..400).map(|_| sync(ppm).held).collect();
+            let since = after.iter().rposition(|held| !held).map_or(0, |n| n + 1);
+            // 0, 24 and 32 without the gate.
+            assert!(since < 50, "{ppm} ppm: {since} Syncs");
+        }
+    }
+
     /// Each step is there to be told, also when several came between two looks.
     #[test]
     fn every_step_is_told_with_where_it_went() {
