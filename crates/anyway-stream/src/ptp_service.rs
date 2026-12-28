@@ -4851,15 +4851,16 @@ mod tests {
             }
         };
         let always = |n| 30_000 + n % 7 * 10_000;
-        let calls: [(&str, Box<dyn Fn(i64) -> i64>); 2] = [
-            ("one in 97 of 0.5 ms", Box::new(now_and_then)),
-            ("30 to 90 us each", Box::new(always)),
+        type Call = Box<dyn Fn(i64) -> i64>;
+        let calls: [(&str, i64, Call); 2] = [
+            ("one in 97 of 0.5 ms", 15_000, Box::new(now_and_then)),
+            ("30 to 90 us each", 40_000, Box::new(always)),
         ];
-        for (name, call) in calls {
+        for (name, most, call) in calls {
             for (t, state, off, said) in followed_through_the_service(400, jitter, call) {
                 if t > 15.0 {
                     assert_eq!(state, LockState::Locked, "{name}: {t} s, {said:?}");
-                    assert!(off.unwrap().abs() < 40_000, "{name}: {t} s: {off:?} ns");
+                    assert!(off.unwrap().abs() < most, "{name}: {t} s: {off:?} ns");
                     assert!(off.unwrap().abs() < said.unwrap() + 5_000, "{name}: {t} s");
                 }
             }
@@ -4885,15 +4886,21 @@ mod tests {
                 }
             };
             let mut short = Vec::new();
+            let mut wrong = Vec::new();
             let looks = followed_through_the_service(240, longer, |_| 2_000);
             for &(t, state, off, said) in &looks {
                 let Some(off) = off.filter(|_| t > 15.0) else {
                     continue;
                 };
+                if state == LockState::Locked && off.abs() > 500_000 {
+                    wrong.push((t, off));
+                }
                 if off.abs() > said.unwrap_or(0) + 20_000 {
                     short.push((t, state, off, said));
                 }
             }
+            // Nor with a lock that is claimed again after it.
+            assert!(wrong.is_empty(), "locked, {by} {both_ways}: {wrong:?}");
             // At the change and at the change back, four Syncs each.
             assert!(
                 short.len() <= 100,

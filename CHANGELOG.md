@@ -16,8 +16,10 @@ under them and stay as written.
 ### Fixed: a PTP clock that said "locked" while its time was wrong
 
 - **The leader's clock is being corrected.** Followed at 185 ppm, our time was
-  0.5 ms off and "locked" throughout. It now says `unsure`, and by how much, from
-  the second to the fourth Sync that shows it (`LockState::Unsure`,
+  0.5 ms off and "locked" throughout. It now says by how much it may be off from the
+  second Sync that shows it, and `unsure` once that is over 50 us and four of them
+  say so, or for a second when they only come late, as a copy over the network
+  makes them too (`LockState::Unsure`,
   `Status::time_error_ns`; `anyway ptp`, `anyway receive`, `anyway ptp sys`), and
   is right again after 4 s, not 14 (simulated, 8 Syncs a second, quiet network).
   Streams go on throughout; the correction goes out at 200 ppm.
@@ -27,6 +29,9 @@ under them and stay as written.
   if only the way back takes longer, the Syncs show that it is right and it stays
   locked. Half of what one direction always takes longer than the other shows in
   no message: it is not in the figure, and the line says so.
+- Where the system stamps no departure (macOS, Windows), a send call that was held
+  up no longer makes the way to the leader look shorter than it is: neither the
+  path delay in use nor what is said of the time goes by it.
 - `anyway ptp --lead-on` announces an accuracy no better than that figure.
 - `LockState` has a new state, so a host that asks for `== LockState::Locked` to
   learn whether there is a time should ask `LockState::has_time`.

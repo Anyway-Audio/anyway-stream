@@ -15,6 +15,11 @@ use std::collections::VecDeque;
 /// 128 a second four Syncs are a queue of 30 ms.
 const IN_A_ROW: usize = 4;
 const ROW_NS: i64 = 350_000_000;
+/// It is said once the last of them is over 50 us off, and late ones only once
+/// they span this, ns: a copy over the network makes them late for as long as it
+/// lasts, and most are over within half a second. How far off the time may be has
+/// them in it at once.
+const LATE_ROW_NS: i64 = 1_000_000_000;
 /// Far is this, ns, or so many times the usual scatter about the line, if that
 /// is more. No queue makes a Sync early, but one that lasts makes them all late,
 /// so late ones have to be further off.
@@ -64,6 +69,8 @@ pub(super) struct Astray {
     row: (usize, i64),
     /// Since when the time is off, and when a row last said so.
     off: Option<(i64, i64)>,
+    /// Whether it is to be said: early ones did, or late ones for long enough.
+    said: bool,
     /// Syncs since a row last said so.
     calm: u32,
     /// When the first Sync of that row came.
@@ -138,6 +145,11 @@ impl Astray {
             }
             off => off,
         };
+        let lasts_ns = rx_ns.saturating_sub(self.row.1);
+        let long_ns = if off_ns > 0 { ROW_NS } else { LATE_ROW_NS };
+        let far = off_ns.saturating_abs() as f64 > super::WAY_OFF_NS;
+        self.said |= far && self.row_says_so() && lasts_ns >= long_ns;
+        self.said &= self.is();
         if was_off && !self.is() {
             self.whole_from_ns = Some(rx_ns);
         }
@@ -219,6 +231,7 @@ impl Astray {
         self.whole_from_ns = self.latest.back().map(|h| h.rx_ns);
         self.latest.clear();
         self.row = (0, 0);
+        self.said = false;
         self.off = None;
     }
 
@@ -230,6 +243,11 @@ impl Astray {
     /// Whether the last Sync is about the line.
     pub(super) fn still(&self) -> bool {
         self.row.0 == 0
+    }
+
+    /// Whether that is to be said.
+    pub(super) fn is_said(&self) -> bool {
+        self.said
     }
 
     /// Whether the time given is off.

@@ -30,6 +30,10 @@ const ALIKE_NS: f64 = 5_000.0;
 const SLEWED: f64 = 300e-6;
 const STRAYS: f64 = 50e-6;
 const STRAYS_NS: i64 = 32_000_000_000;
+/// A quick exchange may have taken so much longer for the time that passed since
+/// one was quick: where they are rare, the next as good may be minutes away, and
+/// the drift is not known that long.
+const RARER: f64 = 0.1e-6;
 /// Syncs kept, to find those before and after a Delay_Req whose answer comes
 /// late: a second of the fastest.
 const SYNCS: usize = 130;
@@ -86,10 +90,13 @@ impl Moves {
 pub(super) struct Way {
     /// The latest Syncs: arrival, origin less arrival.
     syncs: VecDeque<(i64, i64)>,
-    waiting: VecDeque<(i64, Measured)>,
+    /// When, what, and how far off our own stamp of the departure may be.
+    waiting: VecDeque<(i64, Measured, i64)>,
     /// How long the exchanges of [`KEPT_NS`] took, halved, each less than all
-    /// after it: the first is the least.
-    least: VecDeque<(i64, i64)>,
+    /// after it: the first is the least. A stamp taken at the middle of a send
+    /// call that was held up makes the way look shorter by up to half of what it
+    /// may be off: all of that is added; and how much it is.
+    least: VecDeque<(i64, i64, i64)>,
     /// Where the latest exchange as quick as the quickest, or one that says more
     /// since, puts the leader's time, to within how much, and when it was made.
     known: Option<(Line, f64, i64)>,
@@ -131,10 +138,11 @@ impl Way {
         if self.syncs.len() > SYNCS {
             self.syncs.pop_front();
         }
-        while let Some(&(at_ns, measured)) = self.waiting.front().filter(|w| w.0 <= rx_ns) {
+        while let Some(&(at_ns, measured, stamp_ns)) = self.waiting.front().filter(|w| w.0 <= rx_ns)
+        {
             self.waiting.pop_front();
             if let (Some(line), Some(held_ns)) = (self.line, held_ns) {
-                self.judge(at_ns, measured, usual_ns, &line, held_ns);
+                self.judge(at_ns, (measured, stamp_ns), usual_ns, &line, held_ns);
             }
         }
     }
@@ -183,20 +191,21 @@ impl Way {
     }
 
     /// A Delay_Req that left at `tx_ns` and was `outward_ns` ahead when it came.
-    pub(super) fn delay_req(&mut self, tx_ns: i64, outward_ns: i64) {
-        self.wait(tx_ns, Measured::Outward(outward_ns));
+    /// `stamp_ns`: how far off `tx_ns` may be.
+    pub(super) fn delay_req(&mut self, tx_ns: i64, outward_ns: i64, stamp_ns: i64) {
+        self.wait(tx_ns, Measured::Outward(outward_ns), stamp_ns);
     }
 
     /// The way measured by the peer delay mechanism.
-    pub(super) fn link(&mut self, at_ns: i64, length_ns: i64) {
-        self.wait(at_ns, Measured::Length(length_ns));
+    pub(super) fn link(&mut self, at_ns: i64, length_ns: i64, stamp_ns: i64) {
+        self.wait(at_ns, Measured::Length(length_ns), stamp_ns);
     }
 
-    fn wait(&mut self, at_ns: i64, measured: Measured) {
+    fn wait(&mut self, at_ns: i64, measured: Measured, stamp_ns: i64) {
         if self.waiting.len() >= WAITING {
             self.waiting.pop_front();
         }
-        self.waiting.push_back((at_ns, measured));
+        self.waiting.push_back((at_ns, measured, stamp_ns.max(0)));
     }
 
     /// Where the line between the Sync before and the one after is at `at_ns`, as
@@ -217,7 +226,14 @@ impl Way {
         Some((y0.saturating_add(at.round() as i64), apart_ns.max(0.0)))
     }
 
-    fn judge(&mut self, at_ns: i64, measured: Measured, usual_ns: f64, line: &Line, held_ns: i64) {
+    fn judge(
+        &mut self,
+        at_ns: i64,
+        (measured, stamp_ns): (Measured, i64),
+        usual_ns: f64,
+        line: &Line,
+        held_ns: i64,
+    ) {
         let Some((inward_ns, apart_ns)) = self.between(at_ns, line, usual_ns) else {
             return;
         };
@@ -226,20 +242,27 @@ impl Way {
             Measured::Length(length_ns) => length_ns,
         };
         let usable = (-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&length_ns);
-        if usable && apart_ns == 0.0 {
-            while self.least.back().is_some_and(|&(_, l)| l >= length_ns) {
+        let no_less_ns = length_ns.saturating_add(stamp_ns);
+        // The first counts as it is: another may be long in coming.
+        if usable && (apart_ns == 0.0 || self.least.is_empty()) {
+            while self.least.back().is_some_and(|&(_, l, _)| l >= no_less_ns) {
                 self.least.pop_back();
             }
-            self.least.push_back((at_ns, length_ns));
+            self.least.push_back((at_ns, no_less_ns, stamp_ns));
             while self.least[0].0 < at_ns.saturating_sub(KEPT_NS) {
                 self.least.pop_front();
             }
         }
-        let Some(&(_, least_ns)) = self.least.front() else {
+        let Some(&(_, least_ns, least_stamp_ns)) = self.least.front() else {
             return;
         };
-        let within_ns = length_ns.saturating_sub(least_ns).max(0) as f64 + apart_ns;
-        let quick = usable && within_ns <= usual_ns.max(ALIKE_NS);
+        // Half of what the stamp may be off goes into where the exchange puts the
+        // leader's time, as into how long it took.
+        let longer_ns = no_less_ns.saturating_sub(least_ns).max(0) as f64;
+        let within_ns = longer_ns + apart_ns + (stamp_ns / 2) as f64;
+        let since_ns = self.quick_ns.map_or(0, |at| at_ns.saturating_sub(at));
+        let most_ns = usual_ns.max(ALIKE_NS) + RARER * since_ns.min(KEPT_NS) as f64;
+        let quick = usable && within_ns <= most_ns + (least_stamp_ns / 2) as f64;
         let leaders = Line {
             at_ns,
             offset_ns: inward_ns.saturating_add(length_ns),
@@ -255,7 +278,8 @@ impl Way {
         let given_ns = line.at(at_ns).saturating_add(held_ns);
         let off_ns = given_ns.saturating_sub(leaders.offset_ns).saturating_abs() as f64;
         let (error_ns, unseen_ns) = self.error_ns(held_ns);
-        if !quick && off_ns + within_ns >= error_ns + unseen_ns {
+        let says_more = off_ns + within_ns < error_ns + unseen_ns;
+        if !quick && !says_more && self.known.is_some() {
             return;
         }
         self.known = Some((leaders, within_ns, at_ns));
@@ -270,6 +294,16 @@ impl Way {
             drift: self.before.drift,
             ..*line
         };
+    }
+
+    /// Whether the line moved since an exchange last said how far off it is.
+    pub(super) fn has_moved(&self) -> bool {
+        self.moved
+    }
+
+    /// How far off our own stamps are at the quickest exchange, ns.
+    pub(super) fn stamp_ns(&self) -> f64 {
+        self.least.front().map_or(0.0, |&(.., stamp)| stamp as f64)
     }
 
     /// What may have moved since without being seen.
@@ -307,5 +341,42 @@ impl Way {
         let off_ns = given_ns.saturating_sub(known.at(line.at_ns));
         let off_ns = off_ns.saturating_abs() as f64 + within_ns;
         (off_ns.max(self.moved_ns(line, held_ns)), self.strayed_ns())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A way of 20 us, and one of the measurements with our own stamp 250 us off:
+    /// it is not the quickest, by either mechanism.
+    #[test]
+    fn a_stamp_that_may_be_off_sets_no_quickest() {
+        for by_peer_delay in [false, true] {
+            let mut way = Way::default();
+            let mut most = 0.0f64;
+            for n in 0..400i64 {
+                let at_ns = n * 125_000_000;
+                let (off_ns, stamp_ns) = if n == 100 {
+                    (250_000, 250_000)
+                } else {
+                    (0, 2_000)
+                };
+                if by_peer_delay {
+                    way.link(at_ns, 20_000 - off_ns / 2, stamp_ns);
+                } else {
+                    way.delay_req(at_ns + off_ns, 20_000 - off_ns, stamp_ns);
+                }
+                way.sync(at_ns + 60_000_000, -20_000, 1_000.0, Some(20_000));
+                let line = Line {
+                    at_ns: at_ns + 60_000_000,
+                    offset_ns: -20_000,
+                    drift: 0.0,
+                };
+                way.line(line, false, true, n < 64);
+                most = most.max(way.error_ns(20_000).0);
+            }
+            assert!(most < 10_000.0, "P2P {by_peer_delay}: {most:.0} ns");
+        }
     }
 }

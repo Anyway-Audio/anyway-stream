@@ -44,9 +44,12 @@ const GLIDE_RATE: f64 = 200e-6;
 const GLIDE_SAID_NS: f64 = 10_000.0;
 /// The time is called unsure when the exchanges with the leader say that it is
 /// further off than this, ns, and so many times the usual scatter, until it is
-/// half of that.
-const WAY_OFF_NS: f64 = 20_000.0;
+/// half of that, and once it is for so long, ns. A copy over a gigabit network,
+/// each Sync in it milliseconds late, moves the line by up to 40 us for seconds.
+const WAY_OFF_NS: f64 = 50_000.0;
 const WAY_OFF_SCATTERS: f64 = 4.0;
+const WAY_DOUBT_NS: f64 = 20_000.0;
+const WAY_OFF_FOR_NS: i64 = 1_000_000_000;
 /// A measurement this far from the fit suggests the leader's time stepped.
 const STEP_NS: i64 = 50_000_000;
 /// Consecutive such measurements before the fit is restarted.
@@ -779,26 +782,28 @@ fn seed_from(identity: &PortIdentity) -> u64 {
 /// queueing only ever adds delay.
 #[derive(Debug, Default)]
 struct DelayFilter {
-    /// (local time of the request, delay).
-    kept: VecDeque<(i64, i64)>,
+    /// (local time of the request, delay, and what our stamp of its departure may
+    /// be off).
+    kept: VecDeque<(i64, i64, i64)>,
 }
 
 impl DelayFilter {
-    fn push(&mut self, at_ns: i64, delay_ns: i64) -> i64 {
-        self.kept.push_back((at_ns, delay_ns));
+    /// Gives the one to use: that of the quickest exchange, a stamp that may be
+    /// off counted against it.
+    fn push(&mut self, at_ns: i64, delay_ns: i64, more_ns: i64) -> i64 {
+        self.kept.push_back((at_ns, delay_ns, more_ns));
         while self.kept.len() > DELAY_WINDOW
             || self
                 .kept
                 .front()
-                .is_some_and(|&(at, _)| at_ns.saturating_sub(at) > DELAY_KEPT_NS)
+                .is_some_and(|&(at, ..)| at_ns.saturating_sub(at) > DELAY_KEPT_NS)
         {
             self.kept.pop_front();
         }
         self.kept
             .iter()
-            .map(|&(_, delay)| delay)
-            .min()
-            .expect("the newest is kept")
+            .min_by_key(|&&(_, delay, more)| delay.saturating_add(more))
+            .map_or(0, |&(_, delay, _)| delay.max(0))
     }
 
     fn clear(&mut self) {
@@ -807,7 +812,7 @@ impl DelayFilter {
 
     /// When the newest was measured.
     fn newest_ns(&self) -> Option<i64> {
-        self.kept.back().map(|&(at, _)| at)
+        self.kept.back().map(|&(at, ..)| at)
     }
 }
 
@@ -847,6 +852,8 @@ struct Exchange {
     /// Half of how long the two took together: the length of the way, and
     /// what they waited in queues.
     way_ns: i64,
+    /// How far off our own stamp in it may be.
+    stamp_ns: i64,
     /// The drift of the fit then.
     drift: f64,
     /// Whether the time given then agreed with it.
@@ -866,7 +873,7 @@ fn shortest_way(exchanges: &VecDeque<Exchange>, fit: &Fit) -> Option<i64> {
     exchanges
         .iter()
         .filter(|e| e.this_way && newest_ns.saturating_sub(e.at_ns) <= WINDOW_NS)
-        .min_by_key(|e| e.way_ns)
+        .min_by_key(|e| e.way_ns.saturating_add(e.stamp_ns))
         .map(|e| e.offset_ns.saturating_sub(fit.at(e.at_ns)).max(0))
 }
 
@@ -2135,10 +2142,17 @@ pub struct Follower {
     astray: astray::Astray,
     /// What is left of a correction of the time given.
     glide: Option<Glide>,
+    /// How far off the stamp of the last Delay_Req's departure may be, ns.
+    stamp_ns: i64,
     /// What the exchanges with the leader say of the time given.
     way: way::Way,
-    /// Whether they say that it is off.
+    /// The usual scatter of the Syncs when nothing moved last, ns.
+    steady_ns: f64,
+    /// Whether they say that it is off, and since when they did, if they do.
     way_off: bool,
+    way_over: Option<i64>,
+    /// Whether they do so by less already.
+    way_doubted: bool,
     /// The follower as it was before it told a time that is off from noise,
     /// for comparison.
     #[cfg(test)]
@@ -2265,8 +2279,12 @@ impl Follower {
             last_measurement: None,
             astray: astray::Astray::default(),
             glide: None,
+            stamp_ns: 0,
             way: way::Way::default(),
+            steady_ns: 0.0,
             way_off: false,
+            way_over: None,
+            way_doubted: false,
             #[cfg(test)]
             as_before: false,
         }
@@ -2950,7 +2968,10 @@ impl Follower {
         self.astray.clear();
         self.glide = None;
         self.way.clear();
+        self.steady_ns = 0.0;
         self.way_off = false;
+        self.way_over = None;
+        self.way_doubted = false;
         if let Some(by_address) = &mut self.by_address {
             by_address.too_long = 0;
             by_address.syncs.clear();
@@ -3440,7 +3461,7 @@ impl Follower {
             return;
         };
         let outward_ns = receive_ns.saturating_sub(tx_ns);
-        self.way.delay_req(tx_ns, outward_ns);
+        self.way.delay_req(tx_ns, outward_ns, self.stamp_ns);
         if self.by_address.is_some() {
             self.exchanged(&fit, outward_ns, tx_ns);
             return;
@@ -3452,7 +3473,7 @@ impl Follower {
             self.astray.hear_delay(delay.saturating_sub(held));
         }
         if self.note_delay(delay) {
-            self.take_delay(tx_ns, delay);
+            self.take_delay(tx_ns, delay, self.stamp_ns);
         }
     }
 
@@ -3494,13 +3515,13 @@ impl Follower {
         // that are not right.
         let off_ns = self.astray.last_off_ns().saturating_abs();
         self.astray.started_again();
-        let before = |&(at_ns, _): &(i64, i64)| at_ns < moved_ns;
+        let before = |&(at_ns, ..): &(i64, i64, i64)| at_ns < moved_ns;
         let kept = &mut self.delays.kept;
         let least = kept
             .iter()
             .filter(|d| before(d))
-            .map(|&(_, delay)| delay)
-            .min();
+            .min_by_key(|&&(_, delay, more)| delay.saturating_add(more))
+            .map(|&(_, delay, _)| delay.max(0));
         let held = self.delay_ns.unwrap_or(0);
         if let Some(least) = least.filter(|least| least.saturating_sub(held) <= off_ns) {
             kept.retain(before);
@@ -3575,7 +3596,7 @@ impl Follower {
         let agrees = |delay: i64| held.is_some_and(|held| (delay - held).abs() <= bound);
         let Some(doubt) = &mut by_address.doubted else {
             if usable {
-                let _ = self.delays.push(tx_ns, delay.max(0));
+                let _ = self.delays.push(tx_ns, delay.max(0), 0);
                 let smallest = self
                     .fit
                     .as_ref()
@@ -3623,7 +3644,7 @@ impl Follower {
         if usable && !doubt.shorter && !late && agrees(delay.max(0)) {
             // The way is as it was: the leader's time moved, or it was noise.
             by_address.doubted = None;
-            self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0)));
+            self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0), 0));
             return;
         }
         doubt.since.push((tx_ns, usable.then_some(delay)));
@@ -3675,7 +3696,7 @@ impl Follower {
     fn start_way(&mut self, delays: &[(i64, i64)]) {
         self.forget_delay();
         for &(at_ns, delay) in delays {
-            let smallest = self.delays.push(at_ns, delay.max(0));
+            let smallest = self.delays.push(at_ns, delay.max(0), 0);
             self.delay_ns = Some(smallest);
             self.delay_reference = Some(smallest);
             if let Some(by_address) = &mut self.by_address {
@@ -3743,6 +3764,7 @@ impl Follower {
             at_ns: tx_ns,
             offset_ns,
             way_ns: way,
+            stamp_ns: self.stamp_ns,
             drift: fit.drift,
             agreed,
             this_way: false,
@@ -3868,15 +3890,16 @@ impl Follower {
     /// peer-to-peer transparent clocks the links beyond are in the Syncs'
     /// correction fields, 11.1). Ignored on an E2E port. Filtered, and its
     /// changes judged, as a Delay_Resp's delay is.
-    pub(crate) fn link_delay(&mut self, at_ns: i64, delay_ns: i64) {
+    /// Our own stamp in it may be off by `stamp_ns`.
+    pub(crate) fn link_delay(&mut self, at_ns: i64, delay_ns: i64, stamp_ns: i64) {
         if self.mechanism != crate::peer_delay::DelayMechanism::P2P {
             return;
         }
-        self.way.link(at_ns, delay_ns);
+        self.way.link(at_ns, delay_ns, stamp_ns);
         if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay_ns) {
             return;
         }
-        self.take_delay(at_ns, delay_ns);
+        self.take_delay(at_ns, delay_ns, stamp_ns);
     }
 
     /// The link delays kept go (another peer, or one not known): the next
@@ -3885,8 +3908,8 @@ impl Follower {
         self.delays.clear();
     }
 
-    fn take_delay(&mut self, tx_ns: i64, delay: i64) {
-        let delay = self.delays.push(tx_ns, delay.max(0));
+    fn take_delay(&mut self, tx_ns: i64, delay: i64, stamp_ns: i64) {
+        let delay = self.delays.push(tx_ns, delay, stamp_ns);
         self.delay_ns = Some(delay);
         // The delay the lock stands on: a move beyond the lock bound from
         // it withdraws the lock, which is claimed again on the next Syncs
@@ -4285,6 +4308,13 @@ impl Follower {
 
     /// Reports when the Delay_Req with this sequence number left.
     pub fn delay_req_sent(&mut self, sequence: u16, tx_local_ns: i64) {
+        self.delay_req_sent_within(sequence, tx_local_ns, 0);
+    }
+
+    /// The same, with how far off that may be: half of the send call, where the
+    /// departure is taken as its middle.
+    pub(crate) fn delay_req_sent_within(&mut self, sequence: u16, tx_local_ns: i64, stamp_ns: i64) {
+        self.stamp_ns = stamp_ns;
         self.pending_delay = Some((sequence, tx_local_ns));
         self.counts.delay_reqs_sent += 1;
         self.count_missing(tx_local_ns);
@@ -4473,7 +4503,7 @@ impl Follower {
     }
 
     fn unsure(&self) -> bool {
-        self.astray.is() || self.way_off || self.left_ns().abs() > GLIDE_SAID_NS
+        self.astray.is_said() || self.way_off || self.left_ns().abs() > GLIDE_SAID_NS
     }
 
     /// [`way::Way::error_ns`] of the time given once a correction under way is
@@ -4497,10 +4527,27 @@ impl Follower {
         let oldest = self.samples.front().map_or(fit.x0, |&(x, _)| x);
         let young = fit.x0.saturating_sub(oldest) < WINDOW_NS / 2;
         self.way.line(line, moving, self.astray.still(), young);
-        let most_ns = WAY_OFF_NS.max(WAY_OFF_SCATTERS * self.astray.usual_ns());
-        let most_ns = if self.way_off { most_ns / 2.0 } else { most_ns };
-        self.way_off = self.way_error_ns().0 > most_ns;
-        self.way.is_unsure(self.way_off);
+        // While something moves its scatter is no noise: that from before counts.
+        let usual_ns = self.astray.usual_ns();
+        if !(moving || young || self.way.has_moved()) || self.steady_ns == 0.0 {
+            self.steady_ns = usual_ns;
+        }
+        let noise_ns = WAY_OFF_SCATTERS * usual_ns.min(self.steady_ns);
+        let error_ns = self.way_error_ns().0;
+        let half = |over: bool| if over { 0.5 } else { 1.0 };
+        let most = |least_ns: f64| least_ns.max(noise_ns) + 2.0 * self.way.stamp_ns();
+        // What is stated allows for more from here on, long before the word.
+        self.way_doubted = error_ns > most(WAY_DOUBT_NS) * half(self.way_doubted);
+        // Said once it lasts, unless the Syncs say so too, or the lock is claimed
+        // with it.
+        let over = error_ns > most(WAY_OFF_NS) * half(self.way_over.is_some());
+        let since_ns = *self.way_over.get_or_insert(fit.x0);
+        self.way_over = over.then_some(since_ns);
+        let lasts = fit.x0.saturating_sub(since_ns) >= WAY_OFF_FOR_NS;
+        let claimed = self.agreed_at.is_none_or(|at| at >= fit.x0);
+        let at_once = self.astray.is_said() || claimed;
+        self.way_off = over && (self.way_off || lasts || at_once);
+        self.way.is_unsure(self.way_doubted);
     }
 
     /// See [`Status::time_error_ns`].
@@ -4923,7 +4970,7 @@ pub(crate) mod tests {
             let mut filter = DelayFilter::default();
             let delays: Vec<i64> = (0..40).map(|i| 100_000 + (i * 7_919) % 50_000).collect();
             for (i, &delay) in delays.iter().enumerate() {
-                let smallest = filter.push(i as i64 * interval_ns, delay);
+                let smallest = filter.push(i as i64 * interval_ns, delay, 0);
                 let old = delays[i.saturating_sub(DELAY_WINDOW - 1)..=i]
                     .iter()
                     .copied()
@@ -4937,10 +4984,10 @@ pub(crate) mod tests {
     #[test]
     fn the_path_delay_filter_keeps_128_s_and_always_the_newest() {
         let mut filter = DelayFilter::default();
-        filter.push(0, 100);
-        assert_eq!(filter.push(128_000_000_000, 300), 100);
-        assert_eq!(filter.push(160_000_000_000, 400), 300);
-        assert_eq!(filter.push(1_000_000_000_000, 500), 500);
+        filter.push(0, 100, 0);
+        assert_eq!(filter.push(128_000_000_000, 300, 0), 100);
+        assert_eq!(filter.push(160_000_000_000, 400, 0), 300);
+        assert_eq!(filter.push(1_000_000_000_000, 500, 0), 500);
     }
 
     #[test]

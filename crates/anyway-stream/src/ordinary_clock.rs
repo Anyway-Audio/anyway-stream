@@ -2263,6 +2263,8 @@ pub struct OrdinaryClock {
     grantor: Option<Box<Grantor>>,
     /// The peer delay mechanism: measures the link on a P2P port, and
     /// answers the peer; counts what it ignores on an E2E port.
+    /// How far off the stamp of the last Pdelay_Req's departure may be, ns.
+    pdelay_stamp_ns: i64,
     peer_delay: PeerDelay,
     role: Role,
     /// This clock's own time, used when leader.
@@ -2533,6 +2535,7 @@ impl OrdinaryClock {
             follower,
             unicast,
             grantor,
+            pdelay_stamp_ns: 0,
             peer_delay: PeerDelay::new(
                 mechanism,
                 config.log_min_pdelay_req_interval(),
@@ -3776,7 +3779,7 @@ impl OrdinaryClock {
             self.follower.forget_link_delays();
         }
         if let Some((at, delay)) = self.peer_delay.take_measurement() {
-            self.follower.link_delay(at, delay);
+            self.follower.link_delay(at, delay, self.pdelay_stamp_ns);
         }
     }
 
@@ -4736,6 +4739,17 @@ impl OrdinaryClock {
     pub fn sent_between(&mut self, what: Sent, before_ns: i64, after_ns: i64) -> Vec<Transmit> {
         let took_ns = after_ns.saturating_sub(before_ns);
         self.departure_took(took_ns);
+        // Off by half of the call at most.
+        let half_ns = took_ns.max(0) / 2;
+        if let Sent::DelayReq(sequence) = what {
+            let middle_ns = before_ns.saturating_add(took_ns / 2);
+            self.follower
+                .delay_req_sent_within(sequence, middle_ns, half_ns);
+            return Vec::new();
+        }
+        if let Sent::PdelayReq(_) = what {
+            self.pdelay_stamp_ns = half_ns;
+        }
         let out = self.sent(what, before_ns.saturating_add(took_ns / 2));
         if let (Sent::Sync(_), false, true) = (what, out.is_empty(), took_ns > LATE_SEND_NS) {
             self.late_sync_stamps += 1;
@@ -4763,6 +4777,9 @@ impl OrdinaryClock {
     /// send call's length says nothing of its error, so none is counted in
     /// the variance stated ([`crate::steadiness`]).
     pub(crate) fn sent_stamped(&mut self, what: Sent, tx_local_ns: i64) -> Vec<Transmit> {
+        if let Sent::PdelayReq(_) = what {
+            self.pdelay_stamp_ns = 0;
+        }
         self.departure_took(0);
         self.sent(what, tx_local_ns)
     }
