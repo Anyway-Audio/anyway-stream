@@ -946,6 +946,8 @@ pub(crate) mod tests {
         pub steps: Vec<i64>,
         /// Local time that passes with each reading (0: none).
         pub tick_ns: i64,
+        /// The error its readings give, if they give one.
+        pub unreadable: Option<i32>,
     }
 
     impl FakeState {
@@ -958,6 +960,9 @@ pub(crate) mod tests {
     impl StampClock for FakeCard {
         fn cross_stamp(&self) -> std::io::Result<CrossStamp> {
             let mut state = recover(&self.state);
+            if let Some(errno) = state.unreadable {
+                return Err(std::io::Error::from_raw_os_error(errno));
+            }
             state.now_local += state.tick_ns;
             Ok(CrossStamp {
                 phc_ns: state.phc(state.now_local),
@@ -1686,5 +1691,145 @@ pub(crate) mod tests {
         // The kernel's alone: the card's, if it comes, is left for the next.
         assert_eq!(run(false, &[sw, hw]), (None, Some(70), 1));
         assert_eq!(run(false, &[]), (None, None, 0));
+    }
+
+    /// A card as on a Raspberry Pi 5: under a "PTP version 2" filter it
+    /// stamps PTP 2.0 and passes over 2.1; under "all", everything.
+    struct Passing {
+        hardware: Hardware,
+        state: Arc<Mutex<FakeState>>,
+        control: FakeControl,
+        now: i64,
+    }
+
+    /// `rx_filter`: the filter in place, set by another program.
+    fn passing(rx_filter: u32, all: bool, required: bool) -> Passing {
+        use super::super::{FILTER_ALL, TX_ON};
+        let control = FakeControl::default();
+        *recover(&control.setting) = Some(CardSetting {
+            tx_type: TX_ON,
+            rx_filter,
+        });
+        let mut caps = caps();
+        if !all {
+            caps.rx_filters &= !(1 << FILTER_ALL);
+        }
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let clock = FakeCard {
+            state: state.clone(),
+        };
+        let hardware = set_up(
+            caps,
+            Box::new(control.clone()),
+            match required {
+                true => HardwareTimestamps::Required,
+                false => HardwareTimestamps::Auto,
+            },
+            true,
+            false,
+            |_| Ok(Box::new(clock) as Box<dyn StampClock>),
+            || Ok(()),
+        )
+        .unwrap();
+        hardware.set_local_addresses(Vec::new());
+        Passing {
+            hardware,
+            state,
+            control,
+            now: 0,
+        }
+    }
+
+    impl Passing {
+        /// A Sync of PTP 2.`minor` from the port identity ending `from`.
+        fn sync(&mut self, minor: u8, from: u8) -> ArrivalTime {
+            use super::super::FILTER_ALL;
+            self.now += 125_000_000;
+            let raw = recover(&self.state).phc(self.now);
+            recover(&self.state).now_local = self.now + 100_000;
+            let filter = recover(&self.control.setting).unwrap().rx_filter;
+            let stamped = minor == 0 || filter == FILTER_ALL;
+            let mut message = message(0, from);
+            message[1] = minor << 4 | 2;
+            self.hardware.arrival_time(
+                &message,
+                stamped.then_some(raw),
+                self.now + 50_000,
+                OTHER,
+                false,
+            )
+        }
+    }
+
+    #[test]
+    fn a_leader_of_ptp_2_1_that_the_filter_in_place_passes_over_gets_every_packet_stamped() {
+        use super::super::{FILTER_ALL, FILTER_PTP_V2_EVENT, TX_ON};
+        for required in [false, true] {
+            let mut card = passing(FILTER_PTP_V2_EVENT, true, required);
+            assert!(recover(&card.control.sets).is_empty(), "kept at first");
+            for _ in 0..HEAL_AFTER {
+                assert_eq!(card.sync(1, 1), ArrivalTime::Drop);
+                // Another clock's, of PTP 2.0: stamped all the while.
+                assert!(matches!(card.sync(0, 2), ArrivalTime::At(_)));
+            }
+            let all = CardSetting {
+                tx_type: TX_ON,
+                rx_filter: FILTER_ALL,
+            };
+            assert_eq!(*recover(&card.control.sets), [all]);
+            for _ in 0..20 {
+                assert!(matches!(card.sync(1, 1), ArrivalTime::At(_)));
+            }
+            let status = card.hardware.status();
+            assert_eq!(status.rx_filter, FILTER_ALL);
+            assert!(!status.fallen_back && !status.failing, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_that_can_not_stamp_the_leader_at_all_falls_back_within_eight_syncs() {
+        use super::super::FILTER_PTP_V2_L4_EVENT;
+        let mut card = passing(FILTER_PTP_V2_L4_EVENT, false, false);
+        for _ in 0..HEAL_AFTER {
+            card.sync(0, 2);
+            card.sync(1, 1);
+        }
+        assert!(card.hardware.status().fallen_back);
+        // Once, however long the other clock's Syncs are stamped.
+        for n in 0..200 {
+            card.sync(0, 2);
+            card.sync(0, 2);
+            let sync = card.sync(1, 1);
+            assert_eq!(sync, ArrivalTime::At(card.now + 50_000), "{n}");
+        }
+        assert_eq!(card.hardware.status().fallbacks, 1);
+        assert!(recover(&card.control.sets).is_empty());
+    }
+
+    #[test]
+    fn a_card_whose_clock_cannot_be_read_any_more_falls_back_and_comes_back() {
+        for required in [false, true] {
+            let mut card = passing(super::super::FILTER_ALL, true, required);
+            assert!(matches!(card.sync(1, 1), ArrivalTime::At(_)));
+            recover(&card.state).unreadable = Some(5);
+            for _ in 0..HEAL_AFTER {
+                assert_eq!(card.sync(1, 1), ArrivalTime::Drop);
+            }
+            let status = card.hardware.status();
+            assert_eq!((status.fallen_back, status.failing), (!required, required));
+            for _ in 0..3 * REARM_AFTER {
+                let sync = card.sync(1, 1);
+                let soft = ArrivalTime::At(card.now + 50_000);
+                assert_eq!(sync, if required { ArrivalTime::Drop } else { soft });
+            }
+            assert_eq!(card.hardware.status().fallbacks, u64::from(!required));
+            recover(&card.state).unreadable = None;
+            for _ in 0..REARM_AFTER {
+                card.sync(1, 1);
+            }
+            let status = card.hardware.status();
+            assert!(!status.fallen_back && !status.failing, "{status:?}");
+            assert_eq!(card.sync(1, 1), ArrivalTime::At(card.now));
+        }
     }
 }
