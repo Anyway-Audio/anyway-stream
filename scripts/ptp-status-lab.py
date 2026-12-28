@@ -1039,7 +1039,9 @@ def a_units_own_folder_is_seen(rig):
 PRETENDED_CLOCK = """
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 #include <sys/timex.h>
 #include <time.h>
 typedef long long ns;
@@ -1101,6 +1103,17 @@ int clock_adjtime(clockid_t c, struct timex *t) {
         steered = 1;
     }
     return look(t);
+}
+/* The kernel stamps by its own clock, not by this one: the program stamps. */
+int setsockopt(int s, int level, int name, const void *value, socklen_t size) {
+    static int (*real)(int, int, int, const void *, socklen_t);
+    if (!real) real = dlsym(RTLD_NEXT, "setsockopt");
+    int stamps = name == SO_TIMESTAMP || name == SO_TIMESTAMPNS || name == SO_TIMESTAMPING;
+    if (level == SOL_SOCKET && stamps) {
+        errno = ENOPROTOOPT;
+        return -1;
+    }
+    return real(s, level, name, value, size);
 }
 int ntp_adjtime(struct timex *t) { return look(t); }
 int adjtimex(struct timex *t) { return look(t); }
