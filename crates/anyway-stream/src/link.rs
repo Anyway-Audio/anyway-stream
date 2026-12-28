@@ -2204,26 +2204,33 @@ mod tests {
         assert_eq!(leaves(3_800, NEVER), []);
     }
 
-    /// A link that comes and goes ten times a second counts once a second,
-    /// and once more when it stays.
+    /// A link that comes and goes between any two looks counts once a second,
+    /// and once more when it stays: looked at as often as this system's is,
+    /// and as often as on Windows.
     #[test]
     fn a_link_that_flaps_returns_once_a_second() {
         const MS: i64 = 1_000_000;
         let at = Ipv4Addr::new(192, 0, 2, 11);
-        let mut returns = Returns([const { None }; RETURNS_KEPT]);
-        let mut found = Vec::new();
-        for look in 0..80 {
-            let ups = 1 + look.min(35);
-            let read = |_: &mut Holder| (Some(ups as u64), Some(true));
-            if returns.look(at, look * 100 * MS, true, read).1 {
-                found.push(look * 100);
+        for each in [LOOK_NS / MS, 250] {
+            let mut returns = Returns([const { None }; RETURNS_KEPT]);
+            let mut found = Vec::new();
+            for ms in (0..8_000).step_by(each as usize) {
+                let ups = 1 + ms.min(3_500) / each;
+                let read = |_: &mut Holder| (Some(ups as u64), Some(true));
+                if returns.look(at, ms * MS, true, read).1 {
+                    found.push(ms);
+                }
             }
+            let wanted = [0, 1_000, 2_000, 3_000, 4_000].map(|ms| ms + each);
+            assert_eq!(found, wanted, "a look each {each} ms");
         }
-        assert_eq!(found, [100, 1_100, 2_100, 3_100, 4_100]);
+        let mut returns = Returns([const { None }; RETURNS_KEPT]);
+        let read = |_: &mut Holder| (Some(36), Some(true));
+        assert!(!returns.look(at, 8_000 * MS, true, read).1);
         // Down when the second is over: when it is up again.
         for (ms, ups, up, returned) in [
             (10_000, 40, true, true),
-            (10_100, 41, true, false),
+            (10_250, 41, true, false),
             (11_000, 41, false, false),
             (11_500, 41, false, false),
             (12_000, 42, true, true),
