@@ -640,8 +640,9 @@ fn gone(written: &Written, age_ns: i64, boot: Option<&str>) -> bool {
         || (age_ns > SILENT_NS && !runs(written).unwrap_or(age_ns < FORGOTTEN_NS))
 }
 
-/// The clocks' files in `folder`. Listed a few times: a file that is put in
-/// place anew while the folder is read may be in none of one list's answers.
+/// The clocks' files in `folder`. Listed three times: a file that is put in
+/// place anew while the folder is read may be missing in that list, and no
+/// clock does that twice within the time three lists take.
 fn files(folder: &Path) -> std::collections::BTreeSet<PathBuf> {
     let lists = (0..3).flat_map(|_| std::fs::read_dir(folder).into_iter().flatten());
     lists

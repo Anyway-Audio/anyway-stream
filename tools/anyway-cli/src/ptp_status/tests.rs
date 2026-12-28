@@ -327,6 +327,8 @@ fn a_file_is_whole_whoever_reads_it_while_it_is_written() {
         }
         for _ in 0..300 {
             writer.write(&clock).unwrap();
+            // A clock writes four times a second at most.
+            std::thread::sleep(Duration::from_millis(5));
         }
         done.store(true, Ordering::Relaxed);
     });
