@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Chase Fiore
+"""Plants one fault at a time and checks what `anyway ptp status` says of it.
+
+Each case runs in network namespaces of its own: this computer with one
+interface, and one or two devices behind it. PTP domain 110 and 111 only, never
+0. The devices are linuxptp's ptp4l where a real foreign clock is needed, and a
+small sender in this file where the fault has to be exact. Documentation
+addresses (RFC 5737). Nothing reaches a real interface, no clock is set, and
+the namespaces go when the script ends. Linux; needs unshare, nsenter, ip, tc,
+nft, and ptp4l for the cases that name it.
+
+    scripts/ptp-status-lab.py [--binary target/debug/anyway] [CASE...]
+
+A case passes when the expected reason is the main one, no other reason that
+stops stands beside it, the exit status is the right one, and the clock was
+never called locked (except where the fault comes after the lock).
+"""
+
+import argparse
+import ctypes
+import json
+import os
+import random
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = "198.51.100.1"
+GROUP = "224.0.1.129"
+PEERS = "224.0.0.107"
+DOMAIN = 110
+TAI = 37
+
+
+def sh(command):
+    subprocess.run(command, shell=True, check=True)
+
+
+# ------------------------------------------------------------ a device's sender
+
+
+def message(kind, clock, sequence, body, domain, flags=0, log=0, control=0):
+    identity = bytes([0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0, 0, clock])
+    head = struct.pack(
+        ">BBHBBHq4x8sHHBb", kind, 2, 34 + len(body), domain, 0, flags, 0, identity, 1, sequence & 0xFFFF, control, log
+    )
+    return head + body
+
+
+def stamp(ns):
+    seconds, ns = divmod(int(ns), 10**9)
+    return struct.pack(">HII", seconds >> 32, seconds & 0xFFFFFFFF, ns)
+
+
+def leader(o):
+    """A leader with the fault asked for."""
+
+    def multicast(port, groups):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", port))
+        for group in groups:
+            member = socket.inet_aton(group) + socket.inet_aton(o.address)
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, member)
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(o.address))
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
+        return s
+
+    event, general = multicast(319, [GROUP]), multicast(320, [GROUP])
+    began = time.monotonic()
+    base = time.time_ns() - time.monotonic_ns()
+
+    def now():
+        run = time.monotonic() - began
+        ns = time.monotonic_ns() + base + (TAI + o.off) * 10**9
+        if o.year_1970:
+            ns = time.monotonic_ns() - int(began * 1e9)
+        if o.step_at and run > o.step_at:
+            ns += int(o.step_by * 1e9)
+        return ns
+
+    flags = 0x0008 | (0x0004 if o.utc_valid else 0) | (0x0030 if o.traceable else 0)
+    announce_no, sync_no = 1000, 1000
+    next_announce = next_sync = next_other = 0.0
+    late = []
+    while True:
+        run = time.monotonic() - began
+        if run >= next_announce and not o.no_announce:
+            next_announce = run + 1
+            announce_no += 1
+            who = bytes([0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0, 0, o.clock])
+            quality = struct.pack(">BBBBHB", 1, o.clock_class, 0x21, 0x4E, 0x5D, 128)
+            quality = struct.pack(">B", o.priority) + struct.pack(">BBH", o.clock_class, 0x21, 0x4E5D) + b"\x80"
+            body = stamp(0) + struct.pack(">hx", o.utc) + quality + who + struct.pack(">HB", 0, 0x20)
+            general.sendto(message(0xB, o.clock, announce_no, body, o.domain, flags, 0, 5), (GROUP, 320))
+        if run >= next_sync and not o.no_sync:
+            next_sync = max(next_sync + 0.125, run)
+            sync_no += 1
+            numbers = [sync_no]
+            if o.copied and run > o.copied:
+                numbers.append(sync_no + 30000)
+            for number in numbers:
+                origin = now()
+                sync = message(0x0, o.clock, number, stamp(0), o.domain, 0x0200, -3)
+                late.append((run + random.uniform(0, o.jitter / 1000), sync, number, origin))
+        for entry in [entry for entry in late if entry[0] <= run]:
+            late.remove(entry)
+            origin = entry[3] if o.jitter else now()
+            event.sendto(entry[1], (GROUP, 319))
+            follow = message(0x8, o.clock, entry[2], stamp(origin), o.domain, 0, -3, 2)
+            general.sendto(follow, (GROUP, 320))
+        if run >= next_other:
+            next_other = run + 0.5
+            if o.version_1:
+                old = struct.pack(">HH16sBB", 1, 1, b"_DFLT", 1, 1) + bytes(102)
+                event.sendto(old, (GROUP, 319))
+            if o.peers:
+                event.sendto(message(0x2, o.clock, sync_no, bytes(20), o.domain), (PEERS, 319))
+            if o.asks:
+                event.sendto(message(0x1, o.clock + 1, sync_no, bytes(10), o.domain), (GROUP, 319))
+            if o.ethernet is not None:
+                raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+                raw.bind((o.interface, 0x88F7))
+                to = bytes.fromhex("011b19000000" if o.ethernet == 0 else "0180c200000e")
+                frame = message(0x0 | o.ethernet << 4, o.clock, sync_no, bytes(10), 0)
+                raw.send(to + bytes.fromhex("020000000001") + b"\x88\xf7" + frame)
+                raw.close()
+        ready, _, _ = select.select([event, general], [], [], 0.002)
+        for s in ready:
+            data, came_from = s.recvfrom(1500)
+            arrived = now()
+            answers = not o.no_delay and not (o.delay_until and run > o.delay_until)
+            if s is event and data[0] & 0xF == 1 and data[4] == o.domain and answers:
+                sequence = struct.unpack(">H", data[30:32])[0]
+                body = stamp(arrived) + data[20:30]
+                general.sendto(message(0x9, o.clock, sequence, body, o.domain, 0, 0, 3), (GROUP, 320))
+
+
+def leader_options(words):
+    p = argparse.ArgumentParser()
+    p.add_argument("--address", default="198.51.100.2")
+    p.add_argument("--interface", default="far")
+    p.add_argument("--clock", type=int, default=1)
+    p.add_argument("--domain", type=int, default=DOMAIN)
+    p.add_argument("--priority", type=int, default=1)
+    p.add_argument("--clock-class", type=int, default=6)
+    p.add_argument("--utc", type=int, default=TAI)
+    p.add_argument("--utc-valid", action="store_true")
+    p.add_argument("--traceable", action="store_true")
+    p.add_argument("--off", type=int, default=0)
+    p.add_argument("--year-1970", action="store_true")
+    p.add_argument("--step-at", type=float)
+    p.add_argument("--step-by", type=float, default=5)
+    p.add_argument("--copied", type=float)
+    p.add_argument("--jitter", type=float, default=0)
+    p.add_argument("--delay-until", type=float)
+    p.add_argument("--ethernet", type=int)
+    for name in ["no-announce", "no-sync", "no-delay", "version-1", "peers", "asks"]:
+        p.add_argument(f"--{name}", action="store_true")
+    return p.parse_args(words)
+
+
+# ----------------------------------------------------------------- a case's rig
+
+
+class Rig:
+    """This computer, and devices on isolated ports of one switch."""
+
+    def __init__(self, binary):
+        self.binary = binary
+        self.children = []
+        sh("mount -t sysfs sysfs /sys; mount -t tmpfs tmpfs /run; mount -t tmpfs tmpfs /tmp")
+        sh("ip link set lo up; ip link add sw type bridge forward_delay 0 mcast_snooping 0 group_fwd_mask 0x4000")
+        sh("ip link add net type veth peer name net-sw; ip link set net-sw master sw")
+        sh(f"ip addr add {HERE}/24 dev net; ip link set net up; ip link set net-sw up; ip link set sw up")
+        self.devices = []
+
+    def wired(self):
+        """A clock leads only on a link known to be wired, which no virtual one
+        is: for this case the system says that these are cards on a bus."""
+        for name in ["net", "far"]:
+            os.makedirs(f"/tmp/class-net/{name}/device")
+            os.symlink("/drivers/igc", f"/tmp/class-net/{name}/device/driver")
+            for file, text in [("type", "1"), ("operstate", "up"), ("address", "02:00:00:00:00:10")]:
+                with open(f"/tmp/class-net/{name}/{file}", "w") as f:
+                    f.write(text + "\n")
+        sh("mount --bind /tmp/class-net /sys/class/net")
+
+    def device(self):
+        n = len(self.devices) + 2
+        held = subprocess.Popen(["unshare", "-nm", "sh", "-c", "mount -t sysfs sysfs /sys; exec sleep 600"])
+        self.children.append(held)
+        own = os.readlink("/proc/self/ns/net")
+        while os.readlink(f"/proc/{held.pid}/ns/net") == own:
+            time.sleep(0.02)
+        sh(f"ip link add d{n} type veth peer name far netns {held.pid}")
+        sh(f"ip link set d{n} master sw; ip link set d{n} up; bridge link set dev d{n} isolated on")
+        sh(f"nsenter -t {held.pid} -n sh -c 'ip link set lo up; ip addr add 198.51.100.{n}/24 dev far; ip link set far up'")
+        self.devices.append(held.pid)
+        return held.pid, f"198.51.100.{n}"
+
+    def spawn(self, words, inside=None, **more):
+        if inside:
+            words = ["nsenter", "-t", str(inside), "-n"] + words
+        child = subprocess.Popen(words, **more)
+        self.children.append(child)
+        return child
+
+    def leader(self, *words, clock=1):
+        pid, address = self.device()
+        return self.spawn(
+            [sys.executable, "-I", os.path.abspath(__file__), "--leader", "--address", address, "--clock", str(clock), *words],
+            inside=pid,
+        )
+
+    def ptp4l(self, domain=DOMAIN, extra="", priority=1):
+        pid, _ = self.device()
+        config = f"/tmp/ptp4l-{pid}.conf"
+        with open(config, "w") as f:
+            f.write(
+                f"[global]\ndomainNumber {domain}\npriority1 {priority}\ntime_stamping software\nfree_running 1\n"
+                f"logSyncInterval -3\nlogAnnounceInterval 0\nuds_address /tmp/ptp4l-{pid}\n"
+                f"uds_ro_address /tmp/ptp4lro-{pid}\n{extra}\n[far]\n"
+            )
+        return self.spawn(["ptp4l", "-f", config], inside=pid, stdout=subprocess.DEVNULL)
+
+    def anyway(self, *words, domain=DOMAIN, drop=(), command=("ptp",), prefix=()):
+        self.log = open("/tmp/anyway.log", "w")
+        return self.spawn(
+            [*prefix, self.binary, "--interface", HERE, "--domain", str(domain), *words, *command],
+            stdout=self.log,
+            stderr=self.log,
+        )
+
+    def status(self, *words):
+        done = subprocess.run([self.binary, "ptp", "status", *words], capture_output=True, text=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def look(self):
+        code, out, _ = self.status("--json")
+        clocks = json.loads(out)["clocks"]
+        return code, clocks[0] if clocks else None
+
+    def close(self):
+        for child in reversed(self.children):
+            child.kill()
+        for child in self.children:
+            child.wait()
+
+
+class Wrong(Exception):
+    pass
+
+
+def check(so, what):
+    if not so:
+        raise Wrong(what)
+
+
+# Only that a clock has begun a moment ago: may stand first, for a while.
+ROUTINE = {"gathering", "still_listening", "adjusting", "time_settling"}
+
+
+def stops(clock):
+    return [r["code"] for r in clock["reasons"] if r["level"] == "stops"]
+
+
+def until(rig, code, seconds=30, level="stops", after_lock=False, also=()):
+    """Waits for `code`, and that it is the only one that stops, or a note
+    beside "ready"."""
+    end = time.monotonic() + seconds
+    seen, clock, began = [], None, time.monotonic()
+    good = None
+    while time.monotonic() < end:
+        exit_code, clock = rig.look()
+        if clock is None:
+            time.sleep(0.1)
+            continue
+        seen.append((round(time.monotonic() - began, 1), clock["state"], *[r["code"] for r in clock["reasons"]]))
+        if not after_lock:
+            check(clock["state"] != "locked", f"it was called locked: {seen[-1]}")
+        all_codes = {r["code"]: r["level"] for r in clock["reasons"]}
+        beside = [c for c in stops(clock) if c != code and c not in also]
+        early = [c for c in beside if c not in ROUTINE]
+        if level == "stops" and not after_lock:
+            check(not early, f"another reason stood: {early}, {seen[-1]}")
+        so = all_codes.get(code) == level and not beside
+        so = so and (exit_code == 3 if level == "stops" else exit_code == 0)
+        if so:
+            good = good or time.monotonic()
+            # It stands, and does not only come by.
+            if time.monotonic() - good > 1.5:
+                return clock, round(good - began, 1)
+        else:
+            good = None
+        time.sleep(0.1)
+    last = [s for n, s in enumerate(seen) if n == 0 or s[1:] != seen[n - 1][1:]]
+    raise Wrong(f"no {code} as {level} in {seconds} s; it said: {last[-12:]}\n{open('/tmp/anyway.log').read()[-1500:]}")
+
+
+def text_of(rig, *words):
+    return rig.status(*words)[1]
+
+
+# ------------------------------------------------------------------- the cases
+
+CASES = {}
+
+
+def case(f):
+    CASES[f.__name__] = f
+    return f
+
+
+@case
+def good_with_ptp4l(rig):
+    rig.ptp4l()
+    code, out, _ = rig.status("--wait", "1")
+    check(code == 1, "no clock runs: exit 1")
+    began = time.monotonic()
+    rig.anyway("--no-serve")
+    code, out, err = rig.status("--wait", "40")
+    check(code == 0, f"exit {code}: {out}{err}")
+    took = time.monotonic() - began
+    _, clock = rig.look()
+    check(clock["state"] == "locked" and stops(clock) == [], clock)
+    check(clock["path_delay_ns"] is not None and clock["offset_ns"] is not None, clock)
+    check(clock["time_error_ns"] is None or clock["time_error_ns"] >= 0, clock)
+    leader = clock["leader"]["grandmaster"]
+    check(rig.status("--leader", leader)[0] == 0, "the leader asked for")
+    check(rig.status("--leader", "00-00-00-FF-FE-00-00-01")[0] == 3, "another leader asked for")
+    check(rig.status("--for", "time-of-day")[0] == 3, "the time of day is not set here")
+    check('state="locked"} 1' in text_of(rig, "--metrics"), "metrics")
+    log = open("/tmp/anyway.log").read()
+    check("Ready for audio." in log and "Locked. It follows" in log, log)
+    return f"ready {took:.1f} s after the start\n" + text_of(rig)
+
+
+@case
+def steady_and_nothing_comes_and_goes(rig):
+    rig.ptp4l()
+    rig.anyway("--no-serve")
+    check(rig.status("--wait", "40")[0] == 0, "not ready")
+    _, clock = rig.look()
+    last = clock["changes"][-1]["n"]
+    end = time.monotonic() + 120
+    while time.monotonic() < end:
+        code, clock = rig.look()
+        new = [c for c in clock["changes"] if c["n"] > last]
+        check(code == 0 and not new, f"{new} {clock['reasons']}")
+        time.sleep(0.5)
+    return "120 s without a change"
+
+
+@case
+def no_clock_runs(rig):
+    code, out, err = rig.status()
+    check(code == 1 and "No PTP clock of Anyway runs here" in err and out == "", (code, out, err))
+    check(rig.status("--json")[1].strip() == '{"schema":1,"clocks":[]}', "json")
+    check(rig.status("--json", "--metrics")[0] == 2, "options that do not go together")
+    return err
+
+
+@case
+def clock_silent(rig):
+    clock = rig.anyway("--no-serve")
+    time.sleep(2)
+    clock.send_signal(signal.SIGSTOP)
+    time.sleep(4)
+    code, out, _ = rig.status()
+    check(code == 1 and "has not answered for" in out, (code, out))
+    clock.send_signal(signal.SIGCONT)
+    time.sleep(1)
+    check(rig.status()[0] == 3, "it answers again")
+    clock.kill()
+    clock.wait()
+    time.sleep(4)
+    check(rig.status()[0] == 1 and rig.look()[1] is None, "gone, and passed over")
+    return out
+
+
+@case
+def no_leader(rig):
+    rig.anyway("--no-serve")
+    until(rig, "no_leader")
+    return text_of(rig)
+
+
+@case
+def leads_alone(rig):
+    rig.wired()
+    rig.anyway()
+    until(rig, "leads_alone", level="note", after_lock=True)
+    check(rig.status("--leader", "any")[0] == 3, "--leader any while it leads")
+    return text_of(rig)
+
+
+@case
+def leads_as_asked(rig):
+    rig.wired()
+    rig.leader("--domain", "111")
+    rig.anyway("--grandmaster")
+    until(rig, "other_domain", level="note", after_lock=True)
+    return text_of(rig)
+
+
+@case
+def may_not_lead(rig):
+    # A virtual interface, which is not known to be wired.
+    rig.anyway("--grandmaster")
+    until(rig, "may_not_lead")
+    return text_of(rig)
+
+
+@case
+def other_domain(rig):
+    rig.ptp4l(domain=111)
+    rig.anyway("--no-serve")
+    until(rig, "other_domain")
+    return text_of(rig)
+
+
+@case
+def other_domain_while_leading(rig):
+    rig.wired()
+    rig.ptp4l(domain=111)
+    rig.anyway()
+    clock, _ = until(rig, "other_domain")
+    check(clock["state"] == "leading", clock["state"])
+    return text_of(rig)
+
+
+@case
+def announce_no_sync(rig):
+    rig.wired()
+    rig.leader("--no-sync")
+    rig.anyway()
+    until(rig, "announce_no_sync")
+    return text_of(rig)
+
+
+@case
+def announce_no_sync_port_319_shut(rig):
+    rig.ptp4l()
+    sh("nft add table ip t; nft 'add chain ip t in { type filter hook input priority 0; }'; nft add rule ip t in udp dport 319 drop")
+    rig.anyway("--no-serve")
+    until(rig, "announce_no_sync")
+    return text_of(rig)
+
+
+@case
+def sync_no_announce_port_320_shut(rig):
+    rig.ptp4l()
+    sh("nft add table ip t; nft 'add chain ip t in { type filter hook input priority 0; }'; nft add rule ip t in udp dport 320 drop")
+    rig.anyway("--no-serve")
+    until(rig, "sync_no_announce")
+    return text_of(rig)
+
+
+@case
+def delay_unanswered(rig):
+    rig.leader("--no-delay")
+    rig.anyway("--no-serve")
+    until(rig, "delay_unanswered")
+    return text_of(rig)
+
+
+@case
+def delay_old(rig):
+    rig.leader("--delay-until", "15")
+    rig.anyway("--no-serve")
+    clock, _ = until(rig, "delay_old", 40, level="note", after_lock=True)
+    check(clock["state"] == "locked", clock["state"])
+    said = text_of(rig)
+    clock, took = until(rig, "delay_old", 150, after_lock=True)
+    check(clock["path_delay_age_s"] >= 128, clock["path_delay_age_s"])
+    return said + f"\nstops at an age of {clock['path_delay_age_s']} s\n" + text_of(rig)
+
+
+@case
+def delay_way_differs_we_e2e_with_ptp4l(rig):
+    rig.ptp4l(extra="delay_mechanism P2P")
+    rig.anyway("--no-serve")
+    until(rig, "delay_way_differs_we_e2e", also=("delay_unanswered",))
+    return text_of(rig)
+
+
+@case
+def delay_way_differs_we_p2p(rig):
+    rig.leader("--asks")
+    rig.anyway("--no-serve", "--ptp-delay-mechanism", "p2p")
+    until(rig, "delay_way_differs_we_p2p", also=("peer_unanswered",))
+    return text_of(rig)
+
+
+@case
+def peer_unanswered(rig):
+    rig.leader()
+    rig.anyway("--no-serve", "--ptp-delay-mechanism", "p2p")
+    until(rig, "peer_unanswered")
+    return text_of(rig)
+
+
+@case
+def way_too_long(rig):
+    rig.leader()
+    sh("tc qdisc add dev net root netem delay 12ms; tc qdisc add dev d2 root netem delay 0ms")
+    sh("tc qdisc add dev net-sw root netem delay 12ms")
+    rig.anyway("--no-serve")
+    until(rig, "way_too_long")
+    return text_of(rig)
+
+
+@case
+def only_version_1(rig):
+    rig.wired()
+    rig.leader("--no-announce", "--no-sync", "--version-1")
+    rig.anyway()
+    until(rig, "only_version_1")
+    return text_of(rig)
+
+
+@case
+def only_ethernet(rig):
+    rig.wired()
+    rig.leader("--no-announce", "--no-sync", "--ethernet", "0")
+    rig.anyway()
+    until(rig, "only_ethernet")
+    return text_of(rig)
+
+
+@case
+def only_gptp(rig):
+    rig.leader("--no-announce", "--no-sync", "--ethernet", "1")
+    rig.anyway("--no-serve")
+    until(rig, "only_gptp")
+    return text_of(rig)
+
+
+@case
+def ethernet_not_looked(rig):
+    rig.wired()
+    rig.leader("--no-announce", "--no-sync", "--ethernet", "1")
+    without = ("setpriv", "--bounding-set", "-net_raw", "--inh-caps", "-net_raw")
+    rig.anyway(prefix=without)
+    until(rig, "ethernet_not_looked", level="note", after_lock=True)
+    _, clock = rig.look()
+    check(clock["ethernet_look"] == "not_permitted", clock["ethernet_look"])
+    return text_of(rig)
+
+
+@case
+def two_leaders(rig):
+    rig.ptp4l()
+    rig.ptp4l(priority=2)
+    rig.anyway("--no-serve")
+    until(rig, "two_leaders", 40, level="note", after_lock=True)
+    return text_of(rig)
+
+
+@case
+def leader_copied(rig):
+    rig.leader("--copied", "12")
+    rig.anyway("--no-serve")
+    until(rig, "leader_copied", 40, after_lock=True, also=("noisy", "leader_moves"))
+    return text_of(rig)
+
+
+@case
+def leader_silent(rig):
+    leader = rig.leader()
+    rig.anyway("--no-serve")
+    check(rig.status("--wait", "30")[0] == 0, "not ready")
+    leader.kill()
+    began = time.monotonic()
+    while rig.status()[0] == 0:
+        check(time.monotonic() - began < 5, "ready 5 s after the leader went")
+    took = time.monotonic() - began
+    said = text_of(rig)
+    check("Nothing has arrived from the leader" in said, said)
+    until(rig, "no_leader", after_lock=True)
+    return f"not ready {took:.1f} s after the leader went\n{said}"
+
+
+@case
+def noisy(rig):
+    rig.leader("--jitter", "20")
+    rig.anyway("--no-serve")
+    until(rig, "noisy", 40, after_lock=True, also=("leader_moves", "gathering"))
+    return text_of(rig)
+
+
+@case
+def step_held(rig):
+    rig.leader("--step-at", "14")
+    rig.anyway("--no-serve", "--ptp-max-step", "100")
+    clock, _ = until(rig, "step_held", 40, after_lock=True)
+    check(clock["state"] == "holding", clock["state"])
+    return text_of(rig)
+
+
+@case
+def interface_away(rig):
+    rig.anyway("--no-serve")
+    time.sleep(2)
+    sh("ip link del net")
+    until(rig, "interface_away", after_lock=True)
+    return text_of(rig)
+
+
+@case
+def another_program(rig):
+    rig.leader()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("", 319))
+    rig.anyway("--no-serve")
+    until(rig, "another_program", 40, level="note", after_lock=True)
+    return text_of(rig)
+
+
+@case
+def not_allowed(rig):
+    rig.leader("--traceable")
+    rig.anyway(command=("ptp", "sys", "--observe", "--ptp-allowed-grandmaster", "00-1D-C1-FF-FE-00-00-77"))
+    until(rig, "not_allowed")
+    return text_of(rig)
+
+
+def kept():
+    """Whether the kernel says that this computer's clock is kept to UTC."""
+    timex = ctypes.create_string_buffer(512)
+    return ctypes.CDLL(None).ntp_adjtime(timex) not in (-1, 5)
+
+
+def date(rig, code, *words, level="note"):
+    rig.leader(*words)
+    rig.anyway("--no-serve")
+    clock, _ = until(rig, code, level=level, after_lock=True)
+    said = text_of(rig)
+    check("Ready for audio: yes" in said, said)
+    return f"leader less computer: {clock['leader_minus_computer_s']} s\n{said}"
+
+
+@case
+def leader_1970(rig):
+    return date(rig, "leader_1970", "--year-1970", "--clock-class", "248")
+
+
+@case
+def leader_37(rig):
+    if not kept():
+        return "SKIPPED: this computer's clock is not kept to UTC, so nothing is compared"
+    return date(rig, "leader_37", "--off", "-37", "--traceable")
+
+
+@case
+def leader_36(rig):
+    if not kept():
+        return "SKIPPED: this computer's clock is not kept to UTC, so nothing is compared"
+    return date(rig, "leader_36", "--off", "-36", "--traceable")
+
+
+@case
+def leader_off(rig):
+    if not kept():
+        return "SKIPPED: this computer's clock is not kept to UTC, so nothing is compared"
+    return date(rig, "leader_off", "--off", "5", "--traceable")
+
+
+@case
+def utc_offset_wrong(rig):
+    return date(rig, "utc_offset_wrong", "--utc", "36", "--utc-valid", "--traceable")
+
+
+@case
+def ptp_sys_observes(rig):
+    rig.leader("--traceable", "--utc-valid")
+    rig.anyway(command=("ptp", "sys", "--observe"))
+    code, out, err = rig.status("--wait", "40")
+    check(code == 0 and "does not set the computer's clock" in out, (code, out, err))
+    _, clock = rig.look()
+    check(clock["program"] == "ptp sys" and clock["system_clock"]["set_here"] is False, clock)
+    check(rig.status("--for", "time-of-day")[0] == 3, "observing is never ready for the time of day")
+    return out
+
+
+def by_address(rig, *words):
+    rig.anyway("--no-serve", "--ptp-unicast-leader", "198.51.100.2", *words)
+
+
+@case
+def asked_no_answer(rig):
+    rig.device()
+    by_address(rig)
+    until(rig, "asked_no_answer")
+    return text_of(rig)
+
+
+@case
+def by_address_with_anyway(rig):
+    rig.wired()
+    pid, address = rig.device()
+    rig.spawn(
+        [rig.binary, "--interface", address, "--domain", str(DOMAIN), "--grandmaster", "--ptp-unicast-serve", "ptp"],
+        inside=pid,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "RUNTIME_DIRECTORY": "/nowhere"},
+    )
+    by_address(rig)
+    code, out, err = rig.status("--wait", "40")
+    check(code == 0 and "Locked. It follows" in out, (code, out, err, open("/tmp/anyway.log").read()))
+    return out
+
+
+@case
+def asked_refused(rig):
+    rig.wired()
+    # A clock that only follows, and is asked to serve: it refuses.
+    pid, address = rig.device()
+    rig.ptp4l()
+    rig.spawn(
+        [rig.binary, "--interface", address, "--domain", str(DOMAIN), "--ptp-unicast-serve", "ptp"],
+        inside=pid,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "RUNTIME_DIRECTORY": "/nowhere"},
+    )
+    by_address(rig)
+    until(rig, "asked_refused", after_lock=True, also=("asked_withdrawn",))
+    return text_of(rig)
+
+
+@case
+def watch_tells_the_changes(rig):
+    leader = rig.leader()
+    rig.anyway("--no-serve")
+    watch = subprocess.Popen(
+        [rig.binary, "ptp", "status", "--watch"], stdout=open("/tmp/watch", "w"), stderr=subprocess.STDOUT
+    )
+    rig.children.append(watch)
+    check(rig.status("--wait", "30")[0] == 0, "not ready")
+    leader.kill()
+    time.sleep(12)
+    watch.send_signal(signal.SIGINT)
+    code = watch.wait(5)
+    out = open("/tmp/watch").read()
+    for line in ["Locked. It follows", "Ready for audio.", "Not ready for audio any more.", "! No PTP clock was heard"]:
+        check(line in out, f"{line!r} not in\n{out}")
+    check(code == 3, code)
+    return out
+
+
+# --------------------------------------------------------------------- the runs
+
+
+def inside(name, binary):
+    rig = Rig(binary)
+    try:
+        print(CASES[name](rig))
+        return 0
+    except Wrong as wrong:
+        print(f"WRONG: {wrong}")
+        return 1
+    finally:
+        rig.close()
+
+
+def main():
+    if sys.argv[1:2] == ["--leader"]:
+        return leader(leader_options(sys.argv[2:]))
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--binary", default="target/debug/anyway")
+    p.add_argument("--jobs", type=int, default=6)
+    p.add_argument("--inside", help=argparse.SUPPRESS)
+    p.add_argument("cases", nargs="*", metavar="CASE")
+    o = p.parse_args()
+    binary = os.path.abspath(o.binary)
+    if o.inside:
+        return inside(o.inside, binary)
+    unknown = [name for name in o.cases if name not in CASES]
+    if unknown:
+        p.error(f"no such case: {', '.join(unknown)}; there are {', '.join(CASES)}")
+    waiting = o.cases or list(CASES)
+    print(f"ptp-status-lab: {len(waiting)} cases, {o.jobs} at once")
+    running, wrong = {}, []
+    while waiting or running:
+        while waiting and len(running) < o.jobs:
+            name = waiting.pop(0)
+            out = tempfile.TemporaryFile("w+")
+            words = ["unshare", "-Urnm", sys.executable, "-I", os.path.abspath(__file__)]
+            words += ["--binary", binary, "--inside", name]
+            running[name] = (subprocess.Popen(words, stdout=out, stderr=out), out, time.monotonic())
+        for name, (child, out, began) in list(running.items()):
+            if child.poll() is None and time.monotonic() - began < 300:
+                continue
+            child.kill()
+            del running[name]
+            out.seek(0)
+            good = child.wait() == 0
+            print(f"\n== {name}: {'ok' if good else 'WRONG'} ({time.monotonic() - began:.0f} s)\n{out.read().strip()}", flush=True)
+            if not good:
+                wrong.append(name)
+        time.sleep(0.1)
+    print(f"\nptp-status-lab: {'all as expected' if not wrong else 'WRONG: ' + ', '.join(wrong)}")
+    return 1 if wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

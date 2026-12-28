@@ -3696,6 +3696,16 @@ impl OrdinaryClock {
         Some(unicast.status(now_ns, self.followed(now_ns)))
     }
 
+    /// What a clock's condition is judged by beside its status
+    /// ([`crate::ptp_condition`]): whether the time given is still on its way
+    /// to the leader's, and how old the last path delay is, ns.
+    pub(crate) fn way_there(&self, now_ns: i64) -> (bool, Option<i64>) {
+        let slewing = self.slew.is_some_and(|slew| !slew.done(now_ns));
+        let following = self.role == Role::Follower;
+        let age_ns = self.follower.delay_age_ns(now_ns);
+        (slewing && following, age_ns.filter(|_| following))
+    }
+
     /// Gives back what other clocks granted, and withdraws what this one
     /// did: the messages to send before this clock goes away. Nothing is
     /// waited for.

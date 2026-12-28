@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use anyway_ptp_servo::{ServoKind, StepPolicy};
@@ -24,6 +24,7 @@ use super::{Action, Oscillator, Timescale};
 use crate::follower::LockState;
 use crate::net::local_now_ns;
 use crate::ordinary_clock::Role;
+use crate::ptp_condition::SysFacts;
 use crate::ptp_service::{PtpConfig, PtpService};
 use crate::timestamping::linux::Phc;
 use crate::timestamping::Refusal as HardwareRefusal;
@@ -551,6 +552,28 @@ pub fn run_ptp_sys(
         stop,
         status,
         note,
+        |_, _| {},
+    )
+}
+
+/// As [`run_ptp_sys`], and hands `watched` the clock and what is known of the
+/// computer's own, once it runs and after each update: what
+/// [`crate::ptp_condition::Watch::look`] takes. Keep no strong hold on the
+/// clock: it stops when this function ends.
+pub fn run_ptp_sys_watched(
+    o: &PtpSysOptions,
+    stop: &AtomicBool,
+    status: impl FnMut(&PtpSysStatus),
+    note: impl FnMut(&str),
+    watched: impl FnMut(&Arc<PtpService>, &SysFacts),
+) -> io::Result<PtpSysStatus> {
+    run_ptp_sys_with(
+        o,
+        |config| PtpService::start_with(o.interface, config),
+        stop,
+        status,
+        note,
+        watched,
     )
 }
 
@@ -571,6 +594,7 @@ pub fn run_ptp_sys_for_test(
         stop,
         status,
         note,
+        |_, _| {},
     )
 }
 
@@ -638,7 +662,11 @@ fn run_ptp_sys_with(
     stop: &AtomicBool,
     mut status: impl FnMut(&PtpSysStatus),
     mut note: impl FnMut(&str),
+    mut watched: impl FnMut(&Arc<PtpService>, &SysFacts),
 ) -> io::Result<PtpSysStatus> {
+    // Asked before this program tells the kernel anything: whether the
+    // leader can be compared with a clock that somebody else kept right.
+    let kept_before = crate::net::system_clock_synchronised();
     if !o.observe {
         check_steerers(
             linux::SYSTEM_CLOCK_STEERERS,
@@ -649,7 +677,7 @@ fn run_ptp_sys_with(
     }
     // The engine first: a port it cannot have (another program on 319,
     // no capability) refuses before the system clock is taken over.
-    let service = start_service(follow_only(o.ptp))?;
+    let service = Arc::new(start_service(follow_only(o.ptp))?);
     let clock = if o.observe {
         None
     } else {
@@ -718,6 +746,18 @@ fn run_ptp_sys_with(
     if let Some(why) = service.allow_list_warning() {
         note(&why);
     }
+    let mut at_start_ns = None;
+    let facts = |st: &PtpSysStatus, kernel, at_start_ns: Option<i64>| SysFacts {
+        steers: !o.observe,
+        alongside: o.alongside,
+        state: st.sys.state,
+        no_reading: st.no_reading,
+        kernel,
+        utc_offset: st.sys.utc_offset.clone(),
+        offset_ns: st.system_offset_ns,
+        at_start_ns: at_start_ns.filter(|_| kept_before),
+    };
+    watched(&service, &facts(&ptp.status(), None, None));
     let start = Instant::now();
     let mut next = start;
     let result = (|| -> io::Result<()> {
@@ -756,9 +796,14 @@ fn run_ptp_sys_with(
                     ptp.failed(start.elapsed().as_secs_f64(), clocks.local_ns())
                 }
             };
+            // Measured before the first step below: the leader's time less
+            // the computer's.
+            let off_ns = ptp.status().system_offset_ns;
+            at_start_ns = at_start_ns.or(off_ns.map(i64::saturating_neg));
             if let Some(clock) = &clock {
                 apply(clock, actions)?;
             }
+            let mut kernel = None;
             if let Some(clock) = told {
                 // At every update: the kernel lets its bound grow by
                 // itself and a step sets it unsynchronised again.
@@ -767,6 +812,7 @@ fn run_ptp_sys_with(
                     None => KernelSync::Unsynchronised,
                 };
                 clock.set_sync(sync)?;
+                kernel = Some(sync);
             }
             let st = ptp.status();
             if st.no_reading.is_none_or(|w| w.explain().is_some()) {
@@ -777,6 +823,7 @@ fn run_ptp_sys_with(
                 note("the leader changed: the servo starts afresh (its first update may step)");
             }
             status(&st);
+            watched(&service, &facts(&st, kernel, at_start_ns));
             pace(&mut next, o.interval);
         }
         Ok(())
