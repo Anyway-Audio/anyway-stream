@@ -876,6 +876,13 @@ fn a_yes_counts_while_the_figure_moves() {
     assert!(several.yes(0));
     several.run(17 * S);
     several.are("GG");
+    // Not when it jumps, though home's clock counts no step.
+    let mut several = drifting();
+    several.run(S);
+    assert!(several.yes(0));
+    several.word.time.as_mut().unwrap().ptp_ref += 500 * S;
+    several.run(17 * S);
+    several.are("HH");
     // And to what was read a while ago.
     let mut several = drifting();
     several.run(17 * S);
@@ -912,6 +919,19 @@ fn joining_is_no_yes_to_a_clock_in_doubt() {
     assert!(several.yes(2));
     several.run(S);
     several.are("GGG");
+    // Where the new network has that time already nothing jumps, and nothing is
+    // asked there. The others still are.
+    let mut several = Several::giving(1, LeadConfig::default());
+    several.home(worse(1), HOME - 900_000 * S);
+    several.run(20 * S);
+    several.ports[0].lead.foot(false, None, several.now);
+    several.ports[0].lead.foot(true, None, several.now);
+    several.run(10 * S);
+    several.add();
+    let there = Other::device(HOME - 900_000 * S);
+    several.ports[1].others.push(there);
+    several.run(60 * S);
+    several.are("AG");
 }
 
 /// Its thread hangs in a driver: what is said of it is not what it does.
