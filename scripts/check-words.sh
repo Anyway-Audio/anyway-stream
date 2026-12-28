@@ -12,7 +12,9 @@
 # (* also crosses /), REGEX an extended regular expression the hit's line must
 # match, REASON why the word is a name fixed by a foreign schema or program, or
 # no clock at all. An entry that allows nothing is an error, so the list cannot
-# grow stale. The same script is in each Anyway repository.
+# grow stale. In CHANGELOG.md only the Unreleased part is read (up to the first
+# other "## " heading): released entries stay as they were written. The same
+# script is in each Anyway repository.
 #
 #   scripts/check-words.sh              check the files git tracks
 #   scripts/check-words.sh --self-test  the script's own tests
@@ -67,10 +69,17 @@ check() {
         [ -f "$root/$f" ] || continue
         hits=$(grep -I -n -P -- "$WORDS" "$root/$f" 2>/dev/null || true)
         [ -n "$hits" ] || continue
-        local n line
+        local n line limit=999999999
+        case "$f" in
+            CHANGELOG.md | */CHANGELOG.md)
+                limit=$(awk '/^## / && !/^## Unreleased/ { print NR - 1; exit }' "$root/$f")
+                limit=${limit:-999999999}
+                ;;
+        esac
         while IFS= read -r line; do
             n=${line%%:*}
             line=${line#*:}
+            [ "$n" -le "$limit" ] || continue
             if ! allowed "$f" "$line"; then
                 echo "check-words: $f:$n: ${line:0:160}" >&2
                 status=1
@@ -113,6 +122,14 @@ self_test() {
     printf 'b.txt\t%sster clock\tfixed by a foreign schema\n' "$w1" >"$d/allow.txt"
     git -C "$d" add -A
     if check "$d" "$d/allow.txt" 2>/dev/null; then echo "self-test: a file name passed" >&2; return 1; fi
+    printf '## Unreleased\nfine\n## 1.0\nthe %sster clock\n' "$w1" >"$d/CHANGELOG.md"
+    rm -f "$d/${w2}ve.txt" "$d/b.txt"
+    : >"$d/allow.txt"
+    git -C "$d" add -A
+    check "$d" "$d/allow.txt" || { echo "self-test: a released entry was read" >&2; return 1; }
+    printf '## Unreleased\nthe %sster clock\n## 1.0\n' "$w1" >"$d/CHANGELOG.md"
+    git -C "$d" add -A
+    if check "$d" "$d/allow.txt" 2>/dev/null; then echo "self-test: an Unreleased hit passed" >&2; return 1; fi
     echo "check-words: self-test ok"
 }
 

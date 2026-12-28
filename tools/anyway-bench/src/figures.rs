@@ -363,7 +363,11 @@ impl PtpFigures {
         figures.arrival_ifindex = f.opt_u32("arrival_ifindex")?;
         figures.expected_ifindex = f.opt_u32("expected_ifindex")?;
         figures.sync_count = f.u64("sync_count")?;
-        figures.lock_state = f.text("lock_state")?;
+        figures.lock_state = match f.text("lock_state")?.as_str() {
+            // What a peer up to 0.1.0-beta.17 writes for "no leader".
+            "nomaster" => "noleader".into(),
+            other => other.into(),
+        };
         figures.has_leader = f.flag(f.either("has_leader", WIRE_HAS_LEADER))?;
         figures.has_announce = f.flag("has_announce")?;
         figures.last_refusal = text_or_none(f, "last_refusal")?;
@@ -938,6 +942,11 @@ mod tests {
         let old = line(figures.fields());
         assert!(old.contains(" role=master ") && old.contains(" has_master=1 "));
         assert_eq!(PtpFigures::read(&mut read(&old)).unwrap(), figures);
+        // A peer up to 0.1.0-beta.17 writes "nomaster" where we say "noleader".
+        let beta17 = old.replace("lock_state=locking", "lock_state=nomaster");
+        assert!(beta17.contains("lock_state=nomaster"));
+        let read_back = PtpFigures::read(&mut read(&beta17)).unwrap();
+        assert_eq!(read_back.lock_state, "noleader");
         let new = old
             .replace("role=master", "role=leader")
             .replace("has_master", "has_leader");

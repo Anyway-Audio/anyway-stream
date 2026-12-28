@@ -47,6 +47,8 @@ Nothing changes on the wire, nor in what a clock does.
 - The report of `anyway-bench` has `ptp_follower_leader` for
   `ptp_follower_master`. Between two machines it still sends the names that
   0.1.0-beta.17 and before read, and reads both, so versions can be mixed.
+  The lock state it reports is `noleader` where it said `nomaster`; a report
+  about a peer of 0.1.0-beta.17 or before shows the new word too.
 
 **Breaking** in the library, with no alias. `anyway-stream`:
 
