@@ -194,6 +194,24 @@ apart() {
     awk '{ v[NR] = $1 } END { printf "%.1f us (median), %.1f us (most), of %d", v[int((NR + 1) / 2)], v[NR], NR }'
 }
 together() { under "$(apart "$1" | sed 's/ us.*//')" 60 || fail "the client has another time than by multicast"; }
+# Keeps the processors awake with a process on each that runs only when nothing
+# else wants to, until `asleep`. On an idle machine each packet wakes one that
+# sleeps, which takes some 100 us, of one follower's packets more than of the
+# other's: measured on 2026-12-28, 86 us between the two while the processors
+# slept and 4 us while not. They end with the case's process namespace too.
+awake=()
+awake() {
+  local n
+  for n in $(seq "$(nproc)"); do
+    chrt --idle 0 sh -c 'while :; do :; done' &
+    awake+=($!)
+  done
+}
+asleep() {
+  kill "${awake[@]}"
+  wait "${awake[@]}" 2>/dev/null || true
+  awake=()
+}
 # After what was done to the server's link: whether the client
 # got its Syncs, kept its time, and has it right.
 compare() {
@@ -652,7 +670,9 @@ PY
     ;;
   busy | late)
     # The server's own link is busy: a bulk transfer fills 100 Mbit/s behind
-    # each of the usual queues; or everything it sends waits 10 ms.
+    # each of the usual queues; or everything it sends waits 10 ms, and no
+    # processor sleeps, which would delay one of the two compared.
+    [ "$name" = busy ] || awake
     ours s 198.51.100.2 100 192.0.2.1
     until_true "ours leads" 15 leads s
     follow 198.51.100.2
@@ -684,6 +704,7 @@ while 1: to.sendall(bytes(1 << 16))' &
       in_ns s tc qdisc del dev eth0 root
       sleep 6
     done
+    [ "$name" = busy ] || asleep
     ;;
   forged)
     # The places for neighbours are all taken in the names of machines that
