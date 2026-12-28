@@ -125,9 +125,9 @@ fn on_a_card_with_a_hardware_clock_its_stamps_are_used() {
 
 /// A card that passes over PTP 2.1, as a Raspberry Pi 5's does under a
 /// filter of "PTP version 2" (made up here: `timestamping::pretend`),
-/// following a leader of PTP 2.1 on another machine: `ptp4l` in a network
-/// namespace of its own. `scripts/card-stamps-lab.sh` makes both, sets
-/// `ANYWAY_STREAM_CARD_TESTS` to this end's address, and leads on domain 101.
+/// following a leader of PTP 2.1 on another machine: one in a network
+/// namespace of its own. `scripts/card-stamps-lab.sh` makes both and sets
+/// `ANYWAY_STREAM_CARD_TESTS` to this end's address.
 #[cfg(all(feature = "test-hooks", target_os = "linux"))]
 #[test]
 #[ignore = "needs a PTP 2.1 leader beyond a veth pair: scripts/card-stamps-lab.sh"]
@@ -160,7 +160,8 @@ fn a_card_that_passes_over_ptp_2_1_follows_a_leader_of_it() {
                 eprintln!("after {:.1} s: {card:?}", begun.elapsed().as_secs_f64());
                 return;
             }
-            assert!(begun.elapsed() < Duration::from_secs(20), "{card:?}");
+            // (The leader itself listens for a while before it leads.)
+            assert!(begun.elapsed() < Duration::from_secs(40), "{card:?}");
             std::thread::sleep(Duration::from_millis(50));
         }
     };
@@ -213,4 +214,18 @@ fn a_card_that_passes_over_ptp_2_1_follows_a_leader_of_it() {
     assert!(service.status().locked());
     card.set_unreadable(false);
     until(&service, &by_card);
+}
+
+/// That leader, on domain 101, until it is stopped.
+#[cfg(all(feature = "test-hooks", target_os = "linux"))]
+#[test]
+#[ignore = "the far end of scripts/card-stamps-lab.sh"]
+fn lead_with_ptp_2_1() {
+    let Some(addresses) = addresses("ANYWAY_STREAM_CARD_LEADER") else {
+        return;
+    };
+    let mut config = PtpConfig::prefer(101, 100);
+    config.ptp_minor_version = 1;
+    let _service = PtpService::start_with(addresses[0], config).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(300));
 }
