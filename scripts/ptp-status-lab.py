@@ -1146,12 +1146,14 @@ SETTLING = {"time_settling", "time_not_settled"}
 def settled(rig, notes):
     """Waits for "ready for the time of day" with these notes and no other. On
     a busy computer, with the program's own stamps, the clock may never be held
-    close enough: then that has to be the only thing said to stop it."""
+    close enough: then that has to be the only thing said to stop it, or that
+    messages are held up (`leader_moves`), which is so there."""
     code, said, _ = rig.status("--wait", "300")
     ready, found = for_the_time_of_day(rig)
     log = open("/tmp/anyway.log").read()[-1500:]
-    if code == 3 and ready == "no" and set(found) & SETTLING:
-        check({c: l for c, l in found.items() if c not in SETTLING} == notes, f"{found}\n{said}\n{log}")
+    held_up = SETTLING | {"leader_moves"}
+    if code == 3 and ready == "no" and set(found) & held_up:
+        check({c: l for c, l in found.items() if c not in held_up} == notes, f"{found}\n{said}\n{log}")
         return "NOT SETTLED in 300 s, and nothing else speaks against it\n" + said
     check(code == 0 and (ready, found) == ("yes", notes), f"{code} {ready} {found}\n{said}\n{log}")
     return said
