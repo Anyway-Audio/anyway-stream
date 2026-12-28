@@ -818,6 +818,18 @@ pub(super) fn launch_follower(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_clock_that_may_serve_by_address_is_not_refused() {
+        let here = Ipv4Addr::new(127, 0, 0, 1);
+        let mut config = PtpConfig::prefer(110, 100);
+        config.unicast.serve = true;
+        assert_eq!(refusal(&config, here), None);
+        let client = std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+        config.unicast.clients = UnicastClients::new(&[client]).unwrap();
+        // One it cannot reach from there is refused, with why.
+        assert!(refusal(&config, here).is_some_and(|why| why.contains("cannot be reached")));
+    }
+
     fn asks(domain: u8) -> Vec<u8> {
         let name = |last| anyway_stream_proto::ptp::PortIdentity {
             clock: ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, last]),

@@ -11349,6 +11349,43 @@ mod tests {
             assert_eq!(status.follower.grandmaster, Some(identity(1).clock));
         }
 
+        /// One waiting to take over from the leader that names this clock as its grandmaster twice
+        /// in a row: it is not followed, as this clock would follow its own time. Another port
+        /// saying the same changes nothing of who waits.
+        #[test]
+        fn the_one_waiting_to_take_over_that_names_this_clock_is_let_go_of() {
+            for from_the_one_waiting in [true, false] {
+                let mut network = leader_and_follower();
+                let port = |last| PortIdentity {
+                    clock: foreign_identity(last),
+                    port: 1,
+                };
+                let better = port(9);
+                // It waits until it has a map of its own: it sends no Sync.
+                for sequence in 0..3u16 {
+                    let bytes = announce_naming(better, better.clock, 1, sequence);
+                    deliver_to(&mut network, 1, &bytes);
+                    network.run(0.1);
+                }
+                let waiting = network.clocks[1].follower.candidate_port();
+                assert_eq!(waiting, Some(better));
+                let says = if from_the_one_waiting {
+                    better
+                } else {
+                    port(8)
+                };
+                let own = network.clocks[1].config.identity.clock;
+                for sequence in 0x7000..0x7002u16 {
+                    let bytes = announce_naming(says, own, 1, sequence);
+                    deliver_to(&mut network, 1, &bytes);
+                }
+                let waiting = network.clocks[1].follower.candidate_port();
+                let right = (!from_the_one_waiting).then_some(better);
+                assert_eq!(waiting, right, "{from_the_one_waiting}");
+                assert_eq!(network.role(1), Role::Follower);
+            }
+        }
+
         /// Moves the time clock 0 serves on by `by_ns`.
         fn step_leader(network: &mut Network, by_ns: i64) {
             network.clocks[0].own_time = moved_on(network.clocks[0].own_time, by_ns);
