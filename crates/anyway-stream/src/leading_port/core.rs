@@ -622,8 +622,10 @@ impl Core {
                 yes: None,
             };
         }
-        if yes.0.is_some() {
-            // A person has seen what home's clock does.
+        let doubted = yes.1.is_some_and(|jump| jump.doubt.is_some());
+        if theirs || (yes.0 == Some(Yes::Jump) && doubted) {
+            // A person has seen what home's clock does. One who joined another
+            // network, or answered about that alone, has not.
             self.leaps.clear();
         }
         self.held = None;

@@ -639,6 +639,24 @@ fn the_third_jump_within_ten_minutes_is_asked_about() {
     }
 }
 
+/// Joining one more network is a yes for that one. It says nothing of the
+/// jumps that the others have seen.
+#[test]
+fn a_network_joined_between_two_jumps_does_not_reset_their_count() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.home(leader(1, 0), HOME + 3 * S);
+    several.run(30 * S);
+    several.home(leader(1, 0), HOME + 6 * S);
+    several.run(30 * S);
+    several.add();
+    several.run(30 * S);
+    several.are("GGG");
+    several.home(leader(1, 0), HOME + 9 * S);
+    several.run(30 * S);
+    several.are("HHH");
+    several.one_question();
+}
+
 /// A word that was asked for earlier and comes later changes nothing.
 #[test]
 fn an_older_word_is_not_taken() {
