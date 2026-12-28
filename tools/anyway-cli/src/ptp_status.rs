@@ -452,6 +452,8 @@ pub struct Shown {
     pub text: String,
     /// The file of the card's clock, `/dev/ptpN`, if it sets one.
     pub card: Option<String>,
+    /// Whether the text says already that the leader's date is wrong.
+    pub names_the_date: bool,
     /// What is waited for, without the numbers that change all the time.
     pub waits: String,
 }
@@ -479,6 +481,10 @@ pub fn of_program(program: &str) -> Option<Shown> {
         ready,
         text: shown_text(&text),
         card: clock.written.card.as_ref().map(|card| card.device.clone()),
+        names_the_date: {
+            let mut codes = clock.written.reasons.iter().map(|reason| &reason.code);
+            codes.any(|code| ["leader_1970", "leader_off"].contains(&code.as_str()))
+        },
         waits: shown_text(&waits_for(&args, &clocks)),
     })
 }

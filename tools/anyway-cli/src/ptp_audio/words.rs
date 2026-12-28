@@ -215,8 +215,13 @@ enum Odd {
 }
 
 fn odd(tai_ns: i64, here: Option<i64>) -> Option<Odd> {
+    /// Before 2000: a clock that was never set, which the clock's own state
+    /// says (`leader_1970`).
+    const NEVER_SET_S: i64 = 946_684_800;
     let since_made = tai_ns / S_NS - MADE_S;
-    if since_made < 0 {
+    if tai_ns / S_NS < NEVER_SET_S {
+        None
+    } else if since_made < 0 {
         Some(Odd::Past)
     } else if since_made > 30 * 366 * 86_400 {
         Some(Odd::Future)
@@ -372,7 +377,8 @@ mod tests {
         let now = made + 100 * day;
         assert_eq!(date(made), "1 December 2026");
         for (tai, here, is) in [
-            (2 * day, Some(now), Some(Odd::Past)),
+            (2 * day, Some(now), None),
+            (made - 3000 * day, Some(now), Some(Odd::Past)),
             (made - S_NS, None, Some(Odd::Past)),
             (made + 100 * 366 * day, None, Some(Odd::Future)),
             (now + 37 * S_NS, Some(now), None),
@@ -386,11 +392,11 @@ mod tests {
             assert_eq!(odd_date(tai, here).is_some(), is.is_some());
         }
         let mut dates = Dates::default();
-        let line = dates.line(2 * day, None).unwrap();
-        assert!(line.contains("3 January 1970"), "{line}");
-        assert_eq!(dates.line(3 * day, None), None);
+        let line = dates.line(made - day, None).unwrap();
+        assert!(line.contains("30 November 2026"), "{line}");
+        assert_eq!(dates.line(made - 9 * day, None), None);
         assert_eq!(dates.line(now, Some(now)), None);
-        assert!(dates.line(day, Some(now)).is_some());
+        assert!(dates.line(made - day, Some(now)).is_some());
     }
 
     #[test]

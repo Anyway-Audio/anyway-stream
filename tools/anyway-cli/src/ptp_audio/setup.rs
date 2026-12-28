@@ -1275,7 +1275,8 @@ pub(super) fn status_command() -> Result<i32> {
             Standing::Clock(clock) => {
                 println!("{}", clock.text);
                 let here = words::utc_here();
-                let card = look::clock_at(&list.place).filter(|_| clock.card.is_some());
+                let card = look::clock_at(&list.place)
+                    .filter(|_| clock.card.is_some() && !clock.names_the_date);
                 let time = card.and_then(|card| check::clock_time(card).ok());
                 if let Some(line) = time.and_then(|time| words::odd_date(time, here)) {
                     println!("{line}");
