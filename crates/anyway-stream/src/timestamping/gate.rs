@@ -37,8 +37,8 @@ impl Gate {
     pub(crate) fn takes(&mut self, offset_ns: i64, local_ns: i64, held: bool) -> bool {
         let bound = if held { APART_HELD_NS } else { APART_NS };
         if self.begun && offset_ns.unsigned_abs() <= bound as u64 {
+            // The next one that is far starts the count again.
             self.last = None;
-            self.agreeing = 0;
             return true;
         }
         let same = self.last.is_some_and(|(was, at)| {
