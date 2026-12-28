@@ -2132,8 +2132,37 @@ impl UnicastNarration {
     }
 }
 
+/// With --ptp-steer-card-clock: the programs that may set the card's clock
+/// already. Which card is theirs is not known, so it is said, not refused.
+fn steers_beside() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use anyway_stream::phc_tools::linux::{look_for_steerers, PHC_STEERERS};
+        if !PTP_STEER_CARD.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (found, _) = look_for_steerers(PHC_STEERERS);
+        let names: Vec<String> = found
+            .into_iter()
+            .map(|found| format!("{} (process {})", found.name, found.pid))
+            .collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "PTP: also running here: {}. If one of them sets this card's clock too, the two \
+                 work against each other: stop one",
+                names.join(", ")
+            )
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// Starts the PTP service the flags ask for (see [`ptp_config`]).
 fn start_ptp(interface: Ipv4Addr, options: PtpOptions) -> std::io::Result<PtpService> {
+    if let Some(line) = steers_beside() {
+        say!("{line}");
+    }
     let profile = stored_profile();
     let ptp = PtpService::start_with(
         interface,

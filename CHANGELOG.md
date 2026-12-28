@@ -13,6 +13,46 @@ under them and stay as written.
 
 ## Unreleased
 
+### Added: `anyway ptp audio`: the network card's clock follows the audio leader
+
+(`anyway-stream`, `anyway-cli`.) For programs that read the clock in the network
+card: PipeWire's own AES67, and Inferno. Anyway Route, `send` and `receive` do not
+need it. Linux with systemd, and a card with a clock. See `docs/ptp-audio.md`.
+
+- `anyway ptp audio` looks, says what it would do and changes nothing. `sudo
+  anyway ptp audio on` asks and sets up a service that follows from every start,
+  `status` says how it stands in the words of `anyway ptp status`, and `off`
+  takes back exactly what `on` did, also when that was broken off.
+- NTP keeps the time of day: the service has no right to set the computer's clock.
+- It refuses beside chrony where that uses the card, beside another PTP program,
+  and on a card without a clock.
+- A local socket, `/run/anyway-ptp-audio/management`, answers PipeWire's question
+  whom the clock follows (its `ptp.management-socket`), in every PTP domain and at
+  once. It names the leader only while the card's clock is held to it.
+- Tried in virtual machines with a simulated network card (Fedora 45, Debian 13),
+  with PipeWire 1.6.12's AES67 on it. Not tried: a real card, a Raspberry Pi, a
+  Dante device, Inferno, a real sleep.
+- `--interface` takes an interface's name, such as `eth0`, as well as its address,
+  for every command.
+- `anyway ptp status` says how the card's clock stands where one is set, with the
+  reasons `leader_here`, `card_settling`, `card_apart` and `card_refuses`; its JSON
+  has `card`. With `--ptp-steer-card-clock` a clock is ready for audio only once
+  the card's clock is held too.
+
+### Fixed: a card's clock was called held after its leader was gone
+
+- `HardwareStatus::servo_locked` (`card_locked` of `anyway ptp --measure`) kept its
+  last value when the Syncs stopped. It is false once none has measured the card's
+  clock for 5 s. New beside it: `measured_age_ns`, `last_step_ns` and `held`, which
+  asks for 8 Syncs within 20 µs.
+- `--ptp-steer-card-clock` says which other programs run that may set the card's
+  clock too.
+- `anyway phc gnss` refuses beside an `anyway` that sets a card's clock by PTP too.
+- In the library: `PtpService::holds_card_clock`, `answer_management_here` and
+  `ptp_service::Standby`; `ptp_condition::CardClock`;
+  `timestamping::check::inspect_named`, `clock_of` and `put_setting_back`;
+  `ptp_service::run_identity` is public.
+
 ### Added: `anyway ptp status`: is the clock ready, and why not
 
 (`anyway-stream`, `anyway-cli`.) What a clock does on the wire, whom it follows
