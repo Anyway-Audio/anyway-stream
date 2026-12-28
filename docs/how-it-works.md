@@ -1091,14 +1091,21 @@ traceable and is not now, or its clockClass is a higher number) and more than
 third jump of the time at A within 10 minutes (figures that are still to be
 tried). Worse is measured against the best that any clock said of the time that
 stood: a standby that leads at A for a while with the same time, or this computer
-itself, takes nothing from that. Only a yes does, or another time from a clock
-that is no worse.
+itself, takes nothing from that. A yes does, or another time from a clock that is
+no worse, or a day: when only lesser clocks, or this computer's own, have led A for
+24 h in a row with the same time, the best that they said is what counts from then
+on, so that a good clock that was there for a minute does not make a site ask
+months later. The day begins anew when the better clock is back, when A is lost,
+with a jump, and with a sleep.
 
 *Nobody has to answer for the sound to go on.* While the question stands, every
 network that had the time from here keeps the last good one, all of them the same,
 for as long as it takes; it drifts as this computer's crystal does. When the time
 at A comes back to within 1 ms of the one held, or, after a worse clock, one that
-is as good as the first gives another time for 16 s, it goes on without an answer. Only a network whose cable
+is as good as the first gives another time for 16 s, it goes on without an answer.
+Waiting is no answer: what the crystal may have drifted since the time last stood
+(10 ppm) is allowed for up to the moment the doubt began, and no more after it.
+Only a network whose cable
 was out meanwhile gets nothing until then, as does one that is joined in between:
 joining is no yes to a clock in doubt. A sleep of the computer ends the time that
 is held and not the question; with none open, it is asked after a sleep only if a

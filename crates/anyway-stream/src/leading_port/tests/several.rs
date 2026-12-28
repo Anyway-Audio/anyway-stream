@@ -788,6 +788,71 @@ fn a_question_about_a_leader_that_jumps_does_not_answer_itself() {
 
 const HOUR: i64 = 3600 * S;
 
+/// The best clock that stood is forgotten once a lesser one, or this computer's
+/// own, has led home for 24 h in a row with the same time.
+#[test]
+fn the_best_that_stood_is_forgotten_after_a_day_on_a_lesser_clock() {
+    for own in [false, true] {
+        for (hours, asks) in [(23, true), (25, false)] {
+            let mut several = Several::giving(2, LeadConfig::default());
+            several.home(worse(9), HOME + 100);
+            several.word.serving = own;
+            several.run_by(hours * HOUR, S);
+            several.are("GG");
+            several.word.serving = false;
+            several.home(worse(9), HOME + 20 * MS);
+            several.run(30 * S);
+            several.are(if asks { "HH" } else { "GG" });
+        }
+    }
+}
+
+/// In a row: the better clock, a loss, a doubt or a sleep in between, and the
+/// day begins anew.
+#[test]
+fn a_day_on_a_lesser_clock_is_one_in_a_row() {
+    for between in 0..4 {
+        let mut several = Several::giving(2, LeadConfig::default());
+        several.home(worse(9), HOME + 100);
+        several.run_by(20 * HOUR, S);
+        match between {
+            0 => several.home(leader(1, 0), HOME + 100),
+            1 => several.home_lost(),
+            2 => several.home(worse(9), HOME + 20 * MS),
+            _ => several.word.resumes += 1,
+        }
+        several.run(30 * S);
+        several.home(worse(9), HOME + 100);
+        several.run(60 * S);
+        several.are("GG");
+        several.run_by(20 * HOUR, S);
+        several.home(worse(9), HOME + 20 * MS);
+        several.run(30 * S);
+        several.are("HH");
+        // The day begins again after it, and ends.
+        several.home(worse(9), HOME + 100);
+        several.run_by(25 * HOUR, S);
+        several.home(worse(9), HOME + 20 * MS);
+        several.run(30 * S);
+        several.are("GG");
+    }
+}
+
+/// What is known after the day is the best of that day, not its last word.
+#[test]
+fn after_the_day_the_best_of_it_stands() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    let mut middling = leader(9, 0);
+    (middling.announce.clock_class, middling.flags) = (52, 0x0008);
+    several.home(middling, HOME + 100);
+    several.run_by(12 * HOUR, S);
+    several.home(worse(9), HOME + 100);
+    several.run_by(13 * HOUR, S);
+    several.home(worse(9), HOME + 20 * MS);
+    several.run(30 * S);
+    several.are("HH");
+}
+
 /// One jump, and one port whose word of home was asked for before it and taken
 /// after another's: one jump still.
 #[test]

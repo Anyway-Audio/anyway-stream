@@ -14,6 +14,9 @@ use super::*;
 /// How many jumps of home's time within [`LEAPS_NS`] make a person be asked.
 const LEAPS: usize = 3;
 const LEAPS_NS: i64 = 600 * S;
+/// So long in a row a lesser clock has to give the same time until the best
+/// one that stood is forgotten.
+const FORGOTTEN_NS: i64 = 24 * 3600 * S;
 /// A port that has done no pass for this long stands still.
 pub(super) const STANDS_STILL_NS: i64 = 2 * S;
 /// timeTraceable (IEEE 1588-2019 Table 37).
@@ -103,8 +106,7 @@ struct Stood {
     /// The computer slept since: the local clock may have stood still, and all
     /// that is known of the time is that it did not go back.
     slept: bool,
-    traceable: bool,
-    class: u8,
+    said: Said,
     /// When the first doubt about the time since began: what the crystal
     /// drifted counts up to here, or a question would answer itself in time.
     doubted_ns: Option<i64>,
@@ -120,6 +122,19 @@ impl Stood {
         let back = now.ptp_ref < self.line.ptp_ref.saturating_sub(APART_NS);
         back.then_some(true)
     }
+}
+
+/// What a clock says of its time: whether it is traceable, and its class.
+type Said = (bool, u8);
+
+/// Whether a clock that says `now` is worse than one that said `than`.
+fn worse(now: Said, than: Said) -> bool {
+    (than.0 && !now.0) || now.1 > than.1
+}
+
+/// The better of both, each by itself.
+fn best(a: Said, b: Said) -> Said {
+    (a.0 || b.0, a.1.min(b.1))
 }
 
 /// What the ports need between two words: a copy, so that a flood in one
@@ -188,6 +203,9 @@ pub(crate) struct Core {
     pub(super) agreed: (u64, Option<Agreed>),
 
     stood: Option<Stood>,
+    /// Since when only lesser clocks than that led home, in a row and with the
+    /// same time, and the best that they said.
+    lesser: Option<(i64, Said)>,
     /// Home's last good time, and when it jumped lately.
     last_good: Option<ClockModel>,
     leaps: VecDeque<i64>,
@@ -230,6 +248,7 @@ impl Core {
             jumps: 0,
             agreed: (0, None),
             stood: None,
+            lesser: None,
             last_good: None,
             leaps: VecDeque::new(),
             doubt: None,
@@ -336,6 +355,7 @@ impl Core {
             Source::Doubted => self.good_since = None,
             _ => {
                 self.good_since = None;
+                self.lesser = None;
                 self.losses += u64::from(std::mem::take(&mut self.had_home));
             }
         }
@@ -368,6 +388,7 @@ impl Core {
             stood.slept = true;
         }
         self.last_good = None;
+        self.lesser = None;
         self.leaps.clear();
     }
 
@@ -488,13 +509,7 @@ impl Core {
         {
             self.leaps.pop_front();
         }
-        let (traceable, class) = match &home.leader {
-            Some(leader) if !home.serving => (
-                leader.flags & FLAG_TIME_TRACEABLE != 0,
-                leader.announce.clock_class,
-            ),
-            _ => (false, home.own.clock_class),
-        };
+        let said = said(home);
         let away = self.stood.map(|stood| (stood, stood.left_by(line)));
         let stood = match away {
             Some((stood, Some(true))) => stood,
@@ -502,14 +517,14 @@ impl Core {
             Some((stood, None)) if self.doubt.is_some() => stood,
             _ => return self.settle(now_ns, false),
         };
+        self.lesser = None;
         if self.unattended {
             return;
         }
-        let worse = (stood.traceable && !traceable) || class > stood.class;
         self.doubt = match self.doubt {
             Some(JumpDoubt::Again) => self.doubt,
             _ if self.leaps.len() >= LEAPS => Some(JumpDoubt::Again),
-            _ => worse.then_some(JumpDoubt::Worse),
+            _ => worse(said, stood.said).then_some(JumpDoubt::Worse),
         };
         if let (Some(_), Some(stood)) = (self.doubt, &mut self.stood) {
             stood.doubted_ns.get_or_insert(now_ns);
@@ -520,32 +535,44 @@ impl Core {
     }
 
     /// Home's time is right as it is now. What the best clock said of it is
-    /// kept while others have the same time, this computer's own among them, and
-    /// a better one counts once its lock has stood. `anew`: a person has said yes
-    /// to the clock that leads now, and it is measured by itself from here on.
+    /// kept while others have the same time, this computer's own among them,
+    /// until they have led for a day in a row; and a better one counts once its
+    /// lock has stood. `anew`: a person has said yes to the clock that leads now,
+    /// and it is measured by itself from here on.
     fn settle(&mut self, now_ns: i64, anew: bool) {
         self.doubt = None;
         let (Some(line), Some(home)) = (self.last_good, &self.word) else {
             return;
         };
-        let leader = home.leader.as_ref().filter(|_| !home.serving);
-        let said = leader.map(|leader| {
-            let traceable = leader.flags & FLAG_TIME_TRACEABLE != 0;
-            (traceable, leader.announce.clock_class)
-        });
-        let before = self.stood.map(|stood| (stood.traceable, stood.class));
-        let (traceable, class) = match (said, before.filter(|_| !anew)) {
-            (Some(said), Some(best)) if self.lock_stood(now_ns) => {
-                (said.0 || best.0, said.1.min(best.1))
+        let now = said(home);
+        let kept = !anew || home.serving;
+        let before = self.stood.map(|stood| stood.said).filter(|_| kept);
+        let said = match before {
+            None => {
+                self.lesser = None;
+                now
             }
-            (_, Some(best)) => best,
-            (said, None) => said.or(before).unwrap_or((false, home.own.clock_class)),
+            Some(before) if !self.lock_stood(now_ns) => before,
+            Some(before) if !worse(now, before) => {
+                self.lesser = None;
+                best(now, before)
+            }
+            Some(before) => {
+                let (since, day) = self.lesser.unwrap_or((now_ns, now));
+                let day = best(day, now);
+                let over = now_ns - since >= FORGOTTEN_NS;
+                self.lesser = (!over).then_some((since, day));
+                if over {
+                    day
+                } else {
+                    best(now, before)
+                }
+            }
         };
         self.stood = Some(Stood {
             line,
             slept: false,
-            traceable,
-            class,
+            said,
             doubted_ns: None,
         });
     }
@@ -744,6 +771,17 @@ impl Core {
             self.doubt,
             &mut self.jumps,
         );
+    }
+}
+
+/// What the clock that leads home says of its time.
+fn said(home: &HomeWord) -> Said {
+    match &home.leader {
+        Some(leader) if !home.serving => (
+            leader.flags & FLAG_TIME_TRACEABLE != 0,
+            leader.announce.clock_class,
+        ),
+        _ => (false, home.own.clock_class),
     }
 }
 
