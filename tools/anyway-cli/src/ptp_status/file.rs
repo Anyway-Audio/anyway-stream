@@ -498,6 +498,8 @@ fn trusted(_folder: &Path) -> io::Result<()> {
 #[derive(Debug)]
 pub(super) struct Writer {
     path: PathBuf,
+    /// Whether everybody may read it: Unix only, by the file's mode.
+    #[cfg_attr(not(unix), allow(dead_code))]
     everybody: bool,
 }
 

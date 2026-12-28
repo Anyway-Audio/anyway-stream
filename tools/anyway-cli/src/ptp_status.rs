@@ -87,6 +87,7 @@ impl Reporter {
     }
 
     /// What `ptp sys` knows of the computer's own clock.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn tell(&self, sys: &SysFacts) {
         *lock(&self.shared.sys) = Some(sys.clone());
     }
