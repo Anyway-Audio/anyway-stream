@@ -7597,7 +7597,7 @@ mod tests {
         for name in ["eth0", "enp1s0", "end0", "br-lan", "eth0.10"] {
             assert_eq!(of(name), Ok(InterfaceArg::Name(name.into())));
         }
-        for bad in ["192.0.2", "192.0.2.300", "", "fe80::1", "a/b"] {
+        for bad in ["192.0.2", "192.0.2.300", "", "2001:db8::1", "a/b"] {
             assert!(of(bad).is_err(), "{bad}");
         }
         let nowhere = InterfaceArg::Name("nowhere0".into()).address();

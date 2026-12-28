@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn units_are_read_from_systemctls_list() {
-        let listed = "ptp4l.service enabled disabled\nphc2sys@a.service  enabled enabled\n\n";
-        assert_eq!(units(listed), ["ptp4l.service", "phc2sys@a.service"]);
+        let listed = "ptp4l.service enabled disabled\nts2phc.service  enabled enabled\n\n";
+        assert_eq!(units(listed), ["ptp4l.service", "ts2phc.service"]);
     }
 }
