@@ -13,6 +13,28 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a stream is back about a second after a short break of the cable
+
+On a switch that filters multicast, forgets what a port wanted when its link
+goes, and does not ask again, a stream could stay away until the switch's next
+question (up to 125 s) after its cable had been out for about a second or less.
+
+- **Cause:** the system tells the switch that a group is wanted only when the
+  last of a program's sockets leaves it and the first joins again. A second
+  listener opened beside a stream that had gone silent (Anyway Route opens one
+  after a second, to say who sends) did not leave with the others when it was
+  opened after the link was back, so nothing was ever told.
+  Now it takes its part in every try still to come.
+- A link's return is noticed within about 0.15 s, was up to 1 s. On Linux by the
+  kernel's count of link changes as before, so no break is too short; on macOS by
+  a look every 100 ms and on Windows every 250 ms, untested on a real machine there.
+- While the stream stays silent the group is joined again after 1, 2, 6, 14, 30
+  and 36 s, was 2, 6, 14 and 30 s: a Linux bridge may take nothing for the first
+  second after its link is up, a switch with a spanning tree for 30 s.
+- A link that comes and goes makes this start again once a second at most. A
+  group that is heard is not left, and nothing is sent where the link stayed up.
+- `scripts/short-break.sh` measures it, in network namespaces.
+
 ### Added: `anyway doctor` says what the network card does with PTP's stamps
 
 - A new check, `stamps`: whether the card stamps PTP packets going out and
