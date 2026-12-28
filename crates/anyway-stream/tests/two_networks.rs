@@ -1592,6 +1592,20 @@ mod leads {
         });
         assert_ne!(port.foot().index, foot.index);
         let answered = answers(Some(n.b), far, address);
+        // Another address in its subnet, as from a DHCP server: it goes on.
+        let moved = Ipv4Addr::new(192, 0, 2, 77);
+        ip(&format!(
+            "addr add {moved}/24 dev lead\naddr del {address}/24 dev lead\n\
+             addr replace {moved}/24 dev lead"
+        ));
+        until("the new address", 5, || port.foot().address == moved);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(port.status().state, LeadState::Giving);
+        assert_eq!(answers(Some(n.b), far, moved), 10);
+        ip(&format!(
+            "addr replace {address}/24 dev lead\naddr del {moved}/24 dev lead"
+        ));
+        until("its own address", 5, || port.foot().address == address);
         // In another subnet it is off, and back in its own it looks again.
         ip(&format!(
             "addr del {address}/24 dev lead\naddr add 192.0.2.130/25 dev lead"

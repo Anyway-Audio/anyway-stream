@@ -86,7 +86,8 @@ impl Foot {
     /// subnet, as when a DHCP server gave another address there.
     pub(crate) fn among(&self, feet: &[Foot]) -> Option<Foot> {
         let same = |foot: &&Foot| foot.address == self.address;
-        let moved = |foot: &&Foot| foot.name == self.name && foot.same_subnet(self);
+        let subnet = |foot: &Foot| (foot.address & foot.netmask, foot.netmask);
+        let moved = |foot: &&Foot| foot.name == self.name && subnet(foot) == subnet(self);
         let mut found = feet.iter().find(same);
         found = found.or_else(|| feet.iter().find(moved));
         found.cloned()
@@ -289,7 +290,9 @@ mod tests {
         let all = [other.clone(), elsewhere.clone(), moved.clone()];
         assert_eq!(was.among(&all), Some(moved.clone()));
         assert_eq!(was.among(&[moved, was.clone()]), Some(was.clone()));
-        assert_eq!(was.among(&[other, elsewhere]), None);
+        // A part of it is another subnet.
+        let part = foot([192, 0, 2, 130], [255, 255, 255, 128]);
+        assert_eq!(was.among(&[other, elsewhere, part]), None);
     }
 
     #[test]
