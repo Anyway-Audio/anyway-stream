@@ -24,7 +24,12 @@ pub(super) type Users = Option<BTreeSet<(u8, u64)>>;
 /// The cards that clocks here use, by the number of the card's clock:
 /// interfaces of one card (VLANs) have one setting and one clock.
 #[derive(Default)]
-pub(super) struct Cards(Mutex<Vec<Card>>);
+pub(super) struct Cards {
+    in_use: Mutex<Vec<Card>>,
+    /// The filter that worked on a card where "all" gave no stamps, by the
+    /// number of its clock: for as long as this program runs.
+    worked: Mutex<Vec<(u32, u32)>>,
+}
 
 struct Card {
     phc_index: u32,
@@ -45,7 +50,7 @@ struct Changed {
 
 impl Cards {
     fn lock(&self) -> MutexGuard<'_, Vec<Card>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.in_use.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -110,6 +115,37 @@ impl Keep {
         self.control.setting()
     }
 
+    /// Whether `current` is what a clock of this program set.
+    pub(super) fn is_ours(&self, current: CardSetting) -> bool {
+        let Some(cards) = &self.cards else {
+            return false;
+        };
+        let all = cards.lock();
+        let mut changed = all
+            .iter()
+            .filter(|card| card.phc_index == self.phc_index)
+            .flat_map(|card| &card.changed);
+        changed.any(|changed| changed.given == Some(current))
+    }
+
+    /// The filter to begin with on this card, where "all" was tried and gave
+    /// no stamps.
+    pub(super) fn worked(&self) -> Option<u32> {
+        let worked = self.cards.as_ref()?.worked.lock();
+        let worked = worked.unwrap_or_else(|e| e.into_inner());
+        let of_this = worked.iter().find(|(card, _)| *card == self.phc_index);
+        of_this.map(|&(_, filter)| filter)
+    }
+
+    /// `filter` worked here where "all" gave no stamps.
+    pub(super) fn remember(&self, filter: u32) {
+        if let Some(cards) = &self.cards {
+            let mut worked = cards.worked.lock().unwrap_or_else(|e| e.into_inner());
+            worked.retain(|(card, _)| *card != self.phc_index);
+            worked.push((self.phc_index, filter));
+        }
+    }
+
     /// Changes it from `current`; gives what the driver answered.
     pub(super) fn set(
         &self,
@@ -168,7 +204,8 @@ impl Keep {
         if all[at].clocks > 0 {
             return;
         }
-        for changed in all.remove(at).changed {
+        // From the last to the first: a VLAN's may lie on its card's.
+        for changed in all.remove(at).changed.into_iter().rev() {
             let newcomer = match (&changed.users, (self.look)()) {
                 (Some(before), Some(now)) => !now.is_subset(before),
                 _ => true,
@@ -285,6 +322,20 @@ mod tests {
         hold.set(EVENTS, ALL).unwrap();
         drop(hold);
         assert_eq!(now(&control), EVENTS);
+    }
+
+    /// Two interfaces of one card, each changed through: undone from the
+    /// last to the first.
+    #[test]
+    fn changes_through_two_interfaces_are_undone_in_reverse() {
+        let (cards, control) = (Arc::default(), FakeControl::off());
+        let first = keep(&cards, "eth0", &control, nobody);
+        let second = keep(&cards, "eth0.10", &control, nobody);
+        first.set(OFF, EVENTS).unwrap();
+        second.set(EVENTS, ALL).unwrap();
+        drop(first);
+        drop(second);
+        assert_eq!(now(&control), OFF);
     }
 
     #[test]

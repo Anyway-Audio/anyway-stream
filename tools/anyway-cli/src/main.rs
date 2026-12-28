@@ -2729,6 +2729,7 @@ fn ptp(
     let mut serving_said = Default::default();
     let mut quality_said = String::new();
     let mut card_said = (false, false);
+    let mut requests_said = None;
     let mut departures_said = None;
     while running(until) {
         std::thread::sleep(Duration::from_millis(50));
@@ -2784,6 +2785,19 @@ fn ptp(
                     say!("PTP: the network card can be used again: hardware timestamps");
                 }
                 card_said = now;
+            }
+            if card.delay_reqs != requests_said {
+                requests_said = card.delay_reqs;
+                if let Some(why) = requests_said {
+                    let how = match PTP_HARDWARE.load(Ordering::Relaxed) {
+                        2 => "are not answered",
+                        _ => "are answered with software timestamps",
+                    };
+                    say!(
+                        "PTP: some followers' Delay_Reqs {how}; the others keep the card's. {}",
+                        why.explain()
+                    );
+                }
             }
         }
         // What the grandmaster says of its time, when it changes.

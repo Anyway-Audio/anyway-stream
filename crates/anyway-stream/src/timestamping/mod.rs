@@ -294,6 +294,13 @@ pub enum Refusal {
         /// Their minorVersionPTP.
         minor: u8,
     },
+    /// While running: as [`Refusal::ArrivalsUnstamped`], where the card has a
+    /// filter not yet tried and this program may not set it: that needs
+    /// `CAP_NET_ADMIN`.
+    ArrivalsNotPermitted {
+        /// Their minorVersionPTP.
+        minor: u8,
+    },
     /// While running: the card's stamps of messages sent do not come.
     DeparturesUnstamped,
 }
@@ -341,8 +348,13 @@ impl Refusal {
                 errno_words(errno)
             ),
             Refusal::ArrivalsUnstamped { minor } => format!(
-                "the network card does not stamp the PTP 2.{minor} messages that arrive, and \
-                 cannot be set to"
+                "the network card does not stamp the PTP 2.{minor} messages that arrive, under \
+                 any setting to be had"
+            ),
+            Refusal::ArrivalsNotPermitted { minor } => format!(
+                "the network card does not stamp the PTP 2.{minor} messages that arrive as it \
+                 is set, and this program may not set it: give it cap_net_admin (setcap), or \
+                 have the card stamp every packet (sudo hwstamp_ctl -i IFACE -t 1 -r 1)"
             ),
             Refusal::DeparturesUnstamped => {
                 "the network card gives no stamps of the PTP messages sent".into()
@@ -385,7 +397,9 @@ pub struct Plan {
 /// once any socket asks for stamps, and cards such as Intel's i210 have no
 /// other filter. Where stamping everything is too much for a card, a setting
 /// made beforehand (`hwstamp_ctl -r 12`) is kept, for as long as it stamps
-/// what is timed.
+/// what is timed. And a card that offers "all" and then stamps nothing under
+/// it (as the data sheet of Intel's 82574 reads) is set by the running
+/// service to PTP's filter instead.
 const FILTERS: [u32; 5] = [
     FILTER_ALL,
     FILTER_PTP_V2_L4_EVENT,
@@ -977,6 +991,7 @@ mod tests {
             Refusal::ClockUnreadable(Some(13)),
             Refusal::SettingUnreadable(Some(95)),
             Refusal::ArrivalsUnstamped { minor: 1 },
+            Refusal::ArrivalsNotPermitted { minor: 1 },
             Refusal::DeparturesUnstamped,
             Refusal::SetByAnotherProgram(CardSetting {
                 tx_type: TX_ONESTEP_SYNC,

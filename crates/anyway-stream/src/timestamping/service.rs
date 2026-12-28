@@ -37,9 +37,9 @@ const ARRIVALS_KEPT: usize = 32;
 
 /// Unstamped arrivals, or departures whose stamps did not come, in a row
 /// before something is done: the card's setting is read again, and set again
-/// if another program changed it, or widened to every packet if the card
-/// passes over what its filter names. Nothing to set, or as many again, and
-/// `auto` falls back to software stamps ([`HardwareStatus::fallen_back`]).
+/// if another program changed it, or to the filter not yet tried (every
+/// packet, or PTP's events where "every packet" gave no stamps). When that is
+/// exhausted, `auto` falls back to software stamps ([`HardwareStatus::fallen_back`]).
 /// Readings of the card's clock that failed, in a row, before it does too.
 pub(crate) const HEAL_AFTER: u32 = 8;
 
@@ -109,6 +109,10 @@ pub struct HardwareStatus {
     pub failing: bool,
     /// Why it has fallen back, or is failing.
     pub why: Option<Refusal>,
+    /// While leading: why the card does not time the Delay_Reqs of some
+    /// followers, those of one PTP version. They are answered with software
+    /// stamps, or with `required` not at all; the others keep the card's.
+    pub delay_reqs: Option<Refusal>,
     /// Whether this service steers the card's clock.
     pub steering: bool,
     /// Whether the servo holds it to the time followed.
@@ -223,26 +227,62 @@ impl Run {
 /// leader is followed; any other by its PTP minor version, for many ask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Kind {
-    sync: bool,
+    class: Class,
     from: [u8; 10],
     minor: u8,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Class {
+    #[default]
+    Sync,
+    DelayReq,
+    /// The peer delay mechanism's.
+    Peer,
+}
+
 impl Kind {
     fn of(message: &[u8]) -> Kind {
-        let minor = message.get(1).map_or(0, |b| b >> 4);
-        let sync = message.first().is_some_and(|b| b & 0x0f == 0);
+        let class = match message.first().map(|b| b & 0x0f) {
+            Some(0) => Class::Sync,
+            Some(1) => Class::DelayReq,
+            _ => Class::Peer,
+        };
+        let sync = class == Class::Sync;
         let from = message.get(20..30).filter(|_| sync);
         Kind {
-            sync,
+            class,
             from: from.map_or([0; 10], |id| id.try_into().expect("ten octets")),
-            minor: if sync { 0 } else { minor },
+            minor: if sync { 0 } else { minor_of(message) },
         }
     }
 }
 
+/// A message's minorVersionPTP.
+fn minor_of(message: &[u8]) -> u8 {
+    message.get(1).map_or(0, |b| b >> 4)
+}
+
+/// What [`Hardware::heal`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Healed {
+    /// The card is set otherwise than it was.
+    Set,
+    /// There was nothing to set, or the driver did not take it.
+    Nothing,
+    /// This program may not set the card (`EPERM`).
+    NotPermitted,
+}
+
+/// No `HWTSTAMP_FILTER_*`.
+const NO_FILTER: u32 = u32::MAX;
+
+/// Settings tried in one run of failures, at most: another program that
+/// keeps undoing them is given way to.
+const MOST_TRIES: u32 = 3;
+
 /// A run of arrivals that must be timed and came without the card's stamp,
-/// Syncs and the others apart. Only a stamped one of the last one's kind ends
+/// each [`Class`] apart. Only a stamped one of the last one's kind ends
 /// it: a card may stamp another clock's PTP 2.0 and pass over a leader's 2.1.
 #[derive(Debug, Default)]
 struct Streak {
@@ -299,8 +339,21 @@ pub(crate) struct Hardware {
     across_step: AtomicU64,
     heals: AtomicU64,
     fallbacks: AtomicU64,
-    /// Of Syncs, and of the others.
-    streaks: [Mutex<Streak>; 2],
+    /// By [`Class`].
+    streaks: [Mutex<Streak>; 3],
+    /// Whether an arrival that this clock times was stamped under the filter
+    /// now set; the filters that failed to since one last was, as bits; the
+    /// filter another program had when it was widened to "all" (`NO_FILTER`:
+    /// none); and whether "all" is known to give nothing on this card.
+    proven: AtomicBool,
+    tried: AtomicU32,
+    widened_from: AtomicU32,
+    all_is_useless: AtomicBool,
+    /// The minor versions of PTP whose Delay_Reqs are answered in software,
+    /// as bits, and why; when any Delay_Req was last stamped.
+    soft_requests: AtomicU32,
+    delay_reqs: Mutex<Option<Refusal>>,
+    request_stamped_ns: AtomicI64,
     /// Readings of the card's clock that failed, in a row; the last one's
     /// error number (0: none); whether `required` says it is failing.
     clock_misses: AtomicU32,
@@ -383,6 +436,13 @@ impl Hardware {
             heals: AtomicU64::new(0),
             fallbacks: AtomicU64::new(0),
             streaks: Default::default(),
+            proven: AtomicBool::new(false),
+            tried: AtomicU32::new(0),
+            widened_from: AtomicU32::new(NO_FILTER),
+            all_is_useless: AtomicBool::new(false),
+            soft_requests: AtomicU32::new(0),
+            delay_reqs: Mutex::new(None),
+            request_stamped_ns: AtomicI64::new(i64::MIN),
             clock_misses: AtomicU32::new(0),
             clock_errno: AtomicI32::new(0),
             clock_failing: AtomicBool::new(false),
@@ -631,6 +691,10 @@ impl Hardware {
         if !super::filter_stamps(filter, message.first().map_or(0xff, |b| b & 0x0f)) {
             return ArrivalTime::At(software_ns);
         }
+        if kind.class == Class::DelayReq && (fallen || self.is_soft(kind.minor)) {
+            // One follower's: nothing to the others.
+            return ArrivalTime::At(software_ns);
+        }
         let timed = timed();
         if fallen {
             if timed {
@@ -643,39 +707,76 @@ impl Hardware {
         }
         self.rx_unstamped.fetch_add(1, Ordering::Relaxed);
         if timed {
-            let minor = message.get(1).map_or(0, |b| b >> 4);
-            self.unstamped(kind, minor, software_ns);
+            self.unstamped(kind, minor_of(message), software_ns);
         }
         ArrivalTime::Drop
     }
 
     fn streak(&self, kind: Kind) -> MutexGuard<'_, Streak> {
-        recover(&self.streaks[usize::from(!kind.sync)])
+        recover(&self.streaks[kind.class as usize])
+    }
+
+    /// Whether Delay_Reqs of PTP 2.`minor` are answered in software.
+    fn is_soft(&self, minor: u8) -> bool {
+        self.soft_requests.load(Ordering::Relaxed) & (1 << minor) != 0
     }
 
     /// An arrival of `kind` was stamped: ends the run of unstamped ones of
-    /// its kind. So does a new leader's Sync, and of the others any once
-    /// those the card passes over have not been heard for [`RETRY_NS`].
+    /// its kind. So does a new leader's Sync, and of the peer delay messages
+    /// any once those the card passes over have not been heard for
+    /// [`RETRY_NS`].
     fn stamped(&self, kind: Kind, now_ns: i64, timed: impl Fn() -> bool) {
+        // (Asked with no lock held: it takes the clock's.)
+        if !self.proven.load(Ordering::Relaxed) && timed() {
+            self.prove();
+        }
+        if kind.class == Class::DelayReq {
+            self.request_stamped_ns.store(now_ns, Ordering::Relaxed);
+            if self.is_soft(kind.minor) {
+                self.soft_requests
+                    .fetch_and(!(1 << kind.minor), Ordering::Relaxed);
+            }
+        }
         let (last, last_ns) = {
-            let streak = self.streak(kind);
+            let mut streak = self.streak(kind);
             if streak.unstamped == 0 && streak.tries == 0 {
                 return;
             }
+            if kind.class == Class::DelayReq {
+                // Not everybody's any more.
+                streak.failing = false;
+            }
             (streak.last, streak.last_ns)
         };
-        // (Asked with no lock held: it takes the clock's.)
-        let ends =
-            kind == last || (kind.sync && timed()) || now_ns.saturating_sub(last_ns) >= RETRY_NS;
-        if ends {
+        let new_leader = kind.class == Class::Sync && kind != last && timed();
+        // (What is said of some Delay_Reqs stays said, so that it is said once.)
+        let gone = kind.class != Class::DelayReq && now_ns.saturating_sub(last_ns) >= RETRY_NS;
+        if kind == last || new_leader || gone {
             *self.streak(kind) = Streak::default();
+            if kind.class == Class::DelayReq {
+                *recover(&self.delay_reqs) = None;
+            }
+        }
+    }
+
+    /// The filter now set stamps what this clock times. Where "all" was
+    /// tried and did not, it is not tried again on this card in this run.
+    fn prove(&self) {
+        self.proven.store(true, Ordering::Relaxed);
+        let tried = self.tried.swap(0, Ordering::Relaxed);
+        let filter = self.rx_filter.load(Ordering::Relaxed);
+        if tried & (1 << super::FILTER_ALL) != 0 && filter != super::FILTER_ALL {
+            self.all_is_useless.store(true, Ordering::Relaxed);
+            self.card.remember(filter);
         }
     }
 
     /// An arrival of `kind` that this clock times came unstamped. After
-    /// [`HEAL_AFTER`] in a row the card is set again as far as may be; when
-    /// there was nothing to set, or that was in vain, `auto` falls back to
-    /// software stamps and `required` says it is failing.
+    /// [`HEAL_AFTER`] in a row the card is set to the filter not yet tried;
+    /// when none is left, `auto` falls back to software stamps and `required`
+    /// says it is failing. Of Delay_Reqs, only those of that PTP version are
+    /// answered in software, or with `required` not at all: one follower is
+    /// not to cost the others the card's stamps.
     fn unstamped(&self, kind: Kind, minor: u8, now_ns: i64) {
         let tries = {
             let mut streak = self.streak(kind);
@@ -685,17 +786,30 @@ impl Hardware {
                 return;
             }
             streak.unstamped = 0;
-            streak.tries += 1;
+            streak.tries = streak.tries.saturating_add(1);
             streak.tries
         };
-        let set = (tries == 1 || self.required) && self.heal(true);
-        if set && tries == 1 {
+        let healed = self.heal(true);
+        if healed == Healed::Set && tries <= MOST_TRIES {
             return;
         }
-        let why = Refusal::ArrivalsUnstamped { minor };
-        if self.required {
-            self.streak(kind).failing = true;
+        let why = match healed {
+            Healed::NotPermitted => Refusal::ArrivalsNotPermitted { minor },
+            _ => Refusal::ArrivalsUnstamped { minor },
+        };
+        if kind.class == Class::DelayReq {
+            *recover(&self.delay_reqs) = Some(why);
+            let others = self.request_stamped_ns.load(Ordering::Relaxed);
+            if !self.required {
+                self.soft_requests.fetch_or(1 << minor, Ordering::Relaxed);
+            } else if others == i64::MIN || now_ns.saturating_sub(others) >= RETRY_NS {
+                // Nobody is answered.
+                *recover(&self.why) = Some(why);
+                self.streak(kind).failing = true;
+            }
+        } else if self.required {
             *recover(&self.why) = Some(why);
+            self.streak(kind).failing = true;
         } else {
             self.fall_back(why);
         }
@@ -721,34 +835,87 @@ impl Hardware {
     }
 
     /// Reads the card's setting again and sets it again if another program
-    /// changed it (only as [`super::plan`] allows); with `passed_over`, a
-    /// setting in place that names what is timed is widened to every packet.
-    /// Whether the card is set otherwise than it was. A setting that cannot
-    /// be read is left alone, counted: it may be another program's, which is
-    /// never overwritten unseen.
-    fn heal(&self, passed_over: bool) -> bool {
+    /// changed it (only as [`super::plan`] allows). With `passed_over`, a
+    /// setting in place that names what is timed and does not stamp it is
+    /// changed to the filter not yet tried: every packet; or, where that was
+    /// set here and has stamped nothing timed, back to what another program
+    /// had, or else PTP's events. A setting that cannot be read is left
+    /// alone, counted: it may be another program's, which is never
+    /// overwritten unseen.
+    fn heal(&self, passed_over: bool) -> Healed {
+        use super::{FILTER_ALL, FILTER_PTP_V2_EVENT, FILTER_PTP_V2_L4_EVENT, TX_ON};
         self.heals.fetch_add(1, Ordering::Relaxed);
         let Ok(current) = self.card.setting() else {
             self.setting_unreadable.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return Healed::Nothing;
         };
-        let Ok(plan) = super::plan(self.caps, Some(current), self.serving) else {
-            return false;
-        };
-        if plan.set.is_none() {
-            self.rx_filter.store(plan.rx_filter, Ordering::Relaxed);
+        let mut caps = self.caps;
+        if self.all_is_useless.load(Ordering::Relaxed) {
+            caps.rx_filters &= !(1 << FILTER_ALL);
         }
-        let wider = || passed_over.then(|| super::widened(self.caps, current))?;
-        let Some(setting) = plan.set.or_else(wider) else {
-            return false;
+        let Ok(plan) = super::plan(caps, Some(current), self.serving) else {
+            return Healed::Nothing;
         };
-        let given = self.card.set(current, setting).ok();
-        match given.and_then(|given| super::accept_reply(given, self.serving).ok()) {
-            Some(filter) => {
-                self.rx_filter.store(filter, Ordering::Relaxed);
-                (current.tx_type, current.rx_filter) != (super::TX_ON, filter)
+        if let Some(setting) = plan.set {
+            self.widened_from.store(NO_FILTER, Ordering::Relaxed);
+            return self.set(current, setting);
+        }
+        let filter = plan.rx_filter;
+        if self.rx_filter.swap(filter, Ordering::Relaxed) != filter {
+            self.proven.store(false, Ordering::Relaxed);
+        }
+        if !passed_over {
+            return Healed::Nothing;
+        }
+        let tried = self.tried.fetch_or(1 << filter, Ordering::Relaxed) | 1 << filter;
+        let untried = |filter: &u32| caps.supports_filter(*filter) && tried & (1 << *filter) == 0;
+        if let Some(wider) = super::widened(caps, current).filter(|s| untried(&s.rx_filter)) {
+            let healed = self.set(current, wider);
+            if healed == Healed::Set {
+                self.widened_from.store(filter, Ordering::Relaxed);
             }
-            None => false,
+            return healed;
+        }
+        let useless = filter == FILTER_ALL
+            && !self.proven.load(Ordering::Relaxed)
+            && self.card.is_ours(current);
+        if !useless {
+            return Healed::Nothing;
+        }
+        let to = |rx_filter| CardSetting {
+            tx_type: TX_ON,
+            rx_filter,
+        };
+        match self.widened_from.swap(NO_FILTER, Ordering::Relaxed) {
+            NO_FILTER => [FILTER_PTP_V2_EVENT, FILTER_PTP_V2_L4_EVENT]
+                .into_iter()
+                .find(untried)
+                .map_or(Healed::Nothing, |other| self.set(current, to(other))),
+            theirs => {
+                // It failed before: nothing new to try.
+                self.set(current, to(theirs));
+                Healed::Nothing
+            }
+        }
+    }
+
+    fn set(&self, current: CardSetting, setting: CardSetting) -> Healed {
+        let given = match self.card.set(current, setting) {
+            Ok(given) => given,
+            Err(error) if error.raw_os_error() == Some(libc_eperm()) => {
+                return Healed::NotPermitted
+            }
+            Err(_) => return Healed::Nothing,
+        };
+        let Ok(filter) = super::accept_reply(given, self.serving) else {
+            return Healed::Nothing;
+        };
+        self.rx_filter.store(filter, Ordering::Relaxed);
+        self.proven.store(false, Ordering::Relaxed);
+        if (current.tx_type, current.rx_filter) == (super::TX_ON, filter) {
+            Healed::Nothing
+        } else {
+            Healed::Set
         }
     }
 
@@ -766,7 +933,8 @@ impl Hardware {
         {
             return false;
         }
-        let passes_over = self.streaks.iter().any(|streak| {
+        let blocks = [Class::Sync, Class::Peer].map(|class| &self.streaks[class as usize]);
+        let passes_over = blocks.into_iter().any(|streak| {
             let streak = recover(streak);
             let any = streak.unstamped > 0 || streak.tries > 0;
             any && now_ns.saturating_sub(streak.last_ns) < RETRY_NS
@@ -988,6 +1156,7 @@ impl Hardware {
             fallbacks: self.fallbacks.load(Ordering::Relaxed),
             failing,
             why: recover(&self.why).filter(|_| fallen_back || failing),
+            delay_reqs: recover(&self.delay_reqs).filter(|_| !fallen_back && !failing),
             setting_unreadable: self.setting_unreadable.load(Ordering::Relaxed),
             steering: self.servo.is_some(),
             servo_locked: self.servo_locked.load(Ordering::Relaxed),
@@ -1086,6 +1255,17 @@ pub(crate) fn set_up(
         card.setting()
             .map_err(|e| Refusal::SettingUnreadable(errno(e)))
     };
+    // What gave the stamps earlier in this run, where "all" did not.
+    if let Some(worked) = card.worked() {
+        let events = [
+            super::FILTER_ALL,
+            super::FILTER_PTP_V2_EVENT,
+            super::FILTER_PTP_V2_L4_EVENT,
+        ];
+        for filter in events.into_iter().filter(|&filter| filter != worked) {
+            caps.rx_filters &= !(1 << filter);
+        }
+    }
     let mut current = read()?;
     let mut plan = super::plan(caps, Some(current), serving)?;
     let clock = open_clock(plan.phc_index).map_err(|e| Refusal::ClockUnreadable(errno(e)))?;
@@ -1150,6 +1330,7 @@ pub(crate) fn start(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::timestamping::keep::Cards;
     use crate::timestamping::CrossStamp;
     use std::sync::Arc;
 
@@ -1932,34 +2113,55 @@ pub(crate) mod tests {
         assert_eq!(run(false, &[]), (None, None, 0));
     }
 
-    /// A card as on a Raspberry Pi 5: under a "PTP version 2" filter it
-    /// stamps PTP 2.0 and passes over 2.1; under "all", everything.
+    /// Whether a card stamps a message of PTP 2.`minor` under a filter.
+    type Stamps = fn(filter: u32, minor: u8) -> bool;
+
+    /// A Raspberry Pi 5's: PTP 2.0 alone under a "PTP version 2" filter,
+    /// everything under "all".
+    const PI: Stamps = |filter, minor| minor == 0 || filter == super::super::FILTER_ALL;
+    /// One that offers "all" and stamps nothing under it, as Intel's 82574
+    /// is described.
+    const NOTHING_UNDER_ALL: Stamps = |filter, _| filter != super::super::FILTER_ALL;
+
+    /// A fake card under a service, and what it stamps.
     struct Passing {
         hardware: Hardware,
         state: Arc<Mutex<FakeState>>,
         control: FakeControl,
+        stamps: Stamps,
         now: i64,
     }
 
-    /// `rx_filter`: the filter in place, set by another program.
+    /// `rx_filter`: the filter in place, set by another program; `all`:
+    /// whether the card offers "all".
     fn passing(rx_filter: u32, all: bool, required: bool) -> Passing {
-        use super::super::{FILTER_ALL, TX_ON};
         let control = FakeControl::default();
         *recover(&control.setting) = Some(CardSetting {
-            tx_type: TX_ON,
+            tx_type: super::super::TX_ON,
             rx_filter,
         });
+        fake(PI, control, all, required, &Arc::default())
+    }
+
+    fn fake(
+        stamps: Stamps,
+        control: FakeControl,
+        all: bool,
+        required: bool,
+        cards: &Arc<Cards>,
+    ) -> Passing {
         let mut caps = caps();
         if !all {
-            caps.rx_filters &= !(1 << FILTER_ALL);
+            caps.rx_filters &= !(1 << super::super::FILTER_ALL);
         }
         let state = Arc::new(Mutex::new(FakeState::default()));
         let clock = FakeCard {
             state: state.clone(),
         };
+        let nobody = || Some(std::collections::BTreeSet::new());
         let hardware = set_up(
             caps,
-            hold(&control),
+            Keep::on(cards.clone(), "fake", 0, Arc::new(control.clone()), nobody),
             match required {
                 true => HardwareTimestamps::Required,
                 false => HardwareTimestamps::Auto,
@@ -1975,30 +2177,46 @@ pub(crate) mod tests {
             hardware,
             state,
             control,
+            stamps,
             now: 0,
         }
     }
 
     impl Passing {
-        /// A Sync of PTP 2.`minor` from the port identity ending `from`.
-        fn sync(&mut self, minor: u8, from: u8) -> ArrivalTime {
-            use super::super::FILTER_ALL;
-            self.now += 125_000_000;
+        fn filter(&self) -> u32 {
+            recover(&self.control.setting).unwrap().rx_filter
+        }
+
+        /// A message of type `kind`, PTP 2.`minor`, from the port identity
+        /// ending `from`, `after_ns` after the last.
+        fn hear(&mut self, kind: u8, minor: u8, from: u8, after_ns: i64) -> ArrivalTime {
+            self.now += after_ns;
             let raw = recover(&self.state).phc(self.now);
             recover(&self.state).now_local = self.now + 100_000;
-            let filter = recover(&self.control.setting).unwrap().rx_filter;
-            let stamped = minor == 0 || filter == FILTER_ALL;
-            let mut message = message(0, from);
+            let mut message = message(kind, from);
             message[1] = minor << 4 | 2;
             self.hardware.arrival_time(
                 &message,
-                stamped.then_some(raw),
+                (self.stamps)(self.filter(), minor).then_some(raw),
                 self.now + 50_000,
                 OTHER,
                 false,
                 // The leader followed is 1.
-                || from == 1,
+                || kind != 0 || from == 1,
             )
+        }
+
+        /// A Sync, 8 a second.
+        fn sync(&mut self, minor: u8, from: u8) -> ArrivalTime {
+            self.hear(0, minor, from, 125_000_000)
+        }
+
+        /// How the last message is timed by the card, and in software.
+        fn by_card(&self) -> ArrivalTime {
+            ArrivalTime::At(self.now)
+        }
+        fn in_software(&self) -> ArrivalTime {
+            ArrivalTime::At(self.now + 50_000)
         }
     }
 
@@ -2074,42 +2292,176 @@ pub(crate) mod tests {
         }
     }
 
-    /// Leading: the Delay_Reqs of a PTP 2.1 follower come unstamped among
-    /// the stamped ones of a 2.0 one. Where the card cannot do better, both
-    /// are answered in software, and the card's stamps come back only when
-    /// the 2.1 follower has gone.
+    /// A card that offers "all" and stamps nothing under it: the other
+    /// filter is tried before software, once, and known from then on.
     #[test]
-    fn a_follower_of_ptp_2_1_is_answered_too() {
-        let mut card = passing(super::super::FILTER_PTP_V2_EVENT, false, false);
-        let ask = |card: &mut Passing, minor: u8, after_ns: i64| {
-            card.now += after_ns;
-            recover(&card.state).now_local = card.now;
-            let raw = recover(&card.state).phc(card.now);
-            let mut message = message(1, 7);
-            message[1] = minor << 4 | 2;
-            let stamp = (minor == 0).then_some(raw);
-            card.hardware
-                .arrival_time(&message, stamp, card.now, OTHER, false, || true)
-        };
-        for _ in 0..HEAL_AFTER {
-            ask(&mut card, 0, 500_000_000);
-            ask(&mut card, 1, 500_000_000);
-        }
-        for _ in 0..100 {
-            for minor in [0, 0, 1] {
-                let time = ask(&mut card, minor, 100_000_000);
-                assert_eq!(time, ArrivalTime::At(card.now));
+    fn a_card_that_stamps_nothing_under_all_is_set_to_ptps_filter() {
+        use super::super::{FILTER_ALL, FILTER_PTP_V2_EVENT};
+        // Following, and leading.
+        for (required, kind) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+            let (cards, control) = (Arc::default(), FakeControl::off());
+            let off = *recover(&control.setting);
+            let begin = || fake(NOTHING_UNDER_ALL, control.clone(), true, required, &cards);
+            let mut card = begin();
+            assert_eq!(card.filter(), FILTER_ALL);
+            for _ in 0..HEAL_AFTER {
+                assert_eq!(card.hear(kind, 1, 1, 125_000_000), ArrivalTime::Drop);
             }
+            assert_eq!(card.filter(), FILTER_PTP_V2_EVENT, "{required} {kind}");
+            for _ in 0..100 {
+                assert_eq!(card.hear(kind, 1, 1, 125_000_000), card.by_card());
+            }
+            let status = card.hardware.status();
+            assert!(!status.fallen_back && !status.failing, "{status:?}");
+            card.hardware.leave();
+            assert_eq!(*recover(&control.setting), off);
+            // The next clock of this run begins with what worked.
+            let mut card = begin();
+            assert_ne!(card.filter(), FILTER_ALL);
+            assert_eq!(card.hear(kind, 1, 1, 125_000_000), card.by_card());
+        }
+    }
+
+    /// The same card, which another program set to PTP's filter, and which
+    /// then passes over 2.1: "all" is tried, and the other program gets its
+    /// stamps back when that is worse.
+    #[test]
+    fn another_programs_filter_is_given_back_when_all_is_worse() {
+        use super::super::{FILTER_ALL, FILTER_PTP_V2_EVENT, TX_ON};
+        const NEITHER: Stamps = |filter, minor| minor == 0 && filter != FILTER_ALL;
+        for required in [false, true] {
+            let mut card = passing(FILTER_PTP_V2_EVENT, true, required);
+            card.stamps = NEITHER;
+            for _ in 0..200 {
+                card.sync(1, 1);
+            }
+            let set = |rx_filter| CardSetting {
+                tx_type: TX_ON,
+                rx_filter,
+            };
+            let tried = [set(FILTER_ALL), set(FILTER_PTP_V2_EVENT)];
+            assert_eq!(*recover(&card.control.sets), tried, "each once");
+            let status = card.hardware.status();
+            assert_eq!((status.fallen_back, status.failing), (!required, required));
+            // A leader the filter does take: the card's stamps again.
+            for _ in 0..REARM_AFTER {
+                card.sync(0, 1);
+            }
+            let status = card.hardware.status();
+            assert!(!status.fallen_back && !status.failing, "{status:?}");
+            assert_eq!(recover(&card.control.sets).len(), 2);
+        }
+    }
+
+    /// Leading, on a card without "all": one follower of PTP 2.1 costs the
+    /// others nothing, however seldom or often it asks.
+    #[test]
+    fn a_follower_the_card_passes_over_costs_the_others_nothing() {
+        for required in [false, true] {
+            let mut card = passing(super::super::FILTER_PTP_V2_EVENT, false, required);
+            // Before anybody else has asked: with `required`, nobody is
+            // answered.
+            for _ in 0..HEAL_AFTER {
+                card.hear(1, 1, 9, 10_000_000);
+            }
+            assert_eq!(card.hardware.status().failing, required);
+            for n in 0..120 {
+                let odd = card.hear(1, 1, 9, 1_000_000_000);
+                let soft = card.in_software();
+                assert_eq!(odd, if required { ArrivalTime::Drop } else { soft });
+                for from in 0..28 {
+                    let time = card.hear(1, 0, from, 1_000_000_000);
+                    assert_eq!(time, card.by_card(), "{n}");
+                }
+                let status = card.hardware.status();
+                assert!(!status.fallen_back && !status.failing, "{status:?}");
+            }
+            for _ in 0..2 * HEAL_AFTER {
+                card.hear(1, 1, 9, 1_000_000_000);
+            }
+            let why = card.hardware.status().delay_reqs;
+            assert_eq!(why, Some(Refusal::ArrivalsUnstamped { minor: 1 }));
+        }
+    }
+
+    /// Where the card has a filter that would do and this program may not
+    /// set it, that is said, with what to do.
+    #[test]
+    fn a_missing_right_is_said_and_not_that_the_card_cannot() {
+        let begin = |required| {
+            let control = FakeControl {
+                refuse: true,
+                ..FakeControl::off()
+            };
+            *recover(&control.setting) = Some(CardSetting {
+                tx_type: super::super::TX_ON,
+                rx_filter: super::super::FILTER_PTP_V2_EVENT,
+            });
+            fake(PI, control, true, required, &Arc::default())
+        };
+        let refused = Refusal::ArrivalsNotPermitted { minor: 1 };
+        assert!(refused.explain().contains("cap_net_admin"));
+        assert!(refused.explain().contains("-t 1 -r 1)"));
+        for required in [false, true] {
+            let mut card = begin(required);
+            for _ in 0..HEAL_AFTER {
+                card.sync(1, 1);
+            }
+            let status = card.hardware.status();
+            assert_eq!((status.fallen_back, status.failing), (!required, required));
+            assert_eq!(status.why, Some(refused));
+        }
+        let mut card = begin(false);
+        for _ in 0..HEAL_AFTER {
+            card.hear(1, 1, 9, 1_000_000_000);
         }
         let status = card.hardware.status();
-        assert_eq!((status.fallen_back, status.fallbacks), (true, 1));
-        assert_eq!(status.why, Some(Refusal::ArrivalsUnstamped { minor: 1 }));
+        assert_eq!(
+            (status.fallen_back, status.delay_reqs),
+            (false, Some(refused))
+        );
+    }
+
+    /// Peer delay messages, which the port's own path is measured by: a card
+    /// that passes over some of them is not used again as long as they come,
+    /// however many others it stamps between two.
+    #[test]
+    fn stamped_messages_between_two_passed_over_do_not_bring_the_card_back() {
+        let mut card = passing(super::super::FILTER_PTP_V2_EVENT, false, false);
+        for _ in 0..HEAL_AFTER {
+            card.hear(2, 1, 1, 100_000_000);
+        }
+        assert!(card.hardware.status().fallen_back);
+        for _ in 0..20 {
+            for _ in 0..3 * REARM_AFTER {
+                assert_eq!(card.hear(2, 0, 2, 100_000_000), card.in_software());
+            }
+            card.hear(2, 1, 1, 100_000_000);
+        }
+        assert_eq!(card.hardware.status().fallbacks, 1);
+        // Gone: back.
+        card.hear(2, 0, 2, RETRY_NS);
         for _ in 0..REARM_AFTER {
-            assert!(card.hardware.status().fallen_back);
-            ask(&mut card, 0, RETRY_NS);
+            card.hear(2, 0, 2, 100_000_000);
         }
-        let status = card.hardware.status();
-        assert_eq!((status.fallen_back, status.why), (false, None));
+        assert!(!card.hardware.status().fallen_back);
+    }
+
+    #[test]
+    fn readings_of_the_clock_that_fail_now_and_then_do_not_add_up() {
+        for required in [false, true] {
+            let mut card = passing(super::super::FILTER_ALL, true, required);
+            for _ in 0..5 * HEAL_AFTER {
+                recover(&card.state).unreadable = Some(5);
+                for _ in 0..HEAL_AFTER - 1 {
+                    assert_eq!(card.sync(1, 1), ArrivalTime::Drop);
+                }
+                recover(&card.state).unreadable = None;
+                assert_eq!(card.sync(1, 1), card.by_card());
+            }
+            let status = card.hardware.status();
+            assert!(!status.fallen_back && !status.failing, "{status:?}");
+        }
     }
 
     /// What this clock does not time changes nothing: another domain's
@@ -2161,7 +2513,7 @@ pub(crate) mod tests {
         // As the service ends, the card is as it was, and stays so.
         hardware.leave();
         assert_eq!(*recover(&control.setting), Some(off));
-        assert!(!hardware.heal(false));
+        assert!(hardware.heal(false) == Healed::Nothing);
         assert_eq!(*recover(&control.setting), Some(off));
 
         let control = FakeControl {

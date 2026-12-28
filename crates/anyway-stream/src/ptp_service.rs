@@ -36,11 +36,13 @@
 //! not counted. The card is asked to stamp every packet where it can, as
 //! some cards pass over PTP 2.1 under a filter of "PTP version 2". When 8
 //! in a row of the messages this clock times come unstamped, the card's
-//! setting is read, and set again if another program changed it or widened
-//! to every packet; if there is nothing to set or that is in vain, `auto`
+//! setting is read, and set again if another program changed it or to the
+//! filter not yet tried (every packet, or PTP's events where that gave
+//! nothing); when none is left, `auto`
 //! falls back to software stamps until the card stamps again (`required`
 //! keeps refusing and says it is failing), and so it does when the card's
-//! clock cannot be read any more. The card's setting is the whole card's:
+//! clock cannot be read any more. Leading, only the followers of the PTP
+//! version passed over are answered in software. The card's setting is the whole card's:
 //! one in place is only kept or widened, a one-step one never replaced; it
 //! is changed only after every other check has passed
 //! ([`crate::timestamping::plan`]), and put back as it was when the last

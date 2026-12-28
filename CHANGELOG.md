@@ -20,17 +20,24 @@ under them and stay as written.
   stamps PTP 2.0 alone. The card is now asked to stamp every packet, where it
   offers that. A setting that is on already is kept, and widened to every
   packet when 8 Syncs of the leader in a row come unstamped, also while
-  another clock's are stamped.
+  another clock's are stamped. A card that offers "every packet" and then
+  stamps none is set to PTP's filter instead, and known for it as long as the
+  program runs.
+- Leading, on a card that passes over PTP 2.1 whatever is done: a follower of
+  PTP 2.1 is answered with software timestamps (with `required` not at all,
+  which is said), and the others keep the card's.
 - With `auto`, a card that cannot stamp the leader's Syncs at all is given up
   after 8 of them, for software stamps; before, never, if anybody else's
   messages were stamped. So is one whose clock (`/dev/ptpN`) cannot be read
   any more, where every event message was dropped. `anyway ptp` and
-  `anyway ptp sys` say so once, with the reason.
+  `anyway ptp sys` say so once, with the reason, and with the command where
+  only the right to set the card is missing.
 - The card's stamp setting is put back as it was when the last clock of the
   program on that card ends, unless another program changed it or may use it.
   Before, the card was left on.
-- `anyway-stream`: `HardwareStatus::why`, `HardwareRefusal::ArrivalsUnstamped`
-  and `DeparturesUnstamped`. Additive.
+- `anyway-stream`: `HardwareStatus::why` and `delay_reqs`,
+  `HardwareRefusal::ArrivalsUnstamped`, `ArrivalsNotPermitted` and
+  `DeparturesUnstamped`. Additive.
 
 ### Added: `anyway doctor` says what the network card does with PTP's stamps
 
