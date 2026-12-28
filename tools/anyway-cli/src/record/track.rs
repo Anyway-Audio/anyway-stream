@@ -9,6 +9,7 @@
 //! put into its place. Then it is a gap.
 
 use anyway_stream::delivery::FrameState;
+use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::sdp::StreamInfo;
 use anyway_stream::receive_session::{ReceiveSession, Timing};
 use anyway_stream::ring::RingReader;
@@ -28,8 +29,17 @@ pub(super) const BEHIND_NS: i64 = 1_500_000_000;
 /// A place found again this close to the old one is the old one: the
 /// sender's timestamps went on, and what differs is the network's doing.
 const SAME_NS: i64 = 20_000_000;
+/// Timestamps that jumped by more than this at a restart, or by more than a
+/// packet's length, against when the packets come: it is noted. Less is not
+/// told from the network's doing.
+const JUMP_NS: i64 = 2_000_000;
 /// A sender's clock may be this much ahead of the line's.
 const EARLY_NS: i64 = 10_000_000;
+
+/// How far the timestamp `a` is ahead of `b`.
+fn apart(a: u32, b: u32) -> i64 {
+    i64::from(a.wrapping_sub(b) as i32)
+}
 
 fn frames_of(ns: i64, rate: u32) -> i64 {
     (i128::from(ns) * i128::from(rate) / 1_000_000_000) as i64
@@ -40,6 +50,8 @@ pub(super) struct Track {
     pub name: String,
     pub rate: u32,
     channels: usize,
+    /// It comes as 32-bit float, and is kept as that.
+    pub float: bool,
     one_file: bool,
     index: usize,
     packet_frames: u32,
@@ -55,6 +67,14 @@ pub(super) struct Track {
     arrival: Arrival,
     /// How far a stream with a clock of its own has run ahead of the line.
     ahead: i64,
+    /// Timed by the common clock: how far its timestamps are ahead of when
+    /// its packets come (below 0: the network's delay), last measured.
+    lead: Option<i64>,
+    /// Its sender restarted, the track having come to here, and whether its
+    /// timestamps jumped is being measured.
+    restarted: Option<i64>,
+    /// What is to be noted of that, and where.
+    note: Option<(i64, String)>,
     head: Option<u32>,
     heard: bool,
     begun: bool,
@@ -72,6 +92,10 @@ pub(super) struct Track {
     pub missing: u64,
     /// Of these, from before the stream began.
     not_there: u64,
+    /// Samples that are NaN or infinite.
+    pub not_numbers: u64,
+    /// The first of them, not yet said.
+    first_not_number: Option<i64>,
     samples: Vec<f32>,
     marks: Vec<FrameState>,
 }
@@ -97,6 +121,7 @@ impl Track {
             name,
             rate: stream.sample_rate,
             channels: usize::from(stream.channels),
+            float: stream.encoding == Encoding::F32,
             one_file,
             index,
             packet_frames: stream.frames_per_packet,
@@ -108,6 +133,9 @@ impl Track {
             placing: true,
             arrival: Arrival::default(),
             ahead: 0,
+            lead: None,
+            restarted: None,
+            note: None,
             head: None,
             heard: false,
             begun: false,
@@ -121,6 +149,8 @@ impl Track {
             gaps: 0,
             missing: 0,
             not_there: 0,
+            not_numbers: 0,
+            first_not_number: None,
             samples: Vec::new(),
             marks: Vec::new(),
         }
@@ -146,7 +176,8 @@ impl Track {
 
     /// Whether all up to `end` is taken or given up.
     pub fn done(&self, end: i64) -> bool {
-        self.front >= end && self.holes.is_empty()
+        let measuring = self.restarted.is_some() && self.arrival.so_far().is_some();
+        self.front >= end && self.holes.is_empty() && !measuring
     }
 
     /// The recording begins: what is heard already belongs to it from its
@@ -172,6 +203,7 @@ impl Track {
     pub fn look(&mut self, line: &Line, now: Now, moved: i64, say: &mut Vec<String>) {
         if moved != 0 {
             self.arrival.forget();
+            self.lead = None;
             if !self.common {
                 // The line's clock was set, not the stream's.
                 self.offset = self.offset.map(|o| o.wrapping_sub(moved as u32));
@@ -181,6 +213,8 @@ impl Track {
         if common != self.common {
             self.common = common;
             self.arrival.forget();
+            self.lead = None;
+            self.restarted = None;
             say.push(format!(
                 "\"{}\" is {} from {} on",
                 self.name,
@@ -194,20 +228,25 @@ impl Track {
             ));
         }
         let head = self.reader.head();
-        let news = head.filter(|_| head != self.head);
+        let mut news = head.filter(|_| head != self.head);
         self.head = head;
         self.heard |= news.is_some();
         let (restarts, _) = self.reader.restarts_settled();
         if restarts != self.restarts {
             self.restarts = restarts;
+            let so_far = self.arrival.so_far().zip(self.offset);
+            self.lead = self
+                .lead
+                .or(so_far.map(|(by_arrival, offset)| apart(by_arrival, offset)));
+            self.restarted.get_or_insert(self.front);
             self.arrival.forget();
             self.placing = !self.common;
+            news = None; // It may be the old sender's still.
         }
         if self.common {
             self.offset = Some(self.session.media().offset);
             self.placing = false;
             self.ahead = 0;
-            return;
         }
         let first = line.first(self.rate);
         let frame = first + line.position(self.rate, now.time);
@@ -219,17 +258,25 @@ impl Track {
             return;
         };
         self.arrival.forget();
-        let ahead = self
-            .offset
-            .map(|offset| i64::from(by_arrival.wrapping_sub(offset) as i32));
+        let ahead = self.offset.map(|offset| apart(by_arrival, offset));
+        if self.common {
+            let before = std::mem::replace(&mut self.lead, ahead);
+            if let (Some(before), Some(ahead)) = (before, ahead) {
+                self.note_jump(ahead - before, first);
+            }
+            self.restarted = None;
+            return;
+        }
         match ahead {
             Some(ahead)
                 if !self.placing || (ahead - self.ahead).abs() <= frames_of(SAME_NS, self.rate) =>
             {
+                self.note_jump(ahead - self.ahead, first);
                 self.ahead = ahead;
             }
             _ => self.place(by_arrival, first),
         }
+        self.restarted = None;
         self.placing = false;
     }
 
@@ -245,7 +292,50 @@ impl Track {
             }
         }
         self.offset = Some(offset);
-        self.ahead = i64::from(by_arrival.wrapping_sub(offset) as i32);
+        self.ahead = apart(by_arrival, offset);
+        if self.restarted.is_some() && self.ahead > self.least_jump() {
+            self.note(self.ahead, first, |far| {
+                format!(
+                    "its sender restarted: its audio goes on {far} later than its packets came, \
+                     so that nothing recorded before is written over"
+                )
+            });
+        }
+    }
+
+    fn least_jump(&self) -> i64 {
+        frames_of(JUMP_NS, self.rate).max(i64::from(self.packet_frames))
+    }
+
+    /// The sender restarted, and its timestamps are now `frames` further
+    /// ahead of when its packets come than before. Its audio stays where they
+    /// say: whether they or the packets' delay changed, nothing here can
+    /// tell.
+    fn note_jump(&mut self, frames: i64, first: i64) {
+        if self.restarted.is_none() || frames.abs() <= self.least_jump() {
+            return;
+        }
+        let way = if frames > 0 { "later" } else { "earlier" };
+        self.note(frames, first, |far| {
+            format!(
+                "its sender restarted: against when its packets come, its timestamps are {far} \
+                 {way} than before. The audio is where they say, not moved"
+            )
+        });
+    }
+
+    /// Something to note where the restarted sender's audio begins.
+    fn note(&mut self, frames: i64, first: i64, text: impl Fn(String) -> String) {
+        let base = (first as u32).wrapping_add(self.offset.unwrap_or(0));
+        let front = self.restarted.unwrap_or(self.front);
+        // Not before what was recorded of the old one.
+        let on = self
+            .reader
+            .stream_from()
+            .map_or(0, |from| apart(from, base.wrapping_add(front as u32)));
+        let frames = frames.unsigned_abs();
+        let far = format!("{} ({frames} samples)", long_text(frames, self.rate));
+        self.note = Some((front + on.max(0), text(far)));
     }
 
     /// Hands over what came, up to `end`; `last` waits for nothing any more.
@@ -293,6 +383,22 @@ impl Track {
         {
             let gap = self.silences.close();
             self.over(gap, disk);
+        }
+        if let Some((at, text)) = self.note.take().filter(|(at, _)| (0..end).contains(at)) {
+            disk.give(Message::Mark {
+                stream: self.index,
+                at: at as u64,
+                text,
+            });
+        }
+        if let Some(at) = self.first_not_number.take() {
+            say.push(format!(
+                "\"{}\" sends samples that are not numbers (NaN or infinity), the first at {} \
+                 (sample {at}). They are kept as they came; a player may fall silent, make a loud \
+                 noise or refuse the file",
+                self.name,
+                at_text(at as u64, self.rate)
+            ));
         }
         self.tell_silence(say);
         self.tell_slow(last, disk, say);
@@ -406,17 +512,20 @@ impl Track {
     fn give(&mut self, at: i64, a: usize, b: usize, disk: &Disk) {
         let channels = self.channels;
         let read = &self.samples[a * channels..b * channels];
-        let mut samples = Vec::with_capacity(read.len() * 3);
+        let float = self.float;
+        let mut samples = Vec::with_capacity(read.len() * 4);
         if self.one_file {
             read.iter()
-                .for_each(|sample| samples.extend(wav::pcm24(*sample)));
+                .for_each(|sample| wav::put(*sample, float, &mut samples));
         } else {
             for channel in 0..channels {
                 for sample in read.iter().skip(channel).step_by(channels) {
-                    samples.extend(wav::pcm24(*sample));
+                    wav::put(*sample, float, &mut samples);
                 }
             }
         }
+        let not_number = read.iter().position(|sample| !sample.is_finite());
+        let not_numbers = read.iter().filter(|sample| !sample.is_finite()).count();
         let at = at + a as i64;
         let frames = (b - a) as i64;
         let given = disk.give(Message::Audio {
@@ -427,6 +536,10 @@ impl Track {
         });
         if given {
             self.reached = self.reached.max(at + frames);
+            if let (0, Some(n)) = (self.not_numbers, not_number) {
+                self.first_not_number = Some(at + (n / channels) as i64);
+            }
+            self.not_numbers += not_numbers as u64;
         } else {
             let gap = self.slow.silent(Gap {
                 at,

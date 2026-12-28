@@ -206,7 +206,7 @@ pub struct ReceiveCounts {
     /// limit it); a stop longer than that is a restart.
     pub sender_away: u64,
     /// F32 streams only: samples that came as NaN or ±infinity, stored as
-    /// +0.0 ([`Encoding::F32`]). A duplicate's are not counted again, nor
+    /// +0.0 ([`Encoding::F32`]) but with [`Receiver::keep_float_bits`]. A duplicate's are not counted again, nor
     /// those of a packet from before a restart whose frames the ring
     /// already holds (a copy of a straggler stored before).
     pub non_finite: u64,
@@ -541,6 +541,8 @@ pub struct Receiver {
     ts_df: TsDf,
     stats: ReceiverStats,
     scratch: Vec<f32>,
+    /// See [`Receiver::keep_float_bits`].
+    float_bits: bool,
     tracker: Tracker,
     guard: FrameGuard,
     counts: ReceiveCounts,
@@ -589,12 +591,21 @@ impl Receiver {
             ts_df: TsDf::new(config.sample_rate),
             stats: ReceiverStats::default(),
             scratch: Vec::new(),
+            float_bits: false,
             tracker: Tracker::new(),
             guard: FrameGuard::default(),
             published: Arc::new(Snapshot::new(counts.words())),
             counts,
             am824,
         })
+    }
+
+    /// Whether an F32 stream's samples are stored with the bits they came
+    /// with, NaN, ±infinity and subnormals too, for a recording. By default
+    /// (`false`) those are stored as zero ([`Encoding::F32`]), fit to be
+    /// played. They are counted either way.
+    pub fn keep_float_bits(&mut self, keep: bool) {
+        self.float_bits = keep;
     }
 
     /// Says which of the stream's channels are kept, from another thread
@@ -930,6 +941,12 @@ impl Receiver {
         }
         let decoded =
             pcm::decode_f32_counted(self.config.encoding, packet.payload, &mut self.scratch);
+        if self.float_bits && decoded.non_finite + decoded.subnormal > 0 {
+            let words = packet.payload.as_chunks::<4>().0;
+            for (sample, bytes) in self.scratch.iter_mut().zip(words) {
+                *sample = f32::from_bits(u32::from_be_bytes(*bytes));
+            }
+        }
         // Each sample that came is counted once: not again for a
         // duplicate, nor for a packet of the old stream (which has no
         // seen-set) whose frames the ring already holds, a copy of one
@@ -1157,6 +1174,14 @@ mod tests {
         reader.read(1_000, &mut out);
         assert_eq!(out.map(f32::to_bits), want);
         let c = counts.read();
+        assert_eq!((c.packets, c.non_finite, c.subnormal), (1, 2, 2));
+        // For a recording: as they came, and counted all the same.
+        let mut kept = Receiver::new(ReceiverConfig::new(122, Encoding::F32, 1, 48_000, 1024));
+        kept.keep_float_bits(true);
+        kept.push(&packet, 0, None).unwrap();
+        kept.reader().read(1_000, &mut out);
+        assert_eq!(out.map(f32::to_bits), sent.map(f32::to_bits));
+        let c = kept.counts();
         assert_eq!((c.packets, c.non_finite, c.subnormal), (1, 2, 2));
         // The same packet again: a duplicate, not counted again.
         r.push(&packet, 1_000_000, None).unwrap();
