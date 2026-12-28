@@ -40,6 +40,11 @@ const ARRIVALS_KEPT: usize = 32;
 /// back to software stamps ([`HardwareStatus::fallen_back`]).
 pub(crate) const HEAL_AFTER: u32 = 8;
 
+/// How long the card's clock counts as held after the last Sync it was
+/// measured by: 5 s, over twice the slowest Sync interval AES67 allows (2 s).
+/// Longer without one, it runs on alone.
+pub(crate) const HELD_NS: i64 = 5_000_000_000;
+
 /// While fallen back: arrivals in a row with the card's stamp that put
 /// the hardware path back (with departures stamped again too).
 pub(crate) const REARM_AFTER: u32 = 8;
@@ -104,14 +109,19 @@ pub struct HardwareStatus {
     pub failing: bool,
     /// Whether this service steers the card's clock.
     pub steering: bool,
-    /// Whether the servo holds it to the time followed.
+    /// Whether the servo holds it to the time followed: false too when no
+    /// Sync has measured it for 5 s, as it then runs on alone.
     pub servo_locked: bool,
+    /// How long ago a Sync last measured it, ns; `None` before the first.
+    pub measured_age_ns: Option<i64>,
     /// The card clock's offset from the leader at the last Sync, ns.
     pub offset_ns: Option<i64>,
     /// The frequency adjustment the servo asks, ppb.
     pub frequency_ppb: f64,
     /// Steps of the card's clock the servo made.
     pub steps: u64,
+    /// By how much the last of them moved it, ns.
+    pub last_step_ns: Option<i64>,
     /// Adjustments the card refused.
     pub steer_errors: u64,
     /// The width of the last reading of the card's clock against the
@@ -268,9 +278,12 @@ pub(crate) struct Hardware {
     probe_due: AtomicBool,
     last_retry_ns: AtomicI64,
     steps: AtomicU64,
+    /// i64::MIN for none, as the two below.
+    last_step_ns: AtomicI64,
     steer_errors: AtomicU64,
-    /// i64::MIN for none.
     offset_ns: AtomicI64,
+    /// When a Sync last measured the card's clock (local time).
+    measured_ns: AtomicI64,
     servo_locked: AtomicBool,
     frequency_bits: AtomicU64,
     cross_window_ns: AtomicI64,
@@ -340,6 +353,8 @@ impl Hardware {
             probe_due: AtomicBool::new(false),
             last_retry_ns: AtomicI64::new(0),
             steps: AtomicU64::new(0),
+            last_step_ns: AtomicI64::new(i64::MIN),
+            measured_ns: AtomicI64::new(i64::MIN),
             steer_errors: AtomicU64::new(0),
             offset_ns: AtomicI64::new(i64::MIN),
             servo_locked: AtomicBool::new(false),
@@ -404,6 +419,7 @@ impl Hardware {
             .step_ns(by_ns)
             .and_then(|()| self.clock.set_frequency_ppb(frequency_ppb));
         self.steps.fetch_add(1, Ordering::Relaxed);
+        self.last_step_ns.store(by_ns, Ordering::Relaxed);
         recover(&self.map).restart();
         recover(&self.arrivals).clear();
         let ended = self
@@ -706,6 +722,8 @@ impl Hardware {
             .saturating_sub(measurement.origin_ns)
             .saturating_sub(delay);
         self.offset_ns.store(offset, Ordering::Relaxed);
+        self.measured_ns
+            .store(measurement.rx_local_ns, Ordering::Relaxed);
         let mut servo = recover(servo);
         let steer = servo.sample(offset, measurement.rx_local_ns);
         let applied = match steer {
@@ -768,8 +786,15 @@ impl Hardware {
         }
     }
 
+    /// What the card does now.
     pub(crate) fn status(&self) -> HardwareStatus {
-        let offset = self.offset_ns.load(Ordering::Relaxed);
+        self.status_at(crate::net::local_now_ns())
+    }
+
+    /// What the card does, at local time `now_ns`.
+    pub(crate) fn status_at(&self, now_ns: i64) -> HardwareStatus {
+        let some = |ns: &AtomicI64| Some(ns.load(Ordering::Relaxed)).filter(|&ns| ns != i64::MIN);
+        let measured_age_ns = some(&self.measured_ns).map(|at| now_ns.saturating_sub(at).max(0));
         HardwareStatus {
             phc_index: self.phc_index,
             rx_filter: self.rx_filter.load(Ordering::Relaxed),
@@ -787,10 +812,13 @@ impl Hardware {
                 || self.tx_run.failing.load(Ordering::Relaxed),
             setting_unreadable: self.setting_unreadable.load(Ordering::Relaxed),
             steering: self.servo.is_some(),
-            servo_locked: self.servo_locked.load(Ordering::Relaxed),
-            offset_ns: (offset != i64::MIN).then_some(offset),
+            servo_locked: self.servo_locked.load(Ordering::Relaxed)
+                && measured_age_ns.is_some_and(|age| age < HELD_NS),
+            measured_age_ns,
+            offset_ns: some(&self.offset_ns),
             frequency_ppb: f64::from_bits(self.frequency_bits.load(Ordering::Relaxed)),
             steps: self.steps.load(Ordering::Relaxed),
+            last_step_ns: some(&self.last_step_ns),
             steer_errors: self.steer_errors.load(Ordering::Relaxed),
             cross_window_ns: self.cross_window_ns.load(Ordering::Relaxed),
             media_from_card: self.media_from_card.load(Ordering::Relaxed),
@@ -1163,10 +1191,19 @@ pub(crate) mod tests {
                 path_delay_ns: Some(delay),
             });
         }
-        let status = hardware.status();
+        let last = 400 * 125_000_000;
+        let status = hardware.status_at(last + 1_000);
         assert!(status.servo_locked, "{status:?}");
         assert!(status.offset_ns.unwrap().abs() < 100, "{status:?}");
-        assert_eq!(recover(&state).steps.len(), 1);
+        let steps = recover(&state).steps.clone();
+        assert_eq!(status.last_step_ns, steps.last().copied());
+        assert_eq!(steps.len(), 1);
+        // No Sync any more: held for as long as one may take to come, and
+        // then the card's clock runs on alone, whatever the servo last said.
+        assert!(hardware.status_at(last + HELD_NS - 1).servo_locked);
+        let alone = hardware.status_at(last + HELD_NS + 1);
+        assert!(!alone.servo_locked, "{alone:?}");
+        assert_eq!(alone.measured_age_ns, Some(HELD_NS + 1));
         assert!((status.frequency_ppb + 25_000.0).abs() < 100.0);
         let now = recover(&state).now_local;
         let followed = ClockModel::fixed(now, leader(now));
@@ -1421,7 +1458,7 @@ pub(crate) mod tests {
                 });
             }
         }
-        assert!(hardware.status().servo_locked);
+        assert!(hardware.status_at(t).servo_locked);
         let epoch = hardware.epoch();
         // The leader steps 5 ms.
         let jump = 5_000_000;

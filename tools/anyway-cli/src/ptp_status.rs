@@ -442,6 +442,40 @@ pub fn run(
     Ok(code)
 }
 
+/// The clock of one program here, as [`of_program`] finds it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct Shown {
+    /// Ready for what it is there for.
+    pub ready: bool,
+    /// Everything about it, in lines.
+    pub text: String,
+    /// What is waited for, without the numbers that change all the time.
+    pub waits: String,
+}
+
+/// The clock that `program` runs on this computer, if it is seen.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn of_program(program: &str) -> Option<Shown> {
+    let args = StatusArgs {
+        json: false,
+        metrics: false,
+        watch: false,
+        purpose: None,
+        wait: None,
+        steady: STEADY_NS as f64 / 1e9,
+        leader: None,
+    };
+    let mut clocks = file::clocks(&file::read_from());
+    clocks.retain(|clock| clock.written.program == program);
+    clocks.truncate(1);
+    let ready = args.judge(clocks.first()?).ready;
+    Some(Shown {
+        ready,
+        text: args.text(&clocks),
+        waits: shown_text(&waits_for(&args, &clocks)),
+    })
+}
+
 /// What is waited for, in a line for each clock: its state, and the reason
 /// that stops it, without the numbers that change all the time.
 fn waits_for(args: &StatusArgs, clocks: &[Found]) -> String {
@@ -457,7 +491,13 @@ fn waits_for(args: &StatusArgs, clocks: &[Found]) -> String {
             let judged = args.judge(clock);
             let headline = show::headline(&clock.written);
             let reasons = clock.written.reasons_for(judged.purpose);
-            let routine = ["gathering", "still_listening", "time_settling", "adjusting"];
+            let routine = [
+                "gathering",
+                "still_listening",
+                "time_settling",
+                "adjusting",
+                "card_settling",
+            ];
             let main = |r: &&(&WrittenReason, bool)| r.1 && !routine.contains(&r.0.code.as_str());
             match reasons.iter().find(main) {
                 // The numbers in it go on counting: said once for its code.

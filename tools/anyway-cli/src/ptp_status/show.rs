@@ -103,6 +103,26 @@ fn facts(clock: &Written) -> Vec<String> {
         });
         facts.push(stamps.into());
     }
+    if let Some(card) = &clock.card {
+        let device = &card.device;
+        match (card.held, card.offset_ns) {
+            (true, Some(offset_ns)) => facts.push(format!(
+                "The network card's clock ({device}) follows the leader. When last measured it \
+                 was {} off.",
+                span(offset_ns)
+            )),
+            (true, None) => facts.push(format!(
+                "The network card's clock ({device}) follows the leader."
+            )),
+            // With a leader, why not stands among the reasons.
+            _ if clock.leader.is_some() => {}
+            _ if card.steps > 0 => facts.push(format!(
+                "The network card's clock ({device}) runs on alone, at the rate it had, and \
+                 drifts."
+            )),
+            _ => {}
+        }
+    }
     facts
 }
 
@@ -296,6 +316,15 @@ fn clock_json(clock: &Found) -> Json {
             ("utc_offset_source", words(&clock.utc_offset_source)),
         ])
     };
+    let card = |card: &super::file::WrittenCard| {
+        object([
+            ("clock", words(&card.device)),
+            ("follows", Json::Bool(card.held)),
+            ("offset_ns", or_null(card.offset_ns, Json::Int)),
+            ("steps", Json::Int(card.steps as i64)),
+            ("last_step_ns", or_null(card.last_step_ns, Json::Int)),
+        ])
+    };
     let change = |change: &super::file::WrittenChange| {
         object([
             ("n", Json::Int(change.number as i64)),
@@ -351,6 +380,7 @@ fn clock_json(clock: &Found) -> Json {
             "system_clock",
             or_null(written.system_clock.as_ref(), system),
         ),
+        ("card", or_null(written.card.as_ref(), card)),
         (
             "changes",
             Json::List(written.changes.iter().map(change).collect()),

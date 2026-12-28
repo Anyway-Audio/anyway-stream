@@ -252,6 +252,29 @@ pub struct SysFacts {
     pub at_start: Option<AtStart>,
 }
 
+/// The network card's own clock, where this program sets it by the leader
+/// ([`crate::ptp_service::PtpConfig::steer_card_clock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CardClock {
+    /// Which: `/dev/ptp<phc_index>`.
+    pub phc_index: u32,
+    /// Whether it runs on the leader's time now
+    /// ([`PtpService::holds_card_clock`]).
+    pub held: bool,
+    /// Whether the leader is another program on this computer, whose
+    /// messages no card stamps.
+    pub leader_here: bool,
+    /// Its time less the leader's, ns, when a Sync last measured it.
+    pub offset_ns: Option<i64>,
+    /// How often its time was set in one step, and by how much last, ns.
+    pub steps: u64,
+    /// See [`CardClock::steps`].
+    pub last_step_ns: Option<i64>,
+    /// How often the card refused what it was told.
+    pub refusals: u64,
+}
+
 /// Everything the judge goes by, as it was at `now_ns`.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
@@ -281,6 +304,8 @@ pub(crate) struct Facts {
     pub(crate) stamps: Timestamping,
     pub(crate) card_fell_back: bool,
     pub(crate) card_fails: bool,
+    /// The card's clock, if this program sets it.
+    pub(crate) card: Option<CardClock>,
     pub(crate) around: Around,
     /// Whose peer delay messages were heard beside a clock that asks its leader.
     pub(crate) peers_heard: PeersHeard,
@@ -356,6 +381,9 @@ pub(crate) struct Memory {
     refused: Run,
     /// The other mechanism's messages when this leader was taken.
     other_mechanism: Option<u64>,
+    /// Since when the card's clock has not followed a leader that is locked
+    /// to, and how often the card had refused then.
+    card_apart: Option<(i64, u64)>,
     contested: u64,
     contested_ns: Option<i64>,
     /// When everything asked for began to hold, for audio and for the time
@@ -428,6 +456,8 @@ pub struct Condition {
     pub compared: Compared,
     /// Whether PTP straight over Ethernet was looked for.
     pub ethernet_look: EthernetLook,
+    /// The network card's clock, where this program sets it.
+    pub card: Option<CardClock>,
     /// What a program that sets the computer's clock says of that.
     pub sys: Option<SysFacts>,
     /// The last changes, oldest first.
@@ -778,6 +808,7 @@ pub(crate) fn judge(facts: &Facts, memory: &mut Memory) -> Condition {
         } else if facts.unicast.is_none() {
             without_a_leader(facts, state, memory, &mut found);
         }
+        of_the_cards_clock(facts, state, memory, &mut found);
         two_leaders(facts, &mut found);
         of_the_date(facts, state, &mut found);
         of_this_computer(facts, &mut found);
@@ -871,6 +902,7 @@ pub(crate) fn judge(facts: &Facts, memory: &mut Memory) -> Condition {
         leader_minus_computer_ns: facts.difference.map(|(ns, _)| ns),
         compared: facts.difference.map_or(Compared::NotChecked, |(_, c)| c),
         ethernet_look: facts.ethernet_look,
+        card: facts.card,
         sys: facts.sys.clone(),
         changes: Vec::new(),
     }
@@ -1476,6 +1508,39 @@ pub fn wrong_date(leaders_time_ns: i64, by_ns: Option<i64>, traceable: bool) -> 
 fn behind_by_the_leap_seconds(by_ns: i64) -> Option<i64> {
     let near = |seconds: &i64| by_ns.saturating_add(seconds * S).saturating_abs() < S / 2;
     [37, 36].into_iter().find(near)
+}
+
+/// The network card's clock, where it is set by the leader: whoever asked for
+/// that reads it, so it has to run on the leader's time too.
+fn of_the_cards_clock(facts: &Facts, state: State, memory: &mut Memory, found: &mut Found) {
+    let Some(card) = facts.card else {
+        return;
+    };
+    let locked = facts.status.role == Role::Follower && facts.lock != Lock::None;
+    // Otherwise what keeps it from its leader is said, or that the card's
+    // stamps are gone.
+    if !locked || card.held || state == State::Holding || facts.card_fails || facts.card_fell_back {
+        memory.card_apart = None;
+        return;
+    }
+    if card.leader_here {
+        found.add(Reason::LeaderHere);
+        return;
+    }
+    let apart = memory
+        .card_apart
+        .get_or_insert((facts.now_ns, card.refusals));
+    let apart_ns = facts.now_ns - apart.0;
+    found.add(if card.refusals > apart.1 {
+        Reason::CardRefuses
+    } else if apart_ns < WAIT_NS {
+        Reason::CardSettling
+    } else {
+        Reason::CardApart {
+            seconds: whole_seconds(apart_ns),
+            off_ns: card.offset_ns,
+        }
+    });
 }
 
 fn of_this_computer(facts: &Facts, found: &mut Found) {

@@ -22,6 +22,9 @@ anyway-stream = { path = "../../crates/anyway-stream", version = "=0.1.0-beta.17
 anyway-dns = { version = "0.1.0-beta.16", features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
+# What `anyway ptp audio` wrote is known by its checksum (the version the
+# library brings in).
+sha2 = { version = "0.11", default-features = false }
 toml = "1"
 serde = { version = "1", features = ["derive"] }
 anyway-card-bridge = { path = "../../crates/anyway-card-bridge", version = "=0.1.0-beta.17" }

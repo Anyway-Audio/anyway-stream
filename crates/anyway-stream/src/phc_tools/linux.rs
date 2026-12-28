@@ -421,14 +421,17 @@ pub const SYSTEM_CLOCK_STEERERS: &[&str] = &[
 /// Programs that may steer a PHC: linuxptp's (ptp4l steers its card's
 /// clock when it follows a grandmaster, phc2sys can steer one from
 /// another, ts2phc from a pulse, timemaster runs them), and another
-/// `anyway phc gnss` that is not only observing. Some of them may not be
-/// steering this PHC: `--alongside` is for then.
+/// `anyway phc gnss` that is not only observing, the service of `anyway ptp
+/// audio`, and an `anyway` that follows PTP with `--ptp-steer-card-clock`.
+/// Some of them may not be steering this PHC: `--alongside` is for then.
 pub const PHC_STEERERS: &[&str] = &[
     "ts2phc",
     "ptp4l",
     "phc2sys",
     "timemaster",
     "anyway phc gnss",
+    "anyway ptp audio run",
+    "anyway --ptp-steer-card-clock",
 ];
 
 /// The one-letter options of `comm` that take a value, which may be

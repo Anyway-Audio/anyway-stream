@@ -738,9 +738,27 @@ fn watch(look: impl Fn() -> PtpProgram, pause: Duration, done: &dyn Fn() -> bool
 pub fn inspect(interface: Ipv4Addr) -> io::Result<CardReport> {
     #[cfg(target_os = "linux")]
     {
-        use super::linux;
-        let name = linux::interface_name(interface)
+        let name = super::linux::interface_name(interface)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        Ok(CardReport {
+            link_up: crate::net::interface_link_up(&name, interface),
+            ..inspect_named(&name)?
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = interface;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// [`inspect`] of the interface called `name`, which may have no address.
+/// Whether it has a link is not looked at.
+pub fn inspect_named(name: &str) -> io::Result<CardReport> {
+    #[cfg(target_os = "linux")]
+    {
+        use super::linux;
+        let name = name.to_string();
         let errno = |error: io::Error| error.raw_os_error();
         let capabilities = linux::capabilities(&name).map_err(errno);
         let clock = capabilities.ok().and_then(|caps| caps.phc_index);
@@ -753,14 +771,50 @@ pub fn inspect(interface: Ipv4Addr) -> io::Result<CardReport> {
             setting: linux::card_setting(&name).map_err(errno),
             clock: clock.map(|n| linux::Phc::open(n, false).map(|_| ()).map_err(errno)),
             ptp_program: program_on(&name),
-            link_up: crate::net::interface_link_up(&name, interface),
+            link_up: None,
             interface: name,
         })
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = interface;
+        let _ = name;
         Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// The number of the clock (`/dev/ptpN`) that the card of the interface
+/// called `name` has, if it has one. Linux only; elsewhere `None`.
+pub fn clock_of(name: &str) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        super::linux::capabilities(name).ok()?.phc_index
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Puts the stamp setting of the card of the interface called `name` back to
+/// `before`, once the clock that set it has ended: as long as it is still
+/// `given`, what was read after that clock set it (`None`: not known), and no
+/// PTP program runs on the card now that may use it. Needs `cap_net_admin`.
+/// Linux only; elsewhere nothing is touched.
+pub fn put_setting_back(name: &str, before: CardSetting, given: Option<CardSetting>) -> Restored {
+    #[cfg(target_os = "linux")]
+    {
+        put_back(
+            &*super::service::linux_card(name),
+            before,
+            given,
+            surely(|| program_on(name), Duration::from_millis(200)),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (name, before, given);
+        Restored::Untouched
     }
 }
 

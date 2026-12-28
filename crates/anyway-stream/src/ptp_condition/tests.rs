@@ -70,6 +70,7 @@ fn locked() -> Facts {
         stamps: Timestamping::Hardware,
         card_fell_back: false,
         card_fails: false,
+        card: None,
         around: Around::default(),
         peers_heard: PeersHeard::None,
         ethernet: EthernetHeard::default(),
@@ -507,6 +508,26 @@ fn cases() -> Vec<(&'static str, Condition)> {
     case("sync_no_announce", silent(Service::Announce));
     case("announce_no_sync", silent(Service::Sync));
     case("delay_unanswered", silent(Service::DelayResp));
+
+    let set_by = |change: &dyn Fn(&mut CardClock)| {
+        let mut card = card_held();
+        card.held = false;
+        change(&mut card);
+        with(locked(), &|f| f.card = Some(card))
+    };
+    let here = set_by(&|card| card.leader_here = true);
+    case("leader_here", after(&here, 3));
+    let settling = set_by(&|_| {});
+    case("card_settling", after(&settling, 3));
+    case("card_apart", after(&settling, 20));
+    case(
+        "card_apart",
+        after(&set_by(&|card| card.offset_ns = None), 20),
+    );
+    let refuses = run(&settling, &mut Memory::default(), 3, |f, look| {
+        f.card.as_mut().unwrap().refusals = look;
+    });
+    case("card_refuses", refuses);
     cases
 }
 
@@ -536,6 +557,39 @@ fn each_fault_gives_its_reason_and_no_other_that_stops() {
     }
     let every: BTreeSet<_> = Reason::one_of_each().iter().map(Reason::code).collect();
     assert_eq!(reached, every, "a reason without a case");
+}
+
+/// The card's clock, set by this program and on the leader's time.
+fn card_held() -> CardClock {
+    CardClock {
+        phc_index: 0,
+        held: true,
+        leader_here: false,
+        offset_ns: Some(-35),
+        steps: 1,
+        last_step_ns: Some(4 * S),
+        refusals: 0,
+    }
+}
+
+/// Whoever had the card's clock set reads it: ready is when it is right too.
+#[test]
+fn a_card_clock_that_is_set_has_to_be_held_before_the_clock_is_ready() {
+    let mut facts = locked();
+    facts.card = Some(card_held());
+    let mut memory = Memory::default();
+    let good = run(&facts, &mut memory, 3, |_, _| {});
+    assert_eq!(good.audio, Ready::Yes);
+    assert_eq!(good.card, facts.card);
+    facts.now_ns += 3 * S;
+    facts.card.as_mut().unwrap().held = false;
+    let lost = run(&facts, &mut memory, 1, |_, _| {});
+    assert_eq!((lost.state, lost.audio), (State::Locked, Ready::No));
+    assert_eq!(stops(&lost), ["card_settling"]);
+    // Without a leader that is the reason, and not what follows from it.
+    let mut alone = alone();
+    alone.card = facts.card;
+    assert_eq!(stops(&after(&alone, 9)), ["no_leader"]);
 }
 
 #[test]

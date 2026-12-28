@@ -1522,6 +1522,52 @@ fn identity_for(
     (PortIdentity { clock, port: 1 }, stands_in, claim)
 }
 
+/// Answers programs on this computer as [`PtpService::answer_management_here`]
+/// does while no clock runs, for a host that waits for its network interface:
+/// it names itself as its own parent, so nobody is followed.
+pub struct Standby(OrdinaryClock);
+
+impl Standby {
+    /// Answers as the clock `identity`.
+    pub fn new(identity: ClockIdentity) -> Standby {
+        let port = PortIdentity {
+            clock: identity,
+            port: 1,
+        };
+        let config = ClockConfig::follow_only(0, port);
+        Standby(OrdinaryClock::new(config, ClockModel::fixed(0, 0)))
+    }
+
+    /// The identity it answers as.
+    pub fn identity(&self) -> ClockIdentity {
+        self.0.identity().clock
+    }
+
+    /// The answer to one management message; `None` when it is no question.
+    pub fn answer(&self, request: &[u8]) -> Option<Vec<u8>> {
+        self.0.answer_here(request, false, 0)
+    }
+}
+
+/// A port identity as the ten octets a message carries.
+fn port_octets(port: PortIdentity) -> [u8; 10] {
+    let mut octets = [0; 10];
+    octets[..8].copy_from_slice(&port.clock.0);
+    octets[8..].copy_from_slice(&port.port.to_be_bytes());
+    octets
+}
+
+/// [`PtpService::holds_card_clock`].
+fn holds_card_clock(card: &HardwareStatus, status: &ClockStatus) -> bool {
+    card.steering
+        && card.servo_locked
+        && !card.fallen_back
+        && !card.failing
+        && status.role == Role::Follower
+        && status.locked()
+        && status.step_held.is_none()
+}
+
 /// [`PtpService::allow_list_warning`]'s text for `list`.
 fn old_form_warning(list: &AllowedGrandmasters) -> Option<String> {
     let old: Vec<String> = list.old_form().map(|id| id.to_string()).collect();
@@ -1542,7 +1588,7 @@ fn old_form_warning(list: &AllowedGrandmasters) -> Option<String> {
 /// give none, its hasher's seeds), locally
 /// administered and never a group address, so it cannot pass for a
 /// vendor's.
-pub(crate) fn run_identity() -> ClockIdentity {
+pub fn run_identity() -> ClockIdentity {
     let bits = identity_claim::system_random().unwrap_or_else(|| {
         let seeds = RandomState::new().build_hasher().finish().to_be_bytes();
         [seeds[0], seeds[1], seeds[2], seeds[3], seeds[4]]
@@ -1996,10 +2042,7 @@ impl Sockets {
                         && clock
                             .with(|clock| clock.counterpart(report))
                             .is_some_and(|other| {
-                                let mut id = [0u8; 10];
-                                id[..8].copy_from_slice(&other.clock.0);
-                                id[8..].copy_from_slice(&other.port.to_be_bytes());
-                                hardware.is_local_source(id, after)
+                                hardware.is_local_source(port_octets(other), after)
                             });
                     match hardware.departure_time(socket, &mut keys, key, before, to_local_leader) {
                         DepartureTime::Card(left) => {
@@ -3028,6 +3071,51 @@ impl PtpService {
             .map(|hardware| hardware.status())
     }
 
+    /// Whether the network card's clock runs on the leader's time now: this
+    /// clock steers it ([`PtpConfig::steer_card_clock`]), follows a leader
+    /// that is not on this computer, and holds the card's clock to it. Not so
+    /// before the first lock, nor from 5 s after the leader's last Sync.
+    pub fn holds_card_clock(&self) -> bool {
+        self.hardware_status()
+            .is_some_and(|card| holds_card_clock(&card, &self.status()))
+    }
+
+    /// What a host shows of the card's clock, if this clock steers it.
+    fn card_clock(
+        &self,
+        status: &ClockStatus,
+        now_ns: i64,
+    ) -> Option<crate::ptp_condition::CardClock> {
+        let hardware = self.clock.hardware.as_ref()?;
+        let card = hardware.status_at(now_ns);
+        let leader = status.follower.leader;
+        card.steering.then(|| crate::ptp_condition::CardClock {
+            phc_index: card.phc_index,
+            held: holds_card_clock(&card, status),
+            leader_here: leader
+                .is_some_and(|port| hardware.is_local_source(port_octets(port), now_ns)),
+            offset_ns: card.offset_ns,
+            steps: card.steps,
+            last_step_ns: card.last_step_ns,
+            refusals: card.steer_errors,
+        })
+    }
+
+    /// The answer to one PTP management message (IEEE 1588 clause 15) that a
+    /// program on this computer asks, on a local socket of the caller's: the
+    /// data sets the network can ask for, read-only, in whatever domain, and
+    /// never held back by a rate limit. `None` when `request` is no question.
+    ///
+    /// While the card's clock is not held to the leader
+    /// ([`PtpService::holds_card_clock`]) this clock names itself as its
+    /// parent: a program that reads the card's clock, as PipeWire does, then
+    /// knows that it runs on nobody's time. Takes the clock's lock for a
+    /// moment.
+    pub fn answer_management_here(&self, request: &[u8]) -> Option<Vec<u8>> {
+        let held = self.holds_card_clock();
+        recover(&self.clock.clock).answer_here(request, held, local_now_ns())
+    }
+
     /// How the departures of this clock's event messages (Sync, Delay_Req
     /// and the peer delay messages) were stamped, and how far off those
     /// may be that nothing better than the send call timed.
@@ -3156,6 +3244,7 @@ impl PtpService {
             },
             card_fell_back: card.is_some_and(|card| card.fallen_back),
             card_fails: card.is_some_and(|card| card.failing),
+            card: self.card_clock(&status, now_ns),
             around: self.clock.beside.around(),
             peers_heard: Default::default(),
             unsent: self.clock.unsent.in_a_row(),
