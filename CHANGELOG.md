@@ -45,6 +45,19 @@ and when it locks is as before.
   tried: real cards, switches and Dante devices, Wi-Fi, a Mac or Windows clock,
   and `ptp sys` steering a real clock.
 
+### Added: `anyway doctor` says what the network card does with PTP's stamps
+
+- A new check, `stamps`: whether the card stamps PTP packets going out and
+  coming in, has a clock of its own, takes PTP 2.0 and 2.1, who holds its
+  setting, which right is missing and the command that gives it, and the
+  driver and kernel. It sends nothing and sets nothing. In the JSON the check
+  has the same facts as a `data` object.
+- `anyway doctor --stamp-test` (Linux) sends 160 Delay_Reqs on a domain nobody
+  uses, and says how late the slowest stamp came and how many did not. It
+  refuses while a PTP program runs on the card, or may, and while the card's
+  stamps are on; it puts the card's setting back.
+- `anyway-stream`: `timestamping::check` (`inspect`, `listen`, `live`).
+
 ### Changed: clocks are leader and follower
 
 The old pair of words is gone from every name and text of ours; IEEE 1588's

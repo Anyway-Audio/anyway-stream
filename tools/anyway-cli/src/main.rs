@@ -488,7 +488,7 @@ enum Command {
     /// wrong, 3 with a warning, 4 with a failure. It joins one test group
     /// and sends a small packet to it each second, asks for RAVENNA
     /// sessions as `discover` does, and otherwise only listens: no PTP is
-    /// sent and no setting is changed
+    /// sent and no setting is changed, unless --stamp-test is given
     Doctor {
         /// Listen this many seconds of real time, 1 to 600 [default: 5;
         /// 130 with --long]
@@ -503,6 +503,15 @@ enum Command {
         /// Print the report as one JSON object on standard output
         #[arg(long)]
         json: bool,
+        /// Also test the network card's stamps of what it sends (Linux, a
+        /// card with a PTP clock): sends 160 PTP Delay_Reqs in 10 s on a
+        /// domain nobody uses, never 0, and tells how late the slowest stamp
+        /// came and how many did not. Says first what it sends, puts the
+        /// card's setting back, and refuses while a PTP program runs, or
+        /// may, on the card or the card's stamps are on. Listens 5 s or more
+        /// first; exit status 3 or more when the test was not made
+        #[arg(long)]
+        stamp_test: bool,
     },
     /// Steer clocks with a card's PTP hardware clock (Linux): the system
     /// clock from the card's (`sys`), the card's from a GNSS receiver's
@@ -1335,12 +1344,14 @@ fn run(mut cli: Cli) -> Result<()> {
             seconds,
             long,
             json,
+            stamp_test,
         } => {
             let code = doctor::run(doctor::Options {
                 interface,
                 domain,
                 seconds: doctor::listen_seconds(seconds, long),
                 json,
+                stamp_test,
                 lookup: &lookup,
             });
             if code != 0 {

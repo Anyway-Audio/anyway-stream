@@ -65,7 +65,8 @@ Read them before running the command on a network that carries live audio.
   (From 0.1.0-alpha.5 to 0.1.0-beta.3 they served only as a
   clock of last resort, priority 255, and `card` only with
   `--grandmaster`.)
-* `discover`, `interfaces`, `devices` and `doctor` never send PTP. `send
+* `discover`, `interfaces`, `devices` and `doctor` never send PTP
+  (`doctor --stamp-test` does, on a domain nobody uses). `send
   --free-run` sends none either.
 
 | Command and flags | With a leader heard | With no leader heard | Errors |
@@ -105,7 +106,8 @@ wait ends (`receive` in `main.rs`).
   `doctor` joins the test group 239.255.65.68 and sends it one small UDP
   packet a second (port 50867, time to live 1, marked DSCP 34), joins
   the PTP, SAP and multicast DNS groups to listen, and asks for RAVENNA
-  sessions as `discover` does; the rest of what it does is listening.
+  sessions as `discover` does; the rest of what it does is listening,
+  unless `--stamp-test` is given.
 
 Usage: `anyway-stream [OPTIONS] <COMMAND>`. The options of the next section may
 come before or after the subcommand.
@@ -726,7 +728,8 @@ to live 1, so no router passes it on); joins of the PTP group
 224.0.0.251, to listen; and multicast DNS queries for RAVENNA sessions
 and a description from each device that lists one, as `discover` does.
 It sends no PTP (no Delay_Req either, so no path delay is measured), and
-changes no setting: no firewall rule, no interface setting, no clock.
+changes no setting: no firewall rule, no interface setting, no clock. The
+one exception is `--stamp-test`, below.
 The test packets go to the switch like any multicast; two machines
 running `doctor` at the same time hear each other's, which shows
 multicast crossing the network between them. On Windows, the first run
@@ -740,6 +743,7 @@ receive; and as on Windows the PTP sockets are opened shared
 | `--seconds <N>` | 5 | How long to listen, 1 to 600 s of real time. Conflicts with `--long`. |
 | `--long` | off | Listen 130 s: an IGMP querier asks every 125 s by default, and devices repeat SAP announcements about every 30 s, so a short run often misses both. |
 | `--json` | off | Print the report as one JSON object on standard output instead of text (the notice of what is sent still goes to standard error). |
+| `--stamp-test` | off | After the listen, also test the card's stamps of what it sends: see "The stamp test" below. Linux, on a card with a PTP clock. Needs `cap_net_admin`, the right to ports 319 and 320, and read access to `/dev/ptpN`. |
 
 It reads `--interface`, `--domain` (the domain whose leader it judges;
 it hears every domain), and `--dns-domain` and `--dns-server` (where to
@@ -757,6 +761,7 @@ The checks, always all of them, in this order:
 | `ptp` | every PTP clock heard, on every domain; which leads on `--domain` by the best timeTransmitter clock comparison; the version each writes (2.0 or 2.1); followers heard | WARN when no leader is heard, or when two clocks keep announcing as grandmaster; FAIL when leaders are only on another domain (and it names the `--domain` to pass) |
 | `ptp-identity` | one port identity (clock identity and port number) sent from more than one address | FAIL: two machines share an identity (a cloned image, or one `--clock-id`). One clock whose ports send from several addresses is fine, and said |
 | `dscp` | the DSCP the leader's Syncs arrive with; and, from another machine running `doctor`, whether its marked test packets keep their mark | OK when the leader's Syncs are marked (46, EF, as AES67 asks, or another mark, which is said), or a peer's 34 arrives as 34; WARN when they arrive unmarked (0) or a peer's mark is changed. From the leader alone it cannot tell a device that does not mark from a switch that clears marks, and says so |
+| `stamps` | whether the network card stamps PTP packets going out and coming in, and has a clock of its own; whether its filter takes PTP 2.0 and 2.1; who holds its setting; a right this program lacks, with the command that gives it; the driver and kernel. With `--stamp-test`, how late the slowest send stamp came and how many did not | OK when the card can, and when it cannot (Anyway then stamps in software); a missing right is said with its fix, not graded. WARN when another program holds the card's setting in a way Anyway cannot use, when PTP arrives and the card passes it over (8 or more of a version, none stamped), when send stamps come late or some do not, when a stamp test asked for was not made, or when it could not leave the card as it was; FAIL when no send stamp came. SKIP on Wi-Fi, on a virtual card, on a bond of several cards, and where the system does not say (macOS, Windows) |
 | `time` | whether this machine's clock is kept by a time service; on Linux, which time programs run (chronyd, ptp4l, phc2sys, ...); the leader's time against this machine's clock, its UTC offset and timescale flags | OK, with the fix as a note, when no time service keeps the clock (audio does not need one); SKIP when it cannot be told (macOS, or a clock kept by phc2sys); WARN when the leader states a UTC offset other than 37 s as valid, or when both say they keep true time on the PTP timescale and are more than a second apart |
 | `sessions` | the streams announced over SAP or listed by RAVENNA devices, and problems in their descriptions: two senders on one multicast address and port (FAIL), one name from two senders, no reference clock, a reference clock that is not the domain's leader or is on a domain with no leader, an encoding outside AES67 (L20, F32), a stream left out (protected, or an encoding this build cannot read). One device announcing a stream over SAP and listing it for RAVENNA, or again after a restart, is one sender. Settings only some AES67 devices take (not 48 kHz, not 1 ms packets, more than 8 channels) are listed as notes, not graded | SKIP when none is heard on a run under 35 s; OK, saying so, when none is heard in 35 s or more |
 | `ports` | UDP 319, 320, 5004, 9875 and 5353: free, shared with another program, or held by one that does not share | FAIL when held: on 319 or 320 that is another PTP program (ptp4l or a vendor's service), which matters if Anyway is to take part in PTP on this machine |
@@ -773,9 +778,50 @@ What is not available where:
 | `eee` | `ethtool --show-eee`, wired ports only; SKIP without `ethtool` | the `energy-efficient-ethernet` media option, wired ports only | the adapter's advanced property, where its driver shows one |
 | `igmp` | needs root or `CAP_NET_RAW`; SKIP without | needs root; SKIP without | not built: SKIP |
 | `dscp` | yes | yes | SKIP: the received DSCP is not read on Windows |
+| `stamps` | what `ethtool -T` and `ethtool -i` ask the kernel, `/dev/ptpN`, `/proc/net` | SKIP: the system does not say | SKIP: not asked |
 | `time` | the kernel's clock state (glibc builds) | SKIP: whether macOS's time service shows in the kernel's state is not verified | `w32tm /query /status` |
 | `firewall` | firewalld only (`firewall-cmd`): the interface's zone, its ports, services (`ptp`, `mdns`), protocols (`igmp`) and simple rich rules; SKIP, not judged, when the zone has rich rules it does not read (with a source, a limit, and the like), and for other firewalls, which need root to read | the application firewall (`socketfilterfw`): off, on, or blocking all | the profile for this network's category: OK when off; SKIP when on, as whether a rule allows `anyway` is not read |
 | `permissions` | yes | SKIP: not needed | SKIP: not needed |
+
+**Which PTP versions a card takes.** Linux's filters name "PTP version 2" and
+do not tell 2.0 from 2.1; some cards then stamp 2.0 and pass over 2.1. So
+`stamps` says "the driver does not say" for 2.1, unless the filter stamps
+every packet, or PTP of that version was heard while the card was set to
+stamp. `doctor` looks at that during the listen when the card is set already
+(by a PTP program, or `hwstamp_ctl`), and during the stamp test.
+
+**The stamp test** (`doctor --stamp-test`). It sends 160 PTP Delay_Reqs in
+10 s, half PTP 2.0 and half 2.1, to 224.0.1.129 port 319 with a time to live
+of 1, and times the card's stamps of them. Nobody follows whoever sends a
+Delay_Req, and nobody answers one on a domain without a leader. The domain is
+the first from 100 to 126, then 64 to 99, that was not heard in 5 s or more
+(`--seconds` under 5 is taken as 5), is not `--domain`, and is not named by a
+stream heard. A stamp later than 20 ms is late (a clock here waits no longer),
+and one not there after 1 s did not come. How late is measured in this
+program, as the clock sees it: on a busy machine that includes the wait for
+the processor.
+
+Before it sends, it says on standard error what it will send, how the card's
+setting changes, and the command that puts it back should the program be
+killed. Afterwards it puts the setting back itself, also when stopped with
+Ctrl-C. Only if something else changed the setting meanwhile, or a PTP program
+started that may be using it, is it left as it is, with a WARN and the
+command. On some cards a new setting drops the link
+for a moment.
+
+It is not made, and says why with a WARN (so exit status 3 at least):
+
+- while a PTP program runs on the card, or may: one on PTP's port, a process
+  such as `ptp4l` whatever card it uses, or a socket that hears every
+  protocol, as `ptp4l -2` opens (and `tcpdump` too);
+- while the card's setting is on, whoever set it (chronyd's `hwtimestamp`, or
+  a program that has ended);
+- on a bond or team, without a link, without the rights it needs, while
+  another stamp test runs, or when PTP could not be heard, so that no domain
+  is known to be free.
+
+It looks once a second whether a PTP program has started, and then stops,
+leaving the card on for that program. Another `doctor` that only listens does not matter.
 
 Not checked anywhere: two machines with the same host name, a switch's
 own settings (snooping, QoS profile), and anything that would need a
@@ -800,7 +846,16 @@ and check ids are only added. `checks` holds every id of the table above,
 once each, in that order: a check that is not made on this system, or
 whose part of the run did not come back, is there as `skip`. `status` is
 `ok`, `warn`, `fail` or `skip`; `fix` is a string or `null`; `details` is
-a list of lines. `seconds` is the time actually listened (shorter after
+a list of lines. The check `stamps` has a `data` object besides, on Linux:
+`driver`, `kernel`, `stamps_sent`, `stamps_received`, `clock` (`"/dev/ptp0"`
+or `null`), `setting` (`tx_type` and `rx_filter`, Linux's numbers, or an
+`error` number), `ptp_program` (`none`, `card-unknown`, `on-this-card`),
+`missing_rights`, `ptp_2_0` and `ptp_2_1` (`filter`: `yes`, `no`,
+`not-stated` or `null`; `arrivals`: `heard` and `stamped`), and `stamp_test`:
+`null` when not asked for, or `made`; with it `why` when not made, else `domain`,
+`ptp_2_0` and `ptp_2_1` (each `sent`, `came`, `late`, `missing`,
+`slowest_us`); and always `setting_after` (`untouched`, `put-back`,
+`left-to-another`, `left-on`, `failed`). `seconds` is the time actually listened (shorter after
 Ctrl-C). `exit_status` is the process's exit status. The ids are fixed;
 the wording of the lines is not.
 
@@ -855,6 +910,10 @@ anyway discover --interface 192.0.2.10 --seconds 10
 # (to hear an IGMP querier); exit status 0, 3 (warnings) or 4 (failures)
 anyway doctor --interface 192.0.2.10
 sudo anyway doctor --interface 192.0.2.10 --long --json > doctor.json
+
+# Also whether the network card's stamps of sent PTP come, and how late
+# (Linux; sends PTP on a domain nobody uses)
+sudo anyway doctor --interface 192.0.2.10 --stamp-test
 
 # Follow PTP for a minute and never serve time
 anyway ptp --interface 192.0.2.10 --no-serve --seconds 60
