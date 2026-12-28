@@ -1642,7 +1642,8 @@ pub(crate) mod tests {
             state.now_local += state.tick_ns;
             state.readings += 1;
             let part = state.readings.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-            let off = (state.reading_ns as i128 * part as i128 >> 32) as i64 - state.reading_ns / 2;
+            let off =
+                ((state.reading_ns as i128 * part as i128) >> 32) as i64 - state.reading_ns / 2;
             Ok(CrossStamp {
                 phc_ns: state.phc(state.now_local + off),
                 local_ns: state.now_local,
