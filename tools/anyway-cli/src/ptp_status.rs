@@ -447,8 +447,11 @@ pub fn run(
 pub struct Shown {
     /// Ready for what it is there for.
     pub ready: bool,
-    /// Everything about it, in lines.
+    /// Everything about it, in lines; how the network card's clock stands
+    /// first.
     pub text: String,
+    /// The file of the card's clock, `/dev/ptpN`, if it sets one.
+    pub card: Option<String>,
     /// What is waited for, without the numbers that change all the time.
     pub waits: String,
 }
@@ -468,10 +471,14 @@ pub fn of_program(program: &str) -> Option<Shown> {
     let mut clocks = file::clocks(&file::read_from());
     clocks.retain(|clock| clock.written.program == program);
     clocks.truncate(1);
-    let ready = args.judge(clocks.first()?).ready;
+    let clock = clocks.first()?;
+    let judged = args.judge(clock);
+    let ready = judged.ready;
+    let text = show::text_of_the_card(clock, (judged.purpose, ready), judged.asked.as_deref());
     Some(Shown {
         ready,
-        text: args.text(&clocks),
+        text: shown_text(&text),
+        card: clock.written.card.as_ref().map(|card| card.device.clone()),
         waits: shown_text(&waits_for(&args, &clocks)),
     })
 }

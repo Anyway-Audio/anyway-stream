@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use super::careful;
+
 /// Where the systems keep chrony's settings: Fedora and Arch, Debian.
 const FILES: [&str; 2] = ["/etc/chrony.conf", "/etc/chrony/chrony.conf"];
 /// Files read at most, and how deep one names another: chrony allows ten.
@@ -35,7 +37,7 @@ pub(super) struct Clash {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Settings {
     pub(super) clashes: Vec<Clash>,
-    /// Files that are there and may not be read.
+    /// Files that are there and may not be read, or are not to be believed.
     pub(super) unread: Vec<PathBuf>,
 }
 
@@ -89,7 +91,7 @@ impl Reader<'_> {
             return;
         }
         self.read += 1;
-        let text = match std::fs::read(self.real(path)) {
+        let text = match careful::settings(&self.real(path), "chronyd") {
             Ok(text) => String::from_utf8_lossy(&text).into_owned(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
             Err(_) => {
@@ -266,6 +268,21 @@ mod tests {
         assert!(all.contains(&("/srv/own.conf".into(), 1, Use::TimeOfDay)));
         let files: std::collections::BTreeSet<_> = all.iter().map(|(file, ..)| file).collect();
         assert_eq!(files.len(), 4, "{all:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The reviewer's: a pipe named by a program that calls itself chronyd.
+    #[test]
+    fn what_is_no_file_of_settings_is_not_waited_for_and_is_named() {
+        let root = folder("chrony-pipe", &[]);
+        let name = std::ffi::CString::new(root.join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: a path that ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+        let pipe = PathBuf::from("/pipe");
+        let start = std::time::Instant::now();
+        let read = read(&root, std::slice::from_ref(&pipe), &[], &|_| true);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(read.unread, [pipe]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -4727,7 +4727,7 @@ mod tests {
             |status| status.follower.state = LockState::Locking,
             |status| status.step_held = Some(5_000_000_000),
         ] {
-            let mut status = status.clone();
+            let mut status = status;
             change(&mut status);
             assert!(!holds_card_clock(&card, &status), "{status:?}");
         }

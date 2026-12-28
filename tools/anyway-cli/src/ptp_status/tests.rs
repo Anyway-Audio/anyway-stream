@@ -120,6 +120,32 @@ fn a_locked_clock_reads_as_the_design_has_it() {
     assert_eq!(args(&[]).exit(&[clock]), 0);
 }
 
+/// `anyway ptp audio status` is asked for the card's clock: that stands first,
+/// and once.
+#[test]
+fn who_asks_for_the_card_reads_of_it_first() {
+    let of = |held, leader: bool, steps| {
+        let mut clock = good();
+        if !leader {
+            clock.leader = None;
+        }
+        clock.card = Some(file::WrittenCard {
+            device: "/dev/ptp0".into(),
+            held,
+            offset_ns: held.then_some(400),
+            steps,
+            last_step_ns: None,
+        });
+        let text = show::text_of_the_card(&found(clock), (Purpose::Audio, held), None);
+        assert_eq!(text.matches("/dev/ptp0").count(), 1, "{text}");
+        text.lines().next().unwrap().to_string()
+    };
+    assert!(of(true, true, 1).contains("(/dev/ptp0) follows the leader."));
+    assert!(of(false, true, 1).contains("is not on its leader's time now"));
+    assert!(of(false, false, 1).contains("follows no leader now"));
+    assert!(of(false, false, 0).contains("follows no leader yet"));
+}
+
 #[test]
 fn a_wrong_domain_while_leading_reads_as_the_design_has_it() {
     let mut clock = good();

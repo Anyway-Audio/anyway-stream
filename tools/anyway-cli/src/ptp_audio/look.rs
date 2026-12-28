@@ -7,16 +7,18 @@
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use anyway_stream::foot::Foot;
 use anyway_stream::net;
-use anyway_stream::phc_tools::linux::{look_for_steerers, Steerer, PHC_STEERERS};
+use anyway_stream::phc_tools::linux::{
+    arguments, look_for_steerers, runs_by_name, Steerer, PHC_STEERERS,
+};
 use anyway_stream::proto::text::shown;
 use anyway_stream::ptp_look::{LeaderSeen, PtpLook};
 use anyway_stream::timestamping::{check, plan, CardSetting, Refusal};
 
+use super::careful;
 use super::chrony;
 use super::setup;
 use super::words::{self, Stop};
@@ -31,6 +33,8 @@ const OWN_SERVICE: &str = "anyway ptp audio run";
 const TO_THE_COMPUTER: [&str; 2] = ["phc2sys", "anyway phc sys"];
 /// More that keep PTP and may set a card's clock.
 const OTHERS: [&str; 4] = ["gptp", "daemon_cl", "statime", "statime-linux"];
+/// Programs that keep the time of day by NTP.
+const TIME_KEEPERS: [&str; 5] = ["chronyd", "ntpd", "ntpsec", "openntpd", "systemd-timesyn"];
 /// Services that would, once they start.
 const UNITS: [&str; 5] = ["ptp4l*", "phc2sys*", "ts2phc*", "timemaster*", "statime*"];
 
@@ -109,6 +113,16 @@ fn above_zero(path: &Path) -> bool {
         .is_some_and(|number| number > 0)
 }
 
+/// Refuses a clock on which virtual ones run, by the list of clocks `all`.
+fn virtual_clocks(all: &Path, clock: u32) -> std::result::Result<(), Stop> {
+    if above_zero(&all.join(format!("ptp{clock}/n_vclocks"))) {
+        return Err(Stop::VirtualClocks {
+            device: format!("/dev/ptp{clock}"),
+        });
+    }
+    Ok(())
+}
+
 /// Where the card of clock `n` sits: the name of the device the clock is
 /// part of (`0000:01:00.0`, `1f00100000.ethernet`).
 fn place(n: u32) -> Option<String> {
@@ -125,6 +139,29 @@ pub(super) fn clock_at(place_wanted: &str) -> Option<u32> {
     numbers
         .into_iter()
         .find(|n| place(*n).as_deref() == Some(place_wanted))
+}
+
+/// The interfaces whose clock is number `clock`, by name.
+pub(super) fn interfaces_of(clock: u32) -> Vec<String> {
+    let mut all = wired();
+    all.retain(|name| check::clock_of(name) == Some(clock));
+    all
+}
+
+/// Which of `named`, the interfaces of one card, is the one that was called
+/// `known`: that one, or the only one, or the only one that is `set` as it was.
+pub(super) fn which(named: Vec<String>, known: &str, set: &dyn Fn(&str) -> bool) -> Option<String> {
+    if named.len() <= 1 || named.iter().any(|name| name == known) {
+        let same = |name: &String| name == known;
+        return named
+            .iter()
+            .find(|name| same(name))
+            .or(named.first())
+            .cloned();
+    }
+    let mut so_set = named.into_iter().filter(|name| set(name));
+    let first = so_set.next()?;
+    so_set.next().is_none().then_some(first)
 }
 
 /// Whether a udev rule can name `place`, letter by letter.
@@ -160,11 +197,7 @@ pub(super) fn card(interface: &str) -> std::result::Result<Card, Stop> {
         .setting
         .map_err(|errno| no_stamps(Refusal::SettingUnreadable(errno)))?;
     plan(caps, Some(setting), false).map_err(no_stamps)?;
-    if above_zero(Path::new(&format!("{CLOCKS}/ptp{clock}/n_vclocks"))) {
-        return Err(Stop::VirtualClocks {
-            device: format!("/dev/ptp{clock}"),
-        });
-    }
+    virtual_clocks(Path::new(CLOCKS), clock)?;
     let place = place(clock).unwrap_or_default();
     for name in [interface, &place] {
         if !is_plain(name) {
@@ -203,17 +236,19 @@ fn program(found: Steerer) -> Stop {
     }
 }
 
-/// Looks for programs and settings that would fight with the service.
-/// `ours`: the service of `on` may run, and is no stranger.
-pub(super) fn in_the_way(card: &Card, ours: bool) -> InTheWay {
-    let entries: Vec<&str> = PHC_STEERERS
-        .iter()
-        .chain(&TO_THE_COMPUTER)
-        .chain(&OTHERS)
-        .copied()
+/// The programs to look for. `ours`: the service of `on` may run, and is no
+/// stranger.
+fn strangers(ours: bool) -> Vec<&'static str> {
+    let all = PHC_STEERERS.iter().chain(&TO_THE_COMPUTER).chain(&OTHERS);
+    all.copied()
         .filter(|entry| !(ours && *entry == OWN_SERVICE))
-        .collect();
-    let (running, hidden) = look_for_steerers(&entries);
+        .collect()
+}
+
+/// Looks for programs and settings that would fight with the service.
+/// `ours`: see [`strangers`].
+pub(super) fn in_the_way(card: &Card, ours: bool) -> InTheWay {
+    let (running, hidden) = look_for_steerers(&strangers(ours));
     let mut found = InTheWay {
         stops: running.into_iter().map(program).collect(),
         hidden: hidden.is_some(),
@@ -239,33 +274,31 @@ pub(super) fn in_the_way(card: &Card, ours: bool) -> InTheWay {
 /// The settings a running chronyd was given.
 fn chronyd_files() -> Vec<PathBuf> {
     let (running, _) = look_for_steerers(&["chronyd"]);
-    let of = |found: Steerer| {
-        let line = std::fs::read(format!("/proc/{}/cmdline", found.pid)).unwrap_or_default();
-        let line = String::from_utf8_lossy(&line).into_owned();
-        chrony::files_given(&line.split('\0').collect::<Vec<_>>())
+    let given = |found: Steerer| {
+        let all = arguments(found.pid);
+        chrony::files_given(&all.iter().map(String::as_str).collect::<Vec<_>>())
     };
-    running.into_iter().flat_map(of).collect()
+    running.into_iter().flat_map(given).collect()
 }
 
 /// Services that start with the computer and would set the card's clock.
 fn will_start(running: &[Stop]) -> Vec<Stop> {
-    let listed = Command::new("systemctl")
-        .args([
-            "list-unit-files",
-            "--no-legend",
-            "--plain",
-            "--state=enabled",
-        ])
-        .args(UNITS)
-        .output();
-    let listed = listed.map(|o| o.stdout).unwrap_or_default();
+    let mut list = careful::command("systemctl");
+    list.args([
+        "list-unit-files",
+        "--no-legend",
+        "--plain",
+        "--state=enabled",
+    ])
+    .args(UNITS);
+    let listed = careful::run(list, Duration::from_secs(20)).unwrap_or_default();
     let runs = |unit: &str| {
         running.iter().any(|stop| {
             matches!(stop, Stop::SetsTheCard { program, .. } | Stop::SetsTheComputer { program, .. }
                 if unit.starts_with(program.as_str()))
         })
     };
-    units(&String::from_utf8_lossy(&listed))
+    units(&listed)
         .into_iter()
         .filter(|unit| !runs(unit))
         .map(|unit| Stop::WillStart { unit })
@@ -357,7 +390,7 @@ pub(super) struct Looked {
 /// nothing, and sends nothing.
 pub(super) fn look(given: Option<String>, domain: u8, ours: bool) -> Looked {
     let mut text = format!("{}\n", words::WHO_NEEDS_IT);
-    if !look_for_steerers(&["anyway-route"]).0.is_empty() {
+    if runs_by_name(&["anyway-route"]) {
         let _ = writeln!(text, "{}", words::ROUTE_RUNS);
     }
     text.push('\n');
@@ -393,10 +426,10 @@ pub(super) fn look(given: Option<String>, domain: u8, ours: bool) -> Looked {
             "not looked for: no IPv4 address on this interface now",
         ),
     };
-    let keepers: Vec<String> = crate::doctor::host::running_time_programs()
-        .into_iter()
-        .filter(|name| name.contains("ntp") || name == "chronyd" || name.starts_with("systemd-t"))
-        .collect();
+    let keepers = look_for_steerers(&TIME_KEEPERS).0;
+    let keepers: std::collections::BTreeSet<String> =
+        keepers.into_iter().map(|found| found.name).collect();
+    let keepers: Vec<String> = keepers.into_iter().collect();
     let keepers = match keepers.is_empty() {
         true => "not touched (no NTP program was seen here)".to_string(),
         false => format!("stays with {}, not touched", keepers.join(", ")),
@@ -493,7 +526,45 @@ mod tests {
         assert!(matches!(of("anyway phc gnss"), Stop::SetsTheCard { .. }));
         assert!(matches!(of("phc2sys"), Stop::SetsTheComputer { .. }));
         assert!(matches!(of("anyway phc sys"), Stop::SetsTheComputer { .. }));
-        assert!(PHC_STEERERS.contains(&OWN_SERVICE));
+        // The service is no stranger to itself, and is one to a first `on`.
+        assert!(strangers(false).contains(&OWN_SERVICE));
+        let beside = strangers(true);
+        assert!(!beside.contains(&OWN_SERVICE));
+        for entry in ["ptp4l", "phc2sys", "statime", "anyway phc sys"] {
+            assert!(beside.contains(&entry), "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_clock_with_virtual_ones_on_it_is_refused() {
+        let all = std::env::temp_dir().join(format!("anyway-vclocks-{}", std::process::id()));
+        for (clock, number) in [(0, "0\n"), (1, "4\n")] {
+            let folder = all.join(format!("ptp{clock}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("n_vclocks"), number).unwrap();
+        }
+        assert_eq!(virtual_clocks(&all, 0), Ok(()));
+        assert_eq!(virtual_clocks(&all, 2), Ok(()));
+        let device = "/dev/ptp1".to_string();
+        assert_eq!(virtual_clocks(&all, 1), Err(Stop::VirtualClocks { device }));
+        std::fs::remove_dir_all(all).unwrap();
+    }
+
+    #[test]
+    fn a_card_is_found_again_under_another_name() {
+        let names = |all: &[&str]| all.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let no = |_: &str| false;
+        let lan1 = |name: &str| name == "lan1";
+        assert_eq!(which(vec![], "eth0", &no), None);
+        assert_eq!(
+            which(names(&["lan0"]), "eth0", &no).as_deref(),
+            Some("lan0")
+        );
+        let two = || names(&["lan0", "lan1"]);
+        assert_eq!(which(two(), "lan0", &lan1).as_deref(), Some("lan0"));
+        assert_eq!(which(two(), "eth0", &lan1).as_deref(), Some("lan1"));
+        assert_eq!(which(two(), "eth0", &no), None);
+        assert_eq!(which(two(), "eth0", &|_| true), None);
     }
 
     #[test]

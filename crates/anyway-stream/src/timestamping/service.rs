@@ -158,6 +158,18 @@ pub struct CardStep {
     pub to_ns: Option<i64>,
 }
 
+impl CardStep {
+    /// One to show, for tests of a host.
+    #[doc(hidden)]
+    pub fn for_test(by_ns: i64, to_ns: Option<i64>) -> CardStep {
+        CardStep {
+            number: 1,
+            by_ns,
+            to_ns,
+        }
+    }
+}
+
 /// Steps remembered for whoever asks late.
 const STEPS_KEPT: usize = 32;
 

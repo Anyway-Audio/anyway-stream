@@ -19,7 +19,7 @@ impl Systemd {
         Systemd::at(std::env::var_os("NOTIFY_SOCKET").as_deref())
     }
 
-    fn at(name: Option<&OsStr>) -> Systemd {
+    pub(super) fn at(name: Option<&OsStr>) -> Systemd {
         Systemd(name.and_then(|name| {
             let address = match name.as_bytes().strip_prefix(b"@") {
                 Some(name) => SocketAddr::from_abstract_name(name),

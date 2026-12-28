@@ -590,9 +590,8 @@ fn user_number(name: &str) -> Option<u32> {
 /// program called `chronyd`, which steers no clock.
 ///
 /// Its real, effective and saved user must all be so. A program that every
-/// user may start with root's rights (`su`) keeps the real one of who did, and
-/// one that does not (`sudo` while it asks) is known by its file where this
-/// program may look at that, which root may.
+/// user may start with root's rights (`su`, `sudo` while it asks) can be called
+/// `chronyd` by a link, and keeps the real user of who started it.
 fn is_the_systems(process: &std::path::Path, comm: &str) -> bool {
     let Ok(status) = std::fs::read_to_string(process.join("status")) else {
         return false;
@@ -603,22 +602,16 @@ fn is_the_systems(process: &std::path::Path, comm: &str) -> bool {
         .split_whitespace()
         .filter_map(|word| word.parse().ok())
         .collect();
+    users.len() == 4 && users.iter().all(|user| may_run(comm, *user))
+}
+
+/// Whether the user numbered `user` is one the system runs the program `comm`
+/// as (root, or the program's own), or this one.
+pub fn may_run(comm: &str, user: u32) -> bool {
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
-    let known = |user: &u32| {
-        [0, me].contains(user)
-            || own_users(comm)
-                .iter()
-                .any(|name| user_number(name) == Some(*user))
-    };
-    if users.len() != 4 || !users.iter().all(known) {
-        return false;
-    }
-    let borrowed = std::fs::metadata(process.join("exe")).is_ok_and(|program| {
-        use std::os::unix::fs::MetadataExt;
-        program.mode() & libc::S_ISUID != 0
-    });
-    !borrowed
+    let own = |name: &&str| user_number(name) == Some(user);
+    [0, me].contains(&user) || own_users(comm).iter().any(own)
 }
 
 /// [`look_for_steerers`] in `proc`, a directory laid out as `/proc` is.
@@ -659,7 +652,7 @@ fn look_for_steerers_in(
         if !entries.iter().any(of_that_name) || !is_the_systems(&entry.path(), name) {
             continue;
         }
-        let cmdline = if entries.iter().any(|e| of_that_name(&e) && e.contains(' ')) {
+        let cmdline = if entries.iter().any(|e| of_that_name(e) && e.contains(' ')) {
             arguments_in(&entry.path())
         } else {
             Vec::new()
@@ -1141,7 +1134,7 @@ mod tests {
         let name = std::ffi::CString::new(cmdline.to_str().unwrap()).unwrap();
         // SAFETY: a path that ends with a zero.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        // All of it bob's, or started by him with root's rights, as `su` is.
+        // All of it bob's, or started by him with root's rights, as `sudo` is.
         for users in [[bob; 4], [bob, 0, 0, 0]] {
             for pid in [10, 11, 12] {
                 of_users(&proc, pid, users);
@@ -1156,12 +1149,6 @@ mod tests {
         let (found, _) = look_for_steerers_in(&proc, PHC_STEERERS);
         let pids: Vec<u32> = found.iter().map(|found| found.pid).collect();
         assert_eq!(pids, [10, 12]);
-        // `sudo` under another name asks for a password as root.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(proc.join("10/exe"), "").unwrap();
-        let setuid = std::fs::Permissions::from_mode(0o4755);
-        std::fs::set_permissions(proc.join("10/exe"), setuid).unwrap();
-        assert_eq!(look_for_steerers_in(&proc, &["ptp4l"]).0, []);
         // One that says nothing of its user has gone.
         std::fs::remove_file(proc.join("12/status")).unwrap();
         assert_eq!(look_for_steerers_in(&proc, PHC_STEERERS).0, []);

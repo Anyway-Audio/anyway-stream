@@ -2770,7 +2770,7 @@ pub(crate) fn recv_addressed_on(
 /// TAI − UTC offset can be announced as valid. False when the system does
 /// not say (Linux other than with glibc, and systems other than Linux and
 /// macOS). Read-only: asks for no change to the clock.
-pub(crate) fn system_clock_synchronised() -> bool {
+pub fn system_clock_synchronised() -> bool {
     #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
     {
         // SAFETY: an all-zero timex asks for no change (modes 0); the

@@ -8,12 +8,15 @@
 //! holds each file with the checksums it may have, and how things were
 //! before; so `off` can take back a set-up that was broken off anywhere, by a
 //! fault, a kill or a power cut, whichever version of this program wrote it.
+//!
+//! An `on` over a set-up that works never takes that away: all that is new is
+//! written beside it first, the old files stay under another name ([`OLD`])
+//! until the new service runs, and come back if it does not ([`go_back`]).
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyway_stream::proto::text::shown;
@@ -22,6 +25,7 @@ use anyway_stream::timestamping::CardSetting;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::careful::{self, Alone, Kept};
 use super::look::{self, Card};
 use super::service;
 use super::words;
@@ -46,6 +50,13 @@ const RULE_FILE: &str = "/etc/udev/rules.d/90-anyway-ptp-audio.rules";
 const USER: &str = "anyway-ptp";
 /// What a file is called until it is whole.
 const NEW: &str = ".anyway-new";
+/// What the file it replaces is called until the new service runs. The list's
+/// own ([`LIST`]) is the first to be there and the last to go: while it is,
+/// there is a set-up to go back to.
+const OLD: &str = ".anyway-old";
+/// How long a command of the system may take: longer than systemd waits for a
+/// service to start or to stop (90 s).
+const COMMAND: Duration = Duration::from_secs(120);
 /// The form of the list that this program writes.
 const FORM: u32 = 1;
 /// How long `on` waits for the card's clock to follow.
@@ -113,6 +124,9 @@ pub(super) struct Installed {
     stamps_set: Option<Stamps>,
     #[serde(default)]
     rights_before: Option<Rights>,
+    /// The rate the card's clock was set to run at ([`check::clock_rate`]).
+    #[serde(default)]
+    rate_before: Option<i64>,
     #[serde(default)]
     files: Vec<Listed>,
 }
@@ -125,12 +139,22 @@ trait Host {
     fn run(&mut self, program: &str, args: &[&str]) -> std::result::Result<String, String>;
     /// Asked before each change; an error stands for one that fails.
     fn may(&mut self, what: &str) -> io::Result<()>;
+    /// From here on nothing is broken off on request: it is the way back.
+    fn goes_back(&mut self);
+    /// Who may change `path`.
+    fn kept(&self, path: &Path) -> Option<Kept>;
     fn user_there(&self) -> bool;
     /// The file of the clock at `place`, if the card is there.
     fn clock_file(&self, place: &str) -> Option<PathBuf>;
+    /// The interface of the card at `place`: `known`, or what it is called now
+    /// if its clock is another's by that name; `set`: how its stamps are.
+    fn interface(&self, place: &str, known: &str, set: Option<Stamps>) -> Option<String>;
     fn stamps(&self, interface: &str) -> Option<Stamps>;
     fn put_stamps_back(&mut self, interface: &str, before: Stamps, set: Option<Stamps>)
         -> Restored;
+    /// The rate that the clock at `place` is set to.
+    fn rate(&self, place: &str) -> Option<i64>;
+    fn set_rate(&mut self, place: &str, rate: i64) -> io::Result<()>;
     /// Gives a file its owner, group and mode.
     fn give(&mut self, path: &Path, rights: Rights) -> io::Result<()>;
 }
@@ -152,16 +176,10 @@ impl Host for Here {
     }
 
     fn run(&mut self, program: &str, args: &[&str]) -> std::result::Result<String, String> {
-        let done = Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|error| format!("{program}: {error}"))?;
-        if done.status.success() {
-            return Ok(String::from_utf8_lossy(&done.stdout).trim().to_string());
-        }
-        let said = String::from_utf8_lossy(&done.stderr).trim().to_string();
-        Err(format!("{program} {}: {said}", args.join(" ")))
+        let mut command = careful::command(program);
+        command.args(args);
+        careful::run(command, COMMAND)
+            .map_err(|said| format!("{program} {}: {said}", args.join(" ")))
     }
 
     fn may(&mut self, _what: &str) -> io::Result<()> {
@@ -169,6 +187,14 @@ impl Host for Here {
             return Err(io::Error::other("stopped by you"));
         }
         Ok(())
+    }
+
+    fn goes_back(&mut self) {
+        self.stops = false;
+    }
+
+    fn kept(&self, path: &Path) -> Option<Kept> {
+        Kept::of(path)
     }
 
     fn user_there(&self) -> bool {
@@ -179,6 +205,22 @@ impl Host for Here {
 
     fn clock_file(&self, place: &str) -> Option<PathBuf> {
         look::clock_at(place).map(|n| format!("/dev/ptp{n}").into())
+    }
+
+    fn interface(&self, place: &str, known: &str, set: Option<Stamps>) -> Option<String> {
+        let named = look::interfaces_of(look::clock_at(place)?);
+        look::which(named, known, &|name| {
+            set.is_some() && self.stamps(name) == set
+        })
+    }
+
+    fn rate(&self, place: &str) -> Option<i64> {
+        check::clock_rate(look::clock_at(place)?).ok()
+    }
+
+    fn set_rate(&mut self, place: &str, rate: i64) -> io::Result<()> {
+        let clock = look::clock_at(place).ok_or_else(|| io::Error::other("it has gone"))?;
+        check::set_clock_rate(clock, rate)
     }
 
     fn stamps(&self, interface: &str) -> Option<Stamps> {
@@ -231,8 +273,11 @@ struct Wanted {
 }
 
 /// The unit. `clock_group`: the system's own group for clocks, where it has
-/// one and the clock's file is given to it.
-fn unit(interface: &str, domain: u8, clock_group: Option<&str>) -> String {
+/// one and the clock's file is given to it. `way`: every folder on the way to
+/// the program, and the program.
+fn unit(interface: &str, domain: u8, clock_group: Option<&str>, way: &[PathBuf]) -> String {
+    let way: Vec<String> = way.iter().map(|at| at.display().to_string()).collect();
+    let way = way.join(" ");
     let group = clock_group.map_or(String::new(), |g| format!("SupplementaryGroups={g}\n"));
     format!(
         "\
@@ -247,7 +292,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart={PROGRAM} ptp audio run --interface {interface} --domain {domain}
+# Not a program that somebody else than root could have put there.
+ExecStartPre=/bin/sh -c 'bad=$$(find {way} -maxdepth 0 ! -user 0 -print -o ! -type l -perm /022 -print) && test -z \"$$bad\" || {{ echo \"Not started: others than root may change $$bad\" >&2; exit 1; }}'
+ExecStart={PROGRAM} ptp audio run --interface={interface} --domain={domain}
 Restart=always
 RestartSec=2
 # PipeWire waits for an answer with no time limit: one that hangs is ended.
@@ -328,7 +375,13 @@ fn group_name(id: u32) -> Option<String> {
 }
 
 /// The files for `card` in `domain`, with this program's own `bytes`.
-fn wanted(card: &Card, domain: u8, clock_group: Option<&str>, bytes: Vec<u8>) -> Vec<Wanted> {
+fn wanted(
+    card: &Card,
+    domain: u8,
+    clock_group: Option<&str>,
+    way: &[PathBuf],
+    bytes: Vec<u8>,
+) -> Vec<Wanted> {
     let file = |path, text: String| Wanted {
         path,
         mode: 0o644,
@@ -342,16 +395,26 @@ fn wanted(card: &Card, domain: u8, clock_group: Option<&str>, bytes: Vec<u8>) ->
         },
         file(USER_FILE, user()),
         file(RULE_FILE, rule(&card.place, clock_group)),
-        file(UNIT_FILE, unit(&card.interface, domain, clock_group)),
+        file(UNIT_FILE, unit(&card.interface, domain, clock_group, way)),
     ]
+}
+
+/// `path` under the name it has for a while.
+fn beside(host: &dyn Host, path: &str, name: &str) -> PathBuf {
+    host.at(&format!("{path}{name}"))
 }
 
 /// Puts `bytes` in place whole, or not at all.
 fn put(host: &mut dyn Host, path: &str, mode: u32, bytes: &[u8]) -> Step {
+    prepare(host, path, mode, bytes)?;
+    place(host, path)
+}
+
+/// Writes `bytes` beside `path`, whole and on the disk, or not at all.
+fn prepare(host: &mut dyn Host, path: &str, mode: u32, bytes: &[u8]) -> Step {
     use std::os::unix::fs::OpenOptionsExt;
     host.may(path).map_err(failed(path))?;
-    let real = host.at(path);
-    let new = host.at(&format!("{path}{NEW}"));
+    let new = beside(host, path, NEW);
     let write = || -> io::Result<()> {
         let _ = std::fs::remove_file(&new);
         let mut file = std::fs::OpenOptions::new()
@@ -361,10 +424,7 @@ fn put(host: &mut dyn Host, path: &str, mode: u32, bytes: &[u8]) -> Step {
             .open(&new)?;
         file.write_all(bytes)?;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.sync_all()?;
-        std::fs::rename(&new, &real)?;
-        // So that the name stands too, should the power go.
-        std::fs::File::open(real.parent().unwrap_or(Path::new("/")))?.sync_all()
+        file.sync_all()
     };
     write().map_err(|error| {
         let _ = std::fs::remove_file(&new);
@@ -372,13 +432,28 @@ fn put(host: &mut dyn Host, path: &str, mode: u32, bytes: &[u8]) -> Step {
     })
 }
 
+/// Puts what [`prepare`] wrote in the place of `path`.
+fn place(host: &mut dyn Host, path: &str) -> Step {
+    host.may(path).map_err(failed(path))?;
+    rename(&beside(host, path, NEW), &host.at(path)).map_err(failed(path))
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)?;
+    // So that the name stands too, should the power go.
+    std::fs::File::open(to.parent().unwrap_or(Path::new("/")))?.sync_all()
+}
+
 fn write_list(host: &mut dyn Host, list: &Installed) -> Step {
+    put(host, LIST, 0o644, list_text(list)?.as_bytes())
+}
+
+fn list_text(list: &Installed) -> Step<String> {
     let text = toml::to_string(list).map_err(|error| error.to_string())?;
-    let text = format!(
+    Ok(format!(
         "# What `anyway ptp audio on` set up. `sudo anyway ptp audio off` goes by it, and\n\
          # takes all of it back (also: sudo {PROGRAM} ptp audio off).\n{text}"
-    );
-    put(host, LIST, 0o644, text.as_bytes())
+    ))
 }
 
 fn read_list(host: &dyn Host) -> Step<Option<Installed>> {
@@ -421,9 +496,10 @@ fn missing_folders(host: &dyn Host, paths: &[&str]) -> Vec<String> {
 }
 
 fn make_folder(host: &mut dyn Host, folder: &str) -> Step {
+    use std::os::unix::fs::DirBuilderExt;
     host.may(folder).map_err(failed(folder))?;
     let real = host.at(folder);
-    match std::fs::create_dir(&real) {
+    match std::fs::DirBuilder::new().mode(0o755).create(&real) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(failed(folder)(error)),
         Err(_) => Ok(()),
         Ok(()) => std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755))
@@ -458,9 +534,169 @@ enum Done {
     SetUp,
 }
 
-/// Sets it up, or says what failed; nothing is taken back here.
-fn install(host: &mut dyn Host, card: &Card, domain: u8, program: Vec<u8>) -> Step<Done> {
-    let before = read_list(host)?;
+/// Refuses a `path` that another user than root could change, or a folder on
+/// the way to it.
+fn roots_alone(host: &dyn Host, path: &str) -> Step<Vec<PathBuf>> {
+    let real = |at: &Path| host.at(&at.to_string_lossy());
+    let way = careful::way_to(&real, path);
+    match careful::not_roots_alone(&way, &|at| host.kept(at)) {
+        Some(open) => Err(format!(
+            "{} does not belong to root alone: another user could put a program of his own \
+             where the service looks for its own. Give it back to root (chown root, chmod \
+             go-w), or take it away",
+            open.display()
+        )),
+        None => Ok(way),
+    }
+}
+
+/// Whether another user could change the service's program: said by `status`.
+fn program_in_danger(host: &dyn Host) -> Option<Failed> {
+    roots_alone(host, PROGRAM).err()
+}
+
+/// What [`install`] did when it failed.
+#[derive(Debug, PartialEq, Eq)]
+enum Broken {
+    /// Nothing was changed.
+    Nothing(Failed),
+    /// What was set up before is there again. Its own troubles, if any.
+    AsBefore(Failed, Vec<Failed>),
+    /// Some of a first set-up stands: to be taken back.
+    Halfway(Failed),
+}
+
+/// Sets it up, or says what failed. One that was finished before stays, or
+/// comes back.
+fn install(
+    host: &mut dyn Host,
+    card: &Card,
+    domain: u8,
+    program: Vec<u8>,
+) -> std::result::Result<Done, Broken> {
+    // One before was broken off half-way over a set-up that worked.
+    if beside(host, LIST, OLD).exists() {
+        let troubles = go_back(host);
+        if !troubles.is_empty() {
+            return Err(Broken::Nothing(troubles.join("; ")));
+        }
+    }
+    let before = read_list(host).map_err(Broken::Nothing)?;
+    let works = before.as_ref().is_some_and(|before| before.finished);
+    let mut changed = false;
+    let result = change(host, card, domain, program, before, &mut changed);
+    result.map_err(|why| {
+        host.goes_back();
+        if works && beside(host, LIST, OLD).exists() {
+            let troubles = go_back(host);
+            Broken::AsBefore(why, troubles)
+        } else if changed {
+            Broken::Halfway(why)
+        } else {
+            Broken::Nothing(why)
+        }
+    })
+}
+
+/// Every path that the list and the one before it name, and those of this
+/// version.
+fn all_paths(lists: &[Option<&Installed>]) -> BTreeSet<String> {
+    let files = lists.iter().flatten().flat_map(|list| &list.files);
+    let mut all: BTreeSet<String> = files.map(|file| file.path.clone()).collect();
+    all.extend([PROGRAM, USER_FILE, RULE_FILE, UNIT_FILE].map(String::from));
+    all
+}
+
+/// Puts back the set-up that an `on` found and did not get to the end of
+/// changing, and starts it again. Needs no room on the disk. What did not work.
+fn go_back(host: &mut dyn Host) -> Vec<Failed> {
+    let mut troubles = Vec::new();
+    let now = read_list(host).ok().flatten();
+    let old: Option<Installed> = std::fs::read_to_string(beside(host, LIST, OLD))
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok());
+    for path in all_paths(&[now.as_ref(), old.as_ref()]) {
+        let _ = std::fs::remove_file(beside(host, &path, NEW));
+        let kept = beside(host, &path, OLD);
+        let in_old = old.iter().flat_map(|old| &old.files);
+        let done = if std::fs::symlink_metadata(&kept).is_ok() {
+            let done = host
+                .may(&path)
+                .and_then(|()| rename(&kept, &host.at(&path)))
+                .map_err(failed(&path));
+            if done.is_ok() {
+                // Two names of one file, when it was not changed yet, both stay.
+                let _ = std::fs::remove_file(&kept);
+            }
+            done
+        } else if in_old.into_iter().any(|file| file.path == path) {
+            Ok(())
+        } else if is_ours(host, &path, now.as_ref()) == Ok(true) {
+            take(host, &path)
+        } else {
+            Ok(())
+        };
+        troubles.extend(done.err());
+    }
+    let _ = std::fs::remove_file(beside(host, LIST, NEW));
+    for (program, args) in [
+        ("systemd-sysusers", &[USER_FILE][..]),
+        ("udevadm", &["control", "--reload"]),
+        ("systemctl", &["daemon-reload"]),
+        ("systemctl", &["enable", UNIT]),
+        ("systemctl", &["restart", UNIT]),
+    ] {
+        troubles.extend(do_run(host, program, args).err());
+    }
+    // Last: until then the next `on` or `off` finds what there is to do.
+    if troubles.is_empty() {
+        let list = beside(host, LIST, OLD);
+        let done = host
+            .may(LIST)
+            .and_then(|()| rename(&list, &host.at(LIST)))
+            .map_err(failed(LIST));
+        if done.is_ok() {
+            let _ = std::fs::remove_file(&list);
+        }
+        troubles.extend(done.err());
+    }
+    troubles
+}
+
+/// Keeps every file of a set-up that works under another name.
+fn keep_old(host: &mut dyn Host, files: &[Wanted]) -> Step {
+    for path in std::iter::once(LIST).chain(files.iter().map(|file| file.path)) {
+        host.may(path).map_err(failed(path))?;
+        let kept = beside(host, path, OLD);
+        // One of an earlier `on` that came to its end.
+        let _ = std::fs::remove_file(&kept);
+        match std::fs::hard_link(host.at(path), &kept) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(failed(path)(error))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The old files go, the list first.
+fn forget_old(host: &dyn Host, paths: impl IntoIterator<Item = String>) {
+    let _ = std::fs::remove_file(beside(host, LIST, OLD));
+    for path in paths {
+        let _ = std::fs::remove_file(beside(host, &path, OLD));
+    }
+}
+
+/// [`install`]'s work. `changed`: whether anything of it stands.
+fn change(
+    host: &mut dyn Host,
+    card: &Card,
+    domain: u8,
+    program: Vec<u8>,
+    before: Option<Installed>,
+    changed: &mut bool,
+) -> Step<Done> {
     if let Some(other) = before.as_ref().filter(|b| b.interface != card.interface) {
         return Err(other_card(other));
     }
@@ -472,7 +708,11 @@ fn install(host: &mut dyn Host, card: &Card, domain: u8, program: Vec<u8>) -> St
     let known = before.as_ref().filter(|b| b.place == card.place);
     let rights_before = known.and_then(|b| b.rights_before).unwrap_or(rights_now);
     let clock_group = group_name(rights_before.group);
-    let files = wanted(card, domain, clock_group.as_deref(), program);
+    let way = roots_alone(host, PROGRAM)?;
+    let files = wanted(card, domain, clock_group.as_deref(), &way, program);
+    for path in files.iter().map(|file| file.path).chain([LIST]) {
+        roots_alone(host, path)?;
+    }
     for file in &files {
         if !is_ours(host, file.path, before.as_ref())? {
             return Err(match before {
@@ -507,6 +747,7 @@ fn install(host: &mut dyn Host, card: &Card, domain: u8, program: Vec<u8>) -> St
         stamps_before: known.map_or(card.setting.into(), |b| b.stamps_before),
         stamps_set: known.and_then(|b| b.stamps_set),
         rights_before: Some(rights_before),
+        rate_before: known.map_or_else(|| host.rate(&card.place), |b| b.rate_before),
         files: new.clone(),
     };
     if let Some(before) = &before {
@@ -520,10 +761,31 @@ fn install(host: &mut dyn Host, card: &Card, domain: u8, program: Vec<u8>) -> St
         }
     }
 
+    let works = before.as_ref().is_some_and(|before| before.finished);
+    if works {
+        // All that needs room on the disk, while nothing has been touched.
+        let mut write = || -> Step {
+            for file in &files {
+                if host.at(file.path).parent().is_some_and(Path::exists) {
+                    prepare(host, file.path, file.mode, &file.bytes)?;
+                }
+            }
+            keep_old(host, &files)
+        };
+        if let Err(why) = write() {
+            for file in &files {
+                let _ = std::fs::remove_file(beside(host, file.path, NEW));
+            }
+            forget_old(host, files.iter().map(|file| file.path.to_string()));
+            return Err(why);
+        }
+    }
+
     // First the list, with every checksum that a file may have from here on.
     let list_folder = Path::new(LIST).parent().and_then(Path::to_str);
     if let Some(folder) = list_folder.filter(|f| list.folders.iter().any(|l| l == f)) {
         make_folder(host, folder)?;
+        *changed = true;
     }
     list.finished = false;
     for file in &mut list.files {
@@ -534,12 +796,20 @@ fn install(host: &mut dyn Host, card: &Card, domain: u8, program: Vec<u8>) -> St
         file.sha256.sort();
         file.sha256.dedup();
     }
-    write_list(host, &list).inspect_err(|_| tidy(host))?;
+    if let Err(why) = write_list(host, &list) {
+        tidy(host);
+        *changed = host.at(LIST).exists() && !works;
+        return Err(why);
+    }
+    *changed = true;
     for folder in list.folders.clone() {
         make_folder(host, &folder)?;
     }
     for file in &files {
-        put(host, file.path, file.mode, &file.bytes)?;
+        if !beside(host, file.path, NEW).exists() {
+            prepare(host, file.path, file.mode, &file.bytes)?;
+        }
+        place(host, file.path)?;
     }
     // A system with SELinux in its kernel and no tools for it has no policy.
     let labels = [
@@ -575,6 +845,7 @@ fn install(host: &mut dyn Host, card: &Card, domain: u8, program: Vec<u8>) -> St
     list.files = new;
     list.finished = true;
     write_list(host, &list)?;
+    forget_old(host, all_paths(&[before.as_ref()]));
     Ok(Done::SetUp)
 }
 
@@ -633,29 +904,50 @@ fn remove(host: &mut dyn Host, list: &Installed) -> TakenBack {
     }
     // Before anything that needs the card, and while its name is known.
     let clock = host.clock_file(&list.place);
-    match &clock {
-        Some(_) => match host.put_stamps_back(&list.interface, list.stamps_before, list.stamps_set)
-        {
+    let called = host.interface(&list.place, &list.interface, list.stamps_set);
+    // With another program on the card, the clock is that one's too.
+    let mut ours = true;
+    match called.as_ref().filter(|_| clock.is_some()) {
+        Some(name) => match host.put_stamps_back(name, list.stamps_before, list.stamps_set) {
             Restored::Untouched | Restored::PutBack => {}
-            Restored::LeftOn => done.left.push(format!(
-                "The stamps of {} stay switched on: another PTP program runs here and may use \
-                 them.",
-                list.interface
-            )),
-            Restored::LeftToAnother => done.left.push(format!(
-                "The stamps of {} stay as they are: something else has set them since.",
-                list.interface
-            )),
+            Restored::LeftOn => {
+                ours = false;
+                done.left.push(format!(
+                    "The stamps of {name} stay switched on, and its clock at its rate: another \
+                     PTP program runs here and may use them."
+                ));
+            }
+            Restored::LeftToAnother => {
+                ours = false;
+                done.left.push(format!(
+                    "The stamps of {name} stay as they are, and its clock at its rate: something \
+                     else has set them since."
+                ));
+            }
             Restored::Failed(_) => done.left.push(format!(
-                "The stamps of {} could not be switched back. They do no harm, and are off after \
-                 the next start of the computer.",
-                list.interface
+                "The stamps of {name} could not be switched back. They do no harm, and are off \
+                 after the next start of the computer."
             )),
         },
+        None if clock.is_some() => done.left.push(format!(
+            "The network card is not called {} any more, and which name is its own could not be \
+             told: its stamps stay switched on. They do no harm, and are off after the next start \
+             of the computer.",
+            list.interface
+        )),
         None => done.left.push(format!(
             "The network card {} is not there: nothing was left to put back on it.",
             list.interface
         )),
+    }
+    if let Some(rate) = list.rate_before.filter(|_| ours && clock.is_some()) {
+        let put = host
+            .may("the clock's rate")
+            .and_then(|()| host.set_rate(&list.place, rate));
+        if let Err(error) = put {
+            done.failed
+                .push(failed("the rate of the card's clock")(error));
+        }
     }
 
     let mut paths: Vec<&str> = list.files.iter().map(|file| file.path.as_str()).collect();
@@ -663,7 +955,9 @@ fn remove(host: &mut dyn Host, list: &Installed) -> TakenBack {
     paths.sort_by_key(|path| *path == PROGRAM);
     let mut kept_user = false;
     for path in paths {
-        let _ = std::fs::remove_file(host.at(&format!("{path}{NEW}")));
+        for name in [NEW, OLD] {
+            let _ = std::fs::remove_file(beside(host, path, name));
+        }
         match is_ours(host, path, Some(list)) {
             Ok(true) => {
                 if let Err(why) = take(host, path) {
@@ -719,7 +1013,9 @@ fn remove(host: &mut dyn Host, list: &Installed) -> TakenBack {
             done.failed.push(why);
         }
     }
-    let _ = std::fs::remove_file(host.at(&format!("{LIST}{NEW}")));
+    for name in [NEW, OLD] {
+        let _ = std::fs::remove_file(beside(host, LIST, name));
+    }
     if !done.failed.is_empty() {
         return done;
     }
@@ -742,7 +1038,7 @@ fn tidy(host: &dyn Host) {
     if host.at(LIST).exists() {
         return;
     }
-    let _ = std::fs::remove_file(host.at(&format!("{LIST}{NEW}")));
+    let _ = std::fs::remove_file(beside(host, LIST, NEW));
     if let Some(folder) = Path::new(LIST).parent().and_then(Path::to_str) {
         // Only if nothing is in it.
         let _ = std::fs::remove_dir(host.at(folder));
@@ -781,32 +1077,12 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Holds off a second `on` or `off` while this one works. In a file that only
-/// root can open, so that nobody else can hold it.
-struct Alone(std::fs::File);
-
+/// Held while things are changed ([`Alone`]).
 const ALONE: &str = "/run/anyway-ptp-audio.lock";
 
 fn alone() -> Result<Alone> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut options = std::fs::OpenOptions::new();
-    let file = options
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(ALONE)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Alone(file)),
-        Err(_) => Err("another anyway ptp audio on or off works right now".into()),
-    }
-}
-
-impl Drop for Alone {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(ALONE);
-        let _ = self.0.unlock();
-    }
+    Alone::take(Path::new(ALONE))?
+        .ok_or_else(|| "another anyway ptp audio on or off works right now".into())
 }
 
 fn asked_yes() -> io::Result<bool> {
@@ -841,7 +1117,6 @@ pub(super) fn on_command(name: Option<String>, domain: Option<u8>, yes: bool) ->
     if !yes && !io::stdin().is_terminal() {
         return Err("nobody can be asked here: give --yes once you know what it does".into());
     }
-    let _alone = alone()?;
     let before = installed()?;
     if let (Some(before), Some(name)) = (&before, &name) {
         if *name != before.interface {
@@ -863,31 +1138,60 @@ pub(super) fn on_command(name: Option<String>, domain: Option<u8>, yes: bool) ->
         return Ok(1);
     }
     let program = std::fs::read("/proc/self/exe")?;
+    // Only from here on: neither the look nor the wait below may keep an `off`
+    // from its work.
+    let working = alone()?;
     let mut host = Here { stops: true };
     match install(&mut host, &card, domain, program) {
         Ok(Done::AsItWas) => println!("It was set up like this already."),
         Ok(Done::SetUp) => println!("Set up."),
-        Err(why) => {
-            println!("It did not work: {}", shown(&why));
-            // What stood before this `on`, if anything did, is not touched
-            // before the list is.
-            match read_list(&host)? {
-                Some(list) if !list.finished => {
-                    println!("The service's own words: journalctl -u {UNIT}");
-                    return take_back(&list).map(|_| 1);
-                }
-                _ => println!("Nothing was changed."),
-            }
-            return Ok(1);
-        }
+        Err(broken) => return say_broken(broken),
     }
+    drop(working);
     let ready = wait_until_it_follows();
-    note_stamps(&mut here())?;
+    // While an `off` works, there is nothing to note any more.
+    if let Ok(_working) = alone() {
+        note_stamps(&mut here())?;
+    }
     println!(
         "\n{}",
         words::to_copy(&card.interface, &card.device(), service::SOCKET)
     );
     Ok(if ready { 0 } else { 3 })
+}
+
+/// Says why `on` did not work and what stands now, and takes back what stands
+/// half-way.
+fn say_broken(broken: Broken) -> Result<i32> {
+    let (Broken::Nothing(why) | Broken::AsBefore(why, _) | Broken::Halfway(why)) = &broken;
+    println!("It did not work: {}", shown(why));
+    match broken {
+        Broken::Nothing(_) if installed()?.is_some() => {
+            println!(
+                "What was set up before is not touched. To take it back: sudo anyway ptp audio off"
+            );
+        }
+        Broken::Nothing(_) => println!("Nothing was changed."),
+        Broken::AsBefore(_, troubles) if troubles.is_empty() => {
+            println!("What was set up before is back in its place, and runs.");
+        }
+        Broken::AsBefore(_, troubles) => {
+            for why in &troubles {
+                println!("! This did not work either: {}", shown(why));
+            }
+            println!(
+                "What was set up before is not wholly back. Try again: sudo anyway ptp audio on. \
+                 Or take all of it back: sudo anyway ptp audio off"
+            );
+        }
+        Broken::Halfway(_) => {
+            println!("The service's own words: journalctl -u {UNIT}");
+            if let Some(list) = installed()? {
+                take_back(&list)?;
+            }
+        }
+    }
+    Ok(1)
 }
 
 /// Waits until the card's clock follows, saying what it waits for.
@@ -948,19 +1252,34 @@ fn shown_lines(text: &str) -> String {
     lines.join("\n")
 }
 
-/// `anyway ptp audio status`.
+/// The first line of `status` while no clock runs in the service.
+const NOT_FOLLOWING: &str = "The network card's clock follows no leader now.";
+
+/// `anyway ptp audio status`: first how the card's clock stands.
 pub(super) fn status_command() -> Result<i32> {
     let Some(list) = installed()? else {
         println!("Nothing is set up here. To look at what it would do: anyway ptp audio");
         return Ok(1);
     };
     if !list.finished {
-        println!("! Setting it up was broken off.\n  Take it back: sudo anyway ptp audio off");
+        println!(
+            "! Setting it up was broken off.\n  Set it up again (sudo anyway ptp audio on), or \
+             take it back (sudo anyway ptp audio off)."
+        );
+    }
+    if let Some(why) = program_in_danger(&here()) {
+        println!("! The service is not safe, and does not start again as it is.\n  {why}.");
     }
     let code = if is_active(&mut here()) {
         match standing() {
             Standing::Clock(clock) => {
                 println!("{}", clock.text);
+                let here = words::utc_here();
+                let card = look::clock_at(&list.place).filter(|_| clock.card.is_some());
+                let time = card.and_then(|card| check::clock_time(card).ok());
+                if let Some(line) = time.and_then(|time| words::odd_date(time, here)) {
+                    println!("{line}");
+                }
                 if clock.ready {
                     0
                 } else {
@@ -968,16 +1287,18 @@ pub(super) fn status_command() -> Result<i32> {
                 }
             }
             Standing::Waits(lines) => {
-                println!("{lines}");
+                println!("{NOT_FOLLOWING}\n{lines}");
                 3
             }
             Standing::Nothing => {
-                println!("The service has just started. Ask again in a moment.");
+                println!("{NOT_FOLLOWING}\n  The service has just started. Ask again in a moment.");
                 3
             }
         }
     } else {
-        println!("! The service does not run.\n  Its own words: journalctl -u {UNIT}");
+        println!(
+            "{NOT_FOLLOWING}\n! The service does not run.\n  Its own words: journalctl -u {UNIT}"
+        );
         1
     };
     let copy = std::fs::read(PROGRAM).ok().map(|bytes| checksum(&bytes));
@@ -1022,7 +1343,8 @@ pub(super) fn off_command() -> Result<i32> {
     if !is_root() {
         return Err("taking it back needs root: sudo anyway ptp audio off".into());
     }
-    let _alone = alone()?;
+    // Never waits for one that hangs.
+    let _alone = Alone::take_over(Path::new(ALONE))?;
     let Some(list) = installed()? else {
         tidy(&here());
         println!("Nothing is set up here.");

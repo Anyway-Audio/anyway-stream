@@ -191,6 +191,78 @@ pub(super) const ROUTE_RUNS: &str =
     "- Anyway Route runs here. It needs none of this. Beside it the card's clock follows only \
      while another device in the network leads.";
 
+/// The day this program's version was made, seconds since 1970: no clock that
+/// is right gives an earlier one. 1 December 2026.
+const MADE_S: i64 = 1_796_083_200;
+const S_NS: i64 = 1_000_000_000;
+
+/// This computer's time of day, ns since 1970, if somebody keeps it right.
+pub(super) fn utc_here() -> Option<i64> {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = i64::try_from(since.ok()?.as_nanos()).ok()?;
+    anyway_stream::net::system_clock_synchronised().then_some(now)
+}
+
+/// What is odd about a leader's date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Odd {
+    /// Of before this program was made.
+    Past,
+    /// More than thirty years after that.
+    Future,
+    /// Over a minute from this computer's own time of day, which is kept.
+    Apart,
+}
+
+fn odd(tai_ns: i64, here: Option<i64>) -> Option<Odd> {
+    let since_made = tai_ns / S_NS - MADE_S;
+    if since_made < 0 {
+        Some(Odd::Past)
+    } else if since_made > 30 * 366 * 86_400 {
+        Some(Odd::Future)
+    } else {
+        // Leaders that count as UTC does and as TAI does are both told apart
+        // elsewhere: here a minute is what matters.
+        let apart = here.map_or(0, |utc| tai_ns.abs_diff(utc));
+        (apart > 100 * S_NS as u64).then_some(Odd::Apart)
+    }
+}
+
+/// Says it when the date that the card's clock gets from its leader is one
+/// that this computer does not believe: once, until that changes. It is right
+/// for audio, where every device has the same.
+#[derive(Debug, Default)]
+pub(super) struct Dates(Option<Odd>);
+
+impl Dates {
+    /// The leader's time is `tai_ns`; `here`: [`utc_here`].
+    pub(super) fn line(&mut self, tai_ns: i64, here: Option<i64>) -> Option<String> {
+        let is = odd(tai_ns, here);
+        if std::mem::replace(&mut self.0, is) == is {
+            return None;
+        }
+        odd_date(tai_ns, here)
+    }
+}
+
+/// The sentence for a date that is not believed.
+pub(super) fn odd_date(tai_ns: i64, here: Option<i64>) -> Option<String> {
+    let leaders = date(tai_ns);
+    let why = match odd(tai_ns, here)? {
+        Odd::Past => format!(
+            "- The leader's date is {leaders}. That cannot be right: this program is younger."
+        ),
+        Odd::Future => format!("- The leader's date is {leaders}. That cannot be right."),
+        Odd::Apart => format!(
+            "- The leader's date is {leaders}, and its time is over a minute from this computer's."
+        ),
+    };
+    Some(format!(
+        "{why}\n  For audio do nothing: all devices follow the same clock. This computer's time \
+         of day does not come from it."
+    ))
+}
+
 /// How a leader's date reads. `tai_ns` since 1970.
 pub(super) fn date(tai_ns: i64) -> String {
     const MONTHS: [&str; 12] = [
@@ -291,6 +363,34 @@ mod tests {
             let written = toml::to_string(&stop).unwrap();
             assert_eq!(toml::from_str::<Stop>(&written).unwrap(), stop);
         }
+    }
+
+    #[test]
+    fn a_date_that_cannot_be_is_not_passed_over_and_is_said_once() {
+        let made = MADE_S * S_NS;
+        let day = 86_400 * S_NS;
+        let now = made + 100 * day;
+        assert_eq!(date(made), "1 December 2026");
+        for (tai, here, is) in [
+            (2 * day, Some(now), Some(Odd::Past)),
+            (made - S_NS, None, Some(Odd::Past)),
+            (made + 100 * 366 * day, None, Some(Odd::Future)),
+            (now + 37 * S_NS, Some(now), None),
+            (now, Some(now), None),
+            (now + 200 * S_NS, Some(now), Some(Odd::Apart)),
+            (now - 200 * S_NS, Some(now), Some(Odd::Apart)),
+            // Nobody keeps this computer's time: nothing to compare with.
+            (now + 200 * S_NS, None, None),
+        ] {
+            assert_eq!(odd(tai, here), is, "{tai}");
+            assert_eq!(odd_date(tai, here).is_some(), is.is_some());
+        }
+        let mut dates = Dates::default();
+        let line = dates.line(2 * day, None).unwrap();
+        assert!(line.contains("3 January 1970"), "{line}");
+        assert_eq!(dates.line(3 * day, None), None);
+        assert_eq!(dates.line(now, Some(now)), None);
+        assert!(dates.line(day, Some(now)).is_some());
     }
 
     #[test]
