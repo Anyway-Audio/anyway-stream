@@ -138,6 +138,10 @@ fn a_recording_ends_whole_with_status_0() {
         err.contains("Not on a common clock: \"One\", \"Two\""),
         "{err}"
     );
+    assert!(
+        !err.contains("--stream-clock"),
+        "nobody asked for it: {err}"
+    );
     assert!(err.contains("ST 2022-7: 2 legs"), "{err}");
     assert!(err.contains("done: 5 track(s) of 0:00:02.000"), "{err}");
     assert!(out.contains("recorded: 5 track(s) of 2 stream(s)"), "{out}");

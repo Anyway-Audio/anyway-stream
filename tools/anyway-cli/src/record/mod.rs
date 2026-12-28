@@ -282,7 +282,7 @@ fn open(
     say!("Recording {stream}");
     let options = {
         let mut options = ReceiveOptions::default();
-        options.stream_clock = args.stream_clock || ptp.is_none();
+        options.stream_clock = args.stream_clock;
         options.no_reports = args.rtcp == OnOff::Off;
         options.read_behind_frames = Some(behind(stream.sample_rate));
         if !crate::SYNC_FALLBACK.load(Ordering::Relaxed) {
