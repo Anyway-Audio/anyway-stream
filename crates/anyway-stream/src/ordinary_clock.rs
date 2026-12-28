@@ -3458,7 +3458,9 @@ impl OrdinaryClock {
             accepted: led.map_or((0, 0), |led| led.accepted),
             generation: self.generation,
             resumes: self.resumes,
-            spread_ns: (status.jitter_ns as i64).saturating_add(slewing),
+            spread_ns: (status.jitter_ns as i64)
+                .max(self.follower.astray_ns())
+                .saturating_add(slewing),
             announced: self.announced.back().copied(),
             own_port_ns: led.and_then(|led| led.own_port_twice_ns),
             circle_ns: led.and_then(|led| led.circle_ns),
@@ -7552,6 +7554,50 @@ mod tests {
                 "offset {offset_ns}: {} ns apart",
                 network.time(0) - network.time(1)
             );
+        }
+    }
+
+    /// A leader slewed while it is followed: said in the state, and nothing that
+    /// a stream goes by changes. There is a time throughout, it never jumps, no
+    /// event comes and the generation stays.
+    #[test]
+    fn a_slewed_leader_is_said_and_no_stream_is_disturbed() {
+        for ppm in [185e-6, -185e-6] {
+            let leader = ns_clock(2, 100, 5_000_000_000_000);
+            let follower = ClockConfig::follow_only(0, identity(1));
+            let follower = OrdinaryClock::new(follower, ClockModel::fixed(0, 0));
+            let mut network = Network::new(vec![follower, leader]);
+            network.run(40.0);
+            let before = network.clocks[0].status();
+            assert_eq!(before.follower.state, LockState::Locked);
+            let told = all_events(&network.clocks[0]).len();
+            let own = network.clocks[1].own_time;
+            network.clocks[1].own_time = ClockModel {
+                local_ref: network.now,
+                ptp_ref: own.ptp_ns(network.now),
+                drift: own.drift + ppm,
+            };
+            let (mut unsure, mut last) = (0, None::<ClockModel>);
+            for _ in 0..4_000 {
+                network.run(0.01);
+                let status = network.clocks[0].status();
+                assert!(status.locked());
+                unsure += u32::from(status.follower.state == LockState::Unsure);
+                let model = network.clocks[0].clock().expect("a time throughout");
+                let jump = last.map_or(0, |last| {
+                    model.ptp_ns(network.now) - last.ptp_ns(network.now)
+                });
+                // A path delay measured meanwhile, as ever; the correction itself
+                // goes out by 2 us at a look.
+                assert!(jump.abs() < 100_000, "{ppm}: a jump of {jump} ns");
+                last = Some(model);
+            }
+            assert!((100..1_000).contains(&unsure), "{ppm}: {unsure} looks");
+            let after = network.clocks[0].status();
+            assert_eq!(after.follower.state, LockState::Locked);
+            assert_eq!(after.generation, before.generation);
+            assert_eq!(all_events(&network.clocks[0]).len(), told);
+            assert!((network.time(0) - network.time(1)).abs() < 2_000);
         }
     }
 

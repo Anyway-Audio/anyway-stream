@@ -844,6 +844,34 @@ given was 0 (the least of the window, a software stamp's error making
 some samples negative). Not
 tried: a hardware P2P device, or hardware timestamps on a P2P port.
 
+### A time that is off, and how it is said
+
+The time followed is a line through the Syncs of the last 16 s. A leader whose
+own clock is being corrected bends away from it: at 185 ppm, as an NTP client
+does it, the line was 0.5 ms off and seconds late, and called locked.
+
+- *Said.* Noise puts Syncs on both sides of the line. When the last four are all
+  on one side, and far (10 us and 3 times the usual scatter if early; 30 us and 5
+  times if late, as a queue makes them late too), the state is
+  `LockState::Unsure`; three are enough if they span 2 s, and two early ones 10
+  scatters off. It is `Locked` again after 2 s and 8 Syncs without. There is a
+  time all along, and nothing a stream goes by changes: no event, no new
+  generation. `Status::time_error_ns` says how far off the time may be: twice the
+  scatter, 5 us, and what the last Syncs are off. It is an estimate: a way
+  longer in one direction than in the other shows in no Sync.
+- *Put right.* When a Delay_Req since then says the same as the Syncs (which no
+  queue makes happen), the line is made of the Syncs since then alone, once
+  there are 8 over 2 s and they lie as close to it as the others did. The time
+  goes there at 200 ppm, not at once. Not again within 16 s, nor so soon after a
+  time that was off for another reason, nor when the Syncs are only back from a
+  load that made them late: a noisy network must not pay for it. Not by address,
+  and not with the peer delay mechanism, whose delays say nothing of the leader.
+- *What it costs* (simulated, 200 s each, before and after on the same seeds).
+  With a steady leader, 1 of 32,000 random networks had a largest error more than
+  1.3 times and 20 us larger. With one that is slewed, 10 of 16,000, and one lock
+  was lost: a load within seconds of the slew bends the shorter line further.
+  630 to 640 in each 8,000 were better by as much.
+
 ### PTP by address
 
 PTP goes by multicast, and most routers pass none. For a machine on another
@@ -878,7 +906,7 @@ and another takes over when it goes.
   8 and every 16 s; every 4 s while no time is given.
 
 **When its time is taken, and when the lock goes.** These rules are for
-clocks followed by address only; by multicast nothing of this is changed.
+clocks followed by address only.
 
 1. *A path delay belongs to one way*: from one address of the clock to one
    address of this machine. With another address at either end, or after a

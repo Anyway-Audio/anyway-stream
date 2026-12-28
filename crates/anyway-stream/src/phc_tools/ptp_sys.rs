@@ -136,6 +136,9 @@ pub struct Followed {
     pub model: Option<ClockModel>,
     /// Its lock.
     pub state: LockState,
+    /// How far off its time may be, ns
+    /// ([`crate::follower::Status::time_error_ns`]).
+    pub time_error_ns: Option<i64>,
     /// The leader, when one is followed.
     pub leader: Option<Leader>,
 }
@@ -333,6 +336,9 @@ pub struct PtpSysStatus {
     pub observe: bool,
     /// The follower's lock.
     pub follower: LockState,
+    /// How far off its time may be, ns
+    /// ([`crate::follower::Status::time_error_ns`]).
+    pub time_error_ns: Option<i64>,
     /// The leader followed.
     pub leader: Option<Leader>,
     /// The real system clock less the leader's time on UTC, ns, at the
@@ -357,6 +363,8 @@ pub struct PtpSys {
     /// Observing: the copy steered instead of the system clock.
     copy: Option<VirtualClock>,
     follower: LockState,
+    /// How far off the follower says its time may be.
+    time_error_ns: Option<i64>,
     leader: Option<Leader>,
     system_offset_ns: Option<i64>,
     actions: Vec<Action>,
@@ -399,6 +407,7 @@ impl PtpSys {
             trust,
             copy: observe.then(VirtualClock::default),
             follower: LockState::NoLeader,
+            time_error_ns: None,
             leader: None,
             system_offset_ns: None,
             actions: Vec::new(),
@@ -470,7 +479,11 @@ impl PtpSys {
         let Some(path) = leader.path_delay_ns else {
             return KernelSync::Unsynchronised;
         };
-        let est_error_us = us(offset.abs());
+        // A time that the follower itself calls off counts with all that it is.
+        let followed = self
+            .time_error_ns
+            .filter(|_| self.follower == LockState::Unsure);
+        let est_error_us = us(offset.abs() + followed.unwrap_or(0) as f64);
         let path = path.max(0) as f64;
         KernelSync::Synchronised {
             est_error_us,
@@ -498,6 +511,7 @@ impl PtpSys {
         clocks: &ClockReading,
     ) -> Result<Reading, NoReading> {
         self.follower = followed.state;
+        self.time_error_ns = followed.time_error_ns;
         if let (Some(was), Some(now)) = (self.leader, followed.leader) {
             if (was.grandmaster, was.port) != (now.grandmaster, now.port) {
                 self.sync.restart();
@@ -649,6 +663,7 @@ impl PtpSys {
             sys: self.sync.status(),
             observe: self.observing(),
             follower: self.follower,
+            time_error_ns: self.time_error_ns,
             leader: self.leader,
             system_offset_ns: self.system_offset_ns,
             actions: self.actions.clone(),
@@ -696,6 +711,7 @@ mod tests {
         Followed {
             model: Some(model),
             state: LockState::Locked,
+            time_error_ns: None,
             leader: Some(leader(ptp_timescale)),
         }
     }
@@ -928,12 +944,14 @@ mod tests {
         let unlocked = Followed {
             model: Some(ClockModel::fixed(0, 0)),
             state: LockState::Locking,
+            time_error_ns: None,
             leader: Some(leader(true)),
         };
         assert_eq!(ptp.reading(&unlocked, &at(S, S)), Err(NoReading::NotLocked));
         let none = Followed {
             model: None,
             state: LockState::NoLeader,
+            time_error_ns: None,
             leader: None,
         };
         assert_eq!(ptp.reading(&none, &at(S, S)), Err(NoReading::NotLocked));
@@ -1312,8 +1330,23 @@ mod tests {
                 ..
             }
         ));
+        // While the follower is unsure of its time, so is the kernel told.
+        follow(&mut p, &mut err, (40, 41), 5_000_000, |f| {
+            f.state = LockState::Unsure;
+            f.time_error_ns = Some(300_000);
+        });
+        let KernelSync::Synchronised {
+            est_error_us,
+            max_error_us,
+            ..
+        } = p.kernel_sync(37)
+        else {
+            panic!("{:?}", p.kernel_sync(37))
+        };
+        assert!((300..=306).contains(&est_error_us), "{est_error_us}");
+        assert_eq!(max_error_us, est_error_us + 1 + 40);
         // An offset the leader does not vouch for: not set.
-        follow(&mut p, &mut err, (40, 42), 5_000_000, |f| {
+        follow(&mut p, &mut err, (41, 42), 5_000_000, |f| {
             f.leader.as_mut().unwrap().quality.utc_offset_valid = false
         });
         assert!(matches!(
@@ -1341,6 +1374,7 @@ mod tests {
         let none = Followed {
             model: None,
             state: LockState::NoLeader,
+            time_error_ns: None,
             leader: None,
         };
         tick(&mut p, &none, &at(4_000 * S, 4_000 * S), 4_000 * S);

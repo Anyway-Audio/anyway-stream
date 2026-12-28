@@ -13,6 +13,22 @@ under them and stay as written.
 
 ## Unreleased
 
+### Fixed: a PTP clock that said "locked" while its time was wrong
+
+- **The leader's clock is being corrected.** Followed at 185 ppm, our time was
+  0.5 ms off and "locked" throughout. It now says `unsure`, and by how much, from
+  the second to the fourth Sync that shows it (`LockState::Unsure`,
+  `Status::time_error_ns`; `anyway ptp`, `anyway receive`, `anyway ptp sys`), and
+  is right again after 4 s, not 14 (simulated, 8 Syncs a second, quiet network).
+  Streams go on throughout; the correction goes out at 200 ppm.
+- **The way to the leader became longer than 10 ms.** No path delay over that is
+  used, and the old one was kept: locked, and off by the whole change. By
+  multicast the time now goes until a path delay can be used again.
+- `LockState` has a new state, so a host that asks for `== LockState::Locked` to
+  learn whether there is a time should ask `LockState::has_time`.
+  **Breaking** in `phc_tools::ptp_sys`: `Followed` and `PtpSysStatus` have a new
+  field, `time_error_ns`.
+
 ### Changed: clocks are leader and follower
 
 The old pair of words is gone from every name and text of ours; IEEE 1588's
