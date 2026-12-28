@@ -535,6 +535,52 @@ fn a_poor_stream_takes_its_output_after_two_seconds() {
     }
 }
 
+/// But not one that brings next to nothing: with less than half of its audio it
+/// never takes an output from a stream that is heard. It does from one that has
+/// died, and within a second and a half of being whole again.
+#[test]
+fn a_stream_of_a_few_packets_takes_nothing_from_a_whole_one() {
+    // One packet of so many comes; the frames of a packet; blocks.
+    for (one_of, packet, packets) in [
+        (200, 48, false),
+        (200, 48, true),
+        (20, 48, false),
+        (10, 480, true),
+        (3, 48, false),
+        (3, 48, true),
+    ] {
+        for block in [32usize, 480, 1_024] {
+            for dead in [false, true] {
+                let what =
+                    format!("1 of {one_of}, packets {packets}, blocks of {block}, A dead {dead}");
+                let (mut sim, b) = a_plays(block, packets, 6);
+                (sim.senders[1].only, sim.senders[1].packet) = (one_of, packet);
+                sim.run_ms(500);
+                let feed = sim.feed(&b, 1, 0);
+                if dead {
+                    sim.senders[0].next += 3_600 * 48_000;
+                    sim.run_ms(6_000);
+                }
+                let stats = sim.add(2, feed);
+                let from = sim.out.len();
+                if dead {
+                    assert!(begins_in(&mut sim, &stats, 600).is_some(), "{what}");
+                    continue;
+                }
+                sim.run_ms(6_000);
+                assert_eq!(stats.start(), FeedStart::Waiting, "{what}");
+                assert!(
+                    sim.out[from..].iter().all(|s| (s - 0.5).abs() < 1e-5),
+                    "{what}"
+                );
+                sim.senders[1].only = 0;
+                let took = begins_in(&mut sim, &stats, 1_500);
+                assert!(took.is_some(), "{what}: whole, and never");
+            }
+        }
+    }
+}
+
 /// The 2 s are of packets that come: a gap begins them anew, and at the end of
 /// one nobody begins.
 #[test]

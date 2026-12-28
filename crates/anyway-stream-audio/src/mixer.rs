@@ -62,6 +62,9 @@ const GAP_MS: u32 = 250;
 /// How long the packets of a feed that is never whole have to come, with no
 /// gap, until it takes its outputs as it is.
 const POOR_MS: u32 = 2_000;
+/// Of so much of such a stream, half has to be there. What came before counts
+/// for half as much each time it is through.
+const SHARE_MS: u32 = 1_000;
 /// No packet for so long, and nobody waits for what a feed plays any more: the
 /// receiver takes the stream for stopped by then
 /// ([`anyway_stream::receiver::STOPPED_AFTER_NS`]), and a network that came
@@ -261,6 +264,9 @@ pub struct FeedState {
     /// have come with no gap ([`GAP_MS`]).
     no_packet: u32,
     comes: u32,
+    /// Of the frames its stream moved on by lately ([`SHARE_MS`]), without
+    /// gaps, until it starts: those that came, and all.
+    share: (u32, u32),
     /// The newest frame received, as of the block before.
     last_head: Option<u32>,
     /// Whether this block's play gave the feed its first audio: earlier
@@ -471,6 +477,9 @@ impl FeedState {
         let newest = self.reader.head();
         // Seen to move: what is there at the first look may be old.
         let came = matches!((self.last_head, newest), (Some(was), Some(now)) if was != now);
+        if !self.started {
+            self.count_share(newest);
+        }
         self.no_packet = match came {
             true => 0,
             false => self.no_packet.saturating_add(block),
@@ -593,6 +602,38 @@ impl FeedState {
         true
     }
 
+    /// The stream has moved on to `newest`: counts what came of it. Before the
+    /// block's time without a packet is counted, which says whether that was a
+    /// gap. A jump of the timestamps is none of the stream's audio, and what was
+    /// before it says nothing of what comes.
+    fn count_share(&mut self, newest: Option<u32>) {
+        let ms = self.media.sample_rate / 1000;
+        let (Some(was), Some(now)) = (self.last_head, newest) else {
+            return;
+        };
+        let on = now.wrapping_sub(was);
+        if on == 0 || self.no_packet >= ms * GAP_MS {
+            return;
+        }
+        if on > ms * SHARE_MS {
+            self.share = (0, 0);
+            return;
+        }
+        let (came, all) = &mut self.share;
+        *came += self.reader.arrivals(was, on).0;
+        *all += on;
+        if *all >= ms * SHARE_MS {
+            (*came, *all) = (*came / 2, *all / 2);
+        }
+    }
+
+    /// Whether half of the stream's audio has come lately, to a millisecond.
+    fn has_half(&self) -> bool {
+        let ms = self.media.sample_rate / 1000;
+        let (came, all) = self.share;
+        all >= ms * SHARE_MS / 4 && 2 * came + ms >= all
+    }
+
     /// Whether the block just played is the one the feed begins with: from
     /// here it fades in, and takes its outputs from the feeds before it.
     /// `card` is what the card needs for a block of `block` stream frames, and
@@ -613,7 +654,8 @@ impl FeedState {
     /// than an allowance that is fixed (a pair's), no block is whole. Once its
     /// packets have come for 2 s with no gap, it is as good as it will be, and
     /// begins with any block that has some audio. Not at the end of a gap: the
-    /// 2 s begin anew there.
+    /// 2 s begin anew there. And not with less than half of its audio of late:
+    /// a packet now and then is no stream to give a whole one up for.
     ///
     /// And where no other feed is heard that would be cut off (`cover`),
     /// 200 ms are enough by themselves once frames from before the feed are
@@ -660,7 +702,7 @@ impl FeedState {
             return false;
         }
         let there = head.wrapping_sub(block_start) as i32;
-        if self.comes >= ms * POOR_MS && there > 0 {
+        if self.comes >= ms * POOR_MS && there > 0 && self.has_half() {
             return self.reader.arrivals(block_start, block.min(there as u32)).0 > 0;
         }
         if ahead < 0 {
@@ -887,6 +929,7 @@ pub fn feed_state(
         waited: 0,
         no_packet: u32::MAX,
         comes: 0,
+        share: (0, 0),
         last_head: None,
         just_started: false,
         sounding: false,
