@@ -94,10 +94,7 @@ fn a_good_card_is_two_lines() {
     );
     assert_eq!(
         check.details,
-        [
-            "PTP 2.0: yes; PTP 2.1: the driver does not say; no program holds its setting, which \
-             is off"
-        ]
+        ["PTP 2.0: yes; PTP 2.1: yes; no program holds its setting, which is off"]
     );
     let data = check.data.unwrap();
     assert!(data.contains("\"clock\":\"/dev/ptp0\""), "{data}");
