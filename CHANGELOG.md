@@ -13,6 +13,15 @@ under them and stay as written.
 
 ## Unreleased
 
+- **Record a show: `anyway record DIR STREAM...`, or `--all`.** Every channel of
+  every stream goes to disk as a WAV file of its own (24 bits; RF64 above
+  4 GB), or each stream to one with `--file-per-stream`. Streams on one PTP
+  clock line up to the sample; others by when their packets come, and that is
+  said. A gap is silence of the exact length, listed in `recording.txt` and
+  marked in the files. A crash costs the last second or two, a full or slow
+  disk stops nothing, nothing is overwritten. Exit status 3 when something is
+  missing. Not tried on a Raspberry Pi yet: [docs/recording.md](docs/recording.md).
+
 ## Anyway Stream 0.1.0-beta.18 (2026-12-28)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

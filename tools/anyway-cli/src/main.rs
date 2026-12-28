@@ -27,6 +27,7 @@ mod ptp_status;
 mod ptp_sys;
 mod rate_match;
 mod receiver_watch;
+mod record;
 mod redundant;
 mod strangers;
 mod wav;
@@ -725,6 +726,12 @@ enum Command {
         #[arg(long, value_name = "CLASS", default_value = "a", value_parser = ["a", "b", "d"])]
         redundancy_class: String,
     },
+    /// Record many channels of several streams, each channel to a WAV file of
+    /// its own: all begin at the same sample and are equally long, so they
+    /// line up in an audio editor. Gaps are silence of the exact length,
+    /// listed in recording.txt and marked in the files. Exit status 0 when
+    /// nothing is missing, 3 when something is, 1 when it could not record
+    Record(record::Args),
     /// Send a test tone, a sound card input or a PipeWire card as an
     /// announced stream (by default L24, 48 kHz, 1 ms packets)
     Send {
@@ -1082,6 +1089,7 @@ fn conformance_flags(cli: &Cli) -> conformance::Flags {
             flags.no_ptp = *stream_clock;
             flags.sync_failure_retime = sync_failure.as_deref() == Some("retime");
         }
+        Command::Record(args) => flags.no_ptp = args.stream_clock(),
         Command::Send {
             free_run,
             name_grandmaster,
@@ -1155,6 +1163,7 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
             cli.command,
             Command::Ptp { .. }
                 | Command::Receive { .. }
+                | Command::Record(_)
                 | Command::Send { .. }
                 | Command::Card { .. }
         );
@@ -1566,6 +1575,14 @@ fn run(mut cli: Cli) -> Result<()> {
                     class: redundant::class_of(&redundancy_class),
                 },
             )
+        }
+        Command::Record(args) => {
+            let code = record::run(args, interface, options, &lookup)?;
+            if code != 0 {
+                lines::finish_said();
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Command::Send {
             name,
