@@ -14,6 +14,8 @@ use super::*;
 /// How many jumps of home's time within [`LEAPS_NS`] make a person be asked.
 const LEAPS: usize = 3;
 const LEAPS_NS: i64 = 600 * S;
+/// A port that has done no pass for this long stands still.
+const STANDS_STILL_NS: i64 = 2 * S;
 /// timeTraceable (IEEE 1588-2019 Table 37).
 const FLAG_TIME_TRACEABLE: u16 = 0x0010;
 
@@ -150,8 +152,8 @@ pub(crate) struct Core {
     pub(super) number: u64,
     pub(super) held: Option<LeadWhy>,
     pub(super) drift: f64,
-    /// The ports that give it.
-    givers: Vec<u16>,
+    /// The ports that give it, and when each last did a pass.
+    givers: Vec<(u16, i64)>,
     pub(super) waits: Waits,
     jumps: u64,
     /// The last yes that is meant for all networks: its number, and to what.
@@ -560,20 +562,31 @@ impl Core {
         self.held.is_some() && self.waits.yes.is_none()
     }
 
-    /// Whether other ports hold a time that home's has left: until they go on,
-    /// `port` cannot begin with home's, or there would be two.
-    pub(super) fn others_wait(&self, port: u16) -> bool {
-        self.held.is_some() && self.givers.iter().any(|n| *n != port) && self.waits.far()
+    /// Whether other ports give a time that home's has left: they hold it, or
+    /// will with their next pass. Until they go on, `port` cannot begin with
+    /// home's, or it would take them along before their time. One that stands
+    /// still keeps nobody waiting.
+    pub(super) fn others_wait(&self, port: u16, now_ns: i64) -> bool {
+        let moves = |(n, at): &(u16, i64)| *n != port && now_ns - at < STANDS_STILL_NS;
+        let far = |ns: i64| ns.abs() > APART_NS;
+        self.givers.iter().any(moves) && (self.waits.far() || self.jump_ns(now_ns).is_none_or(far))
+    }
+
+    /// `port` gives time, and does a pass now.
+    pub(super) fn gives(&mut self, port: u16, now_ns: i64) {
+        if let Some(giver) = self.givers.iter_mut().find(|(n, _)| *n == port) {
+            giver.1 = now_ns;
+        }
     }
 
     /// Whether `port` and no other gives the time.
     fn alone(&self, port: u16) -> bool {
-        self.givers.iter().all(|n| *n == port)
+        self.givers.iter().all(|(n, _)| *n == port)
     }
 
     /// `port` gives home's time from now on, and so does every other one that
     /// gives time.
-    pub(super) fn give(&mut self, port: u16, agreed: bool) -> bool {
+    pub(super) fn give(&mut self, port: u16, agreed: bool, now_ns: i64) -> bool {
         if !self.go_on() {
             return false;
         }
@@ -595,8 +608,8 @@ impl Core {
         }
         self.held = None;
         self.settle();
-        if !self.givers.contains(&port) {
-            self.givers.push(port);
+        if self.givers.iter().all(|(n, _)| *n != port) {
+            self.givers.push((port, now_ns));
         }
         true
     }
@@ -635,7 +648,7 @@ impl Core {
 
     /// `port` gives no time any more. What the others give stays as it is.
     pub(super) fn leave(&mut self, port: u16) {
-        self.givers.retain(|n| *n != port);
+        self.givers.retain(|(n, _)| *n != port);
         if self.givers.is_empty() {
             self.given = None;
             self.held = None;

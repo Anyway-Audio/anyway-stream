@@ -231,6 +231,55 @@ fn a_port_that_stood_still_takes_the_time_the_others_have() {
     assert_eq!(several.names(2).last(), Some(&ME));
 }
 
+/// A port that was quiet may begin in the very pass in which home's time is
+/// another one, the one that its own network has. It is the first to see it,
+/// and does not take the others along before the lock has stood.
+#[test]
+fn a_port_that_begins_takes_no_other_along() {
+    let quiet = || {
+        let mut several = Several::giving(2, LeadConfig::default());
+        several.ports[0].others.push(Other::better(HOME + 3 * S));
+        several.run(5 * S);
+        several.are("QG");
+        several.ports[0].others.clear();
+        several
+    };
+    let mut first_to_see = 0;
+    for pass in 0..80 {
+        let mut several = quiet();
+        several.run(4 * S + pass * 25 * MS);
+        if several.ports[0].lead.state != LeadState::Quiet {
+            break;
+        }
+        several.home(leader(1, 0), HOME + 3 * S);
+        let from = several.now;
+        several.run(25 * MS);
+        first_to_see += u32::from(several.ports[0].lead.state != LeadState::Quiet);
+        several.run(40 * S);
+        several.are("GG");
+        let stepped = several.times(1).into_iter().find(|(_, a)| *a != HOME);
+        assert!(stepped.unwrap().0 - from >= 16 * S, "pass {pass}");
+    }
+    assert_eq!(first_to_see, 1);
+}
+
+/// Nor does it wait for one that stands still.
+#[test]
+fn a_port_that_begins_does_not_wait_for_one_that_stands_still() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.ports[0].others.push(Other::better(HOME + 3 * S));
+    several.run(5 * S);
+    several.ports[0].others.clear();
+    several.home(leader(1, 0), HOME + 3 * S);
+    several.ports[1].stuck = several.now + 20 * S;
+    several.run(12 * S);
+    several.are("GG");
+    several.run(10 * S);
+    several.are("GG");
+    let [a, b] = [0, 1].map(|n| several.times(n).last().unwrap().1);
+    assert_eq!((a, b), (HOME + 3 * S, HOME + 3 * S));
+}
+
 #[test]
 fn a_jump_of_homes_time_is_asked_about_once_for_all() {
     let config = LeadConfig {

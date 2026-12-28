@@ -1091,6 +1091,9 @@ impl Lead {
         if self.take_home(core, now_ns) {
             self.happens(core, Event::M1, now_ns);
         }
+        if self.sends() {
+            core.gives(self.me.port, now_ns);
+        }
         self.look_around(core, now_ns);
         self.weigh_jump(core, now_ns);
         // One thing leads to the next: a look that ends, then home's time.
@@ -1455,7 +1458,7 @@ impl Lead {
         let Some(jump) = self.waits(core).jump else {
             return;
         };
-        if !self.sends() && core.others_wait(self.me.port) {
+        if !self.sends() && core.others_wait(self.me.port, now_ns) {
             // One question and one moment for all the networks led.
             let why = LeadWhy::HomeJumped(jump.ns.unwrap_or(0));
             self.go(LeadState::Waiting, why, now_ns);
@@ -1637,13 +1640,13 @@ impl Lead {
 
     /// Gives home's time from now on, and with it all who give time.
     fn give(&mut self, core: &mut Core, now_ns: i64) {
-        if !self.sends() && core.others_wait(self.me.port) {
+        if !self.sends() && core.others_wait(self.me.port, now_ns) {
             let ns = core.jump_ns(now_ns).unwrap_or(0);
             self.go(LeadState::Waiting, LeadWhy::HomeJumped(ns), now_ns);
             return;
         }
         let agreed = self.waits(core).yes.is_some();
-        if !core.give(self.me.port, agreed) {
+        if !core.give(self.me.port, agreed, now_ns) {
             return;
         }
         if !self.sends() {
