@@ -100,9 +100,9 @@ def leader(o):
             who = bytes([0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0, 0, o.clock])
             quality = struct.pack(">BBBBHB", 1, o.clock_class, 0x21, 0x4E, 0x5D, 128)
             quality = struct.pack(">B", o.priority) + struct.pack(">BBH", o.clock_class, 0x21, 0x4E5D) + b"\x80"
-            body = stamp(0) + struct.pack(">hx", o.utc) + quality + who + struct.pack(">HB", 0, 0x20)
+            body = stamp(0) + struct.pack(">hx", o.utc) + quality + who + struct.pack(">HB", o.steps, 0x20)
             general.sendto(message(0xB, o.clock, announce_no, body, o.domain, flags, 0, 5), (GROUP, 320))
-        if run >= next_sync and not o.no_sync:
+        if run >= next_sync and not o.no_sync and not (o.sync_until and run > o.sync_until):
             next_sync = max(next_sync + 0.125, run)
             sync_no += 1
             numbers = [sync_no]
@@ -110,21 +110,22 @@ def leader(o):
                 numbers.append(sync_no + 30000)
             for number in numbers:
                 origin = now()
-                sync = message(0x0, o.clock, number, stamp(0), o.domain, 0x0200, -3)
+                sync = message(0x0, o.clock, number, stamp(0), o.domain, 0x0200, o.sync_log)
                 late.append((run + random.uniform(0, o.jitter / 1000), sync, number, origin))
         for entry in [entry for entry in late if entry[0] <= run]:
             late.remove(entry)
             origin = entry[3] if o.jitter else now()
             event.sendto(entry[1], (GROUP, 319))
-            follow = message(0x8, o.clock, entry[2], stamp(origin), o.domain, 0, -3, 2)
-            general.sendto(follow, (GROUP, 320))
+            follow = message(0x8, o.clock, entry[2], stamp(origin), o.domain, 0, o.sync_log, 2)
+            if not o.no_follow_up:
+                general.sendto(follow, (GROUP, 320))
         if run >= next_other:
             next_other = run + 0.5
             if o.version_1:
                 old = struct.pack(">HH16sBB", 1, 1, b"_DFLT", 1, 1) + bytes(102)
                 event.sendto(old, (GROUP, 319))
             if o.peers:
-                event.sendto(message(0x2, o.clock, sync_no, bytes(20), o.domain), (PEERS, 319))
+                event.sendto(message(0x2, o.clock, sync_no, bytes(20), o.peers_domain or o.domain), (PEERS, 319))
             if o.asks:
                 event.sendto(message(0x1, o.clock + 1, sync_no, bytes(10), o.domain), (GROUP, 319))
             if o.ethernet is not None:
@@ -167,7 +168,11 @@ def leader_options(words):
     p.add_argument("--jitter", type=float, default=0)
     p.add_argument("--delay-until", type=float)
     p.add_argument("--ethernet", type=int)
-    for name in ["no-announce", "no-sync", "no-delay", "version-1", "peers", "asks"]:
+    p.add_argument("--sync-until", type=float)
+    p.add_argument("--sync-log", type=int, default=-3, help="the interval stated, not the one kept")
+    p.add_argument("--steps", type=int, default=0)
+    p.add_argument("--peers-domain", type=int)
+    for name in ["no-announce", "no-sync", "no-follow-up", "no-delay", "version-1", "peers", "asks"]:
         p.add_argument(f"--{name}", action="store_true")
     return p.parse_args(words)
 
@@ -193,10 +198,18 @@ class Rig:
         for name in ["net", "far"]:
             os.makedirs(f"/tmp/class-net/{name}/device")
             os.symlink("/drivers/igc", f"/tmp/class-net/{name}/device/driver")
-            for file, text in [("type", "1"), ("operstate", "up"), ("address", "02:00:00:00:00:10")]:
+            told = {"type": "1", "operstate": "up", "address": "02:00:00:00:00:10", "flags": "0x1003", "carrier": "1"}
+            for file, text in told.items():
                 with open(f"/tmp/class-net/{name}/{file}", "w") as f:
                     f.write(text + "\n")
         sh("mount --bind /tmp/class-net /sys/class/net")
+
+    def pull_cable(self):
+        """After `wired`, which stands in for what the system says of it."""
+        sh("ip link set net-sw down")
+        for file, text in [("operstate", "down"), ("carrier", "0")]:
+            with open(f"/tmp/class-net/net/{file}", "w") as f:
+                f.write(text + "\n")
 
     def device(self):
         n = len(self.devices) + 2
@@ -260,6 +273,12 @@ class Rig:
             child.wait()
 
 
+def shut_out(ports):
+    """This computer's firewall lets nothing out to these UDP ports."""
+    sh("nft add table ip t; nft 'add chain ip t o { type filter hook output priority 0; }'")
+    sh(f"nft 'add rule ip t o udp dport {{ {ports} }} drop'")
+
+
 class Wrong(Exception):
     pass
 
@@ -308,6 +327,11 @@ def until(rig, code, seconds=30, level="stops", after_lock=False, also=()):
         time.sleep(0.1)
     last = [s for n, s in enumerate(seen) if n == 0 or s[1:] != seen[n - 1][1:]]
     raise Wrong(f"no {code} as {level} in {seconds} s; it said: {last[-12:]}\n{open('/tmp/anyway.log').read()[-1500:]}")
+
+
+def ready(rig, seconds=40):
+    code, out, err = rig.status("--wait", str(seconds))
+    check(code == 0, f"not ready: {out}{err}\n{open('/tmp/anyway.log').read()[-1500:]}")
 
 
 def text_of(rig, *words):
@@ -649,7 +673,7 @@ def interface_away(rig):
     rig.anyway("--no-serve")
     time.sleep(2)
     sh("ip link del net")
-    until(rig, "interface_away", after_lock=True)
+    until(rig, "interface_away", after_lock=True, also=("no_link",))
     return text_of(rig)
 
 
@@ -813,6 +837,350 @@ def watch_tells_the_changes(rig):
         check(line in out, f"{line!r} not in\n{out}")
     check(code == 3, code)
     return out
+
+
+@case
+def cannot_send_from_the_start(rig):
+    rig.leader()
+    shut_out("319")
+    rig.anyway("--no-serve")
+    until(rig, "cannot_send")
+    return text_of(rig)
+
+
+@case
+def cannot_send_after_the_lock(rig):
+    """The path delay ages though no request was ever counted as missing."""
+    rig.leader()
+    rig.anyway("--no-serve")
+    ready(rig)
+    shut_out("319")
+    until(rig, "cannot_send", 10, level="note", after_lock=True)
+    said = text_of(rig)
+    until(rig, "delay_old", 150, after_lock=True, also=("cannot_send",))
+    age = rig.look()[1]["path_delay_age_s"]
+    check(age <= 135, f"found out at an age of {age} s")
+    return said + f"\nstops at an age of {age} s\n" + text_of(rig)
+
+
+@case
+def cannot_send_and_the_way_changes(rig):
+    """8 ms more from the switch to here, and no request gets out."""
+    rig.leader()
+    rig.anyway("--no-serve")
+    ready(rig)
+    time.sleep(3)
+    shut_out("319")
+    sh("tc qdisc add dev net-sw root netem delay 8ms")
+    time.sleep(2)
+    end = time.monotonic() + 40
+    while time.monotonic() < end:
+        code, clock = rig.look()
+        check(code == 3, f"ready, {clock['leader_minus_computer_s']} s from this computer: {clock['reasons']}")
+        time.sleep(0.1)
+    return text_of(rig)
+
+
+@case
+def leads_and_cannot_send(rig):
+    rig.wired()
+    rig.device()
+    shut_out("319, 320")
+    rig.anyway()
+    clock, _ = until(rig, "cannot_send")
+    check(clock["state"] == "leading", clock["state"])
+    return text_of(rig)
+
+
+@case
+def leads_as_asked_and_cannot_send_sync(rig):
+    rig.wired()
+    rig.device()
+    shut_out("319")
+    rig.anyway("--grandmaster")
+    clock, _ = until(rig, "cannot_send")
+    check(clock["state"] == "leading", clock["state"])
+    return text_of(rig)
+
+
+@case
+def leads_and_the_cable_is_pulled(rig):
+    rig.wired()
+    rig.device()
+    rig.anyway("--grandmaster")
+    ready(rig)
+    rig.pull_cable()
+    _, took = until(rig, "no_link", 10, after_lock=True)
+    return f"not ready {took} s after\n" + text_of(rig)
+
+
+@case
+def follows_and_the_cable_is_pulled(rig):
+    rig.wired()
+    rig.leader()
+    rig.anyway("--no-serve")
+    ready(rig)
+    rig.pull_cable()
+    _, took = until(rig, "no_link", 10, after_lock=True)
+    return f"not ready {took} s after\n" + text_of(rig)
+
+
+@case
+def clock_killed(rig):
+    rig.leader()
+    clock = rig.anyway("--no-serve")
+    ready(rig)
+    clock.kill()
+    # Not yet waited for: it is there as a dead process still.
+    os.waitid(os.P_PID, clock.pid, os.WEXITED | os.WNOWAIT)
+    check(rig.status()[0] == 1, "ready, and it is dead")
+    clock.wait()
+    check(rig.status()[0] == 1, "ready, and it is gone")
+    code, out, err = rig.status("--wait", "1")
+    check(code == 1, (code, out, err))
+    return out + err
+
+
+@case
+def syncs_stop_at_a_slow_stated_interval(rig):
+    said = ""
+    for stated in ["127", "1"]:
+        leader = rig.leader("--sync-log", stated, "--sync-until", "20")
+        began = time.monotonic()
+        clock = rig.anyway("--no-serve")
+        ready(rig)
+        while rig.status()[0] == 0:
+            check(time.monotonic() - began < 20 + 4.5, "ready 4.5 s after the last Sync")
+            time.sleep(0.1)
+        said += f"stated 2^{stated} s, 8 a second: not ready {time.monotonic() - began - 20:.1f} s after the last Sync\n"
+        for child in [clock, leader]:
+            child.kill()
+            child.wait()
+    return said
+
+
+@case
+def a_strangers_peer_delay_is_not_the_leaders(rig):
+    rig.leader("--no-delay")
+    rig.leader("--no-announce", "--no-sync", "--peers", "--peers-domain", "111", clock=7)
+    rig.anyway("--no-serve")
+    until(rig, "delay_unanswered")
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        found = stops(rig.look()[1])
+        check(found == ["delay_unanswered"], found)
+        time.sleep(0.2)
+    return text_of(rig)
+
+
+@case
+def a_neighbours_peer_delay_is_only_a_hint(rig):
+    rig.leader("--no-delay")
+    rig.leader("--no-announce", "--no-sync", "--peers", clock=7)
+    rig.anyway("--no-serve")
+    until(rig, "delay_way_may_differ", also=("delay_unanswered",))
+    return text_of(rig)
+
+
+@case
+def sync_no_follow_up(rig):
+    rig.leader("--no-follow-up")
+    rig.anyway("--no-serve")
+    until(rig, "sync_no_follow_up")
+    return text_of(rig)
+
+
+@case
+def heard_not_followed(rig):
+    rig.leader("--steps", "255")
+    rig.anyway("--no-serve")
+    until(rig, "heard_not_followed", 40)
+    return text_of(rig)
+
+
+@case
+def the_folder_goes(rig):
+    rig.leader()
+    rig.anyway("--no-serve")
+    ready(rig)
+    sh("rm -r /run/anyway")
+    time.sleep(2)
+    check(rig.status()[0] == 0, "gone from sight with its folder")
+    # A folder it may not use: said once, and once when that is over.
+    sh("chmod 777 /run/anyway")
+    time.sleep(4)
+    log = open("/tmp/anyway.log").read()
+    check(log.count("does not show this clock") == 1, log)
+    sh("chmod 755 /run/anyway")
+    time.sleep(2)
+    log = open("/tmp/anyway.log").read()
+    check(log.count("shows this clock again") == 1 and rig.status()[0] == 0, log)
+    return "\n".join(line for line in log.splitlines() if "ptp status" in line)
+
+
+@case
+def a_units_own_folder_is_seen(rig):
+    os.makedirs("/run/anyway/a-unit", mode=0o755)
+    rig.leader()
+    rig.anyway("--no-serve", prefix=("env", "RUNTIME_DIRECTORY=/run/anyway/a-unit"))
+    ready(rig)
+    check(os.listdir("/run/anyway") == ["a-unit"], os.listdir("/run/anyway"))
+    return text_of(rig)
+
+
+# A system clock that one process believes it has: `ptp sys` steers that, and
+# nothing reaches the kernel's.
+PRETENDED_CLOCK = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <sys/timex.h>
+#include <time.h>
+typedef long long ns;
+static ns added, since;
+static double rate;
+static long freq;
+static int steered;
+static int real_time(clockid_t c, struct timespec *t) {
+    static int (*real)(clockid_t, struct timespec *);
+    if (!real) real = dlsym(RTLD_NEXT, "clock_gettime");
+    return real(c, t);
+}
+static ns raw(void) {
+    struct timespec t;
+    real_time(CLOCK_MONOTONIC_RAW, &t);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+int clock_gettime(clockid_t c, struct timespec *t) {
+    int r = real_time(c, t);
+    if (!r && c == CLOCK_REALTIME) {
+        ns n = t->tv_sec * 1000000000LL + t->tv_nsec + added;
+        if (steered) n += (ns)((raw() - since) * rate);
+        t->tv_sec = n / 1000000000;
+        t->tv_nsec = n % 1000000000;
+    }
+    return r;
+}
+static int look(struct timex *t) {
+    static int (*real)(clockid_t, struct timex *);
+    if (!real) real = dlsym(RTLD_NEXT, "clock_adjtime");
+    struct timex now = {0};
+    real(CLOCK_REALTIME, &now);
+    *t = now;
+    if (steered) t->freq = freq;
+    if (getenv("PRETEND_UNKEPT")) {
+        t->status |= STA_UNSYNC;
+        return TIME_ERROR;
+    }
+    t->status &= ~STA_UNSYNC;
+    return TIME_OK;
+}
+int clock_adjtime(clockid_t c, struct timex *t) {
+    (void)c;
+    if (t->modes & ADJ_SETOFFSET)
+        added += t->time.tv_sec * 1000000000LL + t->time.tv_usec * ((t->modes & ADJ_NANO) ? 1 : 1000);
+    if (t->modes & ADJ_FREQUENCY) {
+        static long first;
+        struct timex was;
+        long wanted = t->freq;
+        look(&was);
+        ns now = raw();
+        if (steered) added += (ns)((now - since) * rate);
+        else first = was.freq;
+        since = now;
+        rate = (wanted - first) / 65536.0 * 1e-6;
+        freq = wanted;
+        steered = 1;
+    }
+    return look(t);
+}
+int ntp_adjtime(struct timex *t) { return look(t); }
+int adjtimex(struct timex *t) { return look(t); }
+"""
+
+
+def ptp_sys(rig, *env):
+    """`ptp sys` that steers, with process numbers of its own, so that it does
+    not see the program that keeps this computer's clock."""
+    os.makedirs("/tmp/pretended")
+    with open("/tmp/pretended/clock.c", "w") as f:
+        f.write(PRETENDED_CLOCK)
+    sh("cc -shared -fPIC -o /tmp/pretended/clock.so /tmp/pretended/clock.c -ldl")
+    apart = ("setpriv", "--pdeathsig", "KILL", "unshare", "-p", "-f", "--mount-proc", "--kill-child")
+    rig.anyway(prefix=(*apart, "env", "LD_PRELOAD=/tmp/pretended/clock.so", *env), command=("ptp", "sys"))
+
+
+RIGHT = ("--traceable", "--utc-valid")
+
+
+def for_the_time_of_day(rig):
+    _, clock = rig.look()
+    return clock["ready"]["time_of_day"], {r["code"]: r["level_time_of_day"] for r in clock["reasons"]}
+
+
+@case
+def sys_steers(rig):
+    rig.leader(*RIGHT)
+    ptp_sys(rig)
+    ready(rig, 110)
+    check(for_the_time_of_day(rig) == ("yes", {}), for_the_time_of_day(rig))
+    return text_of(rig)
+
+
+@case
+def sys_date_not_checked(rig):
+    """A right leader, on a computer that did not know the time."""
+    rig.leader(*RIGHT)
+    ptp_sys(rig, "PRETEND_UNKEPT=1")
+    ready(rig, 110)
+    said = text_of(rig)
+    check(for_the_time_of_day(rig) == ("yes", {"date_not_checked": "note"}), for_the_time_of_day(rig))
+    check("on the leader's word alone" in said and "was not checked" in said, said)
+    return said
+
+
+@case
+def sys_date_not_checked_and_37_s_off(rig):
+    rig.leader("--off", "-37", *RIGHT)
+    ptp_sys(rig, "PRETEND_UNKEPT=1")
+    code, said, _ = rig.status("--wait", "110")
+    check(code == 3 and for_the_time_of_day(rig)[1].get("date_not_checked") == "stops", (code, said))
+    return said
+
+
+@case
+def sys_leader_37(rig):
+    rig.leader("--off", "-37", *RIGHT)
+    ptp_sys(rig)
+    code, said, _ = rig.status("--wait", "60")
+    check(code == 3 and for_the_time_of_day(rig)[1].get("leader_37") == "stops", (code, said))
+    return said
+
+
+def after_a_wrong_leader(rig, *words):
+    """The first leader is refused, and nothing is set by it; the second is
+    right, and is not blamed for the first."""
+    first = rig.leader(*words)
+    ptp_sys(rig)
+    time.sleep(12)
+    before = text_of(rig)
+    first.kill()
+    first.wait()
+    rig.leader(*RIGHT, clock=2)
+    code, said, _ = rig.status("--wait", "110")
+    log = open("/tmp/anyway.log").read()[-1500:]
+    check(code == 0 and for_the_time_of_day(rig) == ("yes", {}), f"{code} {for_the_time_of_day(rig)}\n{said}\n{log}")
+    return f"{before}\n--- the right leader now\n{said}"
+
+
+@case
+def sys_a_wrong_leader_then_a_right_one(rig):
+    return after_a_wrong_leader(rig, "--off", "-37")
+
+
+@case
+def sys_a_leader_of_1970_then_a_right_one(rig):
+    return after_a_wrong_leader(rig, "--year-1970", "--clock-class", "248")
 
 
 # --------------------------------------------------------------------- the runs
