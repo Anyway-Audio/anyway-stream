@@ -261,7 +261,7 @@ mod tests {
         assert!(!ledger.has_room(1000, &name(0)));
         assert!(ledger.has_room(1000, &name(1)));
         // And all of one user's together.
-        let sent = (1..).take_while(|n| {
+        let sent = (1..100).take_while(|n| {
             let room = ledger.has_room(1000, &name(*n));
             ledger.sent(1000, name(*n), 1_000);
             room

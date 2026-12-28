@@ -36,6 +36,8 @@ struct Pretended {
     /// What the card is called, and the rate of its clock.
     name: &'static str,
     rate: i64,
+    /// The program and the unit that were started last.
+    started: (Vec<u8>, Vec<u8>),
     /// A folder that belongs to another user than root.
     bobs: Option<&'static str>,
 }
@@ -69,6 +71,7 @@ impl Pretended {
             changes: 0,
             name: "eth0",
             rate: RATE,
+            started: Default::default(),
             bobs: None,
         };
         let clock = host.at(CLOCK);
@@ -125,6 +128,8 @@ impl Pretended {
                 assert!(self.user && self.at(PROGRAM).exists() && self.at(UNIT_FILE).exists());
                 (self.runs, self.stamps) = (true, BY_SERVICE);
                 self.rate = RATE_BY_SERVICE;
+                let read = |path| std::fs::read(self.at(path)).unwrap();
+                self.started = (read(PROGRAM), read(UNIT_FILE));
             }
             ("systemctl", "stop") => self.runs = false,
             _ => {}
@@ -412,7 +417,7 @@ fn an_update_that_fails_anywhere_leaves_the_old_version_running() {
             let mut host = Pretended::new("keeps");
             on(&mut host, 0, b"program").unwrap();
             note_stamps(&mut host).unwrap();
-            let stands = host.seen();
+            let (stands, started) = (host.seen(), host.started.clone());
             host.changes = 0;
             (host.once, host.after_its_work) = (true, after_its_work);
             host.fails_at = Some(step);
@@ -431,7 +436,8 @@ fn an_update_that_fails_anywhere_leaves_the_old_version_running() {
                 Err(Broken::Halfway(why)) => panic!("{step}: {why}"),
             }
             assert_eq!(host.seen(), stands, "broken off at step {step}");
-            assert!(host.runs, "{step}");
+            // Not the new one, whose start had failed.
+            assert!(host.runs && host.started == started, "{step}");
             assert_eq!(on(&mut host, 0, b"program"), Ok(Done::AsItWas));
         }
     }
