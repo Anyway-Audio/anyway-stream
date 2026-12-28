@@ -15,6 +15,9 @@ const S: i64 = 1_000_000_000;
 
 /// A length of time in the unit that reads best.
 fn span(ns: i64) -> String {
+    if ns.unsigned_abs() < 1_000 {
+        return "less than 1 µs".into();
+    }
     let ns = ns.unsigned_abs() as f64;
     let (value, unit) = if ns >= 1e9 {
         (ns / 1e9, "s")
@@ -95,10 +98,7 @@ fn facts(clock: &Written) -> Vec<String> {
             }
         };
         facts.push(match clock.path_delay_ns {
-            Some(ns) => format!(
-                "A message takes about {} from the leader to here.",
-                span(ns)
-            ),
+            Some(ns) => format!("A message takes {} from the leader to here.", span(ns)),
             None => "How long a message takes from the leader to here is not known yet.".into(),
         });
         facts.push(stamps.into());

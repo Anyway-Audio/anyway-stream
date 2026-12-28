@@ -552,20 +552,18 @@ impl Writer {
 
     /// Makes the folder if it is not there, or says why it is not one to use.
     pub(super) fn make_folder(&self) -> io::Result<()> {
-        let (folder, everybody) = (&self.folder, self.everybody);
+        let folder = &self.folder;
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(if everybody { 0o755 } else { 0o700 });
+            builder.mode(if self.everybody { 0o755 } else { 0o700 });
         }
         // Not its parents: those are the system's.
         match builder.recursive(false).create(folder) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("{}: {error}", folder.display()),
-                ))
+                let why = format!("{}: {error}", folder.display());
+                Err(io::Error::new(error.kind(), why))
             }
             _ => trusted(folder),
         }

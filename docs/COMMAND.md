@@ -308,7 +308,7 @@ are ready, and why not: the clock of `ptp`, `ptp sys`, `receive`, `send` and
 ```
 Locked. It follows the clock 00-1D-C1-FF-FE-00-00-01, its leader, in PTP domain 0.
 The leader's last time message was 3 µs off this clock. That is agreement with the leader, not accuracy: whether the leader is right does not show here.
-A message takes about 48 µs from the leader to here.
+A message takes 48 µs from the leader to here.
 The network card notes when messages come and go: the most exact way.
 Ready for audio: yes. Time of day: this command does not set the computer's clock.
 ```

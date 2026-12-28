@@ -112,7 +112,7 @@ fn a_locked_clock_reads_as_the_design_has_it() {
         "Locked. It follows the clock {LEADER}, its leader, in PTP domain 110.\n\
          The leader's last time message was 3 µs off this clock. That is agreement with the \
          leader, not accuracy: whether the leader is right does not show here.\n\
-         A message takes about 48 µs from the leader to here.\n\
+         A message takes 48 µs from the leader to here.\n\
          The network card notes when messages come and go: the most exact way.\n\
          Ready for audio: yes. Time of day: this command does not set the computer's clock."
     );
