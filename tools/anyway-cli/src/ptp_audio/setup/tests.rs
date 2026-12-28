@@ -512,7 +512,10 @@ fn the_unit_starts_no_program_that_others_could_have_changed() {
             String::from_utf8(done.stderr).unwrap(),
         )
     };
-    assert_eq!(asks(&["/", "/usr", "/usr/bin"]), (true, String::new()));
+    // (In a namespace of its own a test may see root's folders as nobody's.)
+    if std::fs::metadata("/usr").unwrap().uid() == 0 {
+        assert_eq!(asks(&["/", "/usr", "/usr/bin"]), (true, String::new()));
+    }
     let (runs, why) = asks(&["/", "/tmp"]);
     assert!(!runs && why.contains("/tmp"), "{why}");
     let mine = std::env::current_exe().unwrap();
