@@ -39,6 +39,26 @@ need it. Linux with systemd, and a card with a clock. See `docs/ptp-audio.md`.
   has `card`. With `--ptp-steer-card-clock` a clock is ready for audio only once
   the card's clock is held too.
 
+- After an attack on it in a virtual machine: other users of the computer cannot stop
+  the service or keep PipeWire waiting; an update that does not work leaves the
+  set-up that did; the program is refused where others than root could change it;
+  `off` puts the clock's old rate back, finds a card that was renamed and never waits;
+  a leader's date that cannot be right is said. See `docs/ptp-audio.md`.
+
+### Fixed: one time message alone moved a card's clock
+
+- With `--ptp-steer-card-clock` and in `anyway ptp audio` a single Sync, forged or late,
+  set the network card's clock by seconds, and the next one back. Now 4 in a row have
+  to say the same before the clock is stepped, at the start too; while it is held to
+  the leader, one that is over 0.1 ms off alone is not used.
+- The programs that may set a clock (`anyway phc`, `ptp sys`, `ptp audio`,
+  `--ptp-steer-card-clock`) are looked for among root's, those of the user a program is
+  known to change to, and one's own. Anybody could stop a start by calling a program
+  `ptp4l`, or hold it up for ever.
+- In the library: `PtpService::card_steps` and `CardStep`; `phc_tools::linux::may_run`,
+  `arguments` and `runs_by_name`; `timestamping::check::clock_time`, `clock_rate` and
+  `set_clock_rate`; `net::system_clock_synchronised` is public.
+
 ### Fixed: a card's clock was called held after its leader was gone
 
 - `HardwareStatus::servo_locked` (`card_locked` of `anyway ptp --measure`) kept its

@@ -55,7 +55,14 @@ Then it waits up to a minute for the card's clock to follow, and says what it
 waits for. If there is no leader yet, the service stays and goes on by itself.
 
 After an update of `anyway`, `status` says that the service still runs the older
-copy. `sudo anyway ptp audio on` puts the new one in its place.
+copy. `sudo anyway ptp audio on` puts the new one in its place. If that does not
+work (a full disk, Ctrl-C, a service that does not start), the old one is there
+again and runs. After a kill in the middle of it, the next `on` first goes back to
+the old one, and `off` takes back both.
+
+**Only root may be able to change the program**, and every folder on the way to it.
+If `/opt/anyway` or a folder above it belongs to somebody else, or others may write
+in it, `on` refuses, and the service does not start; `status` says so.
 
 ## PipeWire and Inferno
 
@@ -79,6 +86,11 @@ domain (PipeWire 1.6 always asks in 0), and answers at once also while the
 service waits, because PipeWire waits for an answer without a limit. With
 linuxptp's tool: `pmc -u -s /run/anyway-ptp-audio/management 'GET
 PARENT_DATA_SET'` (its own socket must be one that the service may write to).
+A program that asks and asks and does not take its answers gets no more than 16 until
+it does, all programs of one user together have an eighth of the room, and the
+others are answered as before; the journal names the user. A question that waits for
+more than 3 s through no fault of the asker's is noticed: the socket is opened anew,
+and if that does not help systemd starts the service again.
 
 PipeWire 1.6 writes domain 0 into its descriptions whatever the domain is.
 
@@ -92,7 +104,8 @@ It stops, names what it found and changes nothing when:
 - **Another PTP program** runs or starts with the computer: ptp4l, phc2sys,
   ts2phc, timemaster, Statime, `anyway phc`, or an `anyway` with
   `--ptp-steer-card-clock`. It goes by their names, also when they use another
-  card: both need PTP's ports.
+  card: both need PTP's ports. Only programs count that run as root or as the user
+  they are known to change to (`chrony`): anybody can call a program `ptp4l`.
 - **Virtual clocks** run on the card's clock: the kernel then lets nobody set it.
 - The card has no clock, or is Wi-Fi. A leader followed by address
   (`--ptp-unicast-leader`) is refused too: that way messages are stamped by the
@@ -102,30 +115,34 @@ The service looks for the same every ten seconds. When something comes, it leave
 the card's clock alone, says so in `status`, and goes on once it is gone.
 
 With `/proc` hidden from this user, or a file that may not be read, it says that
-not everything could be seen.
+not everything could be seen. Of chrony's settings only plain files are read that
+belong to root or to chrony and that nobody else may write, up to 1 MiB each.
 
 ## What happens when
 
 | | |
 |---|---|
 | The leader is lost | The card's clock runs on at the rate it had, and drifts. `status` says so; the socket stops naming the leader within 5 s of its last message. |
-| Another leader takes over | It is followed. If its time is within 1 ms the card's clock is moved there gently; if not, it is set in one step, which breaks the sound of programs that run on it. The journal names the leader and the size of the step. |
-| The leader's date is wrong (Dante devices often say 1970) | It is used for audio only, where every device has the same. |
+| Another leader takes over | It is followed. If its time is within 1 ms the card's clock is moved there gently; if not, it is set in one step, which breaks the sound of programs that run on it. The journal names the leader, and of each step the size and the date it went to. |
+| One time message is far off: late on its way, or forged | It does nothing. The clock is set in a step only when 4 in a row say the same; while it is held, one that is over 0.1 ms off alone is not used. PTP has no signature here: who can send more messages in the leader's name than the leader itself can still move the clock. `status` says when somebody else sends in its name. |
+| The leader's date is wrong (Dante devices often say 1970) | It is used for audio only, where every device has the same. The journal and `status` say so when the date is before this version was made, more than 30 years after, or over a minute from this computer's own time where NTP keeps it. |
 | Cable out, new address, card plugged in later | The service waits and goes on by itself. |
 | The computer slept | It starts afresh and sets the card's clock again. Some cards come back with another time; until it is set, no leader is named. |
 | Two ports share one clock | It can follow one network only. The look says so. |
 | Anyway Route runs here too | Both hear the leader. While Route itself leads, the card's clock does not follow: no card stamps what stays in the computer. `status` says so. |
 
-`status` uses the words, the reasons and the exit status of
-[`anyway ptp status`](COMMAND.md#anyway-ptp-status), which shows this clock too
-(as `ptp audio`). The journal: `journalctl -u anyway-ptp-audio`.
+`status` begins with how the card's clock stands. Then it uses the words, the
+reasons and the exit status of [`anyway ptp status`](COMMAND.md#anyway-ptp-status),
+which shows this clock too (as `ptp audio`). The journal: `journalctl -u anyway-ptp-audio`.
 
 ## The way back
 
-`sudo anyway ptp audio off` stops the service, puts the card's stamp setting and
-the rights of `/dev/ptpN` back, and removes the files, the folders and the user
-that `on` made. It goes by the list, so it also takes back an `on` that was broken
-off by a fault, a kill or a power cut, and one that an older version did.
+`sudo anyway ptp audio off` stops the service, puts the card's stamp setting, the
+rate its clock was set to run at and the rights of `/dev/ptpN` back, and removes the
+files, the folders and the user that `on` made. It goes by the list, so it also takes
+back an `on` that was broken off by a fault, a kill or a power cut, and one that an
+older version did. The card is found by where it sits, also when it has another name
+now. An `on` that hangs is ended, not waited for.
 
 - A file that you changed is kept and named; so is what somebody else has set on
   the card since.
@@ -144,6 +161,10 @@ over UDP as the real one does, against linuxptp 4.4 as leader: `on`, `status`,
 `off`; `on` killed at random moments; a restart of the computer; the suspend and
 resume of all devices (the kernel's test of it, not a real sleep); ptp4l beside
 it; chrony's settings; a lost and a changed leader; a new address; a hung service.
+On Fedora also what another user of the computer can do to it: programs under the
+names of ptp4l and chronyd, thousands of sockets that ask and do not read, a folder on
+the way to the program; forged time messages; an update on a full disk, or broken off
+or killed at random moments.
 PipeWire 1.6.12's own AES67 ran on it there: it read the card's clock, asked the
 socket, named the leader in its SAP announcements, went on while the service was
 stopped, and asked again once it was back.

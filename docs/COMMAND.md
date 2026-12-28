@@ -422,9 +422,9 @@ clock, as in a Raspberry Pi 5. In full: [ptp-audio.md](ptp-audio.md).
 | | |
 |---|---|
 | `anyway ptp audio` | Looks at the card, the leader and what is in the way, says what `on` would do, and changes nothing. With root it also listens for the leader (6 s or more; it sends nothing). Exit status 0, or 3 when something is in the way. |
-| `sudo anyway ptp audio on` | Says the same, asks, sets it up, and waits up to a minute until the card's clock follows. `--yes` does not ask. Exit status 0 when it follows, 3 when it is set up and does not follow yet or something is in the way, 1 when it was not set up. |
-| `anyway ptp audio status` | How it stands, in the words of `anyway ptp status`. Exit status 0 the card's clock follows, 3 not, 1 not set up or the service does not run. |
-| `sudo anyway ptp audio off` | Takes back everything that `on` set up, also after an `on` that was broken off. Exit status 0 when all is back. |
+| `sudo anyway ptp audio on` | Says the same, asks, sets it up, and waits up to a minute until the card's clock follows. `--yes` does not ask. Exit status 0 when it follows, 3 when it is set up and does not follow yet or something is in the way, 1 when it was not set up. Over a set-up that works, one that does not work leaves that as it was. |
+| `anyway ptp audio status` | How it stands: the card's clock first, then in the words of `anyway ptp status`. Exit status 0 the card's clock follows, 3 not, 1 not set up or the service does not run. |
+| `sudo anyway ptp audio off` | Takes back everything that `on` set up, also after an `on` that was broken off; one that hangs is ended. Exit status 0 when all is back. |
 
 It takes `--interface` and `--domain`, and no other PTP option.
 
