@@ -1607,6 +1607,70 @@ mod leads {
         assert_eq!(answered, 10);
     }
 
+    /// Two networks led have one time. One whose sending hangs, and one that
+    /// is given up, change nothing in the other.
+    #[test]
+    #[ignore = "needs namespaces: scripts/two-networks.sh"]
+    fn z_several_networks_get_one_time_and_one_that_hangs_holds_up_none() {
+        let Some(n) = networks() else { return };
+        let (address, far) = (Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 1));
+        let peer = n.b;
+        ip(&format!(
+            "link add lead type veth peer name lead-far netns {peer}\n\
+             addr add {address}/24 dev lead\nlink set lead up"
+        ));
+        let _site = site(&n);
+        let home = PtpService::start_with(HERE_A, PtpConfig::follow(110)).unwrap();
+        let [second, third] = inside(peer, || {
+            ip(&format!(
+                "addr add {far}/24 dev lead-far\nlink set lead-far up"
+            ));
+            [SENDER_B, far].map(|at| PtpService::start_with(at, PtpConfig::follow(110)).unwrap())
+        });
+        let port = lead(&home);
+        let foot = Foot::at(address).unwrap();
+        let other = home.lead_on_for_test(&foot, LeadConfig::default()).unwrap();
+        assert_eq!([&port, &other].map(|p| p.status().port.port), [2, 3]);
+        until("locks in both", 60, || {
+            second.status().locked() && third.status().locked()
+        });
+        std::thread::sleep(Duration::from_secs(5));
+        let off = apart(second.clock().unwrap(), third.clock().unwrap());
+        println!("measured: the two networks led are {off} ns apart");
+        assert!(off.abs() < 500_000, "{off}");
+        let leads = home.leads();
+        assert_eq!((leads.ports.len(), leads.asked.len()), (2, 0));
+
+        // Each send in the third network takes 3 s.
+        let syncs = |service: &PtpService| service.receive_counts().syncs_heard;
+        other.end_sends_late_for_test(3_000_000_000);
+        std::thread::sleep(Duration::from_secs(3));
+        let before = [syncs(&second), syncs(&third)];
+        std::thread::sleep(Duration::from_secs(10));
+        let heard = [syncs(&second) - before[0], syncs(&third) - before[1]];
+        println!("measured: Syncs in 10 s, the other one's sending hangs: {heard:?}");
+        assert!((78..=82).contains(&heard[0]) && heard[1] < 10, "{heard:?}");
+        assert!(second.status().locked());
+
+        drop(other);
+        assert_eq!(home.leads().ports.len(), 1);
+        assert!(home.keeps_paths_for_test());
+        let before = syncs(&second);
+        std::thread::sleep(Duration::from_secs(5));
+        assert!((38..=42).contains(&(syncs(&second) - before)));
+        // Led again, it has its number again.
+        let again = home.lead_on_for_test(&foot, LeadConfig::default()).unwrap();
+        assert_eq!(again.status().port.port, 3);
+        // With another setting it is refused: what is asked once has one.
+        drop(again);
+        let mut asks = LeadConfig::default();
+        asks.comes_back = anyway_stream::leading_port::ComesBack::Ask;
+        assert!(home.lead_on_for_test(&foot, asks).is_err());
+        drop(port);
+        assert!(!home.keeps_paths_for_test());
+        ip("link del lead");
+    }
+
     #[test]
     #[ignore = "needs namespaces: scripts/two-networks.sh"]
     fn where_it_cannot_lead_it_says_so() {

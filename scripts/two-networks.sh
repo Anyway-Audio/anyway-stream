@@ -14,8 +14,8 @@
 #   scripts/two-networks.sh --sudo    the same, the namespaces made by sudo
 #
 # TWO_NETWORKS_ONLY=NAME: only the tests whose names hold NAME, in every
-# arrangement. Without it, the six slow ones run with two cards only: they
-# passed in all three on 2026-12-26, and take 2 minutes each time.
+# arrangement. Without it, the seven slow ones run with two cards only: they
+# passed in all three on 2026-12-26 and 27, and take 3 minutes each time.
 set -eu
 : "${TWO_NETWORKS_ONLY:=}"
 
@@ -97,7 +97,7 @@ if [ "${1:-}" = --inside ]; then
     if [ "$layout" != cards ] && [ -z "$TWO_NETWORKS_ONLY" ]; then
         skip="--skip a_clock_that_does_not_serve --skip z_a_clock_goes_on \
             --skip z_a_held_stream --skip z_a_stream_goes_on_by \
-            --skip z_it_goes_on --skip z_the_look"
+            --skip z_it_goes_on --skip z_the_look --skip z_several"
     fi
     ANYWAY_STREAM_TWO_NETWORKS="$a,$b,$on_a" \
         "$binary" --ignored --nocapture --test-threads=1 $skip $TWO_NETWORKS_ONLY

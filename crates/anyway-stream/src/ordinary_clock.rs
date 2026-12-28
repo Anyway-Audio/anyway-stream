@@ -2378,20 +2378,18 @@ pub struct OrdinaryClock {
     /// (worse, or naming an unlisted grandmaster), for
     /// [`ClockStatus::leader_announces`].
     leader_announces_withheld: u64,
-    /// Set while a port of this clock leads another network.
+    /// Set while ports of this clock lead other networks.
     led: Option<Box<Led>>,
 }
 
-/// What this clock keeps for a port of its own that leads another network
+/// What this clock keeps for ports of its own that lead other networks
 /// ([`crate::leading_port`]). Without one nothing here is asked.
 #[derive(Default)]
 struct Led {
     /// The path the last Announce of each clock heard came by.
     paths: VecDeque<(PortIdentity, Path)>,
-    /// When the leading port was last heard here, and the time before that if
-    /// it was within [`CLASH_WINDOW_NS`].
-    own_port_ns: Option<i64>,
-    own_port_twice_ns: Option<i64>,
+    /// The leading ports heard here, the last ones last.
+    own_ports: VecDeque<OwnPort>,
     /// When the leader last offered this clock its own time.
     circle_ns: Option<i64>,
     /// Whether an Announce that has come through this clock is dropped
@@ -2401,6 +2399,17 @@ struct Led {
     /// last one was.
     accepted: (u64, i64),
 }
+
+/// A leading port of this clock, by its number, that was heard at home: when
+/// last, and when last within [`CLASH_WINDOW_NS`] of the time before.
+struct OwnPort {
+    number: u16,
+    last_ns: i64,
+    twice_ns: Option<i64>,
+}
+
+/// As many as a clock leads networks. A forger's numbers push out others.
+const OWN_PORTS_KEPT: usize = 8;
 
 /// Paths kept at once: as many as the follower keeps clocks.
 const PATHS_KEPT: usize = 16;
@@ -3336,9 +3345,6 @@ impl OrdinaryClock {
 
     /// Why no port of this clock can lead another network, if so.
     pub(crate) fn why_it_cannot_lead(&self) -> Option<&'static str> {
-        if self.led.is_some() {
-            return Some("this clock leads another network already");
-        }
         if self.unicast.is_some() || self.grantor.is_some() {
             return Some(
                 "a clock that follows or serves by address gives no other network its time",
@@ -3358,14 +3364,20 @@ impl OrdinaryClock {
         self.config.ptp_minor_version
     }
 
-    /// A port of this clock leads another network from now on, with path
-    /// trace or without; or none does.
+    /// Ports of this clock lead other networks from now on, with path trace or
+    /// without; or none does any more.
     pub(crate) fn set_leads(&mut self, path_trace: Option<bool>) {
         self.led = path_trace.map(|path_trace| {
             let mut led = self.led.take().unwrap_or_default();
             led.path_trace = path_trace;
             led
         });
+    }
+
+    /// For tests: see [`OrdinaryClock::set_leads`].
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn leads(&self) -> bool {
+        self.led.is_some()
     }
 
     /// While a port of this clock leads another network: whether `message` is
@@ -3388,10 +3400,24 @@ impl OrdinaryClock {
                 return false;
             }
             // Its own port, not a twin: both cables are in one network.
-            let before = led.own_port_ns.replace(now_ns);
-            if before.is_some_and(|before| now_ns - before <= CLASH_WINDOW_NS) {
-                led.own_port_twice_ns = Some(now_ns);
+            let number = header.source.port;
+            let known = led.own_ports.iter().position(|port| port.number == number);
+            let before = known.and_then(|at| led.own_ports.remove(at));
+            let twice = before
+                .as_ref()
+                .is_some_and(|before| now_ns - before.last_ns <= CLASH_WINDOW_NS);
+            if led.own_ports.len() >= OWN_PORTS_KEPT {
+                led.own_ports.pop_front();
             }
+            led.own_ports.push_back(OwnPort {
+                number,
+                last_ns: now_ns,
+                twice_ns: if twice {
+                    Some(now_ns)
+                } else {
+                    before.and_then(|before| before.twice_ns)
+                },
+            });
             return true;
         }
         if !led.path_trace || !Path::passed(buf, own.clock) {
@@ -3460,7 +3486,10 @@ impl OrdinaryClock {
             resumes: self.resumes,
             spread_ns: (status.jitter_ns as i64).saturating_add(slewing),
             announced: self.announced.back().copied(),
-            own_port_ns: led.and_then(|led| led.own_port_twice_ns),
+            own_ports: led.map_or_else(Vec::new, |led| {
+                let twice = |port: &OwnPort| Some((port.number, port.twice_ns?));
+                led.own_ports.iter().filter_map(twice).collect()
+            }),
             circle_ns: led.and_then(|led| led.circle_ns),
             returns: 0,
         }
@@ -7933,7 +7962,7 @@ mod tests {
             }
             // Without a leading port it is a twin, as before.
             assert_eq!(leader.identity() == own, leads);
-            assert_eq!(leader.home_word(now).own_port_ns.is_some(), leads);
+            assert_eq!(!leader.home_word(now).own_ports.is_empty(), leads);
         }
     }
 

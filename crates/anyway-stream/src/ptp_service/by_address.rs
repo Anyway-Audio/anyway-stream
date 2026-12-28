@@ -801,6 +801,7 @@ pub(super) fn launch_follower(
         on_link_warning: None,
         advertised: None,
         by_address: Some(sockets),
+        leads: Arc::default(),
     })
 }
 

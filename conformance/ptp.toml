@@ -1063,13 +1063,13 @@ evidence = [
 
 [[section]]
 clause = "9.2.2.2, 9.3, 16.2"
-title = "A port that leads another network (`--lead-on`, off unless asked for, refused under strict)"
+title = "Ports that lead other networks (`--lead-on`, off unless asked for, refused under strict)"
 
 [[section.statement]]
 id = "7.5.2.3-b"
 level = "information"
-feature = "Its port number"
-value = "2, under the clock identity of the port that follows"
+feature = "Their port numbers"
+value = "from 2 on, one for each network led (up to 8), under the clock identity of the port that follows; never another port's while the clock runs"
 
 [[section.statement]]
 id = "9.2.2.2-a"
@@ -1105,7 +1105,7 @@ value = "end to end only, whatever the first port uses; an Announce every second
 id = "9.5.2.3-a"
 level = "information"
 feature = "Both ports in one network"
-value = "the second goes off, whichever is the lower; a new look after 10 s without a sign. Only that they hear the same leader's port tells on Linux, which drops what bears one of the computer's own addresses"
+value = "the one that leads goes off, whichever is the lower; a new look after 10 s without a sign. Only that they hear the same leader's port tells on Linux, which drops what bears one of the computer's own addresses"
 
 [[section.statement]]
 id = "16.2-a"
@@ -1121,7 +1121,7 @@ title = "What this clock is not"
 id = "10-a"
 level = "information"
 feature = "Boundary and transparent clocks"
-value = "neither: one port, an ordinary clock. With `--lead-on` (off unless asked for, Linux) it has a second port that gives its time to another network: the part of a boundary clock that only leads. Its rows are below"
+value = "neither: one port, an ordinary clock. With `--lead-on` (off unless asked for, Linux) it leads several networks: a further port in each gives them its time, and never follows. That is not a boundary clock. Their rows are below"
 
 [[section.statement]]
 id = "16-a"

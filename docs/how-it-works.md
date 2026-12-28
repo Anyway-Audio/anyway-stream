@@ -966,7 +966,8 @@ devices on its own subnet.
 ### One clock for two networks
 
 `anyway ptp --interface A --lead-on B` (in the library
-`PtpService::lead_on`) gives the time of the network of A to the one of B.
+`PtpService::lead_on`) gives the time of the network of A to the one of B, and
+with a further `--lead-on C` to that of C too.
 The computer has an interface in both. It works on Linux so far. Without the
 flag nothing here runs, and the clock is as it was.
 
@@ -1010,6 +1011,16 @@ Joining is itself the yes to the first jump, if the clock at A does not step
 before it. A step that the step guard at A holds back and a person accepts there
 is not asked about a second time.
 
+**A jump that is not believed.** Without `--lead-ask` it goes on after 16 s by
+itself, but for two cases, in which it holds the old time and asks as with
+`--lead-ask`: the clock at A came back *worse* than it was (its time was
+traceable and is not now, or its clockClass is a higher number) and more than
+1 ms away, as one that lost its satellites and restarted in 1970; or it is the
+third jump of the time at A within 10 minutes (figures that are still to be
+tried). When the time comes back by itself, to within 1 ms of the one held, it
+goes on without an answer. On a machine that nobody attends, `--lead-unattended`
+takes these too after 16 s.
+
 **What it says of the time.** Never better than within 1 ms, whatever the
 grandmaster says: its own stamps are taken in software. When the Syncs at A
 are spread by more than that for 10 s it says within 10 ms, and beyond that
@@ -1030,6 +1041,34 @@ which one is the choice of the clocks' identities. It does not say goodbye, as
 PTP has no such message: B misses it after 3 to 7 s. A network B that is
 silent to PTP is recognised only by what a program adds
 (`LeadingPort::recognised`), and asked about otherwise.
+
+**It leads several networks** when `--lead-on` is given more than once, up to
+8, each with an interface and a subnet of its own. Each has a port of its own,
+numbered from 2 in the order given, with its own state, its own limits and its
+own two threads. In common they have what is decided once
+(`crates/anyway-stream/src/leading_port/core.rs`):
+
+- *One time.* All that give time give the same line under the same name. When
+  the clock at A is lost, the first port that finds it so sets the line that is
+  held, and the others take that one: so the networks led stay together for as
+  long as it is held and no other clock leads in one of them. In simulation the
+  times given at one moment, by 2, 3 and 8 ports, were the same after 12 hours.
+  The held line drifts from the true time as the computer's crystal does: 10 ppm
+  is 36 ms an hour.
+- *One step.* When the clock at A jumps, all go on together. A port that begins
+  or comes back meanwhile waits until they do.
+- *One question* about a jump at A, or about whether A is still A, with one yes
+  for all. A question about one of the other networks is that network's alone.
+
+Nothing else is shared. A pulled cable, a rival, a flood or an end in one
+network changes no packet in another. Sending never waits for an interface that
+takes nothing more: that message is left out. The interfaces of the computer are
+listed once a second by one thread, and what it found last is used until it
+finds something else, so a driver that holds up the list holds up no port.
+All ports have one setting: another `--lead-ask`, say, for one of them is
+refused in the library. Two of the networks led that are one (a wrong cable) are
+not recognised yet. Its place among other clocks while it holds the time is
+priority1 250, whatever `--priority1` says.
 
 It departs from IEEE 1588-2019 in 9.2.2.2, 9.3.3, 9.3.5, 9.5.2.3 and 16.2.3:
 [conformance/ptp.md](conformance/ptp.md) has the rows.

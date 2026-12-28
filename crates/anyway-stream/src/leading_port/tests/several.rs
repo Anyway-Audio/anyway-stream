@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Chase Fiore
+
+//! Several leading ports of one clock: one time, one name and one question
+//! about home for all, and nothing else in common.
+
+use super::*;
+
+/// A clock that leads `ports.len()` networks. Each port is asked in turn, as
+/// their threads do, a little after the one before.
+struct Several {
+    now: i64,
+    core: Arc<Mutex<Core>>,
+    config: LeadConfig,
+    word: HomeWord,
+    ports: Vec<One>,
+}
+
+struct One {
+    lead: Lead,
+    others: Vec<Other>,
+    out: Vec<(i64, Vec<u8>)>,
+    /// It stands still until then: its thread is stuck.
+    stuck: i64,
+}
+
+/// How far apart the ports' passes are.
+const APART: i64 = 300_000;
+
+impl Several {
+    fn new(count: usize, config: LeadConfig) -> Several {
+        let now = 1000 * S;
+        let mut several = Several {
+            now,
+            core: Arc::new(Mutex::new(Core::new(&config, ME))),
+            config,
+            word: Sim::new(LeadConfig::default()).word,
+            ports: Vec::new(),
+        };
+        for _ in 0..count {
+            several.add();
+        }
+        several
+    }
+
+    fn add(&mut self) {
+        let port = FIRST_PORT + self.ports.len() as u16;
+        let me = PortIdentity { clock: ME, port };
+        let (core, config) = (self.core.clone(), self.config.clone());
+        let mut lead = Lead::new(core, config, 110, 1, me, u64::from(port), self.now);
+        lead.foot(true, None, self.now);
+        self.ports.push(One {
+            lead,
+            others: Vec::new(),
+            out: Vec::new(),
+            stuck: 0,
+        });
+    }
+
+    /// All give home's time.
+    fn giving(count: usize, config: LeadConfig) -> Several {
+        let mut several = Several::new(count, config);
+        several.home(leader(1, 0), HOME);
+        several.run(20 * S);
+        several.are("G".repeat(count));
+        several.forget();
+        several
+    }
+
+    fn forget(&mut self) {
+        self.ports.iter_mut().for_each(|port| port.out.clear());
+    }
+
+    fn are(&self, want: impl AsRef<str>) {
+        let states: String = self.ports.iter().map(|p| letter(p.lead.state)).collect();
+        assert_eq!(states, want.as_ref());
+    }
+
+    fn home(&mut self, leader: HomeLeader, ahead: i64) {
+        if self.word.time.is_some_and(|time| time.ptp_ref != ahead) {
+            self.word.generation += 1;
+        }
+        self.word.time = Some(ClockModel::fixed(0, ahead));
+        self.word.leader = Some(leader);
+    }
+
+    fn home_lost(&mut self) {
+        self.word.time = None;
+        self.word.leader = None;
+    }
+
+    fn run(&mut self, ns: i64) {
+        self.run_by(ns, 25 * MS);
+    }
+
+    fn run_by(&mut self, ns: i64, step: i64) {
+        let until = self.now + ns;
+        while self.now < until {
+            self.now += step;
+            for n in 0..self.ports.len() {
+                self.pass(n, self.now + n as i64 * APART, step);
+            }
+        }
+    }
+
+    fn pass(&mut self, n: usize, now: i64, step: i64) {
+        let one = &mut self.ports[n];
+        if now < one.stuck {
+            return;
+        }
+        for other in &mut one.others {
+            if self.now % (S / 8) >= step {
+                continue;
+            }
+            if self.now % S < step && other.announces {
+                other.sequence = other.sequence.wrapping_add(1);
+                one.lead.hear(&other.announcement(), now, None);
+            }
+            if other.syncs {
+                let origin_ns = now + other.ahead - 30_000;
+                let sync = Message::Sync { origin_ns };
+                let sync = ptp::write(&other.header(SYNC), &sync).unwrap();
+                one.lead.hear(&sync, now, None);
+            }
+        }
+        one.lead.tick(self.word.clone(), now);
+        for transmit in one.lead.poll(now) {
+            let report = transmit.report;
+            one.out.push((now, transmit.bytes));
+            if let Some(Sent::Sync(sequence)) = report {
+                one.lead.tick(self.word.clone(), now);
+                let follow_up = one.lead.sent(sequence, now);
+                one.out.extend(follow_up.map(|bytes| (now, bytes)));
+            }
+        }
+    }
+
+    /// The times port `n` gave, less the local clock.
+    fn times(&self, n: usize) -> Vec<(i64, i64)> {
+        let time = |(at, bytes): &(i64, Vec<u8>)| match ptp::parse(bytes).unwrap().1 {
+            Message::FollowUp { precise_origin_ns } => Some((*at, precise_origin_ns - at)),
+            _ => None,
+        };
+        self.ports[n].out.iter().filter_map(time).collect()
+    }
+
+    /// The names port `n` gave, without repetitions.
+    fn names(&self, n: usize) -> Vec<ClockIdentity> {
+        let name = |(_, bytes): &(i64, Vec<u8>)| match ptp::parse(bytes).unwrap().1 {
+            Message::Announce(says) => Some(says.grandmaster),
+            _ => None,
+        };
+        let mut names: Vec<_> = self.ports[n].out.iter().filter_map(name).collect();
+        names.dedup();
+        names
+    }
+
+    fn asked(&self) -> Vec<Option<Question>> {
+        self.ports.iter().map(|port| port.lead.asks).collect()
+    }
+
+    fn yes(&mut self, n: usize) -> bool {
+        let asked = self.ports[n].lead.asks.expect("asks");
+        self.ports[n].lead.answer(Answer::Yes(asked), self.now)
+    }
+
+    /// Everybody's question is one, and there is one.
+    fn one_question(&self) -> Question {
+        let asked: Vec<Question> = self.asked().into_iter().flatten().collect();
+        assert_eq!(asked.len(), self.ports.len());
+        assert!(asked.iter().all(|other| other.is_one_with(&asked[0])));
+        asked[0]
+    }
+}
+
+/// Held for 12 hours, by a clock whose rate is not the local one's, noticed by
+/// each port at another moment, one of them much later: one line.
+#[test]
+fn all_networks_have_one_time_while_it_is_held_too() {
+    for count in [2, 3, 8] {
+        let mut several = Several::giving(count, LeadConfig::default());
+        let line = ClockModel {
+            local_ref: several.now,
+            ptp_ref: several.now + HOME,
+            drift: 23.4e-6,
+        };
+        several.word.time = Some(line);
+        several.word.drift = 23.4e-6;
+        several.run(S);
+        several.ports[1].stuck = several.now + 3 * S;
+        several.home_lost();
+        several.run(10 * S);
+        several.are("H".repeat(count));
+        several.run_by(12 * 3600 * S, 10 * S);
+        several.forget();
+        several.run(S);
+        let mut most = 0;
+        for n in 0..count {
+            let times = several.times(n);
+            assert_eq!(times.len(), 8);
+            for (at, ahead) in times {
+                most = most.max((ahead + at - line.ptp_ns(at)).abs());
+            }
+        }
+        // Each is on the line that home had, 12 hours on, and so on one line.
+        assert!(most <= 2, "{most} ns");
+        // They are numbered from 2.
+        for (n, port) in several.ports.iter().enumerate() {
+            let header = ptp::parse(&port.out[0].1).unwrap().0;
+            assert_eq!(usize::from(header.source.port), n + 2);
+        }
+    }
+}
+
+/// A port that did not see home lost, back and stepped goes on with the time
+/// the others have by then, not with the one from before.
+#[test]
+fn a_port_that_stood_still_takes_the_time_the_others_have() {
+    let mut several = Several::giving(3, LeadConfig::default());
+    several.ports[2].stuck = several.now + 30 * S;
+    several.home(leader(1, 0), HOME + 3 * S);
+    several.run(20 * S);
+    several.home_lost();
+    several.run(5 * S);
+    several.are("HHG");
+    several.run(6 * S);
+    several.are("HHH");
+    let (_, ahead) = several.times(2)[several.times(2).len() - 1];
+    assert_eq!(ahead, HOME + 3 * S);
+    // Under its own name, as the others.
+    assert_eq!(several.names(2).last(), Some(&ME));
+}
+
+#[test]
+fn a_jump_of_homes_time_is_asked_about_once_for_all() {
+    let config = LeadConfig {
+        comes_back: ComesBack::Ask,
+        ..LeadConfig::default()
+    };
+    let mut several = Several::giving(3, config);
+    several.home(leader(1, 0), HOME + 3 * S);
+    several.run(20 * S);
+    several.are("HHH");
+    let Question::Jump(jump) = several.one_question() else {
+        panic!("a jump")
+    };
+    assert_eq!((jump.ns, jump.doubt), (Some(3 * S), None));
+    // The cable of one is out for a moment. It begins with a look, and asks
+    // nothing of its own while the others wait.
+    several.ports[2].lead.foot(false, None, several.now);
+    several.ports[2].lead.foot(true, None, several.now);
+    several.run(10 * S);
+    several.are("HHW");
+    assert_eq!(several.asked()[2], None);
+    assert!(several.yes(1));
+    several.run(S);
+    several.are("GGG");
+    assert_eq!(several.asked(), [None; 3]);
+    let steps: Vec<i64> = (0..3)
+        .map(|n| {
+            let times = several.times(n);
+            times.iter().find(|(_, ahead)| *ahead != HOME).unwrap().0
+        })
+        .collect();
+    assert!(steps[1] - steps[0] <= S / 8 && steps[2] - steps[0] <= S / 8);
+}
+
+/// A yes counts in a network that only looks at that moment.
+#[test]
+fn a_yes_is_for_the_networks_that_look_too() {
+    let config = LeadConfig {
+        comes_back: ComesBack::Ask,
+        ..LeadConfig::default()
+    };
+    let mut several = Several::giving(2, config);
+    several.home(leader(1, 0), HOME + 3 * S);
+    several.run(20 * S);
+    several.ports[1].lead.foot(false, None, several.now);
+    several.ports[1].lead.foot(true, None, several.now);
+    several.run(2 * S);
+    several.are("HL");
+    assert!(several.yes(0));
+    several.run(5 * S);
+    several.are("GG");
+    // And where both ask on their own, one after a look as the other.
+    several.home(leader(1, 0), HOME);
+    several.run(20 * S);
+    for n in 0..2 {
+        several.ports[n].lead.foot(false, None, several.now);
+        several.ports[n].lead.foot(true, None, several.now);
+    }
+    several.run(7 * S);
+    several.are("AA");
+    several.one_question();
+    assert!(several.yes(1));
+    several.run(S);
+    several.are("GG");
+}
+
+/// Another time in one network is that network's affair.
+#[test]
+fn a_question_about_one_network_is_not_one_for_all() {
+    let config = LeadConfig {
+        comes_back: ComesBack::Ask,
+        ..LeadConfig::default()
+    };
+    let mut several = Several::giving(2, config);
+    let before = several.ports[0].out.len();
+    several.ports[1].others.push(Other::better(HOME + 7 * S));
+    several.run(5 * S);
+    several.are("GQ");
+    several.ports[1].others.clear();
+    several.run(10 * S);
+    several.are("GA");
+    assert_eq!(several.asked()[0], None);
+    assert!(several.yes(1));
+    several.run(S);
+    several.are("GG");
+    assert_eq!(several.names(0), [id(1)]);
+    assert!(several.ports[0].out.len() > before);
+}
+
+/// Is this still home? One answer.
+#[test]
+fn home_that_is_not_recognised_is_asked_about_once() {
+    let seen = |home: u8| {
+        let mut seen = BothSeen::default();
+        seen.home.leaders.push(id(home));
+        seen
+    };
+    let config = LeadConfig {
+        seen: Some(seen(9)),
+        ..LeadConfig::default()
+    };
+    let mut several = Several::new(3, config);
+    several.home(leader(1, 0), HOME);
+    several.run(70 * S);
+    several.are("AAA");
+    assert_eq!(several.one_question(), Question::HomeNotKnown);
+    assert!(several.yes(2));
+    several.run(8 * S);
+    // Its networks' time is not known after a start: that goes on by itself.
+    several.are("GGG");
+}
+
+/// What befalls one port, or two at once, changes not one byte that another
+/// sends, nor when.
+#[test]
+fn a_disturbed_port_changes_nothing_of_the_others() {
+    type Fault = fn(&mut One, i64);
+    let faults: [Fault; 7] = [
+        |port, now| port.lead.foot(false, None, now),
+        |port, _| port.others.push(Other::better(HOME + S)),
+        |port, _| port.others.push(Other::device(HOME - S)),
+        |port, now| port.stuck = now + 20 * S,
+        |port, now| port.lead.end(now),
+        |port, now| port.lead.close(now),
+        |port, now| {
+            // Its name, taken by another, and a crowd of clocks.
+            for n in 0..200u8 {
+                let mut other = Other::device(HOME + i64::from(n) * S);
+                other.from.clock.0[1] = n;
+                port.lead.hear(&other.announcement(), now, None);
+                other.from = PortIdentity { clock: ME, port: 1 };
+                other.sequence = u16::from(n);
+                port.lead.hear(&other.announcement(), now, None);
+            }
+        },
+    ];
+    let run = |fault: &dyn Fn(&mut Several)| {
+        let mut several = Several::giving(3, LeadConfig::default());
+        fault(&mut several);
+        several.run(5 * S);
+        // Home goes on too: lost, back, and with another time.
+        several.home_lost();
+        several.run(10 * S);
+        several.home(leader(1, 0), HOME + 200);
+        several.run(5 * S);
+        several.home(leader(2, 1), HOME + 3 * S);
+        several.run(30 * S);
+        std::mem::take(&mut several.ports[0].out)
+    };
+    let calm = run(&|_| {});
+    assert!(calm.len() > 700);
+    for (a, first) in faults.iter().enumerate() {
+        for (b, second) in faults.iter().enumerate() {
+            let disturbed = run(&|several| {
+                let now = several.now;
+                first(&mut several.ports[1], now);
+                second(&mut several.ports[2], now);
+            });
+            assert!(disturbed == calm, "faults {a} and {b}");
+        }
+    }
+}
+
+/// A port given up leaves the others their list of clocks, and their lock
+/// against circles.
+#[test]
+fn a_port_that_ends_leaves_the_others_their_path_list() {
+    let mut several = Several::giving(3, LeadConfig::default());
+    several.ports[1].lead.close(several.now);
+    several.forget();
+    several.run(3 * S);
+    several.are("GOG");
+    for n in [0, 2] {
+        let mut announced = 0;
+        for (_, bytes) in &several.ports[n].out {
+            if ptp::parse(bytes).unwrap().0.message_type == ptp::ANNOUNCE {
+                assert_eq!(Path::of(bytes).unwrap().clocks(), [ME]);
+                announced += 1;
+            }
+        }
+        assert_eq!(announced, 3);
+    }
+    // The last one that goes takes the time with it.
+    several.ports[0].lead.close(several.now);
+    several.ports[2].lead.close(several.now);
+    assert!(lock(&several.core).given.is_none());
+}
+
+/// What is heard with the number of another of this clock's ports is no twin.
+#[test]
+fn another_port_of_its_own_is_no_twin() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    let mut echo = Other::device(HOME);
+    echo.from = PortIdentity { clock: ME, port: 3 };
+    several.ports[0].others.push(echo);
+    several.run(10 * S);
+    several.are("GG");
+    // Of home's word each takes what is of itself.
+    several.ports[0].others.clear();
+    several.word.own_ports = vec![(3, several.now)];
+    several.run(S);
+    several.are("GO");
+}
+
+// --------------------------------------------------- a jump in doubt (1.4, 1.5)
+
+fn worse(gm: u8) -> HomeLeader {
+    let mut leader = leader(gm, 0);
+    leader.announce.clock_class = 248;
+    leader.flags = 0x0008;
+    leader
+}
+
+#[test]
+fn a_clock_that_comes_back_worse_and_far_off_is_asked_about() {
+    let year_1970 = HOME - 900_000 * S;
+    for unattended in [false, true] {
+        let config = LeadConfig {
+            unattended,
+            ..LeadConfig::default()
+        };
+        let mut several = Several::giving(3, config);
+        several.home_lost();
+        several.run(8 * S);
+        // This computer's clock leads home meanwhile, with the same time.
+        several.word.serving = true;
+        several.word.time = Some(ClockModel::fixed(0, HOME));
+        several.run(20 * S);
+        several.are("GGG");
+        several.word.serving = false;
+        several.home(worse(1), year_1970);
+        several.run(60 * S);
+        if unattended {
+            several.are("GGG");
+            assert_eq!(several.times(0).last().unwrap().1, year_1970);
+            continue;
+        }
+        several.are("HHH");
+        let Question::Jump(jump) = several.one_question() else {
+            panic!("a jump")
+        };
+        assert_eq!(jump.doubt, Some(JumpDoubt::Worse));
+        // It finds its satellites: right again, and no question.
+        several.home(leader(1, 0), HOME + 100);
+        several.run(S);
+        several.are("GGG");
+        assert_eq!(several.asked(), [None; 3]);
+        // Once more, and a person says yes: then that is home's time.
+        several.home(worse(1), year_1970);
+        several.run(20 * S);
+        assert!(several.yes(0));
+        several.run(S);
+        several.are("GGG");
+        assert_eq!(several.times(2).last().unwrap().1, year_1970);
+    }
+}
+
+/// Worse with the same time, or far off and as good: as ever.
+#[test]
+fn only_both_together_are_asked_about() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.home(worse(1), HOME + 1000);
+    several.run(S);
+    several.are("GG");
+    let mut several = Several::giving(2, LeadConfig::default());
+    several.home(leader(2, 0), HOME + 3 * S);
+    several.run(15 * S);
+    several.are("HH");
+    several.run(2 * S);
+    several.are("GG");
+}
+
+/// The question outlives a break of the cable: alone, a port asks it too.
+#[test]
+fn a_doubt_is_not_forgotten_by_a_break_of_the_cable() {
+    let mut several = Several::giving(1, LeadConfig::default());
+    several.home(worse(1), HOME + 3 * S);
+    several.run(10 * S);
+    several.ports[0].lead.foot(false, None, several.now);
+    several.ports[0].lead.foot(true, None, several.now);
+    several.run(30 * S);
+    several.are("A");
+    assert!(several.yes(0));
+    several.run(S);
+    several.are("G");
+}
+
+#[test]
+fn the_third_jump_within_ten_minutes_is_asked_about() {
+    for (apart, asks) in [(100 * S, true), (310 * S, false)] {
+        let mut several = Several::giving(2, LeadConfig::default());
+        for n in 1..=3 {
+            several.are("GG");
+            several.home(leader(1, 0), HOME + n * 3 * S);
+            several.run(apart);
+        }
+        if !asks {
+            several.are("GG");
+            continue;
+        }
+        several.are("HH");
+        let Question::Jump(jump) = several.one_question() else {
+            panic!("a jump")
+        };
+        assert_eq!(jump.doubt, Some(JumpDoubt::Again));
+        assert!(several.yes(1));
+        several.run(S);
+        several.are("GG");
+        // A person has seen it: counted from there.
+        several.home(leader(1, 0), HOME);
+        several.run(20 * S);
+        several.are("GG");
+    }
+}
+
+/// A word that was asked for earlier and comes later changes nothing.
+#[test]
+fn an_older_word_is_not_taken() {
+    let mut several = Several::giving(2, LeadConfig::default());
+    let old = several.word.clone();
+    let before = several.now;
+    several.home(leader(1, 0), HOME + 3 * S);
+    several.run(S);
+    several.are("HH");
+    several.ports[1].lead.tick(old, before);
+    several.are("HH");
+    assert_eq!(lock(&several.core).home.as_ref().unwrap().generation, 1);
+}
+
+/// The same random things as they befall one port, with the packets it sent
+/// before a clock could lead several networks (966d95a9): byte for byte.
+#[test]
+fn one_port_sends_what_it_did_before_there_could_be_several() {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut sent = 0;
+    let config = |ask| LeadConfig {
+        unattended: true,
+        comes_back: if ask {
+            ComesBack::Ask
+        } else {
+            ComesBack::ByItself
+        },
+        ..LeadConfig::default()
+    };
+    for run in 0..60u64 {
+        for (at, bytes) in random_run(run, config(run % 2 == 0)) {
+            sent += 1;
+            for byte in at.to_be_bytes().into_iter().chain(bytes) {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    assert_eq!((sent, hash), (26_992, 11_972_798_094_883_891_536));
+}
