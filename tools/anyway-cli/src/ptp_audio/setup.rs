@@ -30,8 +30,14 @@ use crate::{ptp_status, Result};
 /// The list of what `on` did.
 const LIST: &str = "/etc/anyway-ptp-audio/installed";
 /// A copy of this program that only root can change: the service has rights,
-/// and must not run a file from somebody's home folder.
-const PROGRAM: &str = "/usr/local/lib/anyway/anyway";
+/// and must not run a file from somebody's home folder. In a folder called
+/// `bin`, by which SELinux's policy (Fedora) knows a program: one in `lib`
+/// would run with the rights of systemd's own part, which may not open a
+/// card's clock.
+const PROGRAM: &str = "/usr/local/lib/anyway/bin/anyway";
+/// There while SELinux is on.
+const SELINUX: &str = "/sys/fs/selinux/enforce";
+const PROGRAM_FOLDER: &str = "/usr/local/lib/anyway";
 const UNIT: &str = "anyway-ptp-audio.service";
 const UNIT_FILE: &str = "/etc/systemd/system/anyway-ptp-audio.service";
 const UNIT_LINK: &str = "/etc/systemd/system/multi-user.target.wants/anyway-ptp-audio.service";
@@ -534,6 +540,11 @@ fn install(host: &mut dyn Host, card: &Card, domain: u8, program: Vec<u8>) -> St
     }
     for file in &files {
         put(host, file.path, file.mode, &file.bytes)?;
+    }
+    if host.at(SELINUX).exists() {
+        // By the policy, and not as the folder around it: so it stays when the
+        // system is labelled anew.
+        do_run(host, "restorecon", &["-R", PROGRAM_FOLDER])?;
     }
     // The user before the rule, which names its group.
     do_run(host, "systemd-sysusers", &[USER_FILE])?;
