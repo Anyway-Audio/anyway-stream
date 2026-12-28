@@ -75,13 +75,17 @@ def leader(o):
 
     event, general = multicast(319, [GROUP]), multicast(320, [GROUP])
     began = time.monotonic()
-    base = time.time_ns() - time.monotonic_ns()
+    # By the counter that nothing steers: NTP moves the rate of the others while
+    # a case runs, and the leader's time with it.
+    counter = lambda: time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    first = counter()
+    base = time.time_ns() - first
 
     def now():
         run = time.monotonic() - began
-        ns = time.monotonic_ns() + base + (TAI + o.off) * 10**9
+        ns = counter() + base + (TAI + o.off) * 10**9
         if o.year_1970:
-            ns = time.monotonic_ns() - int(began * 1e9)
+            ns = counter() - first
         if o.slew_at and run > o.slew_at:
             ns += int(min(run - o.slew_at, o.slew_for) * o.slew * 1000)
         if o.step_at and run > o.step_at:
@@ -1031,7 +1035,7 @@ def a_units_own_folder_is_seen(rig):
 
 
 # A system clock that one process believes it has: `ptp sys` steers that, and
-# nothing reaches the kernel's.
+# nothing reaches the kernel's. It runs by the counter that nothing steers.
 PRETENDED_CLOCK = """
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1056,7 +1060,9 @@ static ns raw(void) {
 int clock_gettime(clockid_t c, struct timespec *t) {
     int r = real_time(c, t);
     if (!r && c == CLOCK_REALTIME) {
-        ns n = t->tv_sec * 1000000000LL + t->tv_nsec + added;
+        static ns base;
+        if (!base) base = t->tv_sec * 1000000000LL + t->tv_nsec - raw();
+        ns n = base + raw() + added;
         if (steered) n += (ns)((raw() - since) * rate);
         t->tv_sec = n / 1000000000;
         t->tv_nsec = n % 1000000000;
