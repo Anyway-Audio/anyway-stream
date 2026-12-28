@@ -36,10 +36,10 @@ pub(super) fn headline(clock: &Written) -> String {
     let domain = clock.domain;
     let follows = match &clock.leader {
         Some(leader) => format!(
-            "It follows the clock {} in domain {domain}.",
+            "It follows the clock {}, its leader, in PTP domain {domain}.",
             leader.grandmaster
         ),
-        None => format!("It is in domain {domain}."),
+        None => format!("It is in PTP domain {domain}."),
     };
     match state(clock) {
         Some(State::Locked) => format!("Locked. {follows}"),
@@ -50,13 +50,13 @@ pub(super) fn headline(clock: &Written) -> String {
         }
         Some(State::Locking) => format!("Still measuring. {follows}"),
         Some(State::Listening) => {
-            format!("It listens for other PTP clocks in domain {domain}.")
+            format!("It listens for other clocks in PTP domain {domain}.")
         }
         Some(State::NoLeader) => {
-            format!("It has no PTP clock to follow in domain {domain}.")
+            format!("It has no clock to follow in PTP domain {domain}.")
         }
         Some(State::Leading) => {
-            format!("This computer gives the time itself in domain {domain}.")
+            format!("This computer gives the time itself in PTP domain {domain}.")
         }
         Some(State::NoNetwork) => "Its network interface is not there.".into(),
         // One that a newer version added.
@@ -73,24 +73,35 @@ fn state(clock: &Written) -> Option<State> {
 fn facts(clock: &Written) -> Vec<String> {
     let mut facts = Vec::new();
     // Beside a trouble with the time given it would be false comfort.
-    let locked = state(clock) == Some(State::Locked);
+    let sure = clock.reasons.iter().all(|r| r.audio != "stops");
+    let locked = state(clock) == Some(State::Locked) && sure;
     if let Some(offset_ns) = clock.offset_ns.filter(|_| locked) {
         facts.push(format!(
-            "The last time message was {} from the time followed. This is agreement with the \
-             leader, not accuracy.",
+            "The leader's last time message was {} off this clock. That is agreement with the \
+             leader, not accuracy: whether the leader is right does not show here.",
             span(offset_ns)
         ));
     }
     if clock.leader.is_some() {
         let stamps = match clock.stamps.as_str() {
-            "card" => "Times are stamped by the network card.",
-            "system" => "Times are stamped by the system.",
-            _ => "Times are stamped by this program.",
+            "card" => "The network card notes when messages come and go: the most exact way.",
+            "system" => {
+                "The system notes when messages come and go, not the network card: less exact. The \
+                 answer below allows for it."
+            }
+            _ => {
+                "This program notes when messages come and go, not the network card: the least \
+                 exact way. The answer below allows for it."
+            }
         };
         facts.push(match clock.path_delay_ns {
-            Some(ns) => format!("The way to the leader takes {}. {stamps}", span(ns)),
-            None => format!("How long the way to the leader takes is not known yet. {stamps}"),
+            Some(ns) => format!(
+                "A message takes about {} from the leader to here.",
+                span(ns)
+            ),
+            None => "How long a message takes from the leader to here is not known yet.".into(),
         });
+        facts.push(stamps.into());
     }
     facts
 }
@@ -108,10 +119,14 @@ fn answers(clock: &Written, ready: Option<(Purpose, bool)>) -> String {
         _ if is_yes(clock.answer(purpose).0) => "yes",
         _ => "no",
     };
+    let time_of_day = word(Purpose::TimeOfDay);
+    let not_checked = clock.reasons.iter().any(|r| r.code == "date_not_checked");
     let time = if clock.time_of_day == "not_set_here" {
         "Time of day: this command does not set the computer's clock.".into()
+    } else if time_of_day == "yes" && not_checked {
+        "Ready for the time of day: yes, on the leader's word alone.".into()
     } else {
-        format!("Ready for the time of day: {}.", word(Purpose::TimeOfDay))
+        format!("Ready for the time of day: {time_of_day}.")
     };
     format!("Ready for audio: {}. {time}", word(Purpose::Audio))
 }

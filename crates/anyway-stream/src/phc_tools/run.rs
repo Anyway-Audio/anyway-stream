@@ -17,14 +17,16 @@ use anyway_ptp_servo::{ServoKind, StepPolicy};
 use super::gnss::{Edge, GnssConfig, GnssDiscipline, GnssStatus, PulseConfig};
 use super::linux::{self, ExttsChannel, RealtimeReader, SystemClock};
 use super::nmea::{self, LineReader, NmeaTime};
-use super::ptp_sys::{follow_only, Followed, KernelSync, Leader, PtpSys, PtpSysStatus, Trust};
+use super::ptp_sys::{
+    follow_only, Followed, KernelSync, Leader, NoReading, PtpSys, PtpSysStatus, Trust,
+};
 use super::sys::{system_minus_phc, Method, Reading, SysConfig, SysStatus, SysSync};
 use super::utc_offset::{Leap, LeapTable, UtcOffset, DEFAULT_LEAP_FILE};
 use super::{Action, Oscillator, Timescale};
 use crate::follower::LockState;
 use crate::net::local_now_ns;
 use crate::ordinary_clock::Role;
-use crate::ptp_condition::SysFacts;
+use crate::ptp_condition::{AtStart, SysFacts};
 use crate::ptp_service::{PtpConfig, PtpService};
 use crate::timestamping::linux::Phc;
 use crate::timestamping::Refusal as HardwareRefusal;
@@ -746,8 +748,8 @@ fn run_ptp_sys_with(
     if let Some(why) = service.allow_list_warning() {
         note(&why);
     }
-    let mut at_start_ns = None;
-    let facts = |st: &PtpSysStatus, kernel, at_start_ns: Option<i64>| SysFacts {
+    let mut first_look = FirstLook::new(kept_before);
+    let facts = |st: &PtpSysStatus, kernel, at_start| SysFacts {
         steers: !o.observe,
         alongside: o.alongside,
         state: st.sys.state,
@@ -755,7 +757,7 @@ fn run_ptp_sys_with(
         kernel,
         utc_offset: st.sys.utc_offset.clone(),
         offset_ns: st.system_offset_ns,
-        at_start_ns: at_start_ns.filter(|_| kept_before),
+        at_start,
     };
     watched(&service, &facts(&ptp.status(), None, None));
     let start = Instant::now();
@@ -796,10 +798,8 @@ fn run_ptp_sys_with(
                     ptp.failed(start.elapsed().as_secs_f64(), clocks.local_ns())
                 }
             };
-            // Measured before the first step below: the leader's time less
-            // the computer's.
-            let off_ns = ptp.status().system_offset_ns;
-            at_start_ns = at_start_ns.or(off_ns.map(i64::saturating_neg));
+            // Measured before the first step below.
+            first_look.look(&ptp.status());
             if let Some(clock) = &clock {
                 apply(clock, actions)?;
             }
@@ -823,7 +823,7 @@ fn run_ptp_sys_with(
                 note("the leader changed: the servo starts afresh (its first update may step)");
             }
             status(&st);
-            watched(&service, &facts(&st, kernel, at_start_ns));
+            watched(&service, &facts(&st, kernel, first_look.at_start));
             pace(&mut next, o.interval);
         }
         Ok(())
@@ -836,6 +836,53 @@ fn run_ptp_sys_with(
     leap.finish();
     drop(service);
     result.map(|()| ptp.status())
+}
+
+/// Compares each leader once with the computer's clock, before that is first
+/// set by this leader ([`AtStart`]).
+struct FirstLook {
+    /// Whether the computer's clock can be believed: at first if somebody
+    /// kept it to UTC, later while no leader set it that was itself off.
+    kept: bool,
+    at_start: Option<AtStart>,
+    /// The computer's clock was set by the leader last compared.
+    set_by_it: bool,
+}
+
+impl FirstLook {
+    fn new(kept: bool) -> FirstLook {
+        FirstLook {
+            kept,
+            at_start: None,
+            set_by_it: false,
+        }
+    }
+
+    /// Takes one update, before what it asks for is done.
+    fn look(&mut self, st: &PtpSysStatus) {
+        // Without a measurement now, the figure there is of before: it may be
+        // of the leader before.
+        let not_measured = [Some(NoReading::NotLocked), Some(NoReading::AfterSleep)];
+        let (Some(leader), Some(off_ns)) = (st.leader, st.system_offset_ns) else {
+            return;
+        };
+        if not_measured.contains(&st.no_reading) {
+            return;
+        }
+        let grandmaster = leader.grandmaster;
+        if self.at_start.map(|at| at.grandmaster) != Some(grandmaster) {
+            if let Some(was) = self.at_start.filter(|_| self.set_by_it) {
+                self.kept &= was.by_ns.saturating_abs() < 1_000_000_000;
+            }
+            self.set_by_it = false;
+            self.at_start = Some(AtStart {
+                grandmaster,
+                by_ns: off_ns.saturating_neg(),
+                kept: self.kept,
+            });
+        }
+        self.set_by_it |= st.no_reading.is_none();
+    }
 }
 
 /// What to say of an event of the follower's clock, if anything: a
@@ -1160,6 +1207,64 @@ pub fn run_gnss(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each leader is compared once, with a clock that no leader before it
+    /// set wrong; what was measured of the one before is not said of it.
+    #[test]
+    fn a_leader_is_not_blamed_for_the_one_before() {
+        use crate::proto::ptp::{ClockIdentity, PortIdentity};
+        const S: i64 = 1_000_000_000;
+        let status = |last: u8, off_ns: i64, no_reading| {
+            let config = SysConfig::default();
+            let mut ptp = PtpSys::new(config, Trust::default(), false, 0.0);
+            let clock = ClockIdentity([2, 0, 0, 0xff, 0xfe, 0, 0, last]);
+            let quality = crate::follower::GrandmasterQuality {
+                time_traceable: true,
+                frequency_traceable: true,
+                ptp_timescale: true,
+                utc_offset_valid: true,
+                utc_offset: 37,
+                clock_class: 6,
+                clock_accuracy: 0x21,
+                time_source: 0x20,
+            };
+            let _ = ptp.failed(0.0, 0);
+            PtpSysStatus {
+                leader: Some(Leader {
+                    grandmaster: clock,
+                    port: PortIdentity { clock, port: 1 },
+                    quality,
+                    path_delay_ns: Some(1),
+                }),
+                system_offset_ns: Some(off_ns),
+                no_reading,
+                ..ptp.status()
+            }
+        };
+        let said = |look: &FirstLook| {
+            let at = look.at_start.unwrap();
+            (at.grandmaster.0[7], at.by_ns, at.kept)
+        };
+        // The first is 37 s behind and refused; the second is right.
+        let mut look = FirstLook::new(true);
+        look.look(&status(1, 37 * S, Some(NoReading::Untraceable)));
+        assert_eq!(said(&look), (1, -37 * S, true));
+        // The figure is still the first one's.
+        look.look(&status(2, 37 * S, Some(NoReading::NotLocked)));
+        assert_eq!(said(&look), (1, -37 * S, true));
+        look.look(&status(2, 9, None));
+        assert_eq!(said(&look), (2, -9, true));
+        // Once set by it, it would be compared with itself.
+        look.look(&status(2, 5 * S, None));
+        assert_eq!(said(&look), (2, -9, true));
+        // One that was right set it: the next is still compared.
+        look.look(&status(3, 37 * S, None));
+        assert_eq!(said(&look), (3, -37 * S, true));
+        // One that was wrong did: the next cannot be.
+        look.look(&status(4, -37 * S, None));
+        assert_eq!(said(&look), (4, 37 * S, false));
+        assert!(!FirstLook::new(false).kept);
+    }
 
     fn pulses(width: Option<(i64, i64)>, edge: Edge) -> PulseConfig {
         PulseConfig {

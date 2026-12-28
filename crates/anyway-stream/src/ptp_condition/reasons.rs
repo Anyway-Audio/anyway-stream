@@ -40,6 +40,28 @@ pub enum Field {
     Number(Option<f64>),
 }
 
+/// What this computer does while clocks are heard in another domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OurPart {
+    /// It listens for a clock to follow.
+    Listens,
+    /// It gives the time because it heard nobody in its own domain.
+    LeadsUnasked,
+    /// It was started to give the time.
+    LeadsAsAsked,
+}
+
+/// Why a clock that leads and sends time is not followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFollowed {
+    /// It says that 255 clocks or more stand between it and the source.
+    TooManySteps,
+    /// This computer ranks above it.
+    RanksBelow,
+    /// Not known here.
+    NotKnown,
+}
+
 /// Why a clock is not ready, or what to know though it is. More reasons will
 /// come; each keeps its [`Reason::code`].
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +70,13 @@ pub enum Field {
 pub enum Reason {
     InterfaceAway {
         interface: String,
+    },
+    NoLink {
+        interface: String,
+    },
+    CannotSend {
+        event: bool,
+        general: bool,
     },
     StampsGone,
     OwnIdentityUsed {
@@ -67,9 +96,18 @@ pub enum Reason {
         leader: ClockIdentity,
         seconds: u32,
     },
+    SyncNoFollowUp {
+        leader: ClockIdentity,
+    },
+    HeardNotFollowed {
+        clock: ClockIdentity,
+        why: NotFollowed,
+    },
     OtherDomain {
+        clock: ClockIdentity,
         heard: u8,
         domain: u8,
+        part: OurPart,
     },
     OnlyVersion1,
     OnlyEthernet,
@@ -93,6 +131,9 @@ pub enum Reason {
         seconds: u32,
     },
     DelayWayDiffersWeE2e,
+    DelayWayMayDiffer {
+        leader: String,
+    },
     DelayWayDiffersWeP2p,
     WayTooLong {
         leader: String,
@@ -103,6 +144,10 @@ pub enum Reason {
     },
     PeerUnanswered,
     DelayOld {
+        leader: String,
+        seconds: u32,
+    },
+    WayNotMeasuredSince {
         leader: String,
         seconds: u32,
     },
@@ -124,6 +169,11 @@ pub enum Reason {
     },
     StillListening {
         seconds: u32,
+    },
+    NotKnownWhy {
+        seconds: u32,
+        count: u64,
+        way: bool,
     },
     SharedClock,
     TimeScaleOwn,
@@ -147,6 +197,12 @@ pub enum Reason {
     UtcOffsetNotKnown,
     AccuracyNotSaid,
     TimeSettling,
+    TimeNotSettled {
+        seconds: u32,
+    },
+    DateNotChecked {
+        by_ns: i64,
+    },
     LeaderOff {
         by_ns: i64,
     },
@@ -185,18 +241,30 @@ fn short(value: f64) -> String {
     }
 }
 
+fn ports(event: bool, general: bool) -> &'static str {
+    match (event, general) {
+        (true, true) => "319 and 320",
+        (true, false) => "319",
+        _ => "320",
+    }
+}
+
 impl Reason {
     /// Its fixed code: what programs, metrics and alerts go by. It never
     /// changes.
     pub fn code(&self) -> &'static str {
         match self {
             Reason::InterfaceAway { .. } => "interface_away",
+            Reason::NoLink { .. } => "no_link",
+            Reason::CannotSend { .. } => "cannot_send",
             Reason::StampsGone => "stamps_gone",
             Reason::OwnIdentityUsed { .. } => "own_identity_used",
             Reason::NotAllowed { .. } => "not_allowed",
             Reason::SyncNoAnnounce { .. } => "sync_no_announce",
             Reason::AnnounceNoSync { .. } => "announce_no_sync",
             Reason::LeaderSilent { .. } => "leader_silent",
+            Reason::SyncNoFollowUp { .. } => "sync_no_follow_up",
+            Reason::HeardNotFollowed { .. } => "heard_not_followed",
             Reason::OtherDomain { .. } => "other_domain",
             Reason::OnlyVersion1 => "only_version_1",
             Reason::OnlyEthernet => "only_ethernet",
@@ -208,11 +276,13 @@ impl Reason {
             Reason::AskedWrongRate { .. } => "asked_wrong_rate",
             Reason::NoLeader { .. } => "no_leader",
             Reason::DelayWayDiffersWeE2e => "delay_way_differs_we_e2e",
+            Reason::DelayWayMayDiffer { .. } => "delay_way_may_differ",
             Reason::DelayWayDiffersWeP2p => "delay_way_differs_we_p2p",
             Reason::WayTooLong { .. } => "way_too_long",
             Reason::DelayUnanswered { .. } => "delay_unanswered",
             Reason::PeerUnanswered => "peer_unanswered",
             Reason::DelayOld { .. } => "delay_old",
+            Reason::WayNotMeasuredSince { .. } => "way_not_measured_since",
             Reason::LeaderCopied { .. } => "leader_copied",
             Reason::StepHeld { .. } => "step_held",
             Reason::LeaderMoves { .. } => "leader_moves",
@@ -220,6 +290,7 @@ impl Reason {
             Reason::Adjusting => "adjusting",
             Reason::Gathering { .. } => "gathering",
             Reason::StillListening { .. } => "still_listening",
+            Reason::NotKnownWhy { .. } => "not_known_why",
             Reason::SharedClock => "shared_clock",
             Reason::TimeScaleOwn => "time_scale_own",
             Reason::TimeNotVouched => "time_not_vouched",
@@ -231,6 +302,8 @@ impl Reason {
             Reason::UtcOffsetNotKnown => "utc_offset_not_known",
             Reason::AccuracyNotSaid => "accuracy_not_said",
             Reason::TimeSettling => "time_settling",
+            Reason::TimeNotSettled { .. } => "time_not_settled",
+            Reason::DateNotChecked { .. } => "date_not_checked",
             Reason::LeaderOff { .. } => "leader_off",
             Reason::TwoLeaders { .. } => "two_leaders",
             Reason::LeadsAlone => "leads_alone",
@@ -257,13 +330,20 @@ impl Reason {
             | Reason::Leader37 { .. }
             | Reason::Leader36 { .. }
             | Reason::UtcOffsetWrong { .. } => (Note, Stops),
+            // Exactly so far behind, and nobody knew the time: that is no
+            // chance.
+            Reason::DateNotChecked { by_ns } => match super::behind_by_the_leap_seconds(*by_ns) {
+                Some(_) => (Silent, Stops),
+                None => (Silent, Note),
+            },
             Reason::SharedClock
             | Reason::TimeScaleOwn
             | Reason::TimeNotVouched
             | Reason::StepRefused { .. }
             | Reason::UtcOffsetNotKnown
             | Reason::AccuracyNotSaid
-            | Reason::TimeSettling => (Silent, Stops),
+            | Reason::TimeSettling
+            | Reason::TimeNotSettled { .. } => (Silent, Stops),
             _ => (Stops, Stops),
         };
         match purpose {
@@ -295,6 +375,15 @@ impl Reason {
             Reason::InterfaceAway { interface } => {
                 format!("The network interface {interface} is not there.")
             }
+            Reason::NoLink { interface } => format!(
+                "The network interface {interface} has no link: the cable is out, or what is at \
+                 its other end is off."
+            ),
+            Reason::CannotSend { event, general } => format!(
+                "This computer cannot send its PTP messages: the system refuses them (UDP port \
+                 {}).",
+                ports(*event, *general)
+            ),
             Reason::StampsGone => "The network card stopped stamping, and this clock may use only \
                  the card's stamps. It takes no time from the leader."
                 .into(),
@@ -310,14 +399,53 @@ impl Reason {
             ),
             Reason::AnnounceNoSync { leader } => format!(
                 "The clock {leader} says that it leads, but its time messages (Sync) do not \
-                 arrive."
+                 arrive. They come by another UDP port, 319, than what it says of itself, 320."
+            ),
+            Reason::SyncNoFollowUp { leader } => format!(
+                "The time messages (Sync) of the clock {leader} arrive without the second one \
+                 (Follow_Up) that says the time."
+            ),
+            Reason::HeardNotFollowed {
+                clock,
+                why: NotFollowed::TooManySteps,
+            } => format!(
+                "The clock {clock} leads and cannot be followed: it says that 255 clocks or more \
+                 stand between it and the source of its time."
+            ),
+            Reason::HeardNotFollowed {
+                clock,
+                why: NotFollowed::RanksBelow,
+            } => format!(
+                "The clock {clock} leads. This computer does not follow it, as it ranks above it \
+                 itself."
+            ),
+            Reason::HeardNotFollowed {
+                clock,
+                why: NotFollowed::NotKnown,
+            } => format!(
+                "The clock {clock} leads and sends time, and this computer does not follow it. \
+                 Why is not known here."
             ),
             Reason::LeaderSilent { leader, seconds } => {
                 format!("Nothing has arrived from the leader {leader} for {seconds} s.")
             }
-            Reason::OtherDomain { heard, domain } => format!(
-                "PTP clocks are heard in domain {heard}, and this clock listens in domain \
-                 {domain}."
+            Reason::OtherDomain {
+                clock,
+                heard,
+                domain,
+                part: OurPart::Listens,
+            } => format!(
+                "The clock {clock} gives the time in domain {heard}. This computer listens in \
+                 domain {domain}, and hears nobody there."
+            ),
+            Reason::OtherDomain {
+                clock,
+                heard,
+                domain,
+                ..
+            } => format!(
+                "The clock {clock} gives the time in domain {heard}, and this computer gives it \
+                 in domain {domain}. Devices in the two domains do not run in step."
             ),
             Reason::OnlyVersion1 => "Only PTP version 1 is heard, which this clock cannot \
                  follow. Dante devices use it among themselves."
@@ -348,10 +476,15 @@ impl Reason {
                 format!("No PTP clock was heard in domain {domain} for {seconds} s.")
             }
             Reason::DelayWayDiffersWeE2e => "The two sides measure the way differently: the \
-                 network uses peer to peer, this clock asks the leader."
+                 leader uses peer to peer, this clock asks the leader."
                 .into(),
-            Reason::DelayWayDiffersWeP2p => "The two sides measure the way differently: this \
-                 clock uses peer to peer, the network asks the leader."
+            Reason::DelayWayMayDiffer { leader } => format!(
+                "The clock {leader} does not answer when asked how long the way takes. It may \
+                 measure that peer to peer, as another device here does."
+            ),
+            Reason::DelayWayDiffersWeP2p => "This clock measures the way peer to peer, and the \
+                 device at the other end of the cable does not answer. Others here ask the leader \
+                 instead (end to end)."
                 .into(),
             Reason::WayTooLong {
                 leader,
@@ -369,9 +502,19 @@ impl Reason {
             Reason::PeerUnanswered => "The device at the other end of this cable does not answer \
                  the peer to peer measurement."
                 .into(),
+            Reason::DelayOld { leader, seconds } if *seconds <= super::DELAY_KEPT_S => format!(
+                "How long the way to the leader {leader} takes was last measured {seconds} s ago. \
+                 That figure is still used, until it is {} s old.",
+                super::DELAY_KEPT_S
+            ),
             Reason::DelayOld { leader, seconds } => format!(
-                "The clock {leader} no longer answers when asked how long the way takes. The last \
-                 answer is {seconds} s old and still used."
+                "How long the way to the leader {leader} takes was last measured {seconds} s ago. \
+                 More than {} s is too old to rely on.",
+                super::DELAY_KEPT_S
+            ),
+            Reason::WayNotMeasuredSince { leader, seconds } => format!(
+                "The leader's time, or the way to the leader {leader}, changed {seconds} s ago, \
+                 and the way has not been measured since. The time given may be wrong."
             ),
             Reason::LeaderCopied { leader } => {
                 format!("Somebody else sends in the name of the leader {leader}.")
@@ -403,25 +546,36 @@ impl Reason {
             Reason::StillListening { seconds } => {
                 format!("Listening for other PTP clocks: {seconds} s so far.")
             }
+            Reason::NotKnownWhy {
+                seconds,
+                count,
+                way,
+            } => {
+                let way = if *way {
+                    "The way to the leader was measured."
+                } else {
+                    "The way to a leader was not measured."
+                };
+                format!(
+                    "Not ready after {seconds} s, and why is not known here. Time messages \
+                     measured: {count}. {way}"
+                )
+            }
             Reason::SharedClock => "Another program sets this computer's clock too.".into(),
             Reason::TimeScaleOwn => "The leader counts its own time, which has nothing to do with \
-                 the time of day. For audio that does not matter."
+                 the time of day."
                 .into(),
-            Reason::TimeNotVouched => "The leader does not say that its time is true. For audio \
-                 that does not matter."
-                .into(),
-            Reason::Leader1970 { year } => format!(
-                "The leader's clock stands in the year {year}. It was never set. For audio that \
-                 does not matter."
-            ),
+            Reason::TimeNotVouched => "The leader does not say that its time is true.".into(),
+            Reason::Leader1970 { year } => {
+                format!("The leader's clock stands in the year {year}. It was never set.")
+            }
             Reason::Leader37 { seconds } => format!(
                 "The leader's time is {seconds} s behind PTP time. It seems to send UTC, where \
-                 PTP counts without leap seconds. For audio that does not matter."
+                 PTP counts without leap seconds."
             ),
             Reason::Leader36 { seconds } => format!(
                 "The leader's time is {seconds} s behind PTP time, one second less than the usual \
-                 37 s. Why is not known; an old leap-second table is possible. For audio that \
-                 does not matter."
+                 37 s. Why is not known; an old leap-second table is possible."
             ),
             Reason::StepRefused { by_ns } => format!(
                 "The leader's time is {} away from the computer's clock. It was not taken over.",
@@ -437,6 +591,23 @@ impl Reason {
                  how right this computer's clock is, is not known."
                 .into(),
             Reason::TimeSettling => "This computer's clock is still being set.".into(),
+            Reason::TimeNotSettled { seconds } => format!(
+                "This computer's clock is still not set after {seconds} s. Why is not known here."
+            ),
+            Reason::DateNotChecked { by_ns } => {
+                let by = span(*by_ns);
+                match super::behind_by_the_leap_seconds(*by_ns) {
+                    Some(_) => format!(
+                        "The leader's date was not checked: this computer did not know the time \
+                         itself. The leader was {by} behind this computer's clock, just what a \
+                         leader is that sends UTC by mistake."
+                    ),
+                    None => format!(
+                        "The leader's date was not checked: this computer did not know the time \
+                         itself. Its clock was {by} off the leader's time, and was set by that."
+                    ),
+                }
+            }
             Reason::LeaderOff { by_ns } => format!(
                 "The leader and this computer differ by {}. Which one is right is not known.",
                 span(*by_ns)
@@ -479,6 +650,13 @@ impl Reason {
             Reason::InterfaceAway { .. } => "Plug in the cable or switch the interface on. The \
                  clock goes on by itself."
                 .into(),
+            Reason::NoLink { .. } => "Plug the cable in, or switch on what is at its other end. \
+                 The clock goes on by itself."
+                .into(),
+            Reason::CannotSend { .. } => "Let UDP ports 319 and 320 out at the firewall of this \
+                 computer. If they are open, look at its network settings: it needs a way to \
+                 224.0.1.129, or to the clock given by address."
+                .into(),
             Reason::StampsGone => "Wait: the card is set again by itself. If it stays so, start \
                  this clock with --ptp-hardware-timestamps auto."
                 .into(),
@@ -493,14 +671,50 @@ impl Reason {
                  of this computer. If it is open, look at that device and at the switch."
                 .into(),
             Reason::AnnounceNoSync { .. } => "Let UDP port 319 in at the firewall of this \
-                 computer. If it is open, look at that device and at the switch."
+                 computer. If it is open, look whether that device has an error, and whether the \
+                 switch between has a PTP function of its own: switch that off."
+                .into(),
+            Reason::SyncNoFollowUp { .. } => "Let UDP port 320 in at the firewall of this \
+                 computer. If it is open, the fault is in that device: start it again, or let \
+                 another one lead."
+                .into(),
+            Reason::HeardNotFollowed {
+                why: NotFollowed::TooManySteps,
+                ..
+            } => "Look at that device and at the clock it follows: clocks that follow each other \
+                 in a circle count up like this."
+                .into(),
+            Reason::HeardNotFollowed {
+                why: NotFollowed::RanksBelow,
+                ..
+            } => "To follow it, start this clock with --no-serve.".into(),
+            Reason::HeardNotFollowed { .. } => "Run sudo anyway doctor: it says what that clock \
+                 sends."
                 .into(),
             Reason::LeaderSilent { .. } => "Wait: if it stays away, another clock takes over. \
                  Look at that device and its cable."
                 .into(),
-            Reason::OtherDomain { heard, domain } => {
-                format!("Start it with --domain {heard}, or set the devices to domain {domain}.")
-            }
+            Reason::OtherDomain {
+                heard,
+                part: OurPart::LeadsAsAsked,
+                ..
+            } => format!(
+                "Nothing, if the two are meant to be apart. If not, start this clock with \
+                 --domain {heard}. Leave the devices as they are."
+            ),
+            Reason::OtherDomain {
+                heard,
+                part: OurPart::LeadsUnasked,
+                ..
+            } => format!(
+                "Start this clock again with --domain {heard}, and leave the devices as they \
+                 are. Only if this computer is meant to give the time to others in its own \
+                 domain, start it with --grandmaster instead."
+            ),
+            Reason::OtherDomain { heard, .. } => format!(
+                "Start this clock again with --domain {heard}, and leave the devices as they are: \
+                 changing those stops what runs now."
+            ),
             Reason::OnlyVersion1 => "Switch on AES67 mode in one Dante device. It then sends \
                  version 2 as well."
                 .into(),
@@ -532,8 +746,13 @@ impl Reason {
             Reason::DelayWayDiffersWeE2e => "Start this clock with --ptp-delay-mechanism p2p, or \
                  set the device to end to end (E2E)."
                 .into(),
-            Reason::DelayWayDiffersWeP2p => "Start this clock with --ptp-delay-mechanism e2e, or \
-                 set the device to peer to peer (P2P)."
+            Reason::DelayWayMayDiffer { .. } => "Look in the leader's settings for \"peer to \
+                 peer\" or \"P2P\". Only if that is on, start this clock with \
+                 --ptp-delay-mechanism p2p. If not, a firewall or a switch may hold back what this \
+                 computer sends to UDP port 319."
+                .into(),
+            Reason::DelayWayDiffersWeP2p => "If your devices are set to end to end (E2E), start \
+                 this clock with --ptp-delay-mechanism e2e."
                 .into(),
             Reason::WayTooLong { .. } => "Use a leader that is closer. Over Wi-Fi or a VPN, PTP \
                  does not work well enough."
@@ -545,8 +764,18 @@ impl Reason {
             Reason::PeerUnanswered => "Every switch on the way must support PTP peer to peer. If \
                  yours does not, use --ptp-delay-mechanism e2e."
                 .into(),
-            Reason::DelayOld { .. } => "Look at the network between here and that device. If the \
-                 way changed, the time is off by the change."
+            Reason::DelayOld { seconds, .. } if *seconds <= super::DELAY_KEPT_S => "Nothing at \
+                 once: the clock runs on, and is right as long as the way stays as it was. Do not \
+                 start it again, it would not lock. If this stays, look whether that device still \
+                 runs well, and at the firewall (UDP port 319)."
+                .into(),
+            Reason::DelayOld { .. } => "Look at that device, and let this computer send to UDP \
+                 port 319. Do not start this clock again: it would not lock. It is ready again by \
+                 itself once the way is measured."
+                .into(),
+            Reason::WayNotMeasuredSince { .. } => "Look at that device, and let this computer \
+                 send to UDP port 319. The clock is ready again by itself once the way is \
+                 measured."
                 .into(),
             Reason::LeaderCopied { .. } => "Find the second device with this identity: anyway \
                  doctor names the addresses. Until then the time may be wrong."
@@ -561,30 +790,52 @@ impl Reason {
             Reason::Adjusting => "Wait. It takes up to 10 s.".into(),
             Reason::Gathering { .. } => "Wait. It usually takes 2 to 10 s.".into(),
             Reason::StillListening { .. } => "Wait. It takes 6 s or a little more.".into(),
+            Reason::NotKnownWhy { .. } => "Run sudo anyway doctor and look at what it says of \
+                 ptp. If it finds nothing, start this clock again."
+                .into(),
             Reason::SharedClock => "Stop one of them.".into(),
-            Reason::TimeScaleOwn => "Let NTP keep the time of day.".into(),
-            Reason::TimeNotVouched => "Let NTP keep the time of day. Only if you know that the \
+            Reason::TimeScaleOwn => "For audio do nothing. Let NTP keep the time of day.".into(),
+            Reason::TimeNotVouched => {
+                "For audio do nothing. Let NTP keep the time of day. Only if you know that the \
                  leader is right, start ptp sys with --untraceable."
-                .into(),
-            Reason::Leader1970 { .. } => "Give the leader a time source (GNSS or NTP), or let NTP \
-                 keep the time of day here."
-                .into(),
-            Reason::Leader37 { .. } => {
-                "Correct the time scale at the leader (TAI, not UTC).".into()
+                    .into()
             }
-            Reason::Leader36 { .. } => {
-                "Update the leader and check its UTC offset. It should be 37 s.".into()
-            }
+            Reason::Leader1970 { .. } => "For audio do nothing: all devices follow the same \
+                 clock. Only if you need the time of day from it, give the leader a time source \
+                 (GNSS or NTP)."
+                .into(),
+            Reason::Leader37 { .. } => "For audio do nothing: all devices follow the same clock. \
+                 Only if you need the time of day from it, set the leader to send PTP's own time \
+                 (TAI) and not UTC."
+                .into(),
+            Reason::Leader36 { .. } => "For audio do nothing: all devices follow the same clock. \
+                 Only if you need the time of day from it, update the leader and check its UTC \
+                 offset: it should be 37 s."
+                .into(),
             Reason::StepRefused { .. } => "If the leader is right, start this program again. If \
                  not, look at the leader."
                 .into(),
-            Reason::UtcOffsetWrong { .. } => "Correct the UTC offset at the leader.".into(),
+            Reason::UtcOffsetWrong { .. } => "For audio do nothing. Only if you need the time of \
+                 day from it, correct the UTC offset at the leader."
+                .into(),
             Reason::UtcOffsetNotKnown => {
                 "Install the leap-second file (package tzdata), or give --utc-offset 37.".into()
             }
             Reason::AccuracyNotSaid => "Look at the leader's settings for its accuracy.".into(),
-            Reason::TimeSettling => "Wait. It usually takes less than a minute.".into(),
-            Reason::LeaderOff { .. } => "Compare both with a third clock.".into(),
+            Reason::TimeSettling => "Wait. It can take some minutes.".into(),
+            Reason::TimeNotSettled { .. } => "Look at the lines of ptp sys itself: state and \
+                 offset_ns. If the offset does not get smaller, start it again."
+                .into(),
+            Reason::DateNotChecked { by_ns } => match super::behind_by_the_leap_seconds(*by_ns) {
+                Some(_) => "Compare this computer's clock with a watch. If it is wrong by \
+                                that, set the leader to send PTP's own time (TAI) and not UTC. If \
+                                it is right, start ptp sys again."
+                    .into(),
+                None => "Compare this computer's clock with a watch once.".into(),
+            },
+            Reason::LeaderOff { .. } => {
+                "For audio do nothing. For the time of day, compare both with a third clock.".into()
+            }
             Reason::TwoLeaders { .. } => "They do not hear each other. Look for a firewall, a \
                  VLAN or a switch between them. Until then devices may follow different clocks."
                 .into(),
@@ -609,10 +860,16 @@ impl Reason {
         let text = |value: &dyn std::fmt::Display| Field::Text(value.to_string());
         let seconds = |ns: i64| number(ns as f64 / 1e9);
         match self {
-            Reason::InterfaceAway { interface } => vec![("interface", text(interface))],
+            Reason::InterfaceAway { interface } | Reason::NoLink { interface } => {
+                vec![("interface", text(interface))]
+            }
+            Reason::CannotSend { event, general } => {
+                vec![("ports", text(&ports(*event, *general)))]
+            }
             Reason::OwnIdentityUsed { identity } => vec![("identity", text(identity))],
             Reason::NotAllowed { leader }
             | Reason::AnnounceNoSync { leader }
+            | Reason::SyncNoFollowUp { leader }
             | Reason::LeaderCopied { leader } => vec![("leader", text(leader))],
             Reason::LeaderSilent { leader, seconds } => vec![
                 ("leader", text(leader)),
@@ -622,7 +879,14 @@ impl Reason {
                 ("clock", text(clock)),
                 ("seconds", number((*seconds).into())),
             ],
-            Reason::OtherDomain { heard, domain } => vec![
+            Reason::HeardNotFollowed { clock, .. } => vec![("clock", text(clock))],
+            Reason::OtherDomain {
+                clock,
+                heard,
+                domain,
+                ..
+            } => vec![
+                ("clock", text(clock)),
                 ("heard", number((*heard).into())),
                 ("domain", number((*domain).into())),
             ],
@@ -640,20 +904,30 @@ impl Reason {
             Reason::WayTooLong { leader, ms } => {
                 vec![("leader", text(leader)), ("ms", Field::Number(*ms))]
             }
-            Reason::DelayUnanswered { leader } => vec![("leader", text(leader))],
-            Reason::DelayOld { leader, seconds } => vec![
+            Reason::DelayUnanswered { leader } | Reason::DelayWayMayDiffer { leader } => {
+                vec![("leader", text(leader))]
+            }
+            Reason::DelayOld { leader, seconds }
+            | Reason::WayNotMeasuredSince { leader, seconds } => vec![
                 ("leader", text(leader)),
                 ("seconds", number((*seconds).into())),
             ],
             Reason::StepHeld { by_ns }
             | Reason::StepRefused { by_ns }
+            | Reason::DateNotChecked { by_ns }
             | Reason::LeaderOff { by_ns } => vec![("seconds", seconds(*by_ns))],
             Reason::LeaderMoves { off_ns } => {
                 vec![("us", Field::Number(off_ns.map(|ns| ns as f64 / 1e3)))]
             }
             Reason::Noisy { ms } => vec![("ms", number(*ms))],
             Reason::Gathering { count } => vec![("count", number(*count as f64))],
-            Reason::StillListening { seconds } => vec![("seconds", number((*seconds).into()))],
+            Reason::StillListening { seconds } | Reason::TimeNotSettled { seconds } => {
+                vec![("seconds", number((*seconds).into()))]
+            }
+            Reason::NotKnownWhy { seconds, count, .. } => vec![
+                ("seconds", number((*seconds).into())),
+                ("count", number(*count as f64)),
+            ],
             Reason::Leader1970 { year } => vec![("year", number(*year as f64))],
             Reason::Leader37 { seconds } | Reason::Leader36 { seconds } => {
                 vec![("seconds", number(*seconds as f64))]
@@ -690,6 +964,17 @@ impl Reason {
             Reason::InterfaceAway {
                 interface: "eth0 (192.0.2.10)".into(),
             },
+            Reason::NoLink {
+                interface: "eth0 (192.0.2.10)".into(),
+            },
+            Reason::CannotSend {
+                event: true,
+                general: true,
+            },
+            Reason::CannotSend {
+                event: true,
+                general: false,
+            },
             Reason::StampsGone,
             Reason::OwnIdentityUsed { identity: clock },
             Reason::NotAllowed { leader: clock },
@@ -699,9 +984,36 @@ impl Reason {
                 leader: clock,
                 seconds: 3,
             },
+            Reason::SyncNoFollowUp { leader: clock },
+            Reason::HeardNotFollowed {
+                clock,
+                why: NotFollowed::TooManySteps,
+            },
+            Reason::HeardNotFollowed {
+                clock,
+                why: NotFollowed::RanksBelow,
+            },
+            Reason::HeardNotFollowed {
+                clock,
+                why: NotFollowed::NotKnown,
+            },
             Reason::OtherDomain {
+                clock,
                 heard: 1,
                 domain: 0,
+                part: OurPart::Listens,
+            },
+            Reason::OtherDomain {
+                clock,
+                heard: 1,
+                domain: 0,
+                part: OurPart::LeadsUnasked,
+            },
+            Reason::OtherDomain {
+                clock,
+                heard: 1,
+                domain: 0,
+                part: OurPart::LeadsAsAsked,
             },
             Reason::OnlyVersion1,
             Reason::OnlyEthernet,
@@ -719,6 +1031,9 @@ impl Reason {
                 seconds: 9,
             },
             Reason::DelayWayDiffersWeE2e,
+            Reason::DelayWayMayDiffer {
+                leader: leader.clone(),
+            },
             Reason::DelayWayDiffersWeP2p,
             Reason::WayTooLong {
                 leader: leader.clone(),
@@ -733,9 +1048,14 @@ impl Reason {
             },
             Reason::PeerUnanswered,
             Reason::DelayOld {
-                leader,
+                leader: leader.clone(),
                 seconds: 40,
             },
+            Reason::DelayOld {
+                leader: leader.clone(),
+                seconds: 140,
+            },
+            Reason::WayNotMeasuredSince { leader, seconds: 9 },
             Reason::LeaderCopied { leader: clock },
             Reason::StepHeld {
                 by_ns: 5_000_000_000,
@@ -748,6 +1068,16 @@ impl Reason {
             Reason::Adjusting,
             Reason::Gathering { count: 3 },
             Reason::StillListening { seconds: 2 },
+            Reason::NotKnownWhy {
+                seconds: 20,
+                count: 160,
+                way: true,
+            },
+            Reason::NotKnownWhy {
+                seconds: 20,
+                count: 0,
+                way: false,
+            },
             Reason::SharedClock,
             Reason::TimeScaleOwn,
             Reason::TimeNotVouched,
@@ -761,6 +1091,13 @@ impl Reason {
             Reason::UtcOffsetNotKnown,
             Reason::AccuracyNotSaid,
             Reason::TimeSettling,
+            Reason::TimeNotSettled { seconds: 400 },
+            Reason::DateNotChecked {
+                by_ns: -5_000_000_000,
+            },
+            Reason::DateNotChecked {
+                by_ns: -37_100_000_000,
+            },
             Reason::LeaderOff {
                 by_ns: -5_000_000_000,
             },

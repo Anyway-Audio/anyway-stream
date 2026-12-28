@@ -11,7 +11,7 @@
 
 use std::sync::{Mutex, TryLockError};
 
-use crate::proto::ptp::{Announce, ClockIdentity, Header, Message, PortIdentity};
+use crate::proto::ptp::{Announce, ClockIdentity, Header, Message, PortIdentity, FLAG_TWO_STEP};
 
 const S: i64 = 1_000_000_000;
 /// Clocks kept at once.
@@ -37,6 +37,9 @@ pub(crate) struct Beside {
     pub(crate) syncs: u32,
     first_sync_ns: i64,
     last_sync_ns: i64,
+    /// Since when its Syncs have said that the time follows in a second
+    /// message (Follow_Up), and none of those came.
+    without_follow_up_ns: Option<i64>,
 }
 
 impl Beside {
@@ -53,6 +56,7 @@ impl Beside {
             syncs: 0,
             first_sync_ns: 0,
             last_sync_ns: 0,
+            without_follow_up_ns: None,
         }
     }
 
@@ -93,6 +97,22 @@ impl Beside {
     pub(crate) fn unsynced_ns(&self, now_ns: i64) -> i64 {
         let synced = (self.syncs > 0).then_some(self.last_sync_ns);
         now_ns - synced.unwrap_or(i64::MIN).max(self.first_announce_ns)
+    }
+
+    /// For how long its Syncs have come without the Follow_Up they promise.
+    pub(crate) fn no_follow_up_for_ns(&self, now_ns: i64) -> i64 {
+        let since = self.without_follow_up_ns.filter(|_| self.sending(now_ns));
+        since.map_or(0, |since| now_ns - since)
+    }
+
+    /// How many clocks it says there are between it and the source.
+    pub(crate) fn steps_removed(&self) -> u16 {
+        self.steps_removed
+    }
+
+    /// The grandmaster it named last.
+    pub(crate) fn grandmaster(&self) -> ClockIdentity {
+        self.grandmaster
     }
 
     /// Whether it names itself as the grandmaster.
@@ -144,6 +164,17 @@ impl HeardBeside {
         let announce: Option<&Announce> = match message {
             Message::Announce(announce) => Some(announce),
             Message::Sync { .. } => None,
+            Message::FollowUp { .. } => {
+                self.attempt(|table| {
+                    let of = |held: &&mut Beside| {
+                        held.port == header.source && held.domain == header.domain
+                    };
+                    if let Some(place) = table.places.iter_mut().flatten().find(of) {
+                        place.without_follow_up_ns = None;
+                    }
+                });
+                return;
+            }
             _ => return,
         };
         let now_ns = now();
@@ -170,6 +201,11 @@ impl HeardBeside {
                     }
                     place.syncs = place.syncs.saturating_add(1);
                     place.last_sync_ns = now_ns;
+                    if header.flags & FLAG_TWO_STEP == 0 {
+                        place.without_follow_up_ns = None;
+                    } else if place.syncs == 1 || place.without_follow_up_ns.is_none() {
+                        place.without_follow_up_ns = Some(now_ns);
+                    }
                 }
             }
         });
@@ -247,7 +283,17 @@ pub(super) mod tests {
     }
 
     pub(crate) fn announce(heard: &HeardBeside, last: u8, domain: u8, at_ns: i64) {
-        let message = Message::Announce(saying(last));
+        announce_as(heard, last, domain, at_ns, saying(last));
+    }
+
+    pub(crate) fn announce_as(
+        heard: &HeardBeside,
+        last: u8,
+        domain: u8,
+        at_ns: i64,
+        saying: Announce,
+    ) {
+        let message = Message::Announce(saying);
         let header = header(crate::proto::ptp::ANNOUNCE, last, domain);
         heard.hear(&header, &message, || at_ns);
     }
@@ -273,6 +319,13 @@ pub(super) mod tests {
         heard.hear(&header, &Message::Sync { origin_ns: 0 }, || at_ns);
     }
 
+    /// A Sync that promises a Follow_Up.
+    pub(crate) fn two_step_sync(heard: &HeardBeside, last: u8, domain: u8, at_ns: i64) {
+        let mut header = header(crate::proto::ptp::SYNC, last, domain);
+        header.flags = FLAG_TWO_STEP;
+        heard.hear(&header, &Message::Sync { origin_ns: 0 }, || at_ns);
+    }
+
     #[test]
     fn clocks_are_kept_by_domain_with_what_they_send() {
         let heard = HeardBeside::default();
@@ -291,6 +344,39 @@ pub(super) mod tests {
         assert!(!first.announcing(30 * S));
         announce(&heard, 1, 0, 30 * S);
         assert_eq!(heard.around().clocks[0].announces, 1);
+    }
+
+    #[test]
+    fn a_sync_without_the_second_message_it_promises_is_noticed() {
+        let heard = HeardBeside::default();
+        let say = |kind, message: Message, at_ns| {
+            let mut header = header(kind, 1, 0);
+            header.flags = if kind == crate::proto::ptp::SYNC {
+                FLAG_TWO_STEP
+            } else {
+                0
+            };
+            heard.hear(&header, &message, || at_ns);
+        };
+        let missing = |at_ns| heard.around().clocks[0].no_follow_up_for_ns(at_ns);
+        for second in 0..8 {
+            say(
+                crate::proto::ptp::SYNC,
+                Message::Sync { origin_ns: 0 },
+                second * S,
+            );
+        }
+        assert_eq!(missing(7 * S), 7 * S);
+        let follow_up = Message::FollowUp {
+            precise_origin_ns: 0,
+        };
+        say(crate::proto::ptp::FOLLOW_UP, follow_up, 7 * S);
+        assert_eq!(missing(8 * S), 0);
+        // One step: nothing is promised.
+        for second in 8..16 {
+            sync(&heard, 1, 0, second * S);
+        }
+        assert_eq!(missing(16 * S), 0);
     }
 
     #[test]

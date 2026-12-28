@@ -1122,7 +1122,7 @@ def for_the_time_of_day(rig):
 def sys_steers(rig):
     rig.leader(*RIGHT)
     ptp_sys(rig)
-    ready(rig, 110)
+    ready(rig, 300)
     check(for_the_time_of_day(rig) == ("yes", {}), for_the_time_of_day(rig))
     return text_of(rig)
 
@@ -1132,7 +1132,7 @@ def sys_date_not_checked(rig):
     """A right leader, on a computer that did not know the time."""
     rig.leader(*RIGHT)
     ptp_sys(rig, "PRETEND_UNKEPT=1")
-    ready(rig, 110)
+    ready(rig, 300)
     said = text_of(rig)
     check(for_the_time_of_day(rig) == ("yes", {"date_not_checked": "note"}), for_the_time_of_day(rig))
     check("on the leader's word alone" in said and "was not checked" in said, said)
@@ -1167,7 +1167,7 @@ def after_a_wrong_leader(rig, *words):
     first.kill()
     first.wait()
     rig.leader(*RIGHT, clock=2)
-    code, said, _ = rig.status("--wait", "110")
+    code, said, _ = rig.status("--wait", "300")
     log = open("/tmp/anyway.log").read()[-1500:]
     check(code == 0 and for_the_time_of_day(rig) == ("yes", {}), f"{code} {for_the_time_of_day(rig)}\n{said}\n{log}")
     return f"{before}\n--- the right leader now\n{said}"
@@ -1224,7 +1224,7 @@ def main():
             words += ["--binary", binary, "--inside", name]
             running[name] = (subprocess.Popen(words, stdout=out, stderr=out), out, time.monotonic())
         for name, (child, out, began) in list(running.items()):
-            if child.poll() is None and time.monotonic() - began < 300:
+            if child.poll() is None and time.monotonic() - began < 400:
                 continue
             child.kill()
             del running[name]

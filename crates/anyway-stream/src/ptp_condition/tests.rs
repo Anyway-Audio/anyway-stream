@@ -59,6 +59,8 @@ fn locked() -> Facts {
         status,
         unicast: None,
         away: false,
+        link_up: Some(true),
+        unsent: [0; 2],
         asked_to_lead: false,
         lock: Lock::Locked,
         off_ns: None,
@@ -69,7 +71,7 @@ fn locked() -> Facts {
         card_fell_back: false,
         card_fails: false,
         around: Around::default(),
-        peers_heard: false,
+        peers_heard: PeersHeard::None,
         ethernet: EthernetHeard::default(),
         ethernet_look: EthernetLook::NotLooked,
         leaders_time_ns: Some(NOW_PTP),
@@ -125,7 +127,11 @@ fn steering() -> Facts {
         }),
         utc_offset: UtcOffset::given(37),
         offset_ns: Some(200),
-        at_start_ns: Some(1_000),
+        at_start: Some(AtStart {
+            grandmaster: port(1).clock,
+            by_ns: 1_000,
+            kept: true,
+        }),
     });
     facts
 }
@@ -212,6 +218,14 @@ fn cases() -> Vec<(&'static str, Condition)> {
         after(&with(alone(), &|f| f.away = true), 1),
     );
     case(
+        "no_link",
+        after(&with(leading(), &|f| f.link_up = Some(false)), 3),
+    );
+    let unsent = |facts: Facts, unsent| after(&with(facts, &|f| f.unsent = unsent), 3);
+    case("cannot_send", unsent(leading(), [UNSENT, 0]));
+    case("cannot_send", unsent(leading(), [0, UNSENT]));
+    case("cannot_send", unsent(locking(), [UNSENT, 0]));
+    case(
         "stamps_gone",
         after(&with(locking(), &|f| f.card_fails = true), 1),
     );
@@ -246,6 +260,19 @@ fn cases() -> Vec<(&'static str, Condition)> {
     case("sync_no_announce", heard(&alone(), 8, only_syncs));
     let only_announces = |b: &HeardBeside, at| announce(b, 1, DOMAIN, at);
     case("announce_no_sync", heard(&alone(), 8, only_announces));
+    let far = |b: &HeardBeside, at| {
+        let mut saying = super::beside::tests::saying(1);
+        saying.steps_removed = 255;
+        super::beside::tests::announce_as(b, 1, DOMAIN, at, saying);
+        sync(b, 1, DOMAIN, at);
+    };
+    case("heard_not_followed", heard(&alone(), 20, far));
+    let half = |b: &HeardBeside, at| {
+        announce(b, 1, DOMAIN, at);
+        super::beside::tests::two_step_sync(b, 1, DOMAIN, at);
+    };
+    case("sync_no_follow_up", heard(&alone(), 10, half));
+    case("sync_no_follow_up", heard(&locking(), 10, half));
     let elsewhere = |b: &HeardBeside, at| {
         announce(b, 1, DOMAIN + 1, at);
         sync(b, 1, DOMAIN + 1, at);
@@ -288,8 +315,13 @@ fn cases() -> Vec<(&'static str, Condition)> {
     case("delay_unanswered", unanswered(&locking(), 5, &|_| {}));
     case(
         "delay_way_differs_we_e2e",
-        unanswered(&locking(), 5, &|f| f.peers_heard = true),
+        unanswered(&locking(), 5, &|f| f.peers_heard = PeersHeard::Leader),
     );
+    case(
+        "delay_way_may_differ",
+        unanswered(&locking(), 5, &|f| f.peers_heard = PeersHeard::Neighbour),
+    );
+    case("not_known_why", after(&locking(), 20));
     case("delay_old", unanswered(&locked(), 5, &|_| {}));
     case("delay_old", unanswered(&locked(), 140, &|_| {}));
     let peer = |change: fn(&mut ClockStatus, u64)| {
@@ -434,6 +466,19 @@ fn cases() -> Vec<(&'static str, Condition)> {
         "time_settling",
         sys(|s| s.kernel = Some(KernelSync::Unsynchronised)),
     );
+    let mut unset = steering();
+    unset.sys.as_mut().unwrap().kernel = Some(KernelSync::Unsynchronised);
+    case("time_not_settled", after(&unset, 310));
+    case("date_not_checked", after(&not_kept(5 * S), 5));
+    case("date_not_checked", after(&not_kept(-37 * S), 5));
+    // The way changed by 8 ms, and it was not measured since.
+    case(
+        "way_not_measured_since",
+        run(&locked(), &mut Memory::default(), 12, |now, look| {
+            now.delay_age_ns = Some(look as i64 * S / 4);
+            now.status.generation = u64::from(look > 8);
+        }),
+    );
 
     let asked = |change: UnicastState| {
         let mut facts = alone();
@@ -506,6 +551,141 @@ fn an_old_delay_is_a_note_until_it_is_too_old() {
     assert_eq!(old, [Ready::Yes, Ready::No]);
 }
 
+/// `ptp sys` on a computer that did not know the time, with a leader that was
+/// `by_ns` away from it.
+fn not_kept(by_ns: i64) -> Facts {
+    let mut facts = steering();
+    facts.difference = None;
+    facts.sys.as_mut().unwrap().at_start = Some(AtStart {
+        grandmaster: port(1).clock,
+        by_ns,
+        kept: false,
+    });
+    facts
+}
+
+#[test]
+fn a_date_that_was_not_checked_is_said() {
+    let condition = after(&not_kept(5 * S), 5);
+    assert_eq!(condition.time_of_day, Ready::Yes);
+    assert_eq!(
+        codes(&condition, Purpose::TimeOfDay, Level::Note),
+        ["date_not_checked"]
+    );
+    // Just as far behind as a leader that sends UTC: no plain yes.
+    let condition = after(&not_kept(-37 * S), 5);
+    assert_eq!(condition.time_of_day, Ready::No);
+    assert_eq!(condition.audio, Ready::Yes);
+}
+
+/// What was measured of one leader is not said of the next.
+#[test]
+fn the_leader_before_is_not_compared_for_this_one() {
+    let mut facts = steering();
+    let sys = facts.sys.as_mut().unwrap();
+    sys.at_start.as_mut().unwrap().by_ns = -37 * S;
+    let of = |facts: &Facts| difference(facts, facts.sys.as_ref());
+    assert_eq!(of(&facts), Some((-37 * S, Compared::AtStart)));
+    facts.status.follower.grandmaster = Some(port(2).clock);
+    assert_eq!(of(&facts), None);
+}
+
+/// Requests that never leave are not counted as unanswered: the age of the
+/// measurement decides, whatever was counted.
+#[test]
+fn an_old_delay_stops_though_nothing_was_counted_as_missing() {
+    let at_age = |unsent: u32, seconds: i64| {
+        run(&locked(), &mut Memory::default(), seconds, |now, look| {
+            now.delay_age_ns = Some(look as i64 * S / 4);
+            now.unsent = [unsent, 0];
+        })
+    };
+    let old = at_age(0, 60);
+    assert_eq!((old.audio, notes(&old)), (Ready::Yes, vec![]));
+    let old = at_age(0, 100);
+    assert_eq!((old.audio, notes(&old)), (Ready::Yes, vec!["delay_old"]));
+    let old = at_age(0, 130);
+    assert_eq!((old.audio, stops(&old)), (Ready::No, vec!["delay_old"]));
+    let old = at_age(9, 20);
+    assert_eq!(old.audio, Ready::Yes);
+    assert_eq!(notes(&old), ["cannot_send", "delay_old"]);
+    let old = at_age(9, 130);
+    assert_eq!(old.audio, Ready::No);
+    assert_eq!(stops(&old), ["cannot_send", "delay_old"]);
+}
+
+/// After a change of the time or of the way the clock is ready again only
+/// with a measurement of the way that is newer.
+#[test]
+fn a_way_measured_before_it_changed_is_not_ready() {
+    let mut unready = 0;
+    let measured_at = 48;
+    let last = run(&locked(), &mut Memory::default(), 20, |now, look| {
+        let since = if look < measured_at { 0 } else { measured_at };
+        now.delay_age_ns = Some((look - since) as i64 * S / 4);
+        now.lock = if (20..24).contains(&look) {
+            Lock::None
+        } else {
+            Lock::Locked
+        };
+    });
+    assert_eq!(last.audio, Ready::Yes);
+    let mut memory = Memory::default();
+    for look in 0..64 {
+        let mut now = locked();
+        now.now_ns += look * S / 4;
+        now.status.follower.sync_count += 2 * look as u64;
+        now.status.leader_syncs += 2 * look as u64;
+        now.delay_age_ns = Some(look * S / 4);
+        now.status.generation = u64::from(look >= 20);
+        unready += u32::from(look > 20 && judge(&now, &mut memory).audio == Ready::Yes);
+        judge(&now, &mut memory);
+    }
+    assert_eq!(unready, 0);
+}
+
+/// By the interval the Syncs come at, and not by what the leader states.
+#[test]
+fn syncs_that_stop_are_noticed_whatever_interval_is_stated() {
+    for (stated, late_s) in [(-3, 3), (127, 3), (1, 3), (0, 3)] {
+        let mut memory = Memory::default();
+        let mut stopped = None;
+        for look in 0..120 {
+            let mut now = locked();
+            now.now_ns += look * S / 4;
+            now.delay_age_ns = Some(0);
+            now.status.leader_sync_log_interval = Some(stated);
+            let came = 2 * look.min(60) as u64;
+            now.status.follower.sync_count += came;
+            now.status.leader_syncs += came;
+            now.status.leader_announces += look as u64 / 4;
+            let ready = judge(&now, &mut memory).audio == Ready::Yes;
+            assert!(ready || !(20..=60).contains(&look), "{stated}: {look}");
+            if !ready && look > 60 {
+                stopped.get_or_insert(look - 60);
+            }
+        }
+        assert!(stopped.unwrap() <= 4 * late_s, "{stated}: {stopped:?}");
+    }
+}
+
+/// "Wait" is said for a while, and then that it is not known why.
+#[test]
+fn wait_is_not_said_for_ever() {
+    assert_eq!(stops(&after(&locking(), 14)), ["gathering"]);
+    assert_eq!(stops(&after(&locking(), 16)), ["not_known_why"]);
+    // With a Sync every 2 s it takes longer.
+    let slow = |seconds| {
+        run(&locking(), &mut Memory::default(), seconds, |now, look| {
+            now.status.leader_sync_log_interval = Some(1);
+            now.status.leader_syncs = 100 + look / 8;
+            now.status.follower.sync_count = 100 + look / 8;
+        })
+    };
+    assert_eq!(stops(&slow(30)), ["gathering"]);
+    assert_eq!(stops(&slow(42)), ["not_known_why"]);
+}
+
 #[test]
 fn a_wrong_date_stops_the_time_of_day_and_not_the_audio() {
     let mut facts = steering();
@@ -561,6 +741,9 @@ fn it_never_says_more_than_the_clock_does() {
                 0
             }];
             facts.away = one(random(40));
+            facts.link_up = [Some(true), None, Some(false)][if one(random(30)) { 2 } else { 0 }];
+            facts.unsent = [if one(random(30)) { 5 } else { 0 }; 2];
+            facts.delay_age_ns = Some(random(140) as i64 * S * random(2) as i64);
             facts.slewing = one(random(20));
             facts.card_fails = one(random(40));
             facts.status.step_held = one(random(40)).then_some(S);
@@ -584,6 +767,12 @@ fn it_never_says_more_than_the_clock_does() {
                         ready += 1;
                         assert!(!stops, "{condition:?}");
                         assert!([State::Locked, State::Leading].contains(&condition.state));
+                        assert!(facts.link_up != Some(false));
+                        if condition.state == State::Leading {
+                            assert!(facts.unsent == [0; 2]);
+                        } else {
+                            assert!(facts.delay_age_ns < Some(129 * S));
+                        }
                     }
                     Ready::No => assert!(stops, "{condition:?}"),
                     Ready::NotSetHere => {}

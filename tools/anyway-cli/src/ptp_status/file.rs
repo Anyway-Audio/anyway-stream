@@ -101,6 +101,9 @@ pub(super) struct Written {
     /// When the process began, as the system counts it, where it says.
     #[serde(default)]
     pub(super) process_began: Option<u64>,
+    /// Where its number counts: a container has numbers of its own.
+    #[serde(default)]
+    pub(super) process_space: Option<String>,
     #[serde(default)]
     pub(super) boot: Option<String>,
     pub(super) written_ns: i64,
@@ -208,6 +211,7 @@ impl Written {
         Written {
             pid: id,
             process_began: process_began(id),
+            process_space: process_space(),
             boot: boot(),
             written_ns: condition.at_ns,
             program: program.into(),
@@ -365,18 +369,37 @@ pub(super) fn boot() -> Option<String> {
 /// When process `pid` began (Linux): two processes with one number, one
 /// after the other, are told apart by it.
 pub(super) fn process_began(pid: u32) -> Option<u64> {
+    process(pid).map(|(_, began)| began)
+}
+
+/// The numbering of processes this one is in (Linux).
+pub(super) fn process_space() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let link = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    Some(link.to_string_lossy().into_owned())
+}
+
+/// The state of process `pid`, as one letter, and when it began (Linux).
+fn process(pid: u32) -> Option<(char, u64)> {
     if !cfg!(target_os = "linux") {
         return None;
     }
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The name in parentheses may hold anything; the rest is numbers.
     let (_, rest) = stat.rsplit_once(')')?;
-    rest.split_whitespace().nth(19)?.parse().ok()
+    let state = rest.trim_start().chars().next()?;
+    let began = rest.split_whitespace().nth(19)?.parse().ok()?;
+    Some((state, began))
 }
 
-/// Whether the process that wrote `written` is there; `None` where the
-/// system does not say.
+/// Whether the process that wrote `written` is there; `None` where that is not
+/// to be told: the system does not say, or its number counts elsewhere.
 fn runs(written: &Written) -> Option<bool> {
+    if written.process_space != process_space() {
+        return None;
+    }
     #[cfg(unix)]
     {
         let pid = libc::pid_t::try_from(written.pid).ok().filter(|p| *p > 0);
@@ -386,8 +409,10 @@ fn runs(written: &Written) -> Option<bool> {
         // SAFETY: signal 0 asks only whether the process is there.
         let there = unsafe { libc::kill(pid, 0) } == 0
             || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        let same = match (written.process_began, process_began(written.pid)) {
-            (Some(then), Some(now)) => then == now,
+        let same = match (written.process_began, process(written.pid)) {
+            // Dead, and nobody has asked after it yet.
+            (_, Some(('Z' | 'X', _))) => false,
+            (Some(then), Some((_, now))) => then == now,
             _ => true,
         };
         Some(there && same)
@@ -497,6 +522,7 @@ fn trusted(_folder: &Path) -> io::Result<()> {
 /// A clock's side: writes its file, and removes it at the end.
 #[derive(Debug)]
 pub(super) struct Writer {
+    folder: PathBuf,
     path: PathBuf,
     /// Whether everybody may read it: Unix only, by the file's mode.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -504,14 +530,29 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    /// Where this clock writes, or why it cannot.
+    /// Where this clock writes. Whether it can, each [`Writer::write`] says.
     pub(super) fn new() -> io::Result<Writer> {
         let (folder, everybody) = writes_to()
             .ok_or_else(|| io::Error::other("no folder of this user's own in memory"))?;
-        Writer::in_folder(&folder, everybody)
+        let writer = Writer::in_folder(&folder, everybody);
+        if writer.make_folder().is_ok() {
+            sweep(&folder);
+        }
+        Ok(writer)
     }
 
-    pub(super) fn in_folder(folder: &Path, everybody: bool) -> io::Result<Writer> {
+    pub(super) fn in_folder(folder: &Path, everybody: bool) -> Writer {
+        Writer {
+            folder: folder.to_path_buf(),
+            // Two clocks in one process have a file each.
+            path: folder.join(format!("ptp-{}-{}.toml", std::process::id(), number())),
+            everybody,
+        }
+    }
+
+    /// Makes the folder if it is not there, or says why it is not one to use.
+    pub(super) fn make_folder(&self) -> io::Result<()> {
+        let (folder, everybody) = (&self.folder, self.everybody);
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -526,17 +567,14 @@ impl Writer {
                     format!("{}: {error}", folder.display()),
                 ))
             }
-            _ => trusted(folder)?,
+            _ => trusted(folder),
         }
-        sweep(folder);
-        Ok(Writer {
-            // Two clocks in one process have a file each.
-            path: folder.join(format!("ptp-{}-{}.toml", std::process::id(), number())),
-            everybody,
-        })
     }
 
+    /// The folder is looked at each time: somebody may have removed it, as
+    /// systemd does with the one of a service that stops.
     pub(super) fn write(&self, written: &Written) -> io::Result<()> {
+        self.make_folder()?;
         let text = toml::to_string(written).map_err(io::Error::other)?;
         let beside = self.path.with_extension("new");
         let mut options = std::fs::OpenOptions::new();
@@ -627,7 +665,9 @@ fn owner(folder: &Path) -> Result<u32, ()> {
     let found = std::fs::symlink_metadata(folder).map_err(|_| ())?;
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
-    let ours = [0, me].contains(&found.uid()) || folder == roots_folder();
+    let roots = roots_folder();
+    let in_roots = folder == roots || folder.parent() == Some(&roots);
+    let ours = [0, me].contains(&found.uid()) || in_roots;
     let closed = found.is_dir() && found.mode() & 0o022 == 0;
     (ours && closed).then_some(found.uid()).ok_or(())
 }
@@ -637,9 +677,7 @@ fn owner(folder: &Path) -> Result<u32, ()> {
 fn gone(written: &Written, age_ns: i64, boot: Option<&str>) -> bool {
     /// Where the system does not say whether it runs.
     const FORGOTTEN_NS: i64 = 60_000_000_000;
-    written.boot.as_deref() != boot
-        || age_ns < 0
-        || (age_ns > SILENT_NS && !runs(written).unwrap_or(age_ns < FORGOTTEN_NS))
+    written.boot.as_deref() != boot || age_ns < 0 || !runs(written).unwrap_or(age_ns < FORGOTTEN_NS)
 }
 
 /// The clocks' files in `folder`. Listed three times: a file that is put in
@@ -659,7 +697,7 @@ fn files(folder: &Path) -> std::collections::BTreeSet<PathBuf> {
 }
 
 /// Removes what this user's clocks left that were killed.
-fn sweep(folder: &Path) {
+pub(super) fn sweep(folder: &Path) {
     let boot = boot();
     for path in files(folder) {
         let Some(written) = read(&path, None) else {
@@ -672,11 +710,31 @@ fn sweep(folder: &Path) {
     }
 }
 
+/// `folders` and the folders in them: a service of systemd has one of its own
+/// in there.
+fn with_inner(folders: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
+    /// Looked into in one folder, at most.
+    const INNER: usize = 64;
+    let inner = |folder: &PathBuf| {
+        let all = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        let folders = all.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+        folders
+            .map(|entry| entry.path())
+            .take(INNER)
+            .collect::<Vec<_>>()
+    };
+    folders
+        .iter()
+        .flat_map(inner)
+        .chain(folders.iter().cloned())
+        .collect()
+}
+
 /// The clocks that write in `folders` and run, or hang, by process number.
 pub(super) fn clocks(folders: &[PathBuf]) -> Vec<Found> {
     let mut found = Vec::new();
     let boot = boot();
-    for folder in folders {
+    for folder in &with_inner(folders) {
         #[cfg(unix)]
         let owner = match owner(folder) {
             Ok(owner) => Some(owner),

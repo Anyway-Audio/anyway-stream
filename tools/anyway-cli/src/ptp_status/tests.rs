@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Chase Fiore
 
 //! The file, the answers and the texts by themselves. With clocks on a
-//! network: `scripts/ptp-status-lab.sh`.
+//! network: `scripts/ptp-status-lab.py`.
 
 use super::file::*;
 use super::*;
 use anyway_stream::net::local_now_ns;
-use anyway_stream::ptp_condition::{Field, Reason, State};
+use anyway_stream::ptp_condition::{Field, OurPart, Reason, State};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -69,6 +69,7 @@ fn here() -> Written {
     Written {
         pid,
         process_began: process_began(pid),
+        process_space: process_space(),
         boot: boot(),
         domain: 110,
         version: "1.2.3".into(),
@@ -108,10 +109,11 @@ fn a_locked_clock_reads_as_the_design_has_it() {
     let clock = found(good());
     let text = args(&[]).text(std::slice::from_ref(&clock));
     let wanted = format!(
-        "Locked. It follows the clock {LEADER} in domain 110.\n\
-         The last time message was 3 µs from the time followed. This is agreement with the \
-         leader, not accuracy.\n\
-         The way to the leader takes 48 µs. Times are stamped by the network card.\n\
+        "Locked. It follows the clock {LEADER}, its leader, in PTP domain 110.\n\
+         The leader's last time message was 3 µs off this clock. That is agreement with the \
+         leader, not accuracy: whether the leader is right does not show here.\n\
+         A message takes about 48 µs from the leader to here.\n\
+         The network card notes when messages come and go: the most exact way.\n\
          Ready for audio: yes. Time of day: this command does not set the computer's clock."
     );
     assert_eq!(text, wanted);
@@ -124,17 +126,22 @@ fn a_wrong_domain_while_leading_reads_as_the_design_has_it() {
     (clock.state, clock.audio) = ("leading".into(), "no".into());
     (clock.audio_since_ns, clock.leader, clock.offset_ns) = (None, None, None);
     let other = Reason::OtherDomain {
+        clock: ClockIdentity::parse(LEADER).unwrap(),
         heard: 1,
         domain: 110,
+        part: OurPart::LeadsUnasked,
     };
     clock.reasons = vec![reason(other, "stops", "stops")];
     let clock = [found(clock)];
     assert_eq!(
         args(&[]).text(&clock),
-        "This computer gives the time itself in domain 110.\n\
+        "This computer gives the time itself in PTP domain 110.\n\
          Ready for audio: no. Time of day: this command does not set the computer's clock.\n\
-         ! PTP clocks are heard in domain 1, and this clock listens in domain 110.\n  \
-         Start it with --domain 1, or set the devices to domain 110."
+         ! The clock 00-1D-C1-FF-FE-00-00-01 gives the time in domain 1, and this computer \
+         gives it in domain 110. Devices in the two domains do not run in step.\n  \
+         Start this clock again with --domain 1, and leave the devices as they are. Only if \
+         this computer is meant to give the time to others in its own domain, start it with \
+         --grandmaster instead."
     );
     assert_eq!(args(&[]).exit(&clock), 3);
 }
@@ -227,7 +234,7 @@ impl Drop for Folder {
 #[test]
 fn what_is_written_is_read_and_goes_with_the_clock() {
     let folder = Folder::new("round");
-    let writer = Writer::in_folder(&folder.0, false).unwrap();
+    let writer = Writer::in_folder(&folder.0, false);
     let mut clock = good();
     clock.reasons = Reason::one_of_each()
         .into_iter()
@@ -246,7 +253,7 @@ fn what_is_written_is_read_and_goes_with_the_clock() {
 #[test]
 fn a_file_of_another_boot_or_of_a_process_that_has_gone_is_passed_over() {
     let folder = Folder::new("old");
-    let writer = Writer::in_folder(&folder.0, false).unwrap();
+    let writer = Writer::in_folder(&folder.0, false);
     let mut clock = good();
     clock.boot = Some("another".into());
     writer.write(&clock).unwrap();
@@ -257,6 +264,23 @@ fn a_file_of_another_boot_or_of_a_process_that_has_gone_is_passed_over() {
     writer.write(&clock).unwrap();
     let read = folder.clocks();
     assert!(read.len() == 1 && read[0].silent());
+    // One whose process has gone is passed over at once, not when it is old;
+    // one whose number counts in a container is not known to have.
+    if cfg!(target_os = "linux") {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut dead = good();
+        (dead.pid, dead.process_began) = (child.id(), None);
+        // Dead, and not waited for yet.
+        std::thread::sleep(Duration::from_millis(300));
+        writer.write(&dead).unwrap();
+        assert!(folder.clocks().is_empty());
+        child.wait().unwrap();
+        writer.write(&dead).unwrap();
+        assert!(folder.clocks().is_empty());
+        dead.process_space = Some("pid:[1]".into());
+        writer.write(&dead).unwrap();
+        assert_eq!(folder.clocks().len(), 1);
+    }
     // Its number went to another process.
     if cfg!(target_os = "linux") {
         clock.process_began = Some(1);
@@ -267,7 +291,7 @@ fn a_file_of_another_boot_or_of_a_process_that_has_gone_is_passed_over() {
     clock.boot = Some("another".into());
     writer.write(&clock).unwrap();
     let left = writer.path().to_path_buf();
-    let _next = Writer::in_folder(&folder.0, false).unwrap();
+    sweep(&folder.0);
     assert!(!left.exists());
 }
 
@@ -277,21 +301,21 @@ fn files_are_written_and_read_only_where_nobody_else_can_write() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
     let folder = Folder::new("modes");
-    let writer = Writer::in_folder(&folder.0, false).unwrap();
+    let writer = Writer::in_folder(&folder.0, false);
     writer.write(&good()).unwrap();
     assert_eq!((mode(&folder.0), mode(writer.path())), (0o700, 0o600));
     let open = Folder::new("open");
-    let for_all = Writer::in_folder(&open.0, true).unwrap();
+    let for_all = Writer::in_folder(&open.0, true);
     for_all.write(&good()).unwrap();
     assert_eq!((mode(&open.0), mode(for_all.path())), (0o755, 0o644));
     // Others may write in it: neither written nor read.
     std::fs::set_permissions(&open.0, std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(Writer::in_folder(&open.0, true).is_err());
+    assert!(for_all.write(&good()).is_err());
     assert!(open.clocks().is_empty());
     // A link in the folder's place.
     let link = Folder::new("link");
     std::os::unix::fs::symlink(&folder.0, &link.0).unwrap();
-    assert!(Writer::in_folder(&link.0, true).is_err());
+    assert!(Writer::in_folder(&link.0, true).write(&good()).is_err());
     assert!(link.clocks().is_empty());
     std::fs::remove_file(&link.0).unwrap();
     // A link in the file's place is not followed, in reading or in writing.
@@ -310,10 +334,26 @@ fn files_are_written_and_read_only_where_nobody_else_can_write() {
     assert_eq!(folder.clocks().len(), 1);
 }
 
+/// systemd removes a service's folder when it stops; and a service has one of
+/// its own within.
+#[test]
+fn a_folder_that_goes_is_made_again_and_one_within_is_looked_into() {
+    let folder = Folder::new("gone");
+    let writer = Writer::in_folder(&folder.0, false);
+    writer.write(&good()).unwrap();
+    std::fs::remove_dir_all(&folder.0).unwrap();
+    assert!(folder.clocks().is_empty());
+    writer.write(&good()).unwrap();
+    assert_eq!(folder.clocks().len(), 1);
+    let within = Writer::in_folder(&folder.0.join("unit"), false);
+    within.write(&good()).unwrap();
+    assert_eq!(folder.clocks().len(), 2);
+}
+
 #[test]
 fn a_file_is_whole_whoever_reads_it_while_it_is_written() {
     let folder = Folder::new("whole");
-    let writer = Writer::in_folder(&folder.0, false).unwrap();
+    let writer = Writer::in_folder(&folder.0, false);
     let clock = good();
     writer.write(&clock).unwrap();
     let done = AtomicBool::new(false);

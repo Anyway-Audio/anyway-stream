@@ -66,7 +66,7 @@ impl Reporter {
         let writer = match Writer::new() {
             Ok(writer) => Some(writer),
             Err(error) => {
-                say!("`anyway ptp status` will not show this clock: {error}");
+                say!("`anyway ptp status` does not show this clock: {error}");
                 None
             }
         };
@@ -77,7 +77,7 @@ impl Reporter {
                 .spawn(move || report(program, purpose, &service, watch, writer, &shared, &stop))
         };
         if let Err(error) = &thread {
-            say!("`anyway ptp status` will not show this clock: {error}");
+            say!("`anyway ptp status` does not show this clock: {error}");
         }
         Reporter {
             stop,
@@ -120,6 +120,7 @@ fn report(
 ) {
     let mut narration = Narration::default();
     let mut last: Option<(Vec<String>, i64)> = None;
+    let mut is_shown = true;
     while !stop.load(Ordering::Relaxed) {
         let condition = {
             let Some(service) = service.upgrade() else {
@@ -145,8 +146,17 @@ fn report(
                 *was != is || condition.at_ns - at >= WRITE_NS - WRITE_NS / 8
             });
             if due {
-                // Missed once is no matter: the next look writes again.
-                if writer.write(&written).is_ok() {
+                // Said once, and tried again at the next look.
+                let done = writer.write(&written);
+                match &done {
+                    Ok(()) if !is_shown => say!("`anyway ptp status` shows this clock again"),
+                    Err(error) if is_shown => {
+                        say!("`anyway ptp status` does not show this clock: {error}");
+                    }
+                    _ => {}
+                }
+                is_shown = done.is_ok();
+                if is_shown {
                     last = Some((is, condition.at_ns));
                 }
             }

@@ -40,8 +40,9 @@ use crate::ptp_unicast::{Service, UnicastState, UnicastStatus};
 
 use beside::{Around, Beside};
 use ethernet::PeerListener;
+pub(crate) use ethernet::PeersHeard;
 pub use ethernet::{EthernetHeard, EthernetListener, EthernetLook};
-pub use reasons::{Field, Level, Purpose, Reason};
+pub use reasons::{Field, Level, NotFollowed, OurPart, Purpose, Reason};
 
 const S: i64 = 1_000_000_000;
 /// How long is listened before "nobody" is said: as long as the clock itself
@@ -52,6 +53,25 @@ const LISTEN_NS: i64 = 6 * S;
 const DELAY_KEPT_S: u32 = 128;
 /// Requests in a row without an answer after which that is said.
 const UNANSWERED: u64 = 3;
+/// A measurement of the way older than this is told of whatever was counted:
+/// twice the slowest interval a leader may ask for (32 s), and a little.
+const DELAY_AGED_S: u32 = 70;
+/// Messages in a row that the system refused to send, after which that is said.
+const UNSENT: u32 = 3;
+/// For how long Syncs come and none can be used before that is said.
+const UNUSED_NS: i64 = 5 * S;
+/// After a change of the time or of the way, how long a new measurement of
+/// the way is waited for before that is said.
+const MEASURE_AGAIN_NS: i64 = 5 * S;
+/// A clock heard to lead this long and not followed is told of: two Announces
+/// are enough otherwise.
+const NOT_FOLLOWED_NS: i64 = 12 * S;
+/// How long "wait" is said before it is said that why is not known, and the
+/// same for the computer's clock, which its servo brings there slowly.
+const WAIT_NS: i64 = 15 * S;
+const SETTLE_NS: i64 = 300 * S;
+/// Whether the interface has a link is asked this often.
+const LINK_LOOK_NS: i64 = S;
 /// Syncs measured since the lock before the clock is ready, and how long all
 /// must have held.
 const READY_SYNCS: u64 = 8;
@@ -177,8 +197,8 @@ impl Standing {
 pub enum Compared {
     /// Now.
     Now,
-    /// Before this program first set the computer's clock: from then on it
-    /// would compare the leader with itself.
+    /// Before the computer's clock was first set by this leader: from then on
+    /// it would be compared with itself.
     AtStart,
     /// Not: this computer's clock is not known to be right, or there is no
     /// leader's time.
@@ -194,6 +214,19 @@ impl Compared {
             Compared::NotChecked => "not_checked",
         }
     }
+}
+
+/// One leader and the computer's clock, compared before the leader first set
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtStart {
+    /// The leader's grandmaster.
+    pub grandmaster: ClockIdentity,
+    /// Its time less the computer's, ns.
+    pub by_ns: i64,
+    /// Whether the computer's clock could be believed then: somebody had kept
+    /// it to UTC, and no leader since had set it that was itself off.
+    pub kept: bool,
 }
 
 /// What a program that sets the computer's clock adds to a clock's
@@ -215,9 +248,8 @@ pub struct SysFacts {
     /// The computer's clock less the leader's time on UTC, ns, at the last
     /// reading.
     pub offset_ns: Option<i64>,
-    /// The leader's time less the computer's, ns, before the first step, if
-    /// the computer's clock was kept to UTC by somebody then.
-    pub at_start_ns: Option<i64>,
+    /// The leader compared last, before it first set the clock.
+    pub at_start: Option<AtStart>,
 }
 
 /// Everything the judge goes by, as it was at `now_ns`.
@@ -231,6 +263,11 @@ pub(crate) struct Facts {
 
     pub(crate) unicast: Option<UnicastStatus>,
     pub(crate) away: bool,
+    /// Whether the interface has a link, where the system says.
+    pub(crate) link_up: Option<bool>,
+    /// Its own messages the system refused to send, in a row: on the event
+    /// port and on the general one.
+    pub(crate) unsent: [u32; 2],
     /// Started to lead ([`crate::ptp_service::Serve::Prefer`]).
     pub(crate) asked_to_lead: bool,
     pub(crate) lock: Lock,
@@ -245,8 +282,8 @@ pub(crate) struct Facts {
     pub(crate) card_fell_back: bool,
     pub(crate) card_fails: bool,
     pub(crate) around: Around,
-    /// Peer delay messages were heard beside a clock that asks its leader.
-    pub(crate) peers_heard: bool,
+    /// Whose peer delay messages were heard beside a clock that asks its leader.
+    pub(crate) peers_heard: PeersHeard,
     pub(crate) ethernet: EthernetHeard,
     pub(crate) ethernet_look: EthernetLook,
     /// The leader's time now, ns since 1970 (TAI).
@@ -294,6 +331,20 @@ pub(crate) struct Memory {
     /// The leader's Syncs and Announces, and when each count last rose.
     syncs: (u64, i64),
     announces: (u64, i64),
+    /// The leader's Syncs at a look some time ago, and from it the interval
+    /// they really come at, ns.
+    paced_from: (u64, i64),
+    pace_ns: Option<i64>,
+    /// Syncs measured, when that last rose, and the leader's Syncs then.
+    used: (u64, i64, u64),
+    /// When the time or the way last changed, if the way has not been
+    /// measured since.
+    way_changed_ns: Option<i64>,
+    was_locked: bool,
+    /// Since when nothing is known to be wrong and the clock is not ready;
+    /// the same for the computer's clock.
+    waits_ns: Option<i64>,
+    settles_ns: Option<i64>,
     /// Leaders that announced without Syncs, as counted, and the leader's
     /// Syncs when the last was.
     no_sync: u64,
@@ -443,6 +494,9 @@ pub enum Event {
 pub struct Watch {
     memory: Memory,
     interface: String,
+    /// The interface's own name, and whether it had a link when last asked.
+    name: Option<String>,
+    link: Option<(Option<bool>, i64)>,
     ethernet: Option<EthernetListener>,
     ethernet_look: EthernetLook,
     peers: Option<PeerListener>,
@@ -467,13 +521,16 @@ impl Watch {
     /// Begins to watch `service`.
     pub fn new(service: &PtpService) -> Watch {
         let address = service.interface();
-        let interface = match crate::foot::Foot::at(address) {
-            Ok(foot) => format!("{} ({address})", foot.name),
-            Err(_) => address.to_string(),
+        let name = crate::foot::Foot::at(address).ok().map(|foot| foot.name);
+        let interface = match &name {
+            Some(name) => format!("{name} ({address})"),
+            None => address.to_string(),
         };
         Watch {
             memory: Memory::default(),
             interface,
+            name,
+            link: None,
             ethernet: None,
             ethernet_look: EthernetLook::NotLooked,
             peers: None,
@@ -493,7 +550,10 @@ impl Watch {
         if let Some(ethernet) = &mut self.ethernet {
             facts.ethernet = ethernet.look(facts.now_ns);
         }
-        facts.peers_heard = self.peers.as_mut().is_some_and(PeerListener::heard);
+        if let Some(peers) = &mut self.peers {
+            facts.peers_heard = peers.heard();
+        }
+        facts.link_up = self.link_up(service.interface(), facts.now_ns);
         facts.difference = difference(&facts, sys);
         if let Some(sys) = sys {
             facts.utc_offset_here = (sys.utc_offset.source != OffsetSource::BuiltIn)
@@ -506,6 +566,18 @@ impl Watch {
         self.note_changes(&condition);
         condition.changes = self.changes.iter().cloned().collect();
         condition
+    }
+
+    fn link_up(&mut self, address: Ipv4Addr, now_ns: i64) -> Option<bool> {
+        let known = self.link.filter(|(_, at)| now_ns - at < LINK_LOOK_NS);
+        let (up, _) = *self.link.insert(known.unwrap_or_else(|| {
+            let up = match &self.name {
+                Some(name) => crate::link::link_up_on(name, address),
+                None => crate::link::link_up(address),
+            };
+            (up, now_ns)
+        }));
+        up
     }
 
     /// Opens what listens beside the clock while something is missing, and
@@ -535,10 +607,16 @@ impl Watch {
         }
         let asks = facts.status.peer_delay.mechanism == DelayMechanism::E2E;
         let unanswered = self.memory.unanswered.from + UNANSWERED;
-        if !following || !asks || facts.lock != Lock::None {
-            self.peers = None;
-        } else if self.peers.is_none() && facts.status.delay_resps_missing >= unanswered {
-            self.peers = PeerListener::open(address).ok();
+        let leader = facts.status.follower.leader.map(|port| port.clock);
+        let leader = leader.filter(|_| following && asks && facts.lock == Lock::None);
+        self.peers = self
+            .peers
+            .take()
+            .filter(|p| leader.is_some_and(|l| p.is_for(l)));
+        if let Some(leader) = leader.filter(|_| self.peers.is_none()) {
+            if facts.status.delay_resps_missing >= unanswered {
+                self.peers = PeerListener::open(address, facts.domain, leader).ok();
+            }
         }
     }
 
@@ -609,7 +687,8 @@ impl Watch {
 /// the computer's clock is kept to UTC by somebody else than this program.
 fn difference(facts: &Facts, sys: Option<&SysFacts>) -> Option<(i64, Compared)> {
     if let Some(sys) = sys.filter(|sys| sys.steers) {
-        return sys.at_start_ns.map(|ns| (ns, Compared::AtStart));
+        let at_start = at_start(facts, sys).filter(|at| at.kept);
+        return at_start.map(|at| (at.by_ns, Compared::AtStart));
     }
     let theirs_ns = facts.leaders_time_ns?;
     net::system_clock_synchronised().then(|| {
@@ -618,6 +697,13 @@ fn difference(facts: &Facts, sys: Option<&SysFacts>) -> Option<(i64, Compared)> 
         let now_ns = theirs_ns.saturating_add(local_ns - facts.now_ns);
         (now_ns.saturating_sub(here_ns), Compared::Now)
     })
+}
+
+/// How the leader followed now compared with the computer's clock, before it
+/// set it.
+fn at_start(facts: &Facts, sys: &SysFacts) -> Option<AtStart> {
+    let leader = facts.status.follower.grandmaster;
+    sys.at_start.filter(|at| Some(at.grandmaster) == leader)
 }
 
 fn whole_seconds(ns: i64) -> u32 {
@@ -648,6 +734,10 @@ impl Found {
         }
     }
 
+    fn has(&self, code: &str) -> bool {
+        self.0.iter().any(|(reason, ..)| reason.code() == code)
+    }
+
     fn stops(&self, purpose: Purpose) -> bool {
         self.0.iter().any(|(_, audio, time)| {
             let level = match purpose {
@@ -674,7 +764,14 @@ pub(crate) fn judge(facts: &Facts, memory: &mut Memory) -> Condition {
         found.add(Reason::InterfaceAway {
             interface: facts.interface.clone(),
         });
+    } else if facts.link_up == Some(false) {
+        // All else that is missing is missing for this.
+        found.add(Reason::NoLink {
+            interface: facts.interface.clone(),
+        });
+        of_this_computer(facts, &mut found);
     } else {
+        cannot_send(facts, &mut found);
         by_address(facts, state, &mut found);
         if facts.status.role == Role::Follower {
             of_the_leader(facts, state, &seen, &mut found);
@@ -686,7 +783,8 @@ pub(crate) fn judge(facts: &Facts, memory: &mut Memory) -> Condition {
         of_this_computer(facts, &mut found);
     }
     let gives_time = matches!(state, State::Locked | State::Leading);
-    let measured = state != State::Locked || seen.syncs_since_lock >= READY_SYNCS;
+    let measured = state != State::Locked
+        || seen.syncs_since_lock >= READY_SYNCS && !seen.unused && seen.way_changed_ns.is_none();
     let holds = gives_time && measured && !found.stops(Purpose::Audio);
     let (audio, audio_since_ns) = memory.ready(Purpose::Audio, holds, facts.now_ns);
     let (mut time_of_day, mut time_of_day_since_ns) = (Ready::NotSetHere, None);
@@ -699,17 +797,37 @@ pub(crate) fn judge(facts: &Facts, memory: &mut Memory) -> Condition {
     }
     // Nothing speaks against it: it has not gone on for long enough.
     if audio == Ready::No && !found.stops(Purpose::Audio) {
+        let waited_ns = facts.now_ns - *memory.waits_ns.get_or_insert(facts.now_ns);
         found.add(match state {
-            State::Listening | State::NoLeader | State::Leading => Reason::StillListening {
+            _ if waited_ns >= WAIT_NS.max(20 * seen.interval_ns) => Reason::NotKnownWhy {
+                seconds: whole_seconds(waited_ns),
+                count: seen.syncs_of_leader,
+                way: facts.delay_age_ns.is_some(),
+            },
+            State::Leading => Reason::StillListening {
                 seconds: whole_seconds(facts.now_ns - quiet_since(facts, memory)),
+            },
+            State::Listening | State::NoLeader => Reason::StillListening {
+                seconds: whole_seconds(facts.now_ns - since_left_alone(facts, memory)),
             },
             _ => Reason::Gathering {
                 count: seen.syncs_of_leader,
             },
         });
+    } else {
+        memory.waits_ns = None;
     }
     if time_of_day == Ready::No && !found.stops(Purpose::TimeOfDay) {
-        found.add(Reason::TimeSettling);
+        let waited_ns = facts.now_ns - *memory.settles_ns.get_or_insert(facts.now_ns);
+        found.add(if waited_ns < SETTLE_NS {
+            Reason::TimeSettling
+        } else {
+            Reason::TimeNotSettled {
+                seconds: whole_seconds(waited_ns),
+            }
+        });
+    } else {
+        memory.settles_ns = None;
     }
 
     // What stops for the purpose asked first; else in the order found.
@@ -770,6 +888,14 @@ struct Seen {
     peer_unanswered: bool,
     other_mechanism: bool,
     copied: bool,
+    /// Its Syncs come, and none has been measured for a while.
+    unused: bool,
+    /// The time or the way changed so long ago, and the way has not been
+    /// measured since.
+    way_changed_ns: Option<i64>,
+    /// The interval of the leader's Syncs: the one it states or the one they
+    /// come at, whichever is shorter.
+    interval_ns: i64,
 }
 
 impl Memory {
@@ -796,6 +922,11 @@ impl Memory {
             self.other_mechanism = None;
             self.unanswered.restart(status.delay_resps_missing);
             self.refused.restart(status.delay_resps_refused);
+            self.paced_from = (status.leader_syncs, now_ns);
+            self.pace_ns = None;
+            self.used = (follower.sync_count, now_ns, status.leader_syncs);
+            (self.way_changed_ns, self.was_locked) = (None, false);
+            self.waits_ns = None;
         }
         for (count, is) in [
             (&mut self.syncs, status.leader_syncs),
@@ -810,7 +941,22 @@ impl Memory {
         } else if self.syncs_at_lock.is_none() || self.generation != status.generation {
             self.syncs_at_lock = Some(follower.sync_count);
         }
+        let jumped =
+            self.was_locked && (facts.lock == Lock::None || self.generation != status.generation);
+        if jumped {
+            self.way_changed_ns = Some(now_ns);
+        }
+        self.was_locked = facts.lock != Lock::None;
         self.generation = status.generation;
+        let (from, from_ns) = self.paced_from;
+        let (came, took_ns) = (status.leader_syncs.saturating_sub(from), now_ns - from_ns);
+        if came >= 8 && took_ns >= 2 * S {
+            self.pace_ns = Some(took_ns / came as i64);
+            self.paced_from = (status.leader_syncs, now_ns);
+        }
+        if self.used.0 != follower.sync_count {
+            self.used = (follower.sync_count, now_ns, status.leader_syncs);
+        }
         let syncs_since_lock = match self.syncs_at_lock {
             Some(at_lock) => follower.sync_count.saturating_sub(at_lock),
             None => 0,
@@ -829,6 +975,12 @@ impl Memory {
 
         // An answer that was used is the newest measurement of the way.
         let measured_ns = facts.delay_age_ns.map(|age| now_ns - age);
+        if self
+            .way_changed_ns
+            .is_some_and(|at| measured_ns.is_some_and(|m| m > at))
+        {
+            self.way_changed_ns = None;
+        }
         let missing = status.delay_resps_missing;
         let refused = status.delay_resps_refused;
         let unanswered = self.unanswered.since(measured_ns, missing);
@@ -844,12 +996,16 @@ impl Memory {
 
         let interval = status.leader_sync_log_interval.unwrap_or(0).clamp(-7, 2);
         let interval_ns = (S as f64 * f64::from(interval).exp2()) as i64;
-        let syncs_late = now_ns - self.syncs.1 > (8 * interval_ns).max(2 * S);
+        let interval_ns = self
+            .pace_ns
+            .map_or(interval_ns, |pace| pace.min(interval_ns));
+        // Three in a row that did not come, and a little.
+        let syncs_late = now_ns - self.syncs.1 > (4 * interval_ns).max(2 * S);
         let announced_since = self.announces.1 > self.syncs.1;
         Seen {
             syncs_of_leader: follower.sync_count.saturating_sub(self.syncs_at_leader),
             syncs_since_lock,
-            no_syncs: following && (self.silent_at.is_some() || syncs_late && announced_since),
+            no_syncs: following && syncs_late && (self.silent_at.is_some() || announced_since),
             silent_ns: if following && syncs_late {
                 now_ns - self.syncs.1.max(self.announces.1)
             } else {
@@ -860,6 +1016,14 @@ impl Memory {
             peer_unanswered: following && peer_unanswered >= UNANSWERED,
             other_mechanism: peer.other_mechanism > other,
             copied: self.contested_ns.is_some_and(|at| now_ns - at < COPIED_NS),
+            unused: following
+                && now_ns - self.used.1 >= UNUSED_NS
+                && status.leader_syncs.saturating_sub(self.used.2) >= 3,
+            way_changed_ns: self
+                .way_changed_ns
+                .filter(|_| following)
+                .map(|at| now_ns - at),
+            interval_ns,
         }
     }
 
@@ -922,6 +1086,34 @@ fn quiet_since(facts: &Facts, memory: &Memory) -> i64 {
     since.max(facts.started_ns)
 }
 
+/// Since when this clock has had no leader, and has not led.
+fn since_left_alone(facts: &Facts, memory: &Memory) -> i64 {
+    memory.had_leader_ns.unwrap_or(facts.started_ns)
+}
+
+/// What it has to send does not leave this computer.
+fn cannot_send(facts: &Facts, found: &mut Found) {
+    let [event, general] = facts.unsent.map(|refused| refused >= UNSENT);
+    let follower = &facts.status.follower;
+    let (event, general, stops) = match facts.status.role {
+        Role::Leader => (event, general, true),
+        // The way measured before is good for a while.
+        Role::Follower => {
+            let age_s = facts.delay_age_ns.map(whole_seconds);
+            let held = follower.path_delay_ns.and(age_s);
+            let stops = held.is_none_or(|age| age > DELAY_KEPT_S);
+            (event, general && facts.unicast.is_some(), stops)
+        }
+        Role::Listening => {
+            let asks = facts.unicast.is_some();
+            (event && asks, general && asks, true)
+        }
+    };
+    if event || general {
+        found.add_or_note(stops, Reason::CannotSend { event, general });
+    }
+}
+
 /// By multicast, while no other clock is followed: what else is heard.
 fn without_a_leader(facts: &Facts, state: State, memory: &Memory, found: &mut Found) {
     let now_ns = facts.now_ns;
@@ -961,6 +1153,14 @@ fn without_a_leader(facts: &Facts, state: State, memory: &Memory, found: &mut Fo
             leader: heard.port.clock,
         });
     }
+    let without_follow_up = |heard: &&Beside| {
+        heard.announcing(now_ns) && heard.no_follow_up_for_ns(now_ns) >= UNUSED_NS
+    };
+    if let Some(heard) = ours(facts).filter(|_| !leading).find(without_follow_up) {
+        found.add(Reason::SyncNoFollowUp {
+            leader: heard.port.clock,
+        });
+    }
     if state == State::Listening {
         return;
     }
@@ -972,8 +1172,14 @@ fn without_a_leader(facts: &Facts, state: State, memory: &Memory, found: &mut Fo
         found.add_or_note(
             stops,
             Reason::OtherDomain {
+                clock: heard.port.clock,
                 heard: heard.domain,
                 domain: facts.domain,
+                part: match (leading, stops) {
+                    (false, _) => OurPart::Listens,
+                    (true, true) => OurPart::LeadsUnasked,
+                    (true, false) => OurPart::LeadsAsAsked,
+                },
             },
         );
     } else if found.0.len() == before {
@@ -986,6 +1192,25 @@ fn without_a_leader(facts: &Facts, state: State, memory: &Memory, found: &mut Fo
         }
     }
     if found.0.len() > before {
+        return;
+    }
+    let passed_over = |heard: &&Beside| {
+        heard.announcing(now_ns)
+            && heard.sending(now_ns)
+            && heard.announcing_for_ns() >= NOT_FOLLOWED_NS
+    };
+    if let Some(heard) = ours(facts).filter(|_| !leading).find(passed_over) {
+        let lesser = facts.status.lesser_heard;
+        found.add(Reason::HeardNotFollowed {
+            clock: heard.port.clock,
+            why: if heard.steps_removed() >= 255 {
+                NotFollowed::TooManySteps
+            } else if lesser.is_some_and(|lesser| lesser.grandmaster == heard.grandmaster()) {
+                NotFollowed::RanksBelow
+            } else {
+                NotFollowed::NotKnown
+            },
+        });
         return;
     }
     let seconds = whole_seconds(now_ns - quiet_since(facts, memory));
@@ -1023,7 +1248,10 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
     if facts.card_fails {
         found.add(Reason::StampsGone);
     }
-    if seen.no_syncs {
+    let mut its_own = ours(facts).filter(|heard| Some(heard.port) == follower.leader);
+    if its_own.any(|heard| heard.no_follow_up_for_ns(facts.now_ns) >= UNUSED_NS) {
+        found.add(Reason::SyncNoFollowUp { leader: port });
+    } else if seen.no_syncs && !seen.unused {
         found.add(Reason::AnnounceNoSync { leader: port });
     } else if seen.silent_ns > 0 {
         found.add(Reason::LeaderSilent {
@@ -1033,6 +1261,11 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
     }
     let age_s = facts.delay_age_ns.map(whole_seconds);
     let has_delay = follower.path_delay_ns.is_some();
+    // Judged by its age, whatever was counted: a request that never left is
+    // not counted as one without an answer.
+    let held_s = age_s.filter(|_| has_delay);
+    let aged = |limit_s: u32| held_s.filter(|age| *age > limit_s);
+    let unsent = found.has("cannot_send");
     let peer_to_peer = status.peer_delay.mechanism == DelayMechanism::P2P;
     let silent = seen.no_syncs || seen.silent_ns > 0;
     if seen.too_long && !silent {
@@ -1043,25 +1276,42 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
     } else if facts.unicast.is_some() || silent {
         // Said by address; or nothing comes at all, which is said.
     } else if peer_to_peer && seen.peer_unanswered {
-        if seen.other_mechanism && !has_delay {
+        if seen.other_mechanism && held_s.is_none() {
             found.add(Reason::DelayWayDiffersWeP2p);
         } else {
-            let old = age_s.is_none_or(|age| age > DELAY_KEPT_S);
-            found.add_or_note(!has_delay || old, Reason::PeerUnanswered);
+            let old = held_s.is_none_or(|age| age > DELAY_KEPT_S);
+            found.add_or_note(old, Reason::PeerUnanswered);
         }
-    } else if !peer_to_peer && seen.unanswered {
-        match age_s.filter(|_| has_delay) {
-            Some(seconds) => found.add(Reason::DelayOld {
+    } else if !peer_to_peer && seen.unanswered && held_s.is_none() {
+        found.add(match facts.peers_heard {
+            PeersHeard::Leader => Reason::DelayWayDiffersWeE2e,
+            PeersHeard::None if !seen.other_mechanism => Reason::DelayUnanswered {
+                leader: port.to_string(),
+            },
+            _ => Reason::DelayWayMayDiffer {
+                leader: port.to_string(),
+            },
+        });
+    } else if let Some(seconds) = held_s.filter(|_| seen.unanswered || unsent) {
+        found.add(Reason::DelayOld {
+            leader: port.to_string(),
+            seconds,
+        });
+    }
+    if let Some(seconds) = aged(DELAY_KEPT_S).or(aged(DELAY_AGED_S)) {
+        if !found.has("delay_old") && !found.has("peer_unanswered") {
+            found.add(Reason::DelayOld {
                 leader: port.to_string(),
                 seconds,
-            }),
-            None if facts.peers_heard || seen.other_mechanism => {
-                found.add(Reason::DelayWayDiffersWeE2e);
-            }
-            None => found.add(Reason::DelayUnanswered {
-                leader: port.to_string(),
-            }),
+            });
         }
+    }
+    let changed_ns = seen.way_changed_ns.filter(|ns| *ns >= MEASURE_AGAIN_NS);
+    if let Some(ns) = changed_ns.filter(|_| state == State::Locked && !silent) {
+        found.add(Reason::WayNotMeasuredSince {
+            leader: port.to_string(),
+            seconds: whole_seconds(ns),
+        });
     }
     if seen.copied {
         found.add(Reason::LeaderCopied { leader: port });
@@ -1132,7 +1382,11 @@ fn by_address(facts: &Facts, state: State, found: &mut Found) {
             },
             _ => continue,
         };
-        found.add_or_note(stops, reason);
+        match reason {
+            // By its age, as with everybody.
+            Reason::DelayOld { .. } => found.add(reason),
+            _ => found.add_or_note(stops, reason),
+        }
     }
 }
 
@@ -1179,7 +1433,15 @@ fn of_the_date(facts: &Facts, state: State, found: &mut Found) {
         .and_then(|ns| wrong_date(ns, by_ns, quality.time_traceable));
     match date {
         Some(reason) => found.add(reason),
-        None if by_ns.is_none() => found.add(Reason::TimeNotCompared),
+        None if by_ns.is_none() => match facts.sys.as_ref().filter(|sys| sys.steers) {
+            // Before its first measurement there is nothing to say yet.
+            Some(sys) => {
+                if let Some(at) = at_start(facts, sys) {
+                    found.add(Reason::DateNotChecked { by_ns: at.by_ns });
+                }
+            }
+            None => found.add(Reason::TimeNotCompared),
+        },
         None => {}
     }
 }
@@ -1196,15 +1458,21 @@ pub fn wrong_date(leaders_time_ns: i64, by_ns: Option<i64>, traceable: bool) -> 
         });
     }
     let by_ns = by_ns?;
-    let near = |seconds: i64| by_ns.saturating_add(seconds * S).saturating_abs() < S / 2;
-    if near(37) {
-        Some(Reason::Leader37 { seconds: 37 })
-    } else if near(36) {
-        Some(Reason::Leader36 { seconds: 36 })
-    } else {
-        let off = traceable && by_ns.saturating_abs() >= TIME_OFF_NS;
-        off.then_some(Reason::LeaderOff { by_ns })
+    match behind_by_the_leap_seconds(by_ns) {
+        Some(37) => Some(Reason::Leader37 { seconds: 37 }),
+        Some(seconds) => Some(Reason::Leader36 { seconds }),
+        None => {
+            let off = traceable && by_ns.saturating_abs() >= TIME_OFF_NS;
+            off.then_some(Reason::LeaderOff { by_ns })
+        }
     }
+}
+
+/// 37 or 36, if a leader that differs by `by_ns` is so many seconds behind:
+/// what PTP time is ahead of UTC, or one less.
+fn behind_by_the_leap_seconds(by_ns: i64) -> Option<i64> {
+    let near = |seconds: &i64| by_ns.saturating_add(seconds * S).saturating_abs() < S / 2;
+    [37, 36].into_iter().find(near)
 }
 
 fn of_this_computer(facts: &Facts, found: &mut Found) {

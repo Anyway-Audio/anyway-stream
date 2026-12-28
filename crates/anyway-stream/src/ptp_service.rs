@@ -759,6 +759,8 @@ struct Shared {
     /// The counts of [`PtpService::receive_counts`] not held above.
     received: AtomicU64,
     malformed: AtomicU64,
+    /// What the system refused to send ([`Unsent`]).
+    unsent: Unsent,
     version_1: AtomicU64,
     /// The clocks heard in every domain, for [`crate::ptp_condition`]: the
     /// receiving threads only try its lock.
@@ -790,6 +792,28 @@ struct Shared {
     /// 2 one.
     neighbour: Option<Neighbour>,
     another: AtomicU8,
+}
+
+/// How many of a clock's own messages in a row the system refused to send,
+/// on each port ([`Port::Event`], [`Port::General`]): a firewall that lets
+/// none out, no way to the network. What somebody else asked for is not
+/// counted. Atomics only.
+#[derive(Default)]
+struct Unsent([AtomicU32; 2]);
+
+impl Unsent {
+    fn note(&self, port: Port, sent: bool) {
+        let count = &self.0[port as usize];
+        if sent {
+            count.store(0, Ordering::Relaxed);
+        } else {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn in_a_row(&self) -> [u32; 2] {
+        [Port::Event, Port::General].map(|port| self.0[port as usize].load(Ordering::Relaxed))
+    }
 }
 
 /// Why a `PtpService` last refused a message it received
@@ -1176,6 +1200,7 @@ impl Shared {
             group_heard: [AtomicI64::new(0), AtomicI64::new(0)],
             received: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
+            unsent: Unsent::default(),
             version_1: AtomicU64::new(0),
             beside: HeardBeside::default(),
             other_domain: AtomicU64::new(0),
@@ -1948,6 +1973,7 @@ impl Sockets {
                     let mut keys = recover(&hardware.keys);
                     let (sent, before, after) =
                         clock.departures.time(|| socket.send_to(&bytes, to));
+                    clock.unsent.note(Port::Event, sent.is_ok());
                     if sent.is_err() {
                         continue;
                     }
@@ -2000,10 +2026,14 @@ impl Sockets {
                 }
                 if transmit.port == Port::General {
                     // Not timed.
-                    let _ = self.send_general(&bytes, to);
+                    let sent = self.send_general(&bytes, to);
+                    if reply_to.is_none() {
+                        clock.unsent.note(Port::General, sent.is_ok());
+                    }
                     continue;
                 }
                 let sent = clock.departures.send(socket, || socket.send_to(&bytes, to));
+                clock.unsent.note(Port::Event, sent.is_ok());
                 if let (Ok(departure), Some(report)) = (sent, transmit.report) {
                     next.extend(clock.left(report, departure));
                 }
@@ -3127,7 +3157,9 @@ impl PtpService {
             card_fell_back: card.is_some_and(|card| card.fallen_back),
             card_fails: card.is_some_and(|card| card.failing),
             around: self.clock.beside.around(),
-            peers_heard: false,
+            peers_heard: Default::default(),
+            unsent: self.clock.unsent.in_a_row(),
+            link_up: None,
             ethernet: Default::default(),
             ethernet_look: Default::default(),
             leaders_time_ns: given.map(|model| model.ptp_ns(now_ns)),

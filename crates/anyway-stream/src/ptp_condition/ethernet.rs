@@ -10,7 +10,7 @@ use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 
 use crate::foot::Foot;
-use crate::proto::ptp;
+use crate::proto::ptp::{self, ClockIdentity};
 
 /// Whether PTP straight over Ethernet was looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -165,36 +165,99 @@ impl EthernetListener {
     }
 }
 
+/// Whose peer delay messages were heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub(crate) enum PeersHeard {
+    /// Nobody's in this clock's domain, nor the leader's.
+    #[default]
+    None,
+    /// Those of another device in this clock's domain: a hint, no more.
+    Neighbour,
+    /// The leader's own.
+    Leader,
+}
+
 /// Listens for peer delay messages on their group, for a clock that asks its
 /// leader and gets no answer.
 #[derive(Debug)]
 pub(super) struct PeerListener {
     socket: UdpSocket,
-    heard: bool,
+    domain: u8,
+    leader: ClockIdentity,
+    heard: PeersHeard,
 }
 
 impl PeerListener {
     /// Fails elsewhere than on Linux ([`Foot::open`]).
-    pub(super) fn open(interface: Ipv4Addr) -> io::Result<PeerListener> {
+    pub(super) fn open(
+        interface: Ipv4Addr,
+        domain: u8,
+        leader: ClockIdentity,
+    ) -> io::Result<PeerListener> {
         let socket = Foot::at(interface)?.open(ptp::PDELAY_MULTICAST, ptp::EVENT_PORT)?;
         socket.set_nonblocking(true)?;
         Ok(PeerListener {
             socket,
-            heard: false,
+            domain,
+            leader,
+            heard: PeersHeard::None,
         })
     }
 
-    /// Whether any was heard since it was opened. Never waits.
-    pub(super) fn heard(&mut self) -> bool {
+    /// Whether it listens for this leader's.
+    pub(super) fn is_for(&self, leader: ClockIdentity) -> bool {
+        self.leader == leader
+    }
+
+    /// Whose were heard since it was opened. Never waits.
+    pub(super) fn heard(&mut self) -> PeersHeard {
         let mut message = [0u8; 256];
         for _ in 0..64 {
             let Ok(length) = self.socket.recv(&mut message) else {
                 break;
             };
-            self.heard |= length >= 34
-                && message[1] & 0x0f == 2
-                && [ptp::PDELAY_REQ, ptp::PDELAY_RESP].contains(&(message[0] & 0x0f));
+            self.heard = self
+                .heard
+                .max(whose(&message[..length], self.domain, self.leader));
         }
         self.heard
+    }
+}
+
+/// Whose `message` is, if it is one of the peer delay mechanism.
+fn whose(message: &[u8], domain: u8, leader: ClockIdentity) -> PeersHeard {
+    let peers = message.len() >= 34
+        && message[1] & 0x0f == 2
+        && [ptp::PDELAY_REQ, ptp::PDELAY_RESP].contains(&(message[0] & 0x0f));
+    if !peers {
+        PeersHeard::None
+    } else if message[20..28] == leader.0 {
+        PeersHeard::Leader
+    } else if message[4] == domain {
+        PeersHeard::Neighbour
+    } else {
+        PeersHeard::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_strangers_peer_delay_is_not_taken_for_the_leaders() {
+        let leader = ClockIdentity([0, 0x1d, 0xc1, 0xff, 0xfe, 0, 0, 1]);
+        let message = |kind: u8, domain: u8, last: u8| {
+            let mut bytes = [0u8; 54];
+            (bytes[0], bytes[1], bytes[4]) = (kind, 2, domain);
+            bytes[20..28].copy_from_slice(&leader.0);
+            bytes[27] = last;
+            whose(&bytes, 110, leader)
+        };
+        assert_eq!(message(ptp::PDELAY_REQ, 111, 7), PeersHeard::None);
+        assert_eq!(message(ptp::PDELAY_REQ, 110, 7), PeersHeard::Neighbour);
+        assert_eq!(message(ptp::PDELAY_REQ, 110, 1), PeersHeard::Leader);
+        assert_eq!(message(ptp::DELAY_REQ, 110, 1), PeersHeard::None);
+        assert_eq!(whose(&[2; 20], 110, leader), PeersHeard::None);
     }
 }
