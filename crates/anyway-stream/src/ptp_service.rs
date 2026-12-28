@@ -3102,7 +3102,7 @@ impl PtpService {
     pub(crate) fn facts(&self, interface: String) -> crate::ptp_condition::Facts {
         let status = self.status();
         let now_ns = local_now_ns();
-        let (slewing, delay_age_ns) = recover(&self.clock.clock).way_there(now_ns);
+        let (slewing, delay_age_ns, long_way_ns) = recover(&self.clock.clock).way_there(now_ns);
         let lock = crate::ptp_condition::Lock::of(status.follower.state);
         let given = self.clock().filter(|_| status.role == Role::Follower);
         let card = self.hardware_status();
@@ -3119,6 +3119,7 @@ impl PtpService {
             off_ns: None,
             slewing,
             delay_age_ns,
+            long_way_ns,
             stamps: match &card {
                 Some(card) if !card.fallen_back => Timestamping::Hardware,
                 _ => self.soft_stamps(),

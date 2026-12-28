@@ -64,6 +64,7 @@ fn locked() -> Facts {
         off_ns: None,
         slewing: false,
         delay_age_ns: Some(S / 2),
+        long_way_ns: None,
         stamps: Timestamping::Hardware,
         card_fell_back: false,
         card_fails: false,
@@ -307,7 +308,7 @@ fn cases() -> Vec<(&'static str, Condition)> {
         "way_too_long",
         run(&locking(), &mut Memory::default(), 5, |now, look| {
             now.status.delay_resps_refused = look / 4;
-            now.status.follower.last_path_delay_ns = Some(12_300_000);
+            now.long_way_ns = Some(12_300_000);
         }),
     );
     case(

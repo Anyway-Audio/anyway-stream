@@ -239,6 +239,8 @@ pub(crate) struct Facts {
     /// The time given is on its way to the leader's.
     pub(crate) slewing: bool,
     pub(crate) delay_age_ns: Option<i64>,
+    /// The last path delay, when it was too long to use.
+    pub(crate) long_way_ns: Option<i64>,
     pub(crate) stamps: Timestamping,
     pub(crate) card_fell_back: bool,
     pub(crate) card_fails: bool,
@@ -836,9 +838,6 @@ impl Memory {
             // Answered, if not to use.
             self.unanswered.restart(missing);
         }
-        let long = follower
-            .last_path_delay_ns
-            .is_some_and(|ns| ns > 10_000_000);
         let peer = &status.peer_delay;
         let used = i64::try_from(peer.responses_used).ok();
         let peer_unanswered = self.peer_unanswered.since(used, peer.responses_missing);
@@ -858,7 +857,7 @@ impl Memory {
                 0
             },
             unanswered: following && unanswered >= UNANSWERED,
-            too_long: following && too_long >= UNANSWERED && long,
+            too_long: following && too_long >= UNANSWERED && facts.long_way_ns.is_some(),
             peer_unanswered: following && peer_unanswered >= UNANSWERED,
             other_mechanism: peer.other_mechanism > other,
             copied: self.contested_ns.is_some_and(|at| now_ns - at < COPIED_NS),
@@ -1040,7 +1039,7 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
     if seen.too_long && !silent {
         found.add(Reason::WayTooLong {
             leader: port.to_string(),
-            ms: follower.last_path_delay_ns.map(|ns| ns as f64 / 1e6),
+            ms: facts.long_way_ns.map(|ns| ns as f64 / 1e6),
         });
     } else if facts.unicast.is_some() || silent {
         // Said by address; or nothing comes at all, which is said.

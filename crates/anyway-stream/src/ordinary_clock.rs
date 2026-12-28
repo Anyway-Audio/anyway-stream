@@ -3698,12 +3698,18 @@ impl OrdinaryClock {
 
     /// What a clock's condition is judged by beside its status
     /// ([`crate::ptp_condition`]): whether the time given is still on its way
-    /// to the leader's, and how old the last path delay is, ns.
-    pub(crate) fn way_there(&self, now_ns: i64) -> (bool, Option<i64>) {
+    /// to the leader's, how old the last path delay is, and the last one
+    /// measured if it was too long to use, ns.
+    pub(crate) fn way_there(&self, now_ns: i64) -> (bool, Option<i64>, Option<i64>) {
         let slewing = self.slew.is_some_and(|slew| !slew.done(now_ns));
         let following = self.role == Role::Follower;
         let age_ns = self.follower.delay_age_ns(now_ns);
-        (slewing && following, age_ns.filter(|_| following))
+        let refused_ns = self.follower.refused_delay_ns();
+        (
+            slewing && following,
+            age_ns.filter(|_| following),
+            refused_ns.filter(|ns| following && *ns > 0),
+        )
     }
 
     /// Gives back what other clocks granted, and withdraws what this one

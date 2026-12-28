@@ -77,6 +77,9 @@ is busy.`
 
 ## PTP does not lock
 
+`anyway ptp status`, in another window, says what the clock does, whether it is
+ready, what stops it and what to do ([COMMAND.md](COMMAND.md#anyway-ptp-status)).
+
 The once-a-second line says where the clock is:
 
 | Line | Means |

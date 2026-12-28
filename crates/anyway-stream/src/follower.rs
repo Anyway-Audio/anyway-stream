@@ -2050,6 +2050,8 @@ pub struct Follower {
     /// See [`Status::last_path_delay_ns`] and
     /// [`Status::negative_path_delays`].
     last_path_delay_ns: Option<i64>,
+    /// See [`Follower::refused_delay_ns`].
+    refused_delay_ns: Option<i64>,
     negative_path_delays: u64,
     /// The path delay a lock was last claimed or kept with, and a change
     /// beyond the lock bound from it, until
@@ -2187,6 +2189,7 @@ impl Follower {
             copy_bucket: SyncBucket::default(),
             delay_resps_refused: 0,
             last_path_delay_ns: None,
+            refused_delay_ns: None,
             negative_path_delays: 0,
             delay_reference: None,
             delay_change: None,
@@ -3372,9 +3375,11 @@ impl Follower {
     fn note_delay(&mut self, delay: i64) -> bool {
         if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay) {
             self.delay_resps_refused += 1;
+            self.refused_delay_ns = Some(delay);
             return false;
         }
         self.last_path_delay_ns = Some(delay);
+        self.refused_delay_ns = None;
         if delay < 0 {
             self.negative_path_delays += 1;
         }
@@ -3960,6 +3965,12 @@ impl Follower {
     pub(crate) fn delay_age_ns(&self, now_ns: i64) -> Option<i64> {
         let at = self.delays.newest_ns()?;
         Some(now_ns.saturating_sub(at).max(0))
+    }
+
+    /// The last path delay measured to the leader followed, when it was one not
+    /// to use: over 10 ms, or under -1 ms.
+    pub(crate) fn refused_delay_ns(&self) -> Option<i64> {
+        self.refused_delay_ns
     }
 
     /// Whether the way to the leader followed is too long to take its time
