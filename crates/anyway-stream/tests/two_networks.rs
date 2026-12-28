@@ -85,6 +85,43 @@ fn networks() -> Option<Networks> {
     })
 }
 
+/// Also after a test that failed halfway: what the tests change in the
+/// networks is as it was, so the next one begins as if it were the first.
+impl Drop for Networks {
+    fn drop(&mut self) {
+        let card = &self.interface_a;
+        put_back(&format!(
+            "link del lead\nlink del look\nlink del beside\nlink del one\nlink del two\n\
+             link del three\nlink del br-new\nroute del 224.0.0.0/4 dev {card}\n\
+             addr replace {HERE_A}/24 dev {card}\n"
+        ));
+        let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/arp_ignore", "0");
+        inside(self.a, || {
+            put_back(&format!("neigh del {HERE_A} dev far\n"))
+        });
+        inside(self.b, || {
+            put_back(&format!("route del {HERE_A}/32 dev far\n"))
+        });
+    }
+}
+
+/// Runs `ip` with each of `lines`, whether or not there is anything to undo.
+/// Never panics: it runs while a failed test unwinds.
+fn put_back(lines: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let ip = Command::new("ip")
+        .args(["-force", "-batch", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut ip) = ip else { return };
+    if let Some(mut input) = ip.stdin.take() {
+        let _ = input.write_all(lines.as_bytes());
+    }
+    let _ = ip.wait();
+}
+
 /// Runs `make` in the network namespace of process `pid`: the sockets and
 /// threads it makes stay there.
 fn inside<T: Send>(pid: u32, make: impl FnOnce() -> T + Send) -> T {
@@ -1592,20 +1629,32 @@ mod leads {
         });
         assert_ne!(port.foot().index, foot.index);
         let answered = answers(Some(n.b), far, address);
-        // Another address in its subnet, as from a DHCP server: it goes on.
+        // Another address in its subnet, as from a DHCP server, and back: it
+        // goes on. With the first address of a subnet the kernel takes away
+        // the others too, unless `promote_secondaries` is set (systemd sets
+        // it on some systems, on others it is not): hence the last line.
         let moved = Ipv4Addr::new(192, 0, 2, 77);
-        ip(&format!(
-            "addr add {moved}/24 dev lead\naddr del {address}/24 dev lead\n\
-             addr replace {moved}/24 dev lead"
-        ));
-        until("the new address", 5, || port.foot().address == moved);
-        std::thread::sleep(Duration::from_secs(2));
-        assert_eq!(port.status().state, LeadState::Giving);
-        assert_eq!(answers(Some(n.b), far, moved), 10);
-        ip(&format!(
-            "addr replace {address}/24 dev lead\naddr del {moved}/24 dev lead"
-        ));
-        until("its own address", 5, || port.foot().address == address);
+        let change = |from: Ipv4Addr, to: Ipv4Addr| {
+            ip(&format!(
+                "addr add {to}/24 dev lead\naddr del {from}/24 dev lead\n\
+                 addr replace {to}/24 dev lead"
+            ))
+        };
+        for promote in ["0", "1"] {
+            for conf in ["all", "lead"] {
+                let path = format!("/proc/sys/net/ipv4/conf/{conf}/promote_secondaries");
+                // `all` counts too: 0 there, so that the interface's decides.
+                let value = if conf == "all" { "0" } else { promote };
+                std::fs::write(path, value).unwrap();
+            }
+            change(address, moved);
+            until("the new address", 5, || port.foot().address == moved);
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(port.status().state, LeadState::Giving);
+            assert_eq!(answers(Some(n.b), far, moved), 10);
+            change(moved, address);
+            until("its own address", 5, || port.foot().address == address);
+        }
         // In another subnet it is off, and back in its own it looks again.
         ip(&format!(
             "addr del {address}/24 dev lead\naddr add 192.0.2.130/25 dev lead"
