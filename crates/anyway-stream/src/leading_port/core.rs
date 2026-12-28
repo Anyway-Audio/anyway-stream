@@ -122,7 +122,7 @@ pub(crate) struct Core {
 
     /// When home's word was last taken, and the word.
     pub(super) now_ns: i64,
-    pub(super) home: Option<HomeWord>,
+    pub(super) word: Option<HomeWord>,
     /// Since when home's time is good without a step, and when it last was.
     good_since: Option<i64>,
     good_last: Option<i64>,
@@ -166,8 +166,8 @@ pub(crate) struct Core {
 
 impl Core {
     pub(crate) fn new(config: &LeadConfig, me: ClockIdentity) -> Core {
-        let seen = config.seen.as_ref().map(|seen| seen.home.clone());
-        let seen = seen.unwrap_or_default();
+        let seen = config.seen.clone().unwrap_or_default();
+        let BothSeen { home: seen, .. } = seen;
         Core {
             comes_back: config.comes_back,
             path_trace: config.path_trace,
@@ -176,7 +176,7 @@ impl Core {
             me,
             ports: Arc::default(),
             now_ns: i64::MIN,
-            home: None,
+            word: None,
             good_since: None,
             good_last: None,
             had_home: false,
@@ -214,8 +214,10 @@ impl Core {
     }
 
     pub(super) fn add(&mut self, port: u16, config: &LeadConfig) {
-        for name in config.seen.iter().flat_map(|seen| &seen.home.leaders) {
-            NetworkSeen::learn(&mut self.seen.leaders, *name, true, |_| true);
+        if let Some(BothSeen { home, .. }) = &config.seen {
+            for name in &home.leaders {
+                NetworkSeen::learn(&mut self.seen.leaders, *name, true, |_| true);
+            }
         }
         self.ports = self.ports.iter().copied().chain([port]).collect();
     }
@@ -227,7 +229,7 @@ impl Core {
     }
 
     pub(super) fn view(&self) -> View {
-        let home = self.home.as_ref();
+        let home = self.word.as_ref();
         View {
             resumes: home.map(|home| home.resumes),
             name: self.name(),
@@ -248,7 +250,7 @@ impl Core {
         }
         self.now_ns = now_ns;
         self.me = word.identity;
-        let before = self.home.take();
+        let before = self.word.take();
         let mut accepted = None;
         if let Some(before) = &before {
             if before.resumes != word.resumes {
@@ -283,7 +285,7 @@ impl Core {
                 self.named_until = until;
             }
         }
-        self.home = Some(word);
+        self.word = Some(word);
         let source = self.source(now_ns);
         match source {
             Source::Good => {
@@ -348,7 +350,7 @@ impl Core {
     }
 
     pub(super) fn source(&self, now_ns: i64) -> Source {
-        let Some(home) = &self.home else {
+        let Some(home) = &self.word else {
             return Source::Never;
         };
         let lately = |at: Option<i64>| at.is_some_and(|at| now_ns - at < OVER_NS);
@@ -382,12 +384,12 @@ impl Core {
     /// Whether home's leader names another grandmaster than the last one whose
     /// time was given.
     pub(super) fn new_name(&self) -> bool {
-        let leader = self.home.as_ref().and_then(|home| home.leader.as_ref());
+        let leader = self.word.as_ref().and_then(|home| home.leader.as_ref());
         leader.map(|leader| leader.announce.grandmaster) != self.named
     }
 
     fn recognise_home(&mut self, now_ns: i64) {
-        let Some(home) = &self.home else { return };
+        let Some(home) = &self.word else { return };
         let names = home
             .leader
             .as_ref()
@@ -413,7 +415,7 @@ impl Core {
     }
 
     pub(super) fn serving(&self) -> bool {
-        self.home.as_ref().is_some_and(|home| home.serving)
+        self.word.as_ref().is_some_and(|home| home.serving)
     }
 
     pub(super) fn lock_stood(&self, now_ns: i64) -> bool {
@@ -427,7 +429,7 @@ impl Core {
     /// right: when its clock came back worse than it was, or jumps again and
     /// again. A machine that nobody attends takes it all the same.
     fn doubt_it(&mut self, now_ns: i64) {
-        let Some(home) = &self.home else { return };
+        let Some(home) = &self.word else { return };
         let Some(time) = home.time else { return };
         let line = ClockModel {
             local_ref: now_ns,
@@ -473,7 +475,7 @@ impl Core {
     /// home, what the clock before said of its time is kept.
     fn settle(&mut self) {
         self.doubt = None;
-        let (Some(line), Some(home)) = (self.last_good, &self.home) else {
+        let (Some(line), Some(home)) = (self.last_good, &self.word) else {
             return;
         };
         let leader = home.leader.as_ref().filter(|_| !home.serving);
@@ -493,13 +495,13 @@ impl Core {
     // ------------------------------------------------- the time, and its name
 
     fn time(&self) -> Option<ClockModel> {
-        let home = self.home.as_ref()?;
+        let home = self.word.as_ref()?;
         home.time.filter(|_| !home.step_held)
     }
 
     /// What is said of home's time now, if that can be given.
     fn name(&self) -> Option<Name> {
-        let home = self.home.as_ref()?;
+        let home = self.word.as_ref()?;
         if home.serving {
             return Some(Name {
                 announce: home.own,
@@ -601,14 +603,14 @@ impl Core {
 
     /// The time given is home's as it is now, with its name, in one go.
     pub(super) fn go_on(&mut self) -> bool {
-        let time = self.home.as_ref().and_then(|home| home.time);
+        let time = self.word.as_ref().and_then(|home| home.time);
         let Some((line, name)) = time.zip(self.name()) else {
             return false;
         };
         if name.announce.grandmaster != self.me {
             self.named = Some(name.announce.grandmaster);
         }
-        self.drift = self.home.as_ref().map_or(self.drift, |home| home.drift);
+        self.drift = self.word.as_ref().map_or(self.drift, |home| home.drift);
         self.given = Some(Given { line, name });
         self.number += 1;
         true

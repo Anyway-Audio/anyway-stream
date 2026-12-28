@@ -324,9 +324,15 @@ fn a_question_about_one_network_is_not_one_for_all() {
 #[test]
 fn home_that_is_not_recognised_is_asked_about_once() {
     let seen = |home: u8| {
-        let mut seen = BothSeen::default();
-        seen.home.leaders.push(id(home));
-        seen
+        let leaders = vec![id(home)];
+        let home = NetworkSeen {
+            leaders,
+            ..NetworkSeen::default()
+        };
+        BothSeen {
+            home,
+            ..BothSeen::default()
+        }
     };
     let config = LeadConfig {
         seen: Some(seen(9)),
@@ -557,7 +563,7 @@ fn an_older_word_is_not_taken() {
     several.are("HH");
     several.ports[1].lead.tick(old, before);
     several.are("HH");
-    assert_eq!(lock(&several.core).home.as_ref().unwrap().generation, 1);
+    assert_eq!(lock(&several.core).word.as_ref().unwrap().generation, 1);
 }
 
 /// The same random things as they befall one port, with the packets it sent

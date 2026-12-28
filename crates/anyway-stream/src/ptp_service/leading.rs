@@ -277,7 +277,8 @@ impl Leads {
         let mut ports = recover(&self.0);
         ports.all.retain(|(_, other)| !Arc::ptr_eq(other, port));
         if ports.all.is_empty() && ports.common.take().is_some() {
-            port.home.with(|clock| clock.set_leads(None));
+            let Leading { home, .. } = &**port;
+            home.with(|clock| clock.set_leads(None));
         }
     }
 }

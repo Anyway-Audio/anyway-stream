@@ -953,7 +953,7 @@ impl Lead {
     /// Takes over what home's word has for this port. Gives whether the
     /// computer slept.
     fn take_home(&mut self, core: &Core, now_ns: i64) -> bool {
-        let Some(home) = &core.home else { return false };
+        let Some(home) = &core.word else { return false };
         if home.identity != self.me.clock {
             // Home took a new name after a clash.
             self.me.clock = home.identity;
@@ -1117,7 +1117,7 @@ impl Lead {
                 self.line_there = Some(line);
             }
         }
-        let home = core.home.as_ref();
+        let home = core.word.as_ref();
         let leader = home.and_then(|home| home.leader.as_ref()).map(|l| l.port);
         let time = home.and_then(|home| home.time).map(|t| t.ptp_ns(now_ns));
         // The clock home follows, by the very same port, with the same time.
