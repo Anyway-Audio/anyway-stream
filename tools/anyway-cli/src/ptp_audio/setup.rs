@@ -775,12 +775,32 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Holds off a second `on` or `off` while this one works.
-fn alone() -> Result<std::os::unix::net::UnixListener> {
-    use std::os::linux::net::SocketAddrExt;
-    let name = std::os::unix::net::SocketAddr::from_abstract_name("anyway-ptp-audio-setup")?;
-    std::os::unix::net::UnixListener::bind_addr(&name)
-        .map_err(|_| "another anyway ptp audio on or off works right now".into())
+/// Holds off a second `on` or `off` while this one works. In a file that only
+/// root can open, so that nobody else can hold it.
+struct Alone(std::fs::File);
+
+const ALONE: &str = "/run/anyway-ptp-audio.lock";
+
+fn alone() -> Result<Alone> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    let file = options
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(ALONE)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Alone(file)),
+        Err(_) => Err("another anyway ptp audio on or off works right now".into()),
+    }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(ALONE);
+        let _ = self.0.unlock();
+    }
 }
 
 fn asked_yes() -> io::Result<bool> {
