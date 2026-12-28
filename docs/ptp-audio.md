@@ -138,8 +138,8 @@ off by a fault, a kill or a power cut, and one that an older version did.
 Agreement with the leader is not accuracy: whether the leader is right does not
 show here.
 
-Tried in virtual machines (Fedora 45 with systemd 262, Debian 13 with systemd 257
-and Linux 6.12), with a simulated network card, QEMU's igb changed to stamp PTP
+Tried in virtual machines (Fedora 45 with systemd 262 and SELinux enforcing, Debian
+13 with systemd 257 and Linux 6.12, Debian 12 with systemd 252 and Linux 6.1), with a simulated network card, QEMU's igb changed to stamp PTP
 over UDP as the real one does, against linuxptp 4.4 as leader: `on`, `status`,
 `off`; `on` killed at random moments; a restart of the computer; the suspend and
 resume of all devices (the kernel's test of it, not a real sleep); ptp4l beside
