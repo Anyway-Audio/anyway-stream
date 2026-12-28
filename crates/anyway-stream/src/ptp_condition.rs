@@ -808,7 +808,7 @@ pub(crate) fn judge(facts: &Facts, memory: &mut Memory) -> Condition {
         } else if facts.unicast.is_none() {
             without_a_leader(facts, state, memory, &mut found);
         }
-        of_the_cards_clock(facts, state, memory, &mut found);
+        of_the_cards_clock(facts, state, seen.interval_ns, memory, &mut found);
         two_leaders(facts, &mut found);
         of_the_date(facts, state, &mut found);
         of_this_computer(facts, &mut found);
@@ -1512,7 +1512,13 @@ fn behind_by_the_leap_seconds(by_ns: i64) -> Option<i64> {
 
 /// The network card's clock, where it is set by the leader: whoever asked for
 /// that reads it, so it has to run on the leader's time too.
-fn of_the_cards_clock(facts: &Facts, state: State, memory: &mut Memory, found: &mut Found) {
+fn of_the_cards_clock(
+    facts: &Facts,
+    state: State,
+    interval_ns: i64,
+    memory: &mut Memory,
+    found: &mut Found,
+) {
     let Some(card) = facts.card else {
         return;
     };
@@ -1533,7 +1539,7 @@ fn of_the_cards_clock(facts: &Facts, state: State, memory: &mut Memory, found: &
     let apart_ns = facts.now_ns - apart.0;
     found.add(if card.refusals > apart.1 {
         Reason::CardRefuses
-    } else if apart_ns < WAIT_NS {
+    } else if apart_ns < WAIT_NS.max(20 * interval_ns) {
         Reason::CardSettling
     } else {
         Reason::CardApart {
