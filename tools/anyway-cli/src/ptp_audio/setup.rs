@@ -710,6 +710,8 @@ fn remove(host: &mut dyn Host, list: &Installed) -> TakenBack {
         done.failed.push(why);
         return done;
     }
+    // systemd made it for the service's folder in it, and leaves it.
+    let _ = std::fs::remove_dir(host.at("/run/anyway"));
     // The innermost first; one that somebody else uses is not empty.
     for folder in list.folders.iter().rev() {
         let _ = std::fs::remove_dir(host.at(folder));
