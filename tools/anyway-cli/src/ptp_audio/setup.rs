@@ -843,11 +843,13 @@ pub(super) fn on_command(name: Option<String>, domain: Option<u8>, yes: bool) ->
         Ok(Done::SetUp) => println!("Set up."),
         Err(why) => {
             println!("It did not work: {}", shown(&why));
-            println!("The service's own words: journalctl -u {UNIT}");
             // What stood before this `on`, if anything did, is not touched
             // before the list is.
             match read_list(&host)? {
-                Some(list) if !list.finished => return take_back(&list).map(|_| 1),
+                Some(list) if !list.finished => {
+                    println!("The service's own words: journalctl -u {UNIT}");
+                    return take_back(&list).map(|_| 1);
+                }
                 _ => println!("Nothing was changed."),
             }
             return Ok(1);
@@ -972,9 +974,13 @@ fn take_back(list: &Installed) -> Result<bool> {
     }
     if done.failed.is_empty() {
         println!(
-            "Everything that anyway ptp audio on set up is taken back. The card's clock runs on \
-             as it is until something sets it. What you wrote into PipeWire's settings is still \
-             there."
+            "{} that anyway ptp audio on set up is taken back. The card's clock runs on as it is \
+             until something sets it. What you wrote into PipeWire's settings is still there.",
+            if done.left.is_empty() {
+                "Everything"
+            } else {
+                "All else"
+            }
         );
         return Ok(true);
     }
