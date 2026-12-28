@@ -9,6 +9,7 @@
 //! put into its place. Then it is a gap.
 
 use anyway_stream::delivery::FrameState;
+use anyway_stream::net::local_now_ns;
 use anyway_stream::proto::pcm::Encoding;
 use anyway_stream::proto::sdp::StreamInfo;
 use anyway_stream::receive_session::{ReceiveSession, Timing};
@@ -228,6 +229,9 @@ impl Track {
             ));
         }
         let head = self.reader.head();
+        // Looked at some time after `now`, behind the other tracks: when is
+        // asked last, so that no packet seems to have come too early.
+        let since = local_now_ns() - now.here;
         let mut news = head.filter(|_| head != self.head);
         self.head = head;
         self.heard |= news.is_some();
@@ -249,7 +253,7 @@ impl Track {
             self.ahead = 0;
         }
         let first = line.first(self.rate);
-        let frame = first + line.position(self.rate, now.time);
+        let frame = first + line.position(self.rate, now.time + since);
         if let Some(head) = news {
             let packet = head.wrapping_sub(self.packet_frames);
             self.arrival.heard(packet, frame, now.here);
@@ -284,7 +288,7 @@ impl Track {
     /// written already, if it ran ahead of the line before.
     fn place(&mut self, by_arrival: u32, first: i64) {
         let mut offset = by_arrival;
-        if let (true, Some(from)) = (self.begun, self.reader.stream_from()) {
+        if let (true, Some(from)) = (self.begun, self.begins()) {
             let front = ((first + self.front) as u32).wrapping_add(by_arrival);
             let over = i64::from(front.wrapping_sub(from) as i32);
             if over > 0 && over <= self.ahead.max(0) + frames_of(EARLY_NS, self.rate) {
@@ -303,6 +307,17 @@ impl Track {
         }
     }
 
+    /// The timestamp the stream begins with since its last restart. (After a
+    /// jump the ring reaches back to frames that were never sent.)
+    fn begins(&mut self) -> Option<u32> {
+        let from = self.reader.stream_from()?;
+        let held = apart(self.reader.head()?, from);
+        let mut marks = vec![FrameState::NotYet; held.max(0) as usize];
+        self.reader.marks(from, &mut marks);
+        let first = marks.iter().position(|mark| *mark == FrameState::Audio)?;
+        Some(from.wrapping_add(first as u32))
+    }
+
     fn least_jump(&self) -> i64 {
         frames_of(JUMP_NS, self.rate).max(i64::from(self.packet_frames))
     }
@@ -318,7 +333,7 @@ impl Track {
         let way = if frames > 0 { "later" } else { "earlier" };
         self.note(frames, first, |far| {
             format!(
-                "its sender restarted: against when its packets come, its timestamps are {far} \
+                "its sender restarted: against when its packets come, its timestamps are about {far} \
                  {way} than before. The audio is where they say, not moved"
             )
         });
@@ -330,8 +345,7 @@ impl Track {
         let front = self.restarted.unwrap_or(self.front);
         // Not before what was recorded of the old one.
         let on = self
-            .reader
-            .stream_from()
+            .begins()
             .map_or(0, |from| apart(from, base.wrapping_add(front as u32)));
         let frames = frames.unsigned_abs();
         let far = format!("{} ({frames} samples)", long_text(frames, self.rate));

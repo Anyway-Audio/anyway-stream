@@ -691,6 +691,19 @@ fn a_restart_that_would_write_over_what_is_recorded_goes_on_behind_it() {
     let far: i64 = far.split_once(' ').unwrap().0.parse().unwrap();
     // Less by what of the old sender's last audio was not taken yet.
     assert!((97..=2_160 + 96).contains(&far), "{list}");
+    // The new audio is there from its first packet on, but for what was taken
+    // to be the old sender's still.
+    let at = noted[3].split_once("from sample ").unwrap().1;
+    let at: usize = at.split_once(' ').unwrap().0.parse().unwrap();
+    let cut = |from: usize, to: usize| -> Vec<Vec<i32>> {
+        let tracks = &recorded.tracks[0];
+        tracks.iter().map(|t| t[from..to].to_vec()).collect()
+    };
+    let new = judged(&cut(at, 7 * RATE as usize));
+    let old = judged(&cut(at - 4_800, at));
+    assert_eq!((new.1.len(), old.1.len()), (0, 0), "{list}");
+    let lost = new.0 - (old.0 + 4_800);
+    assert!((0..=2_160).contains(&lost), "{lost}: {list}");
 }
 
 /// The clock set by an hour in the middle, either way: the tracks neither
