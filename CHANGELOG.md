@@ -13,6 +13,50 @@ under them and stay as written.
 
 ## Unreleased
 
+## Anyway Stream 0.1.0-beta.18 (2026-12-28)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.18. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires Anyway Base's 0.1.0-beta.16 of its crates, or any later
+0.1, and is built and tested with 0.1.0-beta.16.
+
+What is in it, what one hears and sees first:
+
+- **The sound is back about a second after a short break of the cable**, also on
+  a switch that forgets who wanted a stream when a port's link goes. It could stay
+  away for up to 125 s.
+- **`anyway ptp status` says in plain words whether the clock is ready**, why not,
+  and what to do. `--wait` lets a script or a service start after the clock.
+- **"Locked" is no longer said while the time is known to be wrong.** The clock
+  says `unsure`, and by how much it may be off. Streams go on.
+- **One computer leads several networks** (`--lead-on`, Linux, off unless asked
+  for): it follows the clock in one network and gives its time to up to 8 others,
+  one time in all. Tried among clocks on one computer only: with real network
+  cards, switches or devices of other makers it has not been tried yet.
+- **`anyway ptp audio` sets a network card's clock up for audio** (Linux), for
+  programs that read that clock, as PipeWire's own AES67 does. Tried with a
+  simulated card only.
+- **`anyway doctor` tests a network card's time stamps** (Linux), and a card that
+  passes over PTP 2.1 is asked to stamp every packet, so that it locks.
+- **Clocks are leader and follower in every name.** One option has a new name, and
+  the old one still works; words that scripts read and names in the library
+  have changed: see "What breaks".
+
+Known limits:
+
+- Real cards and switches: several networks led at once, and `anyway ptp audio`,
+  have run on virtual networks and simulated cards only. All that is new here for
+  macOS and Windows is untested on real ones, but where an entry says so.
+- Several networks: Linux only, with software time stamps, and never said to be
+  more exact than within 1 ms. Two of the networks led that are one, by a wrong
+  cable, are not recognised. While the time is held its drift is this computer's
+  crystal's: 10 ppm is 36 ms an hour. A restart of the program forgets a question
+  that stood, and counts as a yes.
+- `anyway ptp status` shows a question and takes no answer: that is typed where
+  `anyway ptp` runs.
+- The others are in each entry.
+
 ### What breaks
 
 - **Scripts that read PTP's words.** `anyway ptp query`, `anyway ptp sys` and
@@ -289,7 +333,21 @@ without it nothing changes on the wire.
   by 1 ms, and a yes counts while it drifts. A port that asks about a jump goes
   on by itself when that jump is over. `Question::is_as_shown` says when a
   question is to be shown again.
-- With standard input closed `anyway ptp --lead-on` says that nobody can answer.
+- A question that stands is not answered by waiting: a worse clock is not taken
+  because the computer's crystal may have drifted that far meanwhile.
+- "Worse" is measured against the best clock that led the first network with this
+  time. It is forgotten after 24 h in a row on a lesser clock, or on this
+  computer's own, so that a good clock that was there for a minute does not make a
+  site ask months later.
+- `anyway ptp status` shows each network led and a question that waits: what is in
+  doubt, by how much the time would jump, for how long it has been asked, and how
+  to answer. It says, as the screen and the question do, which networks get no time
+  until then, because their cable was out or they were joined meanwhile. With
+  `--json` these are `leads` and `questions`, with `--metrics`
+  `anyway_ptp_lead_gets_time` and `anyway_ptp_question_age_seconds`.
+- With standard input closed, as in a service, nobody can answer, and `anyway ptp
+  --lead-on` says so: a restart counts as a yes to a jump, or start it with
+  `--lead-unattended`.
   An address that no interface has yet does not end it: that network is joined
   when it is there. Another address in the same subnet ends nothing either.
 - In the library `PtpService::leads` has a line for each port and each question

@@ -18,4 +18,3 @@ crates/anyway-stream/tests/peer_delay.rs	"SLAVE"	what linuxptp's pmc prints
 scripts/*	link set .* master 	ip link's keyword for joining a bridge; no clock
 crates/anyway-stream/tests/two_networks.rs	link set \{card\} (no)?master	ip link's keyword for joining a bridge; no clock
 docs/*.md	module-remap-source master=	an option of PulseAudio's module; no clock
-CHANGELOG.md	`[^`]*([Mm]aster|MASTER|[Ss]lave|SLAVE)[^`]*`	an Unreleased entry names, in code quotes, the old spelling it replaces
