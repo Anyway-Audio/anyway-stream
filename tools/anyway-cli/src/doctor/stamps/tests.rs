@@ -94,10 +94,7 @@ fn a_good_card_is_two_lines() {
     );
     assert_eq!(
         check.details,
-        [
-            "PTP 2.0: yes; PTP 2.1: the driver does not say; no program holds its setting, which \
-             is off"
-        ]
+        ["PTP 2.0: yes; PTP 2.1: yes; no program holds its setting, which is off"]
     );
     let data = check.data.unwrap();
     assert!(data.contains("\"clock\":\"/dev/ptp0\""), "{data}");
@@ -184,7 +181,7 @@ fn before_the_test_it_says_what_is_sent_and_how_to_put_the_card_back() {
     assert!(text.contains("sending 160 PTP Delay_Req messages"));
     assert!(text.contains("on domain 101"));
     assert!(text.contains("in 10 s"));
-    assert!(text.contains("from off to (transmit 1, receive filter 6)"));
+    assert!(text.contains("from off to (transmit 1, receive filter 1)"));
     assert!(text.ends_with("sudo hwstamp_ctl -i eth0 -t 0 -r 0"));
 }
 

@@ -64,8 +64,9 @@ any PTP program on that card and run `sudo anyway doctor --interface ADDRESS
 slowest stamp came and how many did not. Late or missing stamps are the
 driver's: try a newer kernel, or use `--ptp-hardware-timestamps off`; raising
 another program's waiting time only hides them. A card that stamps PTP 2.0
-and not 2.1 can often be set to stamp every packet
-(`sudo hwstamp_ctl -i IFACE -t 1 -r 1`), which Anyway then keeps. The card's
+and not 2.1, as the Raspberry Pi 5's under a filter of "PTP version 2", is set
+to stamp every packet by Anyway itself; for another program, do so with
+`sudo hwstamp_ctl -i IFACE -t 1 -r 1`. The card's
 clock, `/dev/ptpN`, is often readable by root alone; to let every user read it
 after each restart too, put `SUBSYSTEM=="ptp", MODE="0644"` in
 `/etc/udev/rules.d/60-ptp.rules` (not tried).

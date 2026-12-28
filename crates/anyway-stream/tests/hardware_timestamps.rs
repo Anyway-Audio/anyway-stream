@@ -122,3 +122,113 @@ fn on_a_card_with_a_hardware_clock_its_stamps_are_used() {
     eprintln!("{status:?}");
     assert_eq!(Some(status.phc_index), caps.phc_index);
 }
+
+/// A card that passes over PTP 2.1, as a Raspberry Pi 5's does under a
+/// filter of "PTP version 2" (made up here: `timestamping::pretend`),
+/// following a leader of PTP 2.1 on another machine: one in a network
+/// namespace of its own. `scripts/card-stamps-lab.sh` makes both and sets
+/// `ANYWAY_STREAM_CARD_TESTS` to this end's address.
+#[cfg(all(feature = "test-hooks", target_os = "linux"))]
+#[test]
+#[ignore = "needs a PTP 2.1 leader beyond a veth pair: scripts/card-stamps-lab.sh"]
+fn a_card_that_passes_over_ptp_2_1_follows_a_leader_of_it() {
+    use anyway_stream::timestamping::{
+        pretend, CardSetting, HardwareStatus, FILTER_ALL, FILTER_PTP_V2_EVENT,
+    };
+    use std::time::{Duration, Instant};
+
+    let Some(addresses) = addresses("ANYWAY_STREAM_CARD_TESTS") else {
+        return;
+    };
+    let setting = |tx_type, rx_filter| CardSetting { tx_type, rx_filter };
+    let (off, events, all) = (
+        setting(0, 0),
+        setting(1, FILTER_PTP_V2_EVENT),
+        setting(1, FILTER_ALL),
+    );
+    let start = |hardware_timestamps| {
+        let mut config = PtpConfig::follow(101);
+        config.hardware_timestamps = hardware_timestamps;
+        PtpService::start_with(addresses[0], config).unwrap()
+    };
+    // How long until it is locked and the card is as `well` says.
+    let until = |service: &PtpService, well: &dyn Fn(HardwareStatus) -> bool| {
+        let begun = Instant::now();
+        loop {
+            let card = service.hardware_status().unwrap();
+            if service.status().locked() && well(card) {
+                eprintln!("after {:.1} s: {card:?}", begun.elapsed().as_secs_f64());
+                return;
+            }
+            // (The leader itself listens for a while before it leads.)
+            assert!(begun.elapsed() < Duration::from_secs(40), "{card:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let by_card = |card: HardwareStatus| !card.fallen_back && !card.failing;
+
+    // Off: asked for every packet at once, none lost, and put back.
+    let card = pretend::put_in(off, true);
+    let service = start(HardwareTimestamps::Required);
+    assert_eq!(card.setting(), all);
+    until(&service, &by_card);
+    assert_eq!(service.hardware_status().unwrap().rx_unstamped, 0);
+    drop(service);
+    assert_eq!(card.setting(), off);
+
+    // Set by another program: kept, until it passes over the leader.
+    for request in [HardwareTimestamps::Auto, HardwareTimestamps::Required] {
+        let card = pretend::put_in(events, true);
+        let service = start(request);
+        assert_eq!(card.setting(), events);
+        until(&service, &by_card);
+        assert_eq!(card.setting(), all);
+        drop(service);
+        assert_eq!(card.setting(), events);
+    }
+
+    // No such filter: software stamps, with the reason, and the card alone.
+    let card = pretend::put_in(events, false);
+    let service = start(HardwareTimestamps::Auto);
+    until(&service, &|card| card.fallen_back);
+    let status = service.hardware_status().unwrap();
+    assert_eq!(
+        status.why,
+        Some(HardwareRefusal::ArrivalsUnstamped { minor: 1 })
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(service.status().locked());
+    assert_eq!(service.hardware_status().unwrap().fallbacks, 1);
+    assert_eq!(card.setting(), events);
+    drop(service);
+
+    // The card's clock cannot be read any more, and then can again.
+    let card = pretend::put_in(off, true);
+    let service = start(HardwareTimestamps::Auto);
+    until(&service, &by_card);
+    card.set_unreadable(true);
+    until(&service, &|card| card.fallen_back);
+    let why = service.hardware_status().unwrap().why;
+    assert_eq!(why, Some(HardwareRefusal::ClockUnreadable(None)));
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(service.status().locked());
+    card.set_unreadable(false);
+    until(&service, &by_card);
+}
+
+/// That leader, on domain 101, until it is stopped.
+#[cfg(all(feature = "test-hooks", target_os = "linux"))]
+#[test]
+#[ignore = "the far end of scripts/card-stamps-lab.sh"]
+fn lead_with_ptp_2_1() {
+    use anyway_stream::ptp_service::PtpOptions;
+    let Some(addresses) = addresses("ANYWAY_STREAM_CARD_LEADER") else {
+        return;
+    };
+    // Whatever the link: a veth pair is not known to be wired.
+    let mut options = PtpOptions::follow(101);
+    (options.grandmaster, options.priority1) = (true, 100);
+    options.ptp_minor_version = 1;
+    let _service = PtpService::start(addresses[0], options).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(300));
+}

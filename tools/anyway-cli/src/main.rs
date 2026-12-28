@@ -2744,6 +2744,7 @@ fn ptp(
     let mut serving_said = Default::default();
     let mut quality_said = String::new();
     let mut card_said = (false, false);
+    let mut requests_said = None;
     let mut departures_said = None;
     while running(until) {
         std::thread::sleep(Duration::from_millis(50));
@@ -2785,23 +2786,33 @@ fn ptp(
         if let Some(card) = service.hardware_status() {
             let now = (card.fallen_back, card.failing);
             if now != card_said {
+                let why = card.why.map(HardwareRefusal::explain).unwrap_or_default();
                 if card.failing {
                     say!(
-                        "PTP: ERROR: the network card stopped stamping PTP messages and \
-                         --ptp-hardware-timestamps required forbids software stamps: not timing \
-                         (setting read and set again {} times)",
-                        card.heals
+                        "PTP: ERROR: not timing: {why}, and --ptp-hardware-timestamps required \
+                         forbids software stamps"
                     );
                 } else if card.fallen_back {
                     say!(
-                        "PTP: the network card stopped stamping PTP messages: software \
-                         timestamps until it stamps again (fallback {})",
-                        card.fallbacks
+                        "PTP: software timestamps until the network card can be used again: {why}"
                     );
                 } else if card_said.0 {
-                    say!("PTP: the network card stamps again: hardware timestamps");
+                    say!("PTP: the network card can be used again: hardware timestamps");
                 }
                 card_said = now;
+            }
+            if card.delay_reqs != requests_said {
+                requests_said = card.delay_reqs;
+                if let Some(why) = requests_said {
+                    let how = match PTP_HARDWARE.load(Ordering::Relaxed) {
+                        2 => "are not answered",
+                        _ => "are answered with software timestamps",
+                    };
+                    say!(
+                        "PTP: some followers' Delay_Reqs {how}; the others keep the card's. {}",
+                        why.explain()
+                    );
+                }
             }
         }
         // What the grandmaster says of its time, when it changes.
