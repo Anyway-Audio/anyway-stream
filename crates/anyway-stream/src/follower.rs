@@ -13,6 +13,9 @@
 //! [`Follower::poll_delay_req`] returns, and report when it left with
 //! [`Follower::delay_req_sent`].
 
+mod astray;
+mod way;
+
 use std::collections::VecDeque;
 
 use anyway_stream_proto::ptp::{self, Announce, ClockIdentity, Header, Message, PortIdentity};
@@ -34,6 +37,19 @@ const MAX_SAMPLES: usize = (WINDOW_NS / FASTEST_SYNC_NS) as usize;
 const DRIFT_MIN_SPAN_NS: i64 = 2_000_000_000;
 /// Largest drift accepted; crystals are well inside this.
 const DRIFT_LIMIT: f64 = 500e-6;
+/// How fast a correction of the time goes out ([`Glide`]), of the time that
+/// passes: about as fast as the leader's own time moved, 185 ppm.
+const GLIDE_RATE: f64 = 200e-6;
+/// The time is called unsure while more than this is left of one, ns.
+const GLIDE_SAID_NS: f64 = 10_000.0;
+/// The time is called unsure when the exchanges with the leader say that it is
+/// further off than this, ns, and so many times the usual scatter, until it is
+/// half of that, and once it is for so long, ns. A copy over a gigabit network,
+/// each Sync in it milliseconds late, moves the line by up to 40 us for seconds.
+const WAY_OFF_NS: f64 = 50_000.0;
+const WAY_OFF_SCATTERS: f64 = 4.0;
+const WAY_DOUBT_NS: f64 = 20_000.0;
+const WAY_OFF_FOR_NS: i64 = 1_000_000_000;
 /// A measurement this far from the fit suggests the leader's time stepped.
 const STEP_NS: i64 = 50_000_000;
 /// Consecutive such measurements before the fit is restarted.
@@ -766,26 +782,28 @@ fn seed_from(identity: &PortIdentity) -> u64 {
 /// queueing only ever adds delay.
 #[derive(Debug, Default)]
 struct DelayFilter {
-    /// (local time of the request, delay).
-    kept: VecDeque<(i64, i64)>,
+    /// (local time of the request, delay, and what our stamp of its departure may
+    /// be off).
+    kept: VecDeque<(i64, i64, i64)>,
 }
 
 impl DelayFilter {
-    fn push(&mut self, at_ns: i64, delay_ns: i64) -> i64 {
-        self.kept.push_back((at_ns, delay_ns));
+    /// Gives the one to use: that of the quickest exchange, a stamp that may be
+    /// off counted against it.
+    fn push(&mut self, at_ns: i64, delay_ns: i64, more_ns: i64) -> i64 {
+        self.kept.push_back((at_ns, delay_ns, more_ns));
         while self.kept.len() > DELAY_WINDOW
             || self
                 .kept
                 .front()
-                .is_some_and(|&(at, _)| at_ns.saturating_sub(at) > DELAY_KEPT_NS)
+                .is_some_and(|&(at, ..)| at_ns.saturating_sub(at) > DELAY_KEPT_NS)
         {
             self.kept.pop_front();
         }
         self.kept
             .iter()
-            .map(|&(_, delay)| delay)
-            .min()
-            .expect("the newest is kept")
+            .min_by_key(|&&(_, delay, more)| delay.saturating_add(more))
+            .map_or(0, |&(_, delay, _)| delay.max(0))
     }
 
     fn clear(&mut self) {
@@ -794,7 +812,7 @@ impl DelayFilter {
 
     /// When the newest was measured.
     fn newest_ns(&self) -> Option<i64> {
-        self.kept.back().map(|&(at, _)| at)
+        self.kept.back().map(|&(at, ..)| at)
     }
 }
 
@@ -834,6 +852,8 @@ struct Exchange {
     /// Half of how long the two took together: the length of the way, and
     /// what they waited in queues.
     way_ns: i64,
+    /// How far off our own stamp in it may be.
+    stamp_ns: i64,
     /// The drift of the fit then.
     drift: f64,
     /// Whether the time given then agreed with it.
@@ -853,7 +873,7 @@ fn shortest_way(exchanges: &VecDeque<Exchange>, fit: &Fit) -> Option<i64> {
     exchanges
         .iter()
         .filter(|e| e.this_way && newest_ns.saturating_sub(e.at_ns) <= WINDOW_NS)
-        .min_by_key(|e| e.way_ns)
+        .min_by_key(|e| e.way_ns.saturating_add(e.stamp_ns))
         .map(|e| e.offset_ns.saturating_sub(fit.at(e.at_ns)).max(0))
 }
 
@@ -1260,6 +1280,18 @@ pub enum LockState {
     Locking,
     /// Enough measurements agree: see [`Follower::locked`].
     Locked,
+    /// Locked, with a time given as before, but the leader's Syncs, or the way
+    /// to it, say that it may be off: the leader's clock is being slewed, or
+    /// the way to it has changed. [`Status::time_error_ns`] says by how much.
+    Unsure,
+}
+
+impl LockState {
+    /// Whether there is a time to give: [`LockState::Locked`], or
+    /// [`LockState::Unsure`] of it.
+    pub fn has_time(self) -> bool {
+        matches!(self, LockState::Locked | LockState::Unsure)
+    }
 }
 
 /// What a grandmaster's Announce says of its time (IEEE 1588-2019 7.6 and
@@ -1380,6 +1412,12 @@ pub struct Status {
     /// Scatter of Sync arrivals around the fit (RMS). This is the timestamp
     /// noise the fit averages away, not the error of the clock itself.
     pub jitter_ns: f64,
+    /// How far off the time given may be, ns, as far as the leader's Syncs and
+    /// the answers to our Delay_Reqs show it. What shows in none of them is not
+    /// in it: half of what the way takes longer in one direction than in the
+    /// other, if that has been so for two minutes. `None` while there is no
+    /// time.
+    pub time_error_ns: Option<i64>,
     /// Leader rate relative to the local clock, in parts per million.
     pub drift_ppm: f64,
     /// Sync messages from the leader followed measured since the follower
@@ -1931,6 +1969,26 @@ impl Fit {
     }
 }
 
+/// What is left of a correction of the time given, made bit by bit: whoever plays
+/// or sends by it follows without a jump. It is in the time alone, not in the
+/// rate given, so that one who takes over does not run on at it.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    left_ns: f64,
+    at_ns: i64,
+}
+
+impl Glide {
+    /// The part due by `now_ns`; at once no more than what 50 ms make, however
+    /// long ago the last was.
+    fn move_on(&mut self, now_ns: i64) {
+        let passed = now_ns.saturating_sub(self.at_ns).clamp(0, 50_000_000);
+        self.at_ns = self.at_ns.max(now_ns);
+        let part = (GLIDE_RATE * passed as f64).min(self.left_ns.abs());
+        self.left_ns -= part * self.left_ns.signum();
+    }
+}
+
 /// A PTP follower: the state machine described in the module's text. It
 /// holds no socket and reads no clock; every time passed in is in nanoseconds
 /// of the local clock.
@@ -2080,6 +2138,25 @@ pub struct Follower {
     /// and its origin with corrections, until
     /// [`Follower::take_measurement`] reads it.
     last_measurement: Option<(i64, i64)>,
+    /// Whether the Syncs say that the time given is off.
+    astray: astray::Astray,
+    /// What is left of a correction of the time given.
+    glide: Option<Glide>,
+    /// How far off the stamp of the last Delay_Req's departure may be, ns.
+    stamp_ns: i64,
+    /// What the exchanges with the leader say of the time given.
+    way: way::Way,
+    /// The usual scatter of the Syncs when nothing moved last, ns.
+    steady_ns: f64,
+    /// Whether they say that it is off, and since when they did, if they do.
+    way_off: bool,
+    way_over: Option<i64>,
+    /// Whether they do so by less already.
+    way_doubted: bool,
+    /// The follower as it was before it told a time that is off from noise,
+    /// for comparison.
+    #[cfg(test)]
+    as_before: bool,
 }
 
 /// One Sync of the leader followed, as measured, for a servo steering a
@@ -2200,6 +2277,16 @@ impl Follower {
             outstanding: VecDeque::new(),
             leader_announce_log: None,
             last_measurement: None,
+            astray: astray::Astray::default(),
+            glide: None,
+            stamp_ns: 0,
+            way: way::Way::default(),
+            steady_ns: 0.0,
+            way_off: false,
+            way_over: None,
+            way_doubted: false,
+            #[cfg(test)]
+            as_before: false,
         }
     }
 
@@ -2878,6 +2965,13 @@ impl Follower {
         self.fit = None;
         self.step_strikes = 0;
         self.forget_delay();
+        self.astray.clear();
+        self.glide = None;
+        self.way.clear();
+        self.steady_ns = 0.0;
+        self.way_off = false;
+        self.way_over = None;
+        self.way_doubted = false;
         if let Some(by_address) = &mut self.by_address {
             by_address.too_long = 0;
             by_address.syncs.clear();
@@ -2977,6 +3071,8 @@ impl Follower {
                 self.agreed_at = None;
                 self.unlocked_samples = 0;
                 self.far_windows = 0;
+                self.astray.clear();
+                self.glide = None;
                 self.doubt_delay(false);
                 // Measured from here on as when locking; this one too.
                 return false;
@@ -3171,6 +3267,7 @@ impl Follower {
         }
         if let Some(fit) = &self.fit {
             let off_ns = y.saturating_sub(fit.at(rx_ns));
+            let scatter_ns = fit.rms_ns;
             // Every Sync taken while locked counts towards this clock's
             // steadiness, those the fit is about to refuse too.
             if self.locked() {
@@ -3201,6 +3298,11 @@ impl Follower {
             } else {
                 self.step_strikes = 0;
             }
+            if self.agreed_at.is_some() {
+                self.astray.hear(rx_ns, off_ns, scatter_ns);
+            }
+            let usual_ns = self.astray.usual_ns();
+            self.way.sync(rx_ns, y, usual_ns, self.delay_ns);
             if self.agreed_at.is_some() && self.judge_window(off_ns) {
                 // Beyond the lock's bound: counted towards withdrawing it,
                 // not let pull the time given.
@@ -3231,7 +3333,10 @@ impl Follower {
             }
         }
         self.fit = Some(self.compute_fit());
+        self.move_on(rx_ns);
+        self.start_line_again(rx_ns);
         self.judge_agreement(rx_ns);
+        self.judge_way();
         if let Some(fit) = &self.fit {
             self.last_offset_ns = Some(y.saturating_sub(fit.at(rx_ns)));
         }
@@ -3356,6 +3461,7 @@ impl Follower {
             return;
         };
         let outward_ns = receive_ns.saturating_sub(tx_ns);
+        self.way.delay_req(tx_ns, outward_ns, self.stamp_ns);
         if self.by_address.is_some() {
             self.exchanged(&fit, outward_ns, tx_ns);
             return;
@@ -3363,9 +3469,87 @@ impl Follower {
         // The fit reads (true offset − delay), and the request measures
         // (true offset + delay), so the difference is twice the delay.
         let delay = outward_ns.saturating_sub(fit.at(tx_ns)) / 2;
-        if self.note_delay(delay) {
-            self.take_delay(tx_ns, delay);
+        if let Some(held) = self.delay_ns {
+            self.astray.hear_delay(delay.saturating_sub(held));
         }
+        if self.note_delay(delay) {
+            self.take_delay(tx_ns, delay, self.stamp_ns);
+        }
+    }
+
+    /// When the leader's clock has moved: a line through the Syncs since then
+    /// only, and the time on its way there.
+    fn start_line_again(&mut self, now_ns: i64) {
+        #[cfg(test)]
+        if self.as_before {
+            return;
+        }
+        let Some(from_ns) = self.astray.start_again_ns() else {
+            return;
+        };
+        // Only an exchange as quick as ever tells it from a way that changed.
+        if !self.way.quick_since(from_ns) {
+            return;
+        }
+        let since = self.samples.iter().filter(|&&(x, _)| x >= from_ns).count();
+        if since < LOCK_SAMPLES || since == self.samples.len() || self.agreed_at.is_none() {
+            return;
+        }
+        // It moved after the Sync before those, or as that came.
+        let earlier = self.samples.iter().rev().find(|&&(x, _)| x < from_ns);
+        let moved_ns = earlier.map_or(from_ns, |&(x, _)| x);
+        let was = self
+            .fit
+            .map(|fit| fit.at(now_ns).saturating_add(self.delay_ns.unwrap_or(0)));
+        let whole = (self.samples.clone(), self.sums);
+        self.samples.retain(|&(x, _)| x >= from_ns);
+        self.sums = Sums::of(self.samples.iter());
+        let fit = self.compute_fit();
+        if !self.astray.as_good(fit.rms_ns) {
+            (self.samples, self.sums) = whole;
+            return;
+        }
+        self.fit = Some(fit);
+        // Measured against the line that was off, the path delays since are off
+        // by half of that. More than that they are not: then it is those before
+        // that are not right.
+        let off_ns = self.astray.last_off_ns().saturating_abs();
+        self.astray.started_again();
+        let before = |&(at_ns, ..): &(i64, i64, i64)| at_ns < moved_ns;
+        let kept = &mut self.delays.kept;
+        let least = kept
+            .iter()
+            .filter(|d| before(d))
+            .min_by_key(|&&(_, delay, more)| delay.saturating_add(more))
+            .map(|&(_, delay, _)| delay.max(0));
+        let held = self.delay_ns.unwrap_or(0);
+        if let Some(least) = least.filter(|least| least.saturating_sub(held) <= off_ns) {
+            kept.retain(before);
+            self.delay_ns = Some(least);
+        }
+        let by_ns = was.map_or(0, |was| {
+            was.saturating_sub(fit.at(now_ns))
+                .saturating_sub(self.delay_ns.unwrap_or(0))
+        });
+        let left_ns = self.glide.map_or(0.0, |glide| glide.left_ns) + by_ns as f64;
+        self.glide = Some(Glide {
+            left_ns,
+            at_ns: now_ns,
+        });
+    }
+
+    /// A correction under way goes on; called at every poll.
+    fn move_on(&mut self, now_ns: i64) {
+        if let Some(glide) = &mut self.glide {
+            glide.move_on(now_ns);
+            if glide.left_ns == 0.0 {
+                self.glide = None;
+            }
+        }
+    }
+
+    fn left_ns(&self) -> f64 {
+        self.glide.map_or(0.0, |glide| glide.left_ns)
     }
 
     /// Notes a path delay as it was measured: whether it is one to use.
@@ -3412,7 +3596,7 @@ impl Follower {
         let agrees = |delay: i64| held.is_some_and(|held| (delay - held).abs() <= bound);
         let Some(doubt) = &mut by_address.doubted else {
             if usable {
-                let _ = self.delays.push(tx_ns, delay.max(0));
+                let _ = self.delays.push(tx_ns, delay.max(0), 0);
                 let smallest = self
                     .fit
                     .as_ref()
@@ -3460,7 +3644,7 @@ impl Follower {
         if usable && !doubt.shorter && !late && agrees(delay.max(0)) {
             // The way is as it was: the leader's time moved, or it was noise.
             by_address.doubted = None;
-            self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0)));
+            self.delay_ns = Some(self.delays.push(tx_ns, delay.max(0), 0));
             return;
         }
         doubt.since.push((tx_ns, usable.then_some(delay)));
@@ -3512,7 +3696,7 @@ impl Follower {
     fn start_way(&mut self, delays: &[(i64, i64)]) {
         self.forget_delay();
         for &(at_ns, delay) in delays {
-            let smallest = self.delays.push(at_ns, delay.max(0));
+            let smallest = self.delays.push(at_ns, delay.max(0), 0);
             self.delay_ns = Some(smallest);
             self.delay_reference = Some(smallest);
             if let Some(by_address) = &mut self.by_address {
@@ -3580,6 +3764,7 @@ impl Follower {
             at_ns: tx_ns,
             offset_ns,
             way_ns: way,
+            stamp_ns: self.stamp_ns,
             drift: fit.drift,
             agreed,
             this_way: false,
@@ -3671,6 +3856,8 @@ impl Follower {
         self.delay_reference = None;
         if let Some(by_address) = &mut self.by_address {
             by_address.doubted = None;
+            // This is another way, with a quickest of its own.
+            self.way.clear();
             for exchange in &mut by_address.exchanges {
                 exchange.this_way = false;
             }
@@ -3703,14 +3890,16 @@ impl Follower {
     /// peer-to-peer transparent clocks the links beyond are in the Syncs'
     /// correction fields, 11.1). Ignored on an E2E port. Filtered, and its
     /// changes judged, as a Delay_Resp's delay is.
-    pub(crate) fn link_delay(&mut self, at_ns: i64, delay_ns: i64) {
+    /// Our own stamp in it may be off by `stamp_ns`.
+    pub(crate) fn link_delay(&mut self, at_ns: i64, delay_ns: i64, stamp_ns: i64) {
         if self.mechanism != crate::peer_delay::DelayMechanism::P2P {
             return;
         }
+        self.way.link(at_ns, delay_ns, stamp_ns);
         if !(-LOCK_BOUND_NS..=MAX_PATH_DELAY_NS).contains(&delay_ns) {
             return;
         }
-        self.take_delay(at_ns, delay_ns);
+        self.take_delay(at_ns, delay_ns, stamp_ns);
     }
 
     /// The link delays kept go (another peer, or one not known): the next
@@ -3719,8 +3908,8 @@ impl Follower {
         self.delays.clear();
     }
 
-    fn take_delay(&mut self, tx_ns: i64, delay: i64) {
-        let delay = self.delays.push(tx_ns, delay.max(0));
+    fn take_delay(&mut self, tx_ns: i64, delay: i64, stamp_ns: i64) {
+        let delay = self.delays.push(tx_ns, delay, stamp_ns);
         self.delay_ns = Some(delay);
         // The delay the lock stands on: a move beyond the lock bound from
         // it withdraws the lock, which is claimed again on the next Syncs
@@ -3743,6 +3932,8 @@ impl Follower {
                 self.delay_reference = Some(delay);
                 if self.agreed_at.is_some() {
                     self.agreed_at = None;
+                    self.astray.clear();
+                    self.glide = None;
                     self.unlocked_samples = 0;
                     self.far_windows = 0;
                 }
@@ -3876,6 +4067,7 @@ impl Follower {
                 bar.until_ns = bar.until_ns.min(now_local_ns);
             }
         }
+        self.move_on(now_local_ns);
         self.count_missing(now_local_ns);
         self.leader.as_ref()?;
         // A P2P port sends no Delay_Req: its delay is the link's.
@@ -4116,6 +4308,13 @@ impl Follower {
 
     /// Reports when the Delay_Req with this sequence number left.
     pub fn delay_req_sent(&mut self, sequence: u16, tx_local_ns: i64) {
+        self.delay_req_sent_within(sequence, tx_local_ns, 0);
+    }
+
+    /// The same, with how far off that may be: half of the send call, where the
+    /// departure is taken as its middle.
+    pub(crate) fn delay_req_sent_within(&mut self, sequence: u16, tx_local_ns: i64, stamp_ns: i64) {
+        self.stamp_ns = stamp_ns;
         self.pending_delay = Some((sequence, tx_local_ns));
         self.counts.delay_reqs_sent += 1;
         self.count_missing(tx_local_ns);
@@ -4204,7 +4403,8 @@ impl Follower {
             ptp_ref: fit
                 .x0
                 .saturating_add(fit.y0)
-                .saturating_add(self.delay_ns.unwrap_or(0)),
+                .saturating_add(self.delay_ns.unwrap_or(0))
+                .saturating_add(self.left_ns().round() as i64),
             drift: fit.drift,
         })
     }
@@ -4302,10 +4502,67 @@ impl Follower {
         (self.leader.as_ref()?.port == port).then_some(minor)
     }
 
+    fn unsure(&self) -> bool {
+        self.astray.is_said() || self.way_off || self.left_ns().abs() > GLIDE_SAID_NS
+    }
+
+    /// [`way::Way::error_ns`] of the time given once a correction under way is
+    /// through.
+    fn way_error_ns(&self) -> (f64, f64) {
+        let held = self.delay_ns;
+        held.map_or((0.0, 0.0), |held| self.way.error_ns(held))
+    }
+
+    /// At every Sync: whether that is more than noise.
+    fn judge_way(&mut self) {
+        let Some(fit) = &self.fit else {
+            return;
+        };
+        let line = way::Line {
+            at_ns: fit.x0,
+            offset_ns: fit.y0,
+            drift: fit.drift,
+        };
+        let moving = self.astray.is() || self.agreed_at.is_none();
+        let oldest = self.samples.front().map_or(fit.x0, |&(x, _)| x);
+        let young = fit.x0.saturating_sub(oldest) < WINDOW_NS / 2;
+        self.way.line(line, moving, self.astray.still(), young);
+        // While something moves its scatter is no noise: that from before counts.
+        let usual_ns = self.astray.usual_ns();
+        if !(moving || young || self.way.has_moved()) || self.steady_ns == 0.0 {
+            self.steady_ns = usual_ns;
+        }
+        let noise_ns = WAY_OFF_SCATTERS * usual_ns.min(self.steady_ns);
+        let error_ns = self.way_error_ns().0;
+        let half = |over: bool| if over { 0.5 } else { 1.0 };
+        let most = |least_ns: f64| least_ns.max(noise_ns) + 2.0 * self.way.stamp_ns();
+        // What is stated allows for more from here on, long before the word.
+        self.way_doubted = error_ns > most(WAY_DOUBT_NS) * half(self.way_doubted);
+        // Said once it lasts, unless the Syncs say so too, or the lock is claimed
+        // with it.
+        let over = error_ns > most(WAY_OFF_NS) * half(self.way_over.is_some());
+        let since_ns = *self.way_over.get_or_insert(fit.x0);
+        self.way_over = over.then_some(since_ns);
+        let lasts = fit.x0.saturating_sub(since_ns) >= WAY_OFF_FOR_NS;
+        let claimed = self.agreed_at.is_none_or(|at| at >= fit.x0);
+        let at_once = self.astray.is_said() || claimed;
+        self.way_off = over && (self.way_off || lasts || at_once);
+        self.way.is_unsure(self.way_doubted);
+    }
+
+    /// See [`Status::time_error_ns`].
+    fn time_error_ns(&self) -> Option<i64> {
+        let fit = self.fit.filter(|_| self.locked())?;
+        let (way_ns, unseen_ns) = self.way_error_ns();
+        let error_ns = self.astray.error_ns(fit.rms_ns) + way_ns + unseen_ns;
+        Some((error_ns + self.left_ns().abs()).ceil() as i64)
+    }
+
     /// A snapshot of what the follower knows now, for display and logging.
     pub fn status(&self) -> Status {
         let state = match &self.leader {
             None => LockState::NoLeader,
+            Some(_) if self.locked() && self.unsure() => LockState::Unsure,
             Some(_) if self.locked() => LockState::Locked,
             Some(_) => LockState::Locking,
         };
@@ -4318,6 +4575,7 @@ impl Follower {
             last_path_delay_ns: self.last_path_delay_ns,
             negative_path_delays: self.negative_path_delays,
             jitter_ns: self.fit.map_or(0.0, |f| f.rms_ns),
+            time_error_ns: self.time_error_ns(),
             drift_ppm: self.fit.map_or(0.0, |f| f.drift * 1e6),
             sync_count: self.sync_count,
         }
@@ -4331,14 +4589,14 @@ pub(crate) mod tests {
     const PTP_START: i64 = 1_797_000_000_000_000_000;
     const DELAY_NS: i64 = 150_000;
 
-    fn port(last: u8) -> PortIdentity {
+    pub(super) fn port(last: u8) -> PortIdentity {
         PortIdentity {
             clock: ClockIdentity([0, 0x1d, 0xc1, 0xff, 0xfe, 0, 0, last]),
             port: 1,
         }
     }
 
-    fn announce(priority1: u8, grandmaster: PortIdentity) -> Announce {
+    pub(super) fn announce(priority1: u8, grandmaster: PortIdentity) -> Announce {
         Announce {
             origin_ns: 0,
             utc_offset: 37,
@@ -4712,7 +4970,7 @@ pub(crate) mod tests {
             let mut filter = DelayFilter::default();
             let delays: Vec<i64> = (0..40).map(|i| 100_000 + (i * 7_919) % 50_000).collect();
             for (i, &delay) in delays.iter().enumerate() {
-                let smallest = filter.push(i as i64 * interval_ns, delay);
+                let smallest = filter.push(i as i64 * interval_ns, delay, 0);
                 let old = delays[i.saturating_sub(DELAY_WINDOW - 1)..=i]
                     .iter()
                     .copied()
@@ -4726,10 +4984,10 @@ pub(crate) mod tests {
     #[test]
     fn the_path_delay_filter_keeps_128_s_and_always_the_newest() {
         let mut filter = DelayFilter::default();
-        filter.push(0, 100);
-        assert_eq!(filter.push(128_000_000_000, 300), 100);
-        assert_eq!(filter.push(160_000_000_000, 400), 300);
-        assert_eq!(filter.push(1_000_000_000_000, 500), 500);
+        filter.push(0, 100, 0);
+        assert_eq!(filter.push(128_000_000_000, 300, 0), 100);
+        assert_eq!(filter.push(160_000_000_000, 400, 0), 300);
+        assert_eq!(filter.push(1_000_000_000_000, 500, 0), 500);
     }
 
     #[test]
@@ -9094,3 +9352,6 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod cases;

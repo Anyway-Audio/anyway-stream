@@ -844,6 +844,73 @@ given was 0 (the least of the window, a software stamp's error making
 some samples negative). Not
 tried: a hardware P2P device, or hardware timestamps on a P2P port.
 
+### A time that is off, and how it is said
+
+The time followed is a line through the Syncs of the last 16 s. A leader whose
+own clock is being corrected bends away from it: at 185 ppm, as an NTP client
+does it, the line was 0.5 ms off and seconds late, and called locked.
+
+- *The Syncs say it.* Noise puts Syncs on both sides of the line. When the last
+  four or more, over at least 350 ms, are all on one side, and far (10 us and 3
+  times the usual scatter if early; 30 us and 5 times if late, as a queue makes
+  them late too), the time may be off; three are enough if they span 2 s, and two
+  early ones 10 scatters off. The state is `LockState::Unsure` once the last is
+  over 50 us off, and if they are late, once they span 1 s: a copy over the
+  network is mostly over by then. It is `Locked` again after 2 s and 8 Syncs
+  without.
+- *The way to the leader says it*, by two rules. An exchange of a Sync and a
+  Delay_Req says where the leader's time is, to within what it took longer than
+  the quickest of the last two minutes, so the time given is off by no more than
+  it is away from there and that. When the line through the Syncs, or the path
+  delay, moves after that, the time may be off by as much more, as nothing tells
+  yet whether it was the leader's time that moved or only the way to it. Over
+  50 us and 4 times the usual scatter that is `Unsure` too, until it is half: with
+  the Syncs, with a lock claimed again, or once it lasts 1 s. (A copy of 60 MB over
+  a gigabit network moves the line by up to 40 us for some seconds: that is in the
+  figure, and no reason for the word.)
+- *Our own stamps.* Where the system stamps no departure (macOS, Windows, some
+  Linux drivers) it is taken at the middle of the send call, and may be off by
+  half of it: a call that was held up can make an exchange look quicker than any
+  was. So half of the call is added to how long the exchange took before it is
+  compared with the quickest, and before the path delay to use is chosen; and half
+  of that half, as much as it can move the result, to how far off it may be.
+- *What follows from them.* If only the Delay_Reqs are held up, the Syncs show
+  that the time is right: it stays `Locked`. If the way takes longer in both
+  directions, or for good, the time stays `Unsure` until the quickest exchange
+  is two minutes old, though it may be right by then: a right time called unsure
+  is better than a wrong one called locked. Over 10 ms it stays so for as long as
+  the way does.
+- *There is a time all along.* Nothing a stream goes by changes: no event, no new
+  generation. A path delay over 10 ms is never used, by multicast the one from
+  before is kept, and how far off the time may be with it is said.
+- *How far off* is `Status::time_error_ns`: twice the scatter, 5 us, what the last
+  Syncs are off, and what the two rules give; while the time is unsure, also what
+  a leader may move unseen since the last exchange (300 ppm while the Syncs move,
+  50 ppm otherwise, for 32 s at most). One Sync has to show a change, and often a
+  second, before it is in there: it does not wait for the state.
+- *What cannot be seen.* A way that has always taken longer in one direction than
+  in the other, "always" being two minutes: the time is off by half of the
+  difference, and no exchange of messages shows it. Nor does a way that becomes
+  longer slowly, where exchanges are rare: by 2 us a second, with a Delay_Req
+  every 8 s or more rarely, the time was called locked while up to 0.33 ms off,
+  as the line follows the Syncs and takes it for the leader's rate.
+- *Put right.* When a Delay_Req since then says the same as the Syncs (which no
+  queue makes happen), the line is made of the Syncs since then alone, once
+  there are 8 over 2 s and they lie as close to it as the others did. The time
+  goes there at 200 ppm, not at once. Not again within 16 s, nor so soon after a
+  time that was off for another reason, nor when the Syncs are only back from a
+  load that made them late: a noisy network must not pay for it. Not by address,
+  and not with the peer delay mechanism, whose delays say nothing of the leader.
+- *What it costs* (simulated: 60,000 random networks and leaders of 200 s each, far
+  worse than a LAN, before and after on the same seeds). The time was off by more
+  than stated, but for the first four Syncs after a change and what cannot be
+  seen, in 15 of them, for 5 to 20 Syncs. It was called unsure for 21 % of the
+  time, for 8 % while within 20 us; on ten networks that are only noisy, never but
+  on the one with loads that last for many seconds. The shorter line made the
+  largest error more than 1.3 times and 20 us smaller in 928 and larger in 14, none
+  of them with a steady leader. 22,407 locks were lost, 22,431 before; a few worlds
+  lost one more: a load within seconds of the slew bends the shorter line further.
+
 ### PTP by address
 
 PTP goes by multicast, and most routers pass none. For a machine on another
@@ -878,7 +945,7 @@ and another takes over when it goes.
   8 and every 16 s; every 4 s while no time is given.
 
 **When its time is taken, and when the lock goes.** These rules are for
-clocks followed by address only; by multicast nothing of this is changed.
+clocks followed by address only.
 
 1. *A path delay belongs to one way*: from one address of the clock to one
    address of this machine. With another address at either end, or after a
@@ -1011,8 +1078,9 @@ before it. A step that the step guard at A holds back and a person accepts there
 is not asked about a second time.
 
 **What it says of the time.** Never better than within 1 ms, whatever the
-grandmaster says: its own stamps are taken in software. When the Syncs at A
-are spread by more than that for 10 s it says within 10 ms, and beyond that
+grandmaster says: its own stamps are taken in software. When the time at A may
+be off by more than that for 10 s (`Status::time_error_ns`, and what is left of a
+slew) it says within 10 ms, and beyond that
 unknown; better again only after 10 minutes under half of the limit, so that
 its place among other clocks does not flutter. So a clock at B that is as good
 as the one at A wins: `anyway ptp-look` says it beforehand, and a lower
