@@ -5,7 +5,7 @@
 //! that lie beside each other sample for sample.
 //!
 //! - [`find`]: the streams that are asked for;
-//! - [`line`]: the one time all tracks lie on;
+//! - [`mod@line`]: the one time all tracks lie on;
 //! - [`track`]: a stream, brought to its place on it;
 //! - [`disk`]: the files, written and kept safe by threads of their own;
 //! - [`wav`] and [`names`]: what is in the files, and what they are called.
@@ -385,7 +385,7 @@ fn record(
         if tracks.iter().all(Track::placed) && tracks.iter().all(Track::heard) {
             break;
         }
-        if now.local >= give_up || stopped() {
+        if now.here >= give_up || stopped() {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -459,7 +459,7 @@ fn record(
     let mut little = LITTLE_ROOM.iter().peekable();
     let mut events = vec![0u64; tracks.len()];
     let mut ended = vec![false; tracks.len()];
-    let mut next = now.local + 1_000_000_000;
+    let mut next = now.here + 1_000_000_000;
     let mut second = 0u64;
     // Once it is over: when what is still on its way is given up.
     let mut closing: Option<i64> = None;
@@ -476,10 +476,10 @@ fn record(
             }
             let over = |end| line.position(line.unit(), now.time) >= end;
             if stopped() || end.is_some_and(over) {
-                closing = Some(now.local + track::WAIT_NS);
+                closing = Some(now.here + track::WAIT_NS);
             }
         }
-        let last = closing.is_some_and(|give_up| now.local >= give_up);
+        let last = closing.is_some_and(|give_up| now.here >= give_up);
         let mut done = closing.is_some();
         for track in &mut tracks {
             let end = end.map_or(i64::MAX, |end| line.frames(track.rate, end));
@@ -500,8 +500,8 @@ fn record(
                 ));
             }
         }
-        if now.local >= next {
-            next = crate::lines::next_due(next, now.local);
+        if now.here >= next {
+            next = crate::lines::next_due(next, now.here);
             second += 1;
             let left = room();
             if let (Some(room), Some(limit)) = (left, little.peek()) {
@@ -594,7 +594,7 @@ fn at(line: &mut Line, tracks: &mut [Track], say: &mut Vec<String>) -> Now {
             step as f64 / 1e9
         ));
     }
-    let now = Now { local, time };
+    let now = Now { here: local, time };
     for track in tracks {
         let moved = line.frames(track.rate, moved);
         track.look(line, now, moved, say);

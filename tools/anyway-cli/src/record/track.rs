@@ -80,7 +80,7 @@ pub(super) struct Track {
 #[derive(Clone, Copy)]
 pub(super) struct Now {
     /// On this computer's clock, and on the line's.
-    pub local: i64,
+    pub here: i64,
     pub time: i64,
 }
 
@@ -213,9 +213,9 @@ impl Track {
         let frame = first + line.position(self.rate, now.time);
         if let Some(head) = news {
             let packet = head.wrapping_sub(self.packet_frames);
-            self.arrival.heard(packet, frame, now.local);
+            self.arrival.heard(packet, frame, now.here);
         }
-        let Some(by_arrival) = self.arrival.offset(now.local) else {
+        let Some(by_arrival) = self.arrival.offset(now.here) else {
             return;
         };
         self.arrival.forget();
