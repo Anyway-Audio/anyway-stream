@@ -256,6 +256,9 @@ pub enum Restored {
     /// It is neither what this program set nor what it was before: somebody
     /// else set the card during the test, and it is left so.
     LeftToAnother,
+    /// It is still what this program set, and left on: a PTP program started
+    /// during the test, and may be using it.
+    LeftOn,
     /// It could not be put back: it was this.
     Failed(CardSetting),
 }
@@ -396,14 +399,23 @@ fn measure(
 
 /// Puts the card's setting back to `before`, as long as it is still `given`:
 /// what was read back after this program set it (`None`: that could not be
-/// read, and it is put back).
-fn put_back(card: &dyn CardControl, before: CardSetting, given: Option<CardSetting>) -> Restored {
+/// read, and it is put back). A PTP program that runs by now (`program`) and
+/// found the card set would lose its stamps, so then it is left on.
+fn put_back(
+    card: &dyn CardControl,
+    before: CardSetting,
+    given: Option<CardSetting>,
+    program: PtpProgram,
+) -> Restored {
     let now = card.setting().ok();
     if now == Some(before) {
         return Restored::PutBack;
     }
     if matches!((now, given), (Some(now), Some(given)) if now != given) {
         return Restored::LeftToAnother;
+    }
+    if program != PtpProgram::NoneSeen {
+        return Restored::LeftOn;
     }
     let _ = card.set(before);
     if card.setting().is_ok_and(|now| now == before) {
@@ -453,7 +465,9 @@ fn with_the_card_set<T>(
             // Set, and what the driver gave was not enough: the one refusal
             // that leaves the card changed.
             let restored = match (why, before) {
-                (Refusal::DriverRefused(None), Ok(before)) => put_back(&*own, before, given),
+                (Refusal::DriverRefused(None), Ok(before)) => {
+                    put_back(&*own, before, given, program())
+                }
                 _ => Restored::Untouched,
             };
             return Err(LiveRefusal::Card(why, restored));
@@ -461,7 +475,7 @@ fn with_the_card_set<T>(
     };
     let result = test(rx_filter);
     let restored = match before {
-        Ok(before) => put_back(&*own, before, given),
+        Ok(before) => put_back(&*own, before, given, program()),
         Err(_) => Restored::Untouched,
     };
     match result {

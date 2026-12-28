@@ -714,8 +714,9 @@ the processor.
 Before it sends, it says on standard error what it will send, how the card's
 setting changes, and the command that puts it back should the program be
 killed. Afterwards it puts the setting back itself, also when stopped with
-Ctrl-C. Only if something else changed the setting meanwhile is it left as it
-is, with a WARN and the command. On some cards a new setting drops the link
+Ctrl-C. Only if something else changed the setting meanwhile, or a PTP program
+started that may be using it, is it left as it is, with a WARN and the
+command. On some cards a new setting drops the link
 for a moment.
 
 It is not made, and says why with a WARN (so exit status 3 at least):
@@ -729,9 +730,8 @@ It is not made, and says why with a WARN (so exit status 3 at least):
   another stamp test runs, or when PTP could not be heard, so that no domain
   is known to be free.
 
-It looks once a second whether a PTP program has started, and then stops. The
-setting is put back then too, so start that program again if it does not set
-the card anew by itself. Another `doctor` that only listens does not matter.
+It looks once a second whether a PTP program has started, and then stops,
+leaving the card on for that program. Another `doctor` that only listens does not matter.
 
 Not checked anywhere: two machines with the same host name, a switch's
 own settings (snooping, QoS profile), and anything that would need a
@@ -765,7 +765,7 @@ or `null`), `setting` (`tx_type` and `rx_filter`, Linux's numbers, or an
 `null` when not asked for, or `made`; with it `why` when not made, else `domain`,
 `ptp_2_0` and `ptp_2_1` (each `sent`, `came`, `late`, `missing`,
 `slowest_us`); and always `setting_after` (`untouched`, `put-back`,
-`left-to-another`, `failed`). `seconds` is the time actually listened (shorter after
+`left-to-another`, `left-on`, `failed`). `seconds` is the time actually listened (shorter after
 Ctrl-C). `exit_status` is the process's exit status. The ids are fixed;
 the wording of the lines is not.
 

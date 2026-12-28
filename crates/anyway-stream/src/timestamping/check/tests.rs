@@ -285,8 +285,8 @@ fn what_another_program_did_meanwhile_is_left_to_it() {
     .unwrap();
     assert_eq!(restored, Restored::LeftToAnother);
     assert_eq!(setting(&other), all);
-    // Somebody listens on PTP's port at the end, and the setting is still
-    // the one this test made: put back.
+    // A PTP program started and found the very setting this test made: left
+    // on, as it may be using it.
     let same = FakeControl::off();
     let running = RefCell::new(PtpProgram::NoneSeen);
     let program = || *running.borrow();
@@ -295,8 +295,8 @@ fn what_another_program_did_meanwhile_is_left_to_it() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(restored, Restored::PutBack);
-    assert_eq!(setting(&same), OFF);
+    assert_eq!(restored, Restored::LeftOn);
+    assert_eq!(setting(&same), ON);
 }
 
 #[test]

@@ -270,6 +270,7 @@ fn a_test_not_made_is_a_warning_and_a_card_left_changed_has_its_command() {
     for (restored, code) in [
         (Restored::Failed(OFF), "failed"),
         (Restored::LeftToAnother, "left-to-another"),
+        (Restored::LeftOn, "left-on"),
     ] {
         let report = LiveReport {
             v2_0: good(80),
@@ -280,7 +281,9 @@ fn a_test_not_made_is_a_warning_and_a_card_left_changed_has_its_command() {
         };
         for outcome in [Err(LiveRefusal::Send(down(), restored)), Ok(report)] {
             let (line, fix, data) = after(&judged(101, "eth0", outcome));
-            assert!(line.contains("NOT be put back") || line.contains("NOT as it was"));
+            assert!(["NOT be put back", "NOT as it was", "left ON"]
+                .iter()
+                .any(|w| line.contains(w)));
             assert!(fix.unwrap().contains("sudo hwstamp_ctl -i eth0 -t 0 -r 0"));
             assert!(
                 data.contains(&format!("\"setting_after\":\"{code}\"")),

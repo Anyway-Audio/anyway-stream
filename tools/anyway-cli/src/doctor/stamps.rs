@@ -84,7 +84,7 @@ pub(crate) fn notice(card: &CardReport, domain: u8) -> String {
         "Stamp test on {name}: sending {} PTP Delay_Req messages, half PTP 2.0 and half 2.1, to \
          224.0.1.129 UDP port 319 on domain {domain}, not heard in use here, in {} s, with a \
          time to live of 1. The card's stamp setting goes from off to {to} for the test, and is \
-         put back unless somebody else changes it meanwhile; on some cards that drops the link \
+         put back unless another program takes the card meanwhile; on some cards that drops the link \
          for a moment. Should this program be killed, put it back with: {}",
         check::LIVE_MESSAGES,
         (check::LIVE_SPACING * check::LIVE_MESSAGES).as_secs(),
@@ -143,11 +143,7 @@ pub(crate) fn refusal_words(name: &str, refusal: &LiveRefusal) -> String {
         LiveRefusal::SeveralCards => {
             format!("{name} joins several cards, and which one sends is not known")
         }
-        LiveRefusal::Started(_) => {
-            "a PTP program started meanwhile, so the test stopped; look whether that program \
-             has the card's stamps, and start it again if not"
-                .into()
-        }
+        LiveRefusal::Started(_) => "a PTP program started meanwhile, so the test stopped".into(),
         LiveRefusal::Domain(domain) => format!("domain {domain} is not for tests"),
         LiveRefusal::NoLink => "no link: plug in a cable, or nothing leaves the card".into(),
         LiveRefusal::Card(why, _) => why.explain(),
@@ -169,6 +165,13 @@ fn restored_words(name: &str, restored: Restored) -> (&'static str, Option<Strin
                 hwstamp(name, OFF)
             )),
         ),
+        Restored::LeftOn => (
+            "the card's setting was left ON for the PTP program that started meanwhile",
+            Some(format!(
+                "when no program uses the card's stamps: {}",
+                hwstamp(name, OFF)
+            )),
+        ),
         Restored::Failed(before) => (
             "the card's setting could NOT be put back",
             Some(hwstamp(name, before)),
@@ -181,6 +184,7 @@ fn restored_code(restored: Restored) -> &'static str {
         Restored::Untouched => "untouched",
         Restored::PutBack => "put-back",
         Restored::LeftToAnother => "left-to-another",
+        Restored::LeftOn => "left-on",
         Restored::Failed(_) => "failed",
     }
 }
