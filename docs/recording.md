@@ -67,6 +67,10 @@ disk, no gap, 14 % of one processor core and 90 MB of memory. The size of a file
 over 4 GB was tested with a file that is mostly a hole, not with eight hours of
 audio.
 
+With a PTP leader (linuxptp), two senders and the recorder on a virtual network
+of one computer, tones of two streams, one of them sent on two paths, were
+recorded with their phases equal to the sample.
+
 Not tried yet: a Raspberry Pi, a real power cut (a killed process is tested),
 a memory card or USB disk, a real network with devices of other makers, macOS
 and Windows (it is built for them).
