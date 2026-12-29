@@ -148,3 +148,118 @@ fn two_legs_both_carry_the_words() {
     assert_eq!(read.keywords(), Some("Anyway Dante out"));
     assert_eq!(read.duplicates().len(), 1);
 }
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+#[test]
+fn a_new_description_is_a_new_version_of_the_same_session() {
+    let mut config = base();
+    config.keywords = Some("Anyway Dante out".to_string());
+    config.channel_names = names(&["1", "2"]);
+    let Some(mut session) = opened(config) else {
+        return;
+    };
+    let was = session.stream().clone();
+    assert!(session
+        .describe("Foyer", names(&["Amp L", "Amp R"]))
+        .unwrap());
+    let now = session.stream();
+    assert!(now.session_version > was.session_version);
+    assert_eq!(now.name, "Foyer");
+    assert_eq!(
+        (now.session_id, now.origin, now.destination, now.port),
+        (was.session_id, was.origin, was.destination, was.port)
+    );
+    assert_eq!(now.payload_type, was.payload_type);
+    let sdp = session.description();
+    assert!(sdp.contains("s=Foyer\r\n"), "{sdp}");
+    assert!(sdp.contains("i=2 channels: Amp L, Amp R\r\n"), "{sdp}");
+    assert!(sdp.contains("a=keywds:Anyway Dante out\r\n"), "{sdp}");
+    let read = Sdp::parse(sdp).unwrap();
+    assert_eq!(read.streams()[0].session_version, now.session_version);
+    // The same again is no new version.
+    let version = now.session_version;
+    assert!(!session
+        .describe("Foyer", names(&["Amp L", "Amp R"]))
+        .unwrap());
+    assert_eq!(session.stream().session_version, version);
+}
+
+#[test]
+fn a_longer_description_than_at_the_open_is_announced_whole() {
+    let mut config = SendConfig::new("A", 8);
+    config.destination = Some(Ipv4Addr::new(239, 69, 250, 214));
+    config.session_id = Some(0x5eed_3002);
+    let Some(mut session) = opened(config) else {
+        return;
+    };
+    let long: Vec<String> = (0..8).map(|n| format!("{n}").repeat(31)).collect();
+    let name = "n".repeat(200);
+    assert!(session.describe(name.clone(), long.clone()).unwrap());
+    let sdp = session.description();
+    assert!(sdp.contains(&format!("s={name}\r\n")), "{sdp}");
+    assert!(sdp.contains(&format!("i=8 channels: {}\r\n", long.join(", "))));
+    assert_eq!(session.announcement_overflows(), 0);
+    // And back to none.
+    assert!(session.describe("A", Vec::new()).unwrap());
+    assert!(!session.description().contains("\r\ni="));
+}
+
+#[test]
+fn a_new_description_refused_changes_nothing() {
+    let mut config = base();
+    config.channel_names = names(&["Amp L", "Amp R"]);
+    let Some(mut session) = opened(config) else {
+        return;
+    };
+    let (sdp, version) = (
+        session.description().to_string(),
+        session.stream().session_version,
+    );
+    for bad in [
+        names(&["Amp, L", "Amp R"]),
+        names(&["Amp L"]),
+        names(&["", "Amp R"]),
+        vec!["x".repeat(32), "Amp R".to_string()],
+    ] {
+        assert!(
+            matches!(
+                session.describe("Foyer", bad.clone()),
+                Err(SendError::ChannelNames)
+            ),
+            "{bad:?}"
+        );
+        assert_eq!(session.description(), sdp);
+        assert_eq!(session.stream().session_version, version);
+        assert_eq!(session.stream().name, "Stage amps");
+    }
+}
+
+#[test]
+fn two_legs_are_described_anew_together() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let mut config = base();
+    config.channel_names = names(&["1", "2"]);
+    let mut second = SecondaryLeg::new(Ipv4Addr::new(127, 0, 0, 2));
+    second.destination = Some(Ipv4Addr::new(239, 69, 250, 215));
+    config.secondary = Some(second);
+    let Some(mut session) = opened(config) else {
+        return;
+    };
+    assert!(session
+        .describe("Foyer", names(&["Amp L", "Amp R"]))
+        .unwrap());
+    let sdp = session.description();
+    assert_eq!(sdp.matches("i=2 channels: Amp L, Amp R\r\n").count(), 2);
+    let read = Sdp::parse(sdp).unwrap();
+    let legs = read.duplicates();
+    assert_eq!(legs.len(), 1);
+    let streams = legs[0].as_ref().unwrap().streams();
+    assert!(streams
+        .iter()
+        .all(|s| s.name == "Foyer" && s.session_version == session.stream().session_version));
+}
