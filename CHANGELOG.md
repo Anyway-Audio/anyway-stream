@@ -36,6 +36,16 @@ are not one for each channel, or not 1 to 31 bytes, or have a comma, NUL, CR or 
 first. Without either the description is unchanged. Needs the `anyway-stream-proto`
 that has `sdp::Words` and `Sdp::keywords`.
 
+### Added: a send described anew while it sends
+
+`SendSession::describe(name, channel_names)` gives an open send a new session name
+and new channel names, checked as at the open (`SendError::ChannelNames`; a refusal
+changes nothing). It is a new version of the same session, announced with the next
+packet: the `o=` session version rises, and session id, origin, group, port, SSRC,
+payload type and keywords stay. The RTP stream is not touched (its sequence numbers
+and timestamps run on), and the old announcement is not withdrawn. True if the
+description changed. It allocates: call it between packets, on the sending thread.
+
 ### Changed: clocks are leader and follower
 
 The old pair of words is gone from every name and text of ours; IEEE 1588's

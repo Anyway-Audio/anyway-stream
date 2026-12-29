@@ -1342,6 +1342,33 @@ fn largest(stream: &mut StreamInfo) {
     }
 }
 
+/// The room the largest description of a stream can come to take (see
+/// [`largest`]), with its legs, parameters, mark and words, SAP header
+/// left out.
+fn room(
+    stream: &StreamInfo,
+    legs: Option<&Duplicates>,
+    parameters: &FormatParameters,
+    passed_on: Option<&PassedOn>,
+    words: &OwnedWords,
+) -> usize {
+    let mut length = Length(0);
+    match legs {
+        Some(legs) => {
+            let (mids, mut streams) = legs.clone().into_parts();
+            streams.iter_mut().for_each(largest);
+            let biggest = Duplicates::new(mids, streams).expect("the same legs, larger");
+            let _ = biggest.write_sdp_described(&mut length, parameters, true, &words.as_words());
+        }
+        None => {
+            let mut biggest = stream.clone();
+            largest(&mut biggest);
+            let _ = biggest.write_sdp_described(&mut length, parameters, true, &words.as_words());
+        }
+    }
+    length.0 + passed_on.map_or(0, PassedOn::line_len)
+}
+
 impl Announcement {
     /// An announcement with room for the largest description the stream
     /// can come to have: the longest version number, and a PTP
@@ -1394,23 +1421,13 @@ impl Announcement {
         passed_on: Option<PassedOn>,
         words: OwnedWords,
     ) -> Announcement {
-        let mut length = Length(0);
-        match &legs {
-            Some(legs) => {
-                let (mids, mut streams) = legs.clone().into_parts();
-                streams.iter_mut().for_each(largest);
-                let biggest = Duplicates::new(mids, streams).expect("the same legs, larger");
-                let _ =
-                    biggest.write_sdp_described(&mut length, &parameters, true, &words.as_words());
-            }
-            None => {
-                let mut biggest = stream.clone();
-                largest(&mut biggest);
-                let _ =
-                    biggest.write_sdp_described(&mut length, &parameters, true, &words.as_words());
-            }
-        }
-        let capacity = length.0 + passed_on.as_ref().map_or(0, PassedOn::line_len);
+        let capacity = room(
+            &stream,
+            legs.as_ref(),
+            &parameters,
+            passed_on.as_ref(),
+            &words,
+        );
         Announcement::make(
             interface, stream, legs, parameters, passed_on, words, capacity,
         )
@@ -1602,6 +1619,60 @@ impl Announcement {
         self.traceable = true;
         let fitted = self.render();
         debug_assert!(fitted, "a traceable description fits");
+    }
+
+    /// Gives the stream a new session name and new channel names, as a new
+    /// version of its description, on every leg; the room is made larger
+    /// first where the new one needs more (this allocates). The words are
+    /// checked by the caller. False, and the old description kept, if it
+    /// did not fit even so (never, as the room is made for it).
+    fn describe(&mut self, name: String, channel_names: Vec<String>, record: &AtomicU64) -> bool {
+        let version = self.stream.session_version;
+        let old_name = std::mem::replace(&mut self.stream.name, name);
+        let old_names = std::mem::replace(&mut self.words.channel_names, channel_names);
+        self.stream.session_version = raise(record, version);
+        self.name_legs();
+        self.copy_to_legs();
+        let size = sap::HEADER_LEN
+            + room(
+                &self.stream,
+                self.legs.as_ref(),
+                &self.parameters,
+                self.passed_on.as_ref(),
+                &self.words,
+            );
+        if size > self.spare.len() {
+            self.spare = vec![0; size].into_boxed_slice();
+        }
+        let fitted = self.render();
+        if self.spare.len() < self.live.len() {
+            self.spare = vec![0; self.live.len()].into_boxed_slice();
+        }
+        if fitted {
+            self.refused = None;
+            return true;
+        }
+        debug_assert!(fitted, "the room is made for the new description");
+        self.stream.name = old_name;
+        self.words.channel_names = old_names;
+        self.stream.session_version = version;
+        self.name_legs();
+        self.copy_to_legs();
+        self.overflows += 1;
+        false
+    }
+
+    /// Gives every leg the stream's session name.
+    fn name_legs(&mut self) {
+        let Some(legs) = self.legs.take() else {
+            return;
+        };
+        let (mids, mut streams) = legs.into_parts();
+        for leg in &mut streams {
+            leg.name.clone_from(&self.stream.name);
+        }
+        self.legs = Duplicates::new(mids, streams).ok();
+        debug_assert!(self.legs.is_some(), "the legs stay one duplicated stream");
     }
 
     fn packet(&self) -> &[u8] {
@@ -2511,6 +2582,46 @@ impl SendSession {
             drop_for_tests: 0,
             stale_for_test: false,
         })
+    }
+
+    /// Describes the stream anew while it sends: `name` its session name
+    /// (`s=`) and `channel_names` its channels' names (the media `i=` line,
+    /// none: no such line), checked as [`SendSession::open`] checks
+    /// [`SendConfig::name`] and [`SendConfig::channel_names`]. The new
+    /// description is a new version of the same session (`o=` session
+    /// version higher than any announced before, the same session id and
+    /// origin), on every leg, announced with the next packet and in a burst
+    /// after, as at a new grandmaster; the old one is not withdrawn, as a
+    /// receiver takes the new version in its place. Nothing else changes:
+    /// group, port, SSRC, payload type, keywords, and the RTP stream, whose
+    /// sequence numbers and timestamps run on.
+    ///
+    /// True if it changed the description, false if it was so already (no
+    /// new version). A refusal ([`SendError::ChannelNames`]) changes
+    /// nothing. It allocates, unlike [`SendSession::send_next`]: call it
+    /// between packets, on the thread that sends.
+    pub fn describe(
+        &mut self,
+        name: impl Into<String>,
+        channel_names: Vec<String>,
+    ) -> Result<bool, SendError> {
+        let name = name.into();
+        check_channel_names(&channel_names, self.announcement.stream.channels)?;
+        if name == self.announcement.stream.name
+            && channel_names == self.announcement.words.channel_names
+        {
+            return Ok(false);
+        }
+        if !self
+            .announcement
+            .describe(name, channel_names, &self.announced_version)
+        {
+            return Ok(false);
+        }
+        self.announced_version
+            .fetch_max(self.announcement.stream.session_version, Ordering::Relaxed);
+        (self.next_sap, self.announcements) = (0, 0);
+        Ok(true)
     }
 
     /// The stream as it is announced now.

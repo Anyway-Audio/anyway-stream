@@ -181,6 +181,13 @@ The bounds keep the description inside one SAP datagram. A receiver reads the ke
 `Sdp::keywords`, so a program can tell a stream it made from one a Dante device
 announces (`a=keywds:Dante`).
 
+`SendSession::describe` changes the session name and the channel names of a send
+that is open: a new version of the same session, announced with the next packet
+and in a burst after (as at a new grandmaster), with nothing withdrawn in between.
+The RTP stream runs on, each sequence number and timestamp after the last (heard
+on loopback, `tests/describe_while_sending.rs`). No Dante receiver has been tried
+with it yet.
+
 ## What captured audio is stamped with
 
 A sound card's input is sent a fixed time after it was captured (25 ms by
