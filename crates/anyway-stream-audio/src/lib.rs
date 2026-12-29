@@ -20,9 +20,10 @@ use anyway_stream::net::local_now_ns;
 use anyway_stream::output_guard::{GuardCounters, GuardCounts, OutputLimit};
 use anyway_stream::playout::{LinkOffset, ResyncRule};
 use anyway_stream::ring::RingReader;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{FromSample, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SizedSample, I24};
 
+mod blocks;
 mod card;
 mod input_priority;
 pub mod mixer;
@@ -31,6 +32,7 @@ mod outputs;
 #[doc(hidden)]
 pub mod pace;
 
+use blocks::{Blocks, Grown, Lent};
 use pace::{Direction, Pacer};
 
 pub use input_priority::InputPriority;
@@ -582,29 +584,40 @@ where
     }
 }
 
-/// The block size to ask a card for: the power of two nearest above 10 ms,
-/// within what the card allows. `None` when the card does not say what it
-/// allows, and the choice is left to it.
-fn block_frames(sample_rate: u32, allowed: &cpal::SupportedBufferSize) -> Option<u32> {
-    match allowed {
-        cpal::SupportedBufferSize::Range { min, max } => {
-            Some((sample_rate / 100).next_power_of_two().clamp(*min, *max))
-        }
-        cpal::SupportedBufferSize::Unknown => None,
+/// The block to open a card at first. Left to itself a raw ALSA device can
+/// choose blocks of 16,384 frames (a third of a second), far more than any
+/// link offset should cover, so on Linux a block of about 10 ms is asked
+/// for ([`blocks::first_block`]), and a larger one if the card runs over at
+/// it (see [`blocks`]). PipeWire already uses that and is unchanged by the
+/// request. Elsewhere the system chooses: `None`.
+fn first_block(supported: &cpal::SupportedStreamConfig) -> Option<u32> {
+    if !cfg!(target_os = "linux") {
+        return None;
     }
+    blocks::first_block(supported.sample_rate(), supported.buffer_size())
 }
 
-/// The configuration to open a card with. Left to itself a raw ALSA device
-/// can choose blocks of 16,384 frames (a third of a second), far more than
-/// any link offset should cover, so on Linux a block of about 10 ms is
-/// asked for. PipeWire already uses that and is unchanged by the request.
-fn stream_config(supported: cpal::SupportedStreamConfig) -> cpal::StreamConfig {
-    let block = block_frames(supported.sample_rate(), supported.buffer_size());
-    let mut config: cpal::StreamConfig = supported.into();
-    if let (true, Some(frames)) = (cfg!(target_os = "linux"), block) {
+/// `config`, at blocks of `frames` (`None`: the system's choice).
+fn at_block(mut config: cpal::StreamConfig, frames: Option<u32>) -> cpal::StreamConfig {
+    if let Some(frames) = frames {
         config.buffer_size = cpal::BufferSize::Fixed(frames);
     }
     config
+}
+
+/// The words for a card opened again at larger blocks, as an input's report
+/// tells them.
+fn grown_words(grown: Grown, rate: u32) -> String {
+    format!(
+        "the card ran over its buffer {} times within {} s at blocks of {} frames \
+         ({:.1} ms), and was opened again at {} frames ({:.1} ms)",
+        blocks::OVERRUNS,
+        blocks::OVERRUN_WINDOW_NS / 1_000_000_000,
+        grown.from,
+        blocks::block_ms(grown.from, rate),
+        grown.to,
+        blocks::block_ms(grown.to, rate),
+    )
 }
 
 /// Whether an error a device reports means it has stopped playing for
@@ -629,6 +642,15 @@ fn is_fatal(kind: cpal::ErrorKind) -> bool {
 struct DeviceFailure(Arc<Mutex<Option<String>>>, Arc<AtomicU64>);
 
 impl DeviceFailure {
+    /// Its stream could not be built again: as a fatal error with these
+    /// words.
+    fn fail(&self, why: String) {
+        self.record(cpal::Error::with_message(
+            cpal::ErrorKind::StreamInvalidated,
+            why,
+        ));
+    }
+
     fn record(&self, error: cpal::Error) {
         if !is_fatal(error.kind()) {
             self.1.fetch_add(1, Ordering::Relaxed);
@@ -661,6 +683,7 @@ impl DeviceFailure {
 #[non_exhaustive]
 pub struct DeviceError<'a> {
     error: &'a cpal::Error,
+    grown: Option<Grown>,
 }
 
 impl DeviceError<'_> {
@@ -670,6 +693,13 @@ impl DeviceError<'_> {
     pub fn is_fatal(&self) -> bool {
         is_fatal(self.error.kind())
     }
+
+    /// When this tells that the card kept running over its buffer and was
+    /// opened again at larger blocks: the block's frames before and after
+    /// (see [`Input::block_frames`]). It passes: the card captures on.
+    pub fn block_grown(&self) -> Option<(u32, u32)> {
+        self.grown.map(|grown| (grown.from, grown.to))
+    }
 }
 
 impl Display for DeviceError<'_> {
@@ -678,17 +708,38 @@ impl Display for DeviceError<'_> {
     }
 }
 
+/// The `report` an input's owner gave, shared by the streams its card is
+/// opened with (see [`blocks`]).
+type Report = Arc<Mutex<dyn FnMut(&DeviceError) + Send + 'static>>;
+
+fn lock_report(
+    report: &Report,
+) -> std::sync::MutexGuard<'_, dyn FnMut(&DeviceError) + Send + 'static> {
+    report
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A device error callback that tells `report` of each error the moment
 /// the device reports it, then records it in `failure`. Telling asks for
 /// no memory.
-fn reporting<R>(failure: DeviceFailure, mut report: R) -> impl FnMut(cpal::Error) + Send + 'static
-where
-    R: FnMut(&DeviceError) + Send + 'static,
-{
+fn reporting(failure: DeviceFailure, report: Report) -> impl FnMut(cpal::Error) + Send + 'static {
     move |error| {
-        report(&DeviceError { error: &error });
+        lock_report(&report)(&DeviceError {
+            error: &error,
+            grown: None,
+        });
         failure.record(error);
     }
+}
+
+/// Tells `report` that the card was opened again at larger blocks.
+fn report_grown(report: &Report, grown: Grown, rate: u32) {
+    let error = cpal::Error::with_message(cpal::ErrorKind::Xrun, grown_words(grown, rate));
+    lock_report(report)(&DeviceError {
+        error: &error,
+        grown: Some(grown),
+    });
 }
 
 /// An output stream on a card of any supported sample type. `fill` always
@@ -696,13 +747,15 @@ where
 /// (`options`), counted and measured by `end` and, for an integer card, converted on
 /// the way out, through space set aside here so the callback asks for no
 /// memory. The device's errors go to `failure`.
+#[allow(clippy::too_many_arguments)]
 fn output_stream<F>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: SampleFormat,
     options: OutputOptions,
-    mut end: CardEnd,
+    mut end: Lent<CardEnd>,
     failure: DeviceFailure,
+    watch: blocks::Watch,
     mut fill: F,
 ) -> Result<cpal::Stream>
 where
@@ -712,8 +765,9 @@ where
         device: &cpal::Device,
         config: cpal::StreamConfig,
         limit: OutputLimit,
-        mut end: CardEnd,
+        mut end: Lent<CardEnd>,
         failure: DeviceFailure,
+        watch: blocks::Watch,
         mut fill: F,
     ) -> Result<cpal::Stream>
     where
@@ -728,7 +782,10 @@ where
                 fill(&mut floats, info);
                 end.convert(&mut floats, data, limit);
             },
-            move |error| failure.record(error),
+            move |error| {
+                watch.error(error.kind());
+                failure.record(error);
+            },
             None,
         )?)
     }
@@ -740,12 +797,15 @@ where
                 fill(data, info);
                 end.floats(data, limit);
             },
-            move |error| failure.record(error),
+            move |error| {
+                watch.error(error.kind());
+                failure.record(error);
+            },
             None,
         )?),
-        SampleFormat::I32 => converting::<i32, F>(device, config, limit, end, failure, fill),
-        SampleFormat::I24 => converting::<I24, F>(device, config, limit, end, failure, fill),
-        SampleFormat::I16 => converting::<i16, F>(device, config, limit, end, failure, fill),
+        SampleFormat::I32 => converting::<i32, F>(device, config, limit, end, failure, watch, fill),
+        SampleFormat::I24 => converting::<I24, F>(device, config, limit, end, failure, watch, fill),
+        SampleFormat::I16 => converting::<i16, F>(device, config, limit, end, failure, watch, fill),
         // card_limit refused every other format.
         other => Err(format!("output device uses {other} samples").into()),
     }
@@ -757,13 +817,18 @@ fn input_stream<F, E>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     format: SampleFormat,
-    error: E,
+    watch: blocks::Watch,
+    mut error: E,
     mut take: F,
 ) -> Result<cpal::Stream>
 where
     F: FnMut(&[f32], &InputCallbackInfo) + Send + 'static,
     E: FnMut(cpal::Error) + Send + 'static,
 {
+    let error = move |e: cpal::Error| {
+        watch.error(e.kind());
+        error(e);
+    };
     fn converting<T, F, E>(
         device: &cpal::Device,
         config: cpal::StreamConfig,
@@ -795,9 +860,9 @@ where
             error,
             None,
         )?),
-        SampleFormat::I32 => converting::<i32, F, E>(device, config, error, take),
-        SampleFormat::I24 => converting::<I24, F, E>(device, config, error, take),
-        SampleFormat::I16 => converting::<i16, F, E>(device, config, error, take),
+        SampleFormat::I32 => converting::<i32, F, _>(device, config, error, take),
+        SampleFormat::I24 => converting::<I24, F, _>(device, config, error, take),
+        SampleFormat::I16 => converting::<i16, F, _>(device, config, error, take),
         other => Err(format!(
             "input device uses {other} samples; float and 16-, 24- and 32-bit integer are supported"
         )
@@ -958,7 +1023,7 @@ impl Control {
 pub struct Output {
     // The stream comes first so that the callback has stopped before the
     // channels' other ends are let go.
-    _stream: cpal::Stream,
+    blocks: Blocks,
     control: Control,
     failure: DeviceFailure,
     guard: Arc<GuardCounters>,
@@ -1016,7 +1081,8 @@ impl Output {
     fn on(device: cpal::Device, options: OutputOptions) -> Result<Output> {
         let supported = device.default_output_config()?;
         let format = supported.sample_format();
-        let config = stream_config(supported);
+        let (first, allowed) = (first_block(&supported), *supported.buffer_size());
+        let config: cpal::StreamConfig = supported.into();
         let channels = config.channels as usize;
         let rate = config.sample_rate;
         if channels == 0 {
@@ -1033,32 +1099,50 @@ impl Output {
         let paced = Arc::new(AtomicBool::new(false));
         let mut pacer = Pacer::new(rate, Direction::Output);
         let marked = paced.clone();
-        let stream = output_stream(
-            &device,
-            config,
-            format,
-            options,
-            CardEnd {
-                guard: guard.clone(),
-                tap: Some(tap),
-            },
-            failure.clone(),
-            move |data: &mut [f32], info: &OutputCallbackInfo| {
-                // A device with no clock is held to its rate first (see `pace`).
-                pace_callback(&mut pacer, Some(&marked), data.len() / channels);
-                // When this block's first frame reaches the converter.
-                let timestamp = info.timestamp();
-                let ahead = timestamp
-                    .playback
-                    .duration_since(timestamp.callback)
-                    .as_nanos() as i64;
-                let play_local = local_now_ns() + ahead;
-                mixer.render(data, play_local, ahead);
-            },
+        // Lent to each stream the card is opened with (see `blocks`).
+        let end = Lent::home(CardEnd {
+            guard: guard.clone(),
+            tap: Some(tap),
+        });
+        let fill = Lent::home(move |data: &mut [f32], info: &OutputCallbackInfo| {
+            // A device with no clock is held to its rate first (see `pace`).
+            pace_callback(&mut pacer, Some(&marked), data.len() / channels);
+            // When this block's first frame reaches the converter.
+            let timestamp = info.timestamp();
+            let ahead = timestamp
+                .playback
+                .duration_since(timestamp.callback)
+                .as_nanos() as i64;
+            let play_local = local_now_ns() + ahead;
+            mixer.render(data, play_local, ahead);
+        });
+        let errors = failure.clone();
+        let build: blocks::Build = Box::new(move |frames, watch| {
+            let end = Lent::take(&end).ok_or("the card's last stream still holds its callback")?;
+            let mut fill =
+                Lent::take(&fill).ok_or("the card's last stream still holds its callback")?;
+            output_stream(
+                &device,
+                at_block(config, frames),
+                format,
+                options,
+                end,
+                errors.clone(),
+                watch,
+                move |data: &mut [f32], info: &OutputCallbackInfo| (*fill)(data, info),
+            )
+        });
+        let failing = failure.clone();
+        let blocks = Blocks::start(
+            first,
+            rate,
+            allowed,
+            build,
+            |_| {},
+            move |why| failing.fail(why),
         )?;
-        stream.play()?;
         Ok(Output {
-            _stream: stream,
+            blocks,
             control,
             failure,
             guard,
@@ -1089,6 +1173,16 @@ impl Output {
     /// route followed, conditions cpal cannot classify): it played on.
     pub fn passing_errors(&self) -> u64 {
         self.failure.passed()
+    }
+
+    /// The frames of each block the card is asked for, now: on Linux about
+    /// 10 ms at first, more after the card kept running under at that (it
+    /// is then opened again at larger blocks, and its audio stops for the
+    /// time that takes); `None` where the system chooses. The delay it
+    /// adds is measured on every block whatever it is (see
+    /// [`start_playback`]).
+    pub fn block_frames(&self) -> Option<u32> {
+        Some(self.blocks.frames()).filter(|&frames| frames > 0)
     }
 
     /// What the guard at the card changed since it opened: samples beyond
@@ -1350,7 +1444,7 @@ fn start(
 
 /// A running input stream. Capture stops when this is dropped.
 pub struct Recorder {
-    _stream: cpal::Stream,
+    blocks: Blocks,
     _watchdog: input_priority::Watchdog,
     priority: input_priority::Shared,
     /// Where the captured audio is read from, at `device_rate`.
@@ -1367,6 +1461,12 @@ impl Recorder {
     pub fn priority(&self) -> InputPriority {
         self.priority.get()
     }
+
+    /// The frames of each block the card is asked for, now, as
+    /// [`Input::block_frames`].
+    pub fn block_frames(&self) -> Option<u32> {
+        Some(self.blocks.frames()).filter(|&frames| frames > 0)
+    }
 }
 
 /// Starts capturing an input device into a buffer of `stream_channels`
@@ -1382,7 +1482,8 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
     };
     let supported = device.default_input_config()?;
     let format = supported.sample_format();
-    let config = stream_config(supported);
+    let (first, allowed) = (first_block(&supported), *supported.buffer_size());
+    let config: cpal::StreamConfig = supported.into();
     let device_channels = config.channels as usize;
     let device_rate = config.sample_rate;
     let description = format!(
@@ -1398,31 +1499,42 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
     let (priority, mut watch, watchdog) = input_priority::start();
     let failing = priority.clone();
 
-    let stream = input_stream(
-        &device,
-        config,
-        format,
-        // The error is counted, not printed: this runs on the device's thread, and a
-        // terminal that is full or paused would hold that thread up.
-        move |_error| failing.error(),
-        move |data: &[f32], info: &InputCallbackInfo| {
-            // A device with no clock is held to its rate first (see `pace`). A paced block is
-            // stamped with its first frame's time: the device cannot say it.
-            let captured_at = pace_callback(&mut pacer, None, data.len() / device_channels.max(1))
-                .unwrap_or_else(|| captured_at(info));
-            scratch.clear();
-            for frame in data.chunks_exact(device_channels) {
-                for channel in 0..stream_channels {
-                    scratch.push(*frame.get(channel).unwrap_or(&frame[0]));
-                }
+    // Lent to each stream the card is opened with (see `blocks`).
+    let take = Lent::home(move |data: &[f32], info: &InputCallbackInfo| {
+        // A device with no clock is held to its rate first (see `pace`). A paced block is
+        // stamped with its first frame's time: the device cannot say it.
+        let captured_at = pace_callback(&mut pacer, None, data.len() / device_channels.max(1))
+            .unwrap_or_else(|| captured_at(info));
+        scratch.clear();
+        for frame in data.chunks_exact(device_channels) {
+            for channel in 0..stream_channels {
+                scratch.push(*frame.get(channel).unwrap_or(&frame[0]));
             }
-            writer.write(&scratch, captured_at);
-            watch.block(local_now_ns(), pacer.paced());
-        },
-    )?;
-    stream.play()?;
+        }
+        writer.write(&scratch, captured_at);
+        watch.block(local_now_ns(), pacer.paced());
+    });
+    let build: blocks::Build = Box::new(move |frames, watch| {
+        let mut take =
+            Lent::take(&take).ok_or("the card's last stream still holds its callback")?;
+        // Another stream is another thread, watched afresh.
+        failing.moved();
+        let failing = failing.clone();
+        input_stream(
+            &device,
+            at_block(config, frames),
+            format,
+            watch,
+            // The error is counted, not printed: this runs on the device's thread, and a
+            // terminal that is full or paused would hold that thread up.
+            move |_error| failing.error(),
+            move |data: &[f32], info: &InputCallbackInfo| (*take)(data, info),
+        )
+    });
+    // A recorder tells nobody of its errors; one opened again is told by its block.
+    let blocks = Blocks::start(first, device_rate, allowed, build, |_| {}, |_| {})?;
     Ok(Recorder {
-        _stream: stream,
+        blocks,
         _watchdog: watchdog,
         priority,
         buffer,
@@ -1538,7 +1650,7 @@ pub fn choose_input_config(default: &Offered, offered: &[Offered], rate: u32) ->
 pub struct Input {
     // The stream comes first so that the callback has stopped before the
     // buffer's other end is let go.
-    _stream: cpal::Stream,
+    blocks: Blocks,
     reader: CaptureReader,
     failure: DeviceFailure,
     paced: Arc<AtomicBool>,
@@ -1591,7 +1703,7 @@ impl Input {
         let device = input_device(part)?;
         let default = device.default_input_config()?;
         let format = default.sample_format();
-        let config = stream_config(default);
+        let config: cpal::StreamConfig = default.into();
         let channels = config.channels as usize;
         if channels == 0 {
             return Err("the input device has no input channels".into());
@@ -1684,7 +1796,8 @@ impl Input {
             _ => default,
         };
         let format = supported.sample_format();
-        let config = stream_config(supported);
+        let (first, allowed) = (first_block(&supported), *supported.buffer_size());
+        let config: cpal::StreamConfig = supported.into();
         let channels = config.channels as usize;
         let rate = config.sample_rate;
         if channels == 0 {
@@ -1703,27 +1816,54 @@ impl Input {
         let mut pacer = Pacer::new(rate, Direction::Input);
         let (priority, mut watch, watchdog) = input_priority::start();
         let failing = priority.clone();
-        let mut reported = reporting(recorded, report);
-        let stream = input_stream(
-            &device,
-            config,
-            format,
-            move |error| {
-                failing.error();
-                reported(error);
-            },
-            move |data: &[f32], info: &InputCallbackInfo| {
-                // A device with no clock is held to its rate first (see `pace`). A paced block
-                // is stamped with its first frame's time: the device cannot say it.
-                let at = pace_callback(&mut pacer, Some(&marked), data.len() / channels)
-                    .unwrap_or_else(|| captured_at(info));
-                writer.write(data, at);
-                watch.block(local_now_ns(), pacer.paced());
+        let report: Report = Arc::new(Mutex::new(report));
+        // Lent to each stream the card is opened with (see `blocks`).
+        let take = Lent::home(move |data: &[f32], info: &InputCallbackInfo| {
+            // A device with no clock is held to its rate first (see `pace`). A paced block
+            // is stamped with its first frame's time: the device cannot say it.
+            let at = pace_callback(&mut pacer, Some(&marked), data.len() / channels)
+                .unwrap_or_else(|| captured_at(info));
+            writer.write(data, at);
+            watch.block(local_now_ns(), pacer.paced());
+        });
+        let reports = report.clone();
+        let build: blocks::Build = Box::new(move |frames, watch| {
+            let mut take =
+                Lent::take(&take).ok_or("the card's last stream still holds its callback")?;
+            // Another stream is another thread, watched afresh.
+            failing.moved();
+            let failing = failing.clone();
+            let mut reported = reporting(recorded.clone(), reports.clone());
+            input_stream(
+                &device,
+                at_block(config, frames),
+                format,
+                watch,
+                move |error| {
+                    failing.error();
+                    reported(error);
+                },
+                move |data: &[f32], info: &InputCallbackInfo| (*take)(data, info),
+            )
+        });
+        let (grown, failed) = (report.clone(), failure.clone());
+        let blocks = Blocks::start(
+            first,
+            rate,
+            allowed,
+            build,
+            move |change| report_grown(&grown, change, rate),
+            move |why| {
+                let error = cpal::Error::with_message(cpal::ErrorKind::StreamInvalidated, why);
+                lock_report(&report)(&DeviceError {
+                    error: &error,
+                    grown: None,
+                });
+                failed.record(error);
             },
         )?;
-        stream.play()?;
         Ok(Input {
-            _stream: stream,
+            blocks,
             reader,
             failure,
             paced,
@@ -1794,6 +1934,28 @@ impl Input {
     /// [`Input::open_reporting`] tells of those.
     pub fn failed(&self) -> Option<String> {
         self.failure.last()
+    }
+
+    /// How many passing errors the device has reported (overruns, a route
+    /// followed, conditions cpal cannot classify): it captured on.
+    pub fn passing_errors(&self) -> u64 {
+        self.failure.passed()
+    }
+
+    /// The frames of each block the card is asked for, now; `None` where
+    /// the system chooses. On Linux about 10 ms at first (512 frames at 48
+    /// kHz), and more after the card kept running over at that: it is then
+    /// opened again at blocks half as large again, up to 50 ms, its audio
+    /// stops for the time that takes, and the report
+    /// ([`Input::open_reporting`]) says so ([`DeviceError::block_grown`]).
+    ///
+    /// A block's first frame is a block old, and more, when the program is
+    /// given it: a capture delay
+    /// ([`anyway_stream::capture::DEFAULT_CAPTURE_DELAY_MS`], 25 ms) must
+    /// cover that. On a Raspberry Pi 5's loopback card the oldest was 17.3
+    /// ms at 512 frames, 24.0 ms at 768 and 33.3 ms at 1024.
+    pub fn block_frames(&self) -> Option<u32> {
+        Some(self.blocks.frames()).filter(|&frames| frames > 0)
     }
 }
 
@@ -2022,14 +2184,15 @@ mod tests {
         use cpal::{Error, ErrorKind};
         let told = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
         let failure = DeviceFailure::default();
-        let mut handle = {
+        let report: Report = {
             let told = told.clone();
-            reporting(failure.clone(), move |error: &DeviceError| {
+            Arc::new(Mutex::new(move |error: &DeviceError| {
                 told.lock()
                     .unwrap()
                     .push((error.is_fatal(), error.to_string()))
-            })
+            }))
         };
+        let mut handle = reporting(failure.clone(), report.clone());
         handle(Error::with_message(ErrorKind::Xrun, "an overrun"));
         assert_eq!(*told.lock().unwrap(), [(false, "an overrun".to_string())]);
         assert_eq!((failure.last(), failure.passed()), (None, 1));
@@ -2047,6 +2210,18 @@ mod tests {
         let shown = error.to_string();
         handle(error);
         assert_eq!(told.lock().unwrap().last(), Some(&(true, shown)));
+        // Larger blocks are told through the same report, as passing, and are not counted.
+        report_grown(&report, Grown { from: 512, to: 768 }, 48_000);
+        assert_eq!(
+            told.lock().unwrap().last(),
+            Some(&(
+                false,
+                "the card ran over its buffer 3 times within 10 s at blocks of 512 frames \
+                 (10.7 ms), and was opened again at 768 frames (16.0 ms)"
+                    .to_string()
+            ))
+        );
+        assert_eq!(failure.passed(), 1);
     }
 
     #[test]
@@ -2403,32 +2578,6 @@ mod tests {
         let mut out = [0f32; 3];
         from_device(&[0i16, 16384, i16::MIN], &mut out);
         assert_eq!(out, [0.0, 0.5, -1.0]);
-    }
-
-    #[test]
-    fn asks_for_blocks_of_about_ten_milliseconds() {
-        let any = cpal::SupportedBufferSize::Range {
-            min: 16,
-            max: 262_144,
-        };
-        assert_eq!(block_frames(48_000, &any), Some(512));
-        assert_eq!(block_frames(44_100, &any), Some(512));
-        assert_eq!(block_frames(96_000, &any), Some(1024));
-    }
-
-    #[test]
-    fn keeps_the_block_within_what_the_card_allows() {
-        let coarse = cpal::SupportedBufferSize::Range {
-            min: 2048,
-            max: 8192,
-        };
-        assert_eq!(block_frames(48_000, &coarse), Some(2048));
-        let fine = cpal::SupportedBufferSize::Range { min: 16, max: 256 };
-        assert_eq!(block_frames(48_000, &fine), Some(256));
-        assert_eq!(
-            block_frames(48_000, &cpal::SupportedBufferSize::Unknown),
-            None
-        );
     }
 
     /// A control and the mixer it commands, for a device of 2 channels at
