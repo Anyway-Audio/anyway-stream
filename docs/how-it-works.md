@@ -168,6 +168,17 @@ no real traceable grandmaster has been tried. `send --channel-order` (ST 2110-30
 delay too; refused with `--card`) add an `a=fmtp` line; neither is written by default,
 and no device's reaction to one has been tried.
 
+## Keywords and channel names in a send's description
+
+`SendConfig::keywords` writes one session-level `a=keywds:` line (RFC 8866
+clause 6.1), and `SendConfig::channel_names` the media `i=` line as a Dante
+device writes it: `i=2 channels: Amp L, Amp R`. Neither is written by default,
+and a description with neither is byte for byte what it was. The names must be
+one for each channel and none may hold a comma, CR or LF (`SendError::ChannelNames`;
+`check_channel_name` asks about one name). A receiver reads the keywords with
+`Sdp::keywords`, so a program can tell a stream it made from one a Dante device
+announces (`a=keywds:Dante`).
+
 ## What captured audio is stamped with
 
 A sound card's input is sent a fixed time after it was captured (25 ms by

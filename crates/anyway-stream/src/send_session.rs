@@ -22,7 +22,7 @@ use crate::proto::pcm::Encoding;
 use crate::proto::ptp::ClockIdentity;
 use crate::proto::rtp::HEADER_LEN as RTP_HEADER_LEN;
 use crate::proto::sap;
-use crate::proto::sdp::{DupError, Duplicates, RefClock, StreamInfo};
+use crate::proto::sdp::{DupError, Duplicates, RefClock, StreamInfo, Words};
 use crate::ptp_service::{GrandmasterQuality, PtpService, StatusSnapshot};
 use crate::ring::Snapshot;
 use crate::sender::Packetizer;
@@ -517,6 +517,15 @@ pub struct SendConfig {
     /// line is written, as before. A channel order must declare as many
     /// channels as the stream has ([`SendError::ChannelOrder`]).
     pub format_parameters: FormatParameters,
+    /// The session's keywords, written as one `a=keywds:` line at session
+    /// level (RFC 8866 clause 6.1), as a Dante device writes `a=keywds:Dante`.
+    /// `None` unless changed: no such line.
+    pub keywords: Option<String>,
+    /// The channels' names, written as the media `i=` line as a Dante
+    /// device writes it: `i=2 channels: Amp L, Amp R`. Empty unless changed:
+    /// no such line. Otherwise exactly [`SendConfig::channels`] names,
+    /// none with a comma, CR or LF ([`SendError::ChannelNames`]).
+    pub channel_names: Vec<String>,
     /// Always name the grandmaster in the description, even when its
     /// time is traceable. `false` unless changed: a stream timed by a
     /// grandmaster whose Announce says its time is traceable (ST 2110-10
@@ -664,6 +673,8 @@ impl SendConfig {
             secondary: None,
             payload_type: None,
             format_parameters: FormatParameters::default(),
+            keywords: None,
+            channel_names: Vec::new(),
             name_grandmaster: false,
             ttl: None,
             late_burst: true,
@@ -816,6 +827,10 @@ pub enum SendError {
         /// The stream's channels.
         channels: u16,
     },
+    /// Channel names ([`SendConfig::channel_names`]) that are not one for
+    /// each channel, or a name with a comma, CR or LF (a comma ends a
+    /// name in the `i=` line, the others end the line).
+    ChannelNames,
 }
 
 impl fmt::Display for SendError {
@@ -881,6 +896,11 @@ impl fmt::Display for SendError {
                  declare each channel once, as an Undefined group (Unn) where it is in none \
                  (SMPTE ST 2110-30 clause 6.2.2)"
             ),
+            SendError::ChannelNames => write!(
+                f,
+                "the channel names must be one for each channel of the stream, none with a \
+                 comma, CR or LF"
+            ),
         }
     }
 }
@@ -891,6 +911,24 @@ impl From<io::Error> for SendError {
     fn from(error: io::Error) -> Self {
         SendError::Io(error)
     }
+}
+
+/// Whether `name` may be a channel's name ([`SendConfig::channel_names`]):
+/// no comma, which ends a name in the `i=` line, and no NUL, CR or LF.
+pub fn check_channel_name(name: &str) -> Result<(), SendError> {
+    crate::proto::sdp::check_channel_name(name).map_err(|_| SendError::ChannelNames)
+}
+
+/// Whether `names` may be the channel names of a stream of `channels`:
+/// none, or one each, every one by [`check_channel_name`].
+pub fn check_channel_names(names: &[String], channels: u16) -> Result<(), SendError> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    if names.len() != usize::from(channels) {
+        return Err(SendError::ChannelNames);
+    }
+    names.iter().try_for_each(|name| check_channel_name(name))
 }
 
 /// Whether a stream may have this many channels.
@@ -1207,6 +1245,24 @@ struct Announcement {
     parameters: FormatParameters,
     /// The mark of a stream passed on, written into every description.
     passed_on: Option<PassedOn>,
+    /// The keywords and channel names, written into every description.
+    words: OwnedWords,
+}
+
+/// A description's keywords and channel names ([`Words`]), owned.
+#[derive(Clone, Debug, Default)]
+struct OwnedWords {
+    keywords: Option<String>,
+    channel_names: Vec<String>,
+}
+
+impl OwnedWords {
+    fn as_words(&self) -> Words<'_> {
+        let mut words = Words::default();
+        words.keywords = self.keywords.as_deref();
+        words.channel_names = &self.channel_names;
+        words
+    }
 }
 
 /// Takes the time to live off each `c=` line of the description in
@@ -1294,6 +1350,7 @@ impl Announcement {
     /// As [`Announcement::new`], for a stream sent on the legs given
     /// (`stream` the first leg's, described together) or once, with the
     /// `a=fmtp` parameters and the mark given.
+    #[cfg(test)]
     fn described(
         interface: Ipv4Addr,
         stream: StreamInfo,
@@ -1301,23 +1358,46 @@ impl Announcement {
         parameters: FormatParameters,
         passed_on: Option<PassedOn>,
     ) -> Announcement {
+        Announcement::described_words(
+            interface,
+            stream,
+            legs,
+            parameters,
+            passed_on,
+            OwnedWords::default(),
+        )
+    }
+
+    /// As [`Announcement::described`], with the keywords and channel names.
+    fn described_words(
+        interface: Ipv4Addr,
+        stream: StreamInfo,
+        legs: Option<Duplicates>,
+        parameters: FormatParameters,
+        passed_on: Option<PassedOn>,
+        words: OwnedWords,
+    ) -> Announcement {
         let mut length = Length(0);
         match &legs {
             Some(legs) => {
                 let (mids, mut streams) = legs.clone().into_parts();
                 streams.iter_mut().for_each(largest);
                 let biggest = Duplicates::new(mids, streams).expect("the same legs, larger");
-                let _ = biggest.write_sdp_traceable(&mut length, &parameters);
+                let _ =
+                    biggest.write_sdp_described(&mut length, &parameters, true, &words.as_words());
             }
             None => {
                 let mut biggest = stream.clone();
                 largest(&mut biggest);
-                let _ = biggest.write_sdp_traceable(&mut length, &parameters);
+                let _ =
+                    biggest.write_sdp_described(&mut length, &parameters, true, &words.as_words());
             }
         }
         let capacity = length.0 + passed_on.as_ref().map_or(0, PassedOn::line_len);
-        Announcement::make(interface, stream, legs, parameters, passed_on, capacity)
-            .expect("the description fits the largest it can come to be")
+        Announcement::make(
+            interface, stream, legs, parameters, passed_on, words, capacity,
+        )
+        .expect("the description fits the largest it can come to be")
     }
 
     /// `None` if the description does not fit `capacity` bytes.
@@ -1333,6 +1413,7 @@ impl Announcement {
             None,
             FormatParameters::default(),
             None,
+            OwnedWords::default(),
             capacity,
         )
     }
@@ -1343,6 +1424,7 @@ impl Announcement {
         legs: Option<Duplicates>,
         parameters: FormatParameters,
         passed_on: Option<PassedOn>,
+        words: OwnedWords,
         capacity: usize,
     ) -> Option<Announcement> {
         let size = sap::HEADER_LEN + capacity;
@@ -1365,6 +1447,7 @@ impl Announcement {
             traceable: false,
             parameters,
             passed_on,
+            words,
         };
         announcement.render().then_some(announcement)
     }
@@ -1376,13 +1459,17 @@ impl Announcement {
             buf: &mut self.spare[sap::HEADER_LEN..],
             len: 0,
         };
-        let written = match (&self.legs, self.traceable) {
-            (Some(legs), false) => legs.write_sdp_with(&mut writer, &self.parameters),
-            (Some(legs), true) => legs.write_sdp_traceable(&mut writer, &self.parameters),
-            (None, false) => self.stream.write_sdp_with(&mut writer, &self.parameters),
-            (None, true) => self
-                .stream
-                .write_sdp_traceable(&mut writer, &self.parameters),
+        let words = self.words.as_words();
+        let written = match &self.legs {
+            Some(legs) => {
+                legs.write_sdp_described(&mut writer, &self.parameters, self.traceable, &words)
+            }
+            None => self.stream.write_sdp_described(
+                &mut writer,
+                &self.parameters,
+                self.traceable,
+                &words,
+            ),
         };
         let written = written.and_then(|()| match &self.passed_on {
             Some(mark) => mark.write(&mut writer),
@@ -2171,6 +2258,7 @@ impl SendSession {
                 )));
             }
         }
+        check_channel_names(&config.channel_names, config.channels)?;
         // The same session every run, so that a receiver takes a restart as
         // a new version of the stream it knows and not as another stream.
         // The version is the time, so each run's is higher than the last.
@@ -2336,12 +2424,16 @@ impl SendSession {
             .as_ref()
             .map_or_else(sleep::monitor, |ptp| ptp.sleep_monitor())
             .cursor();
-        let mut announcement = Announcement::described(
+        let mut announcement = Announcement::described_words(
             interface,
             stream,
             legs,
             config.format_parameters,
             config.passed_on,
+            OwnedWords {
+                keywords: config.keywords,
+                channel_names: config.channel_names,
+            },
         );
         let quality = ptp
             .as_ref()
@@ -5282,6 +5374,7 @@ pub(crate) mod tests {
             Some(legs.clone()),
             FormatParameters::default(),
             None,
+            OwnedWords::default(),
             exact,
         )
         .unwrap();

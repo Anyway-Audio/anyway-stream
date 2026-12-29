@@ -26,6 +26,14 @@ under them and stay as written.
   `time_error_ns`. `ptp_service::ReceiveCounts` counts messages of PTP version 1 in
   `version_1`, and no longer in `malformed`.
 
+### Added: keywords and channel names in a send's description
+
+`SendConfig::keywords` (a session `a=keywds:` line) and `SendConfig::channel_names`
+(the media `i=2 channels: Amp L, Amp R` line, as Dante writes it); `SendError::ChannelNames`
+for a count other than the stream's channels or a name with a comma, CR or LF, and
+`send_session::check_channel_name` to ask first. Without either the description is
+unchanged. Needs the `anyway-stream-proto` that has `sdp::Words` and `Sdp::keywords`.
+
 ### Changed: clocks are leader and follower
 
 The old pair of words is gone from every name and text of ours; IEEE 1588's
