@@ -10,9 +10,9 @@ use std::net::Ipv4Addr;
 use anyway_stream::clock::ClockModel;
 use anyway_stream::net;
 use anyway_stream::proto::sdp::Sdp;
-use anyway_stream::send_session::{SendConfig, SendError, SendSession};
+use anyway_stream::send_session::{SecondaryLeg, SendConfig, SendError, SendSession};
 
-fn config() -> SendConfig {
+fn base() -> SendConfig {
     let mut config = SendConfig::new("Stage amps", 2);
     config.destination = Some(Ipv4Addr::new(239, 69, 250, 212));
     config.session_id = Some(0x5eed_3001);
@@ -37,7 +37,7 @@ fn opened(config: SendConfig) -> Option<SendSession> {
 
 #[test]
 fn keywords_are_written_once_at_session_level_and_read_back() {
-    let mut config = config();
+    let mut config = base();
     config.keywords = Some("Anyway Dante out".to_string());
     let Some(session) = opened(config) else {
         return;
@@ -53,7 +53,7 @@ fn keywords_are_written_once_at_session_level_and_read_back() {
 
 #[test]
 fn channel_names_are_written_as_a_dante_device_writes_them() {
-    let mut config = config();
+    let mut config = base();
     config.channel_names = vec!["Amp L".to_string(), "Amp R".to_string()];
     let Some(session) = opened(config) else {
         return;
@@ -70,7 +70,7 @@ fn channel_names_are_written_as_a_dante_device_writes_them() {
 
 #[test]
 fn without_either_the_description_is_byte_for_byte_as_before() {
-    let Some(session) = opened(config()) else {
+    let Some(session) = opened(base()) else {
         return;
     };
     let sdp = session.description();
@@ -81,7 +81,7 @@ fn without_either_the_description_is_byte_for_byte_as_before() {
 #[test]
 fn a_wrong_count_of_names_is_refused() {
     for names in [vec!["Amp L"], vec!["A", "B", "C"]] {
-        let mut config = config();
+        let mut config = base();
         config.channel_names = names.into_iter().map(String::from).collect();
         assert!(matches!(open(config), Err(SendError::ChannelNames)));
     }
@@ -90,11 +90,61 @@ fn a_wrong_count_of_names_is_refused() {
 #[test]
 fn a_comma_in_a_name_is_refused() {
     for bad in ["Amp, L", "Amp\rL", "Amp\nL"] {
-        let mut config = config();
+        let mut config = base();
         config.channel_names = vec![bad.to_string(), "Amp R".to_string()];
         assert!(
             matches!(open(config), Err(SendError::ChannelNames)),
             "{bad:?}"
         );
     }
+}
+
+#[test]
+fn names_of_the_wrong_size_and_bad_keywords_are_refused() {
+    for bad in ["", &"x".repeat(32)] {
+        let mut config = base();
+        config.channel_names = vec![bad.to_string(), "Amp R".to_string()];
+        assert!(
+            matches!(open(config), Err(SendError::ChannelNames)),
+            "{bad:?}"
+        );
+    }
+    let mut config = base();
+    config.channel_names = vec!["x".repeat(31), "y".repeat(31)];
+    if let Some(session) = opened(config) {
+        assert!(session.description().contains(&"x".repeat(31)));
+    }
+    for bad in ["a\nb", "a\rb", "a\0b", &"k".repeat(65)] {
+        let mut config = base();
+        config.keywords = Some(bad.to_string());
+        assert!(matches!(open(config), Err(SendError::Keywords)), "{bad:?}");
+    }
+    let mut config = base();
+    config.keywords = Some("k".repeat(64));
+    assert!(!matches!(open(config), Err(SendError::Keywords)));
+}
+
+#[test]
+fn two_legs_both_carry_the_words() {
+    // Linux has the whole of 127.0.0.0/8; the others only one address.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let mut config = base();
+    config.keywords = Some("Anyway Dante out".to_string());
+    config.channel_names = vec!["Amp L".to_string(), "Amp R".to_string()];
+    let mut second = SecondaryLeg::new(Ipv4Addr::new(127, 0, 0, 2));
+    second.destination = Some(Ipv4Addr::new(239, 69, 250, 213));
+    config.secondary = Some(second);
+    let Some(session) = opened(config) else {
+        return;
+    };
+    assert_eq!(session.leg_count(), 2);
+    let sdp = session.description();
+    assert_eq!(sdp.matches("a=keywds:Anyway Dante out\r\n").count(), 1);
+    assert_eq!(sdp.matches("i=2 channels: Amp L, Amp R\r\n").count(), 2);
+    assert!(sdp.find("a=keywds:").unwrap() < sdp.find("m=").unwrap());
+    let read = Sdp::parse(sdp).unwrap();
+    assert_eq!(read.keywords(), Some("Anyway Dante out"));
+    assert_eq!(read.duplicates().len(), 1);
 }
