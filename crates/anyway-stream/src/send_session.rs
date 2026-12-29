@@ -519,12 +519,14 @@ pub struct SendConfig {
     pub format_parameters: FormatParameters,
     /// The session's keywords, written as one `a=keywds:` line at session
     /// level (RFC 8866 clause 6.1), as a Dante device writes `a=keywds:Dante`.
-    /// `None` unless changed: no such line.
+    /// `None` unless changed: no such line. At most 64 bytes, no NUL, CR or
+    /// LF ([`SendError::Keywords`]).
     pub keywords: Option<String>,
     /// The channels' names, written as the media `i=` line as a Dante
     /// device writes it: `i=2 channels: Amp L, Amp R`. Empty unless changed:
     /// no such line. Otherwise exactly [`SendConfig::channels`] names,
-    /// none with a comma, CR or LF ([`SendError::ChannelNames`]).
+    /// each 1 to 31 bytes, none with a comma, NUL, CR or LF
+    /// ([`SendError::ChannelNames`]).
     pub channel_names: Vec<String>,
     /// Always name the grandmaster in the description, even when its
     /// time is traceable. `false` unless changed: a stream timed by a
@@ -828,9 +830,13 @@ pub enum SendError {
         channels: u16,
     },
     /// Channel names ([`SendConfig::channel_names`]) that are not one for
-    /// each channel, or a name with a comma, CR or LF (a comma ends a
-    /// name in the `i=` line, the others end the line).
+    /// each channel, or a name of 0 or more than 31 bytes, or with a comma,
+    /// NUL, CR or LF (a comma ends a name in the `i=` line, the others end
+    /// the line).
     ChannelNames,
+    /// Keywords ([`SendConfig::keywords`]) of more than 64 bytes, or with a
+    /// NUL, CR or LF.
+    Keywords,
 }
 
 impl fmt::Display for SendError {
@@ -899,7 +905,11 @@ impl fmt::Display for SendError {
             SendError::ChannelNames => write!(
                 f,
                 "the channel names must be one for each channel of the stream, none with a \
-                 comma, CR or LF"
+                 comma, NUL, CR or LF, and be 1 to 31 bytes"
+            ),
+            SendError::Keywords => write!(
+                f,
+                "the keywords must be at most 64 bytes, with no NUL, CR or LF"
             ),
         }
     }
@@ -914,9 +924,16 @@ impl From<io::Error> for SendError {
 }
 
 /// Whether `name` may be a channel's name ([`SendConfig::channel_names`]):
-/// no comma, which ends a name in the `i=` line, and no NUL, CR or LF.
+/// 1 to 31 bytes, no comma (which ends a name in the `i=` line) and no
+/// NUL, CR or LF.
 pub fn check_channel_name(name: &str) -> Result<(), SendError> {
     crate::proto::sdp::check_channel_name(name).map_err(|_| SendError::ChannelNames)
+}
+
+/// Whether `text` may be the stream's keywords ([`SendConfig::keywords`]):
+/// at most 64 bytes, no NUL, CR or LF.
+pub fn check_keywords(text: &str) -> Result<(), SendError> {
+    crate::proto::sdp::check_keywords(text).map_err(|_| SendError::Keywords)
 }
 
 /// Whether `names` may be the channel names of a stream of `channels`:
@@ -2259,6 +2276,9 @@ impl SendSession {
             }
         }
         check_channel_names(&config.channel_names, config.channels)?;
+        if let Some(keywords) = &config.keywords {
+            check_keywords(keywords)?;
+        }
         // The same session every run, so that a receiver takes a restart as
         // a new version of the stream it knows and not as another stream.
         // The version is the time, so each run's is higher than the last.

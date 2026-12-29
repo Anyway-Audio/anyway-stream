@@ -174,8 +174,10 @@ and no device's reaction to one has been tried.
 clause 6.1), and `SendConfig::channel_names` the media `i=` line as a Dante
 device writes it: `i=2 channels: Amp L, Amp R`. Neither is written by default,
 and a description with neither is byte for byte what it was. The names must be
-one for each channel and none may hold a comma, CR or LF (`SendError::ChannelNames`;
-`check_channel_name` asks about one name). A receiver reads the keywords with
+one for each channel, each 1 to 31 bytes with no comma, NUL, CR or LF
+(`SendError::ChannelNames`; `check_channel_name` asks about one name); the keywords
+at most 64 bytes with no NUL, CR or LF (`SendError::Keywords`; `check_keywords`).
+The bounds keep the description inside one SAP datagram. A receiver reads the keywords with
 `Sdp::keywords`, so a program can tell a stream it made from one a Dante device
 announces (`a=keywds:Dante`).
 
