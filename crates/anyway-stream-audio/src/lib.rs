@@ -684,6 +684,7 @@ impl DeviceFailure {
 pub struct DeviceError<'a> {
     error: &'a cpal::Error,
     grown: Option<Grown>,
+    delay_short: bool,
 }
 
 impl DeviceError<'_> {
@@ -699,6 +700,14 @@ impl DeviceError<'_> {
     /// (see [`Input::block_frames`]). It passes: the card captures on.
     pub fn block_grown(&self) -> Option<(u32, u32)> {
         self.grown.map(|grown| (grown.from, grown.to))
+    }
+
+    /// When this is the alert that the card keeps running over at the
+    /// largest block the capture delay covers: the delay has to be raised
+    /// (see [`Input::alert`]). It passes: the card captures on, with
+    /// breaks.
+    pub fn capture_delay_short(&self) -> bool {
+        self.delay_short
     }
 }
 
@@ -728,6 +737,7 @@ fn reporting(failure: DeviceFailure, report: Report) -> impl FnMut(cpal::Error) 
         lock_report(&report)(&DeviceError {
             error: &error,
             grown: None,
+            delay_short: false,
         });
         failure.record(error);
     }
@@ -739,7 +749,14 @@ fn report_grown(report: &Report, grown: Grown, rate: u32) {
     lock_report(report)(&DeviceError {
         error: &error,
         grown: Some(grown),
+        delay_short: false,
     });
+}
+
+/// The alert for a card that keeps running over at the largest block a
+/// capture delay of `delay_ms` covers, naming the `setting` that sets it.
+fn delay_short_words(delay_ms: f64, setting: &str) -> String {
+    format!("the sound card can't keep up at {delay_ms} ms: raise the capture delay ({setting})")
 }
 
 /// An output stream on a card of any supported sample type. `fill` always
@@ -1133,13 +1150,16 @@ impl Output {
             )
         });
         let failing = failure.clone();
+        // An output's delay is measured, not set: only the 50 ms bound.
         let blocks = Blocks::start(
             first,
             rate,
             allowed,
+            u32::MAX,
             build,
             |_| {},
             move |why| failing.fail(why),
+            |_| {},
         )?;
         Ok(Output {
             blocks,
@@ -1532,7 +1552,18 @@ pub fn start_capture(device_name_part: Option<&str>, stream_channels: usize) -> 
         )
     });
     // A recorder tells nobody of its errors; one opened again is told by its block.
-    let blocks = Blocks::start(first, device_rate, allowed, build, |_| {}, |_| {})?;
+    // Under the default capture delay.
+    let most = blocks::largest_within(capture::DEFAULT_CAPTURE_DELAY_MS, device_rate);
+    let blocks = Blocks::start(
+        first,
+        device_rate,
+        allowed,
+        most,
+        build,
+        |_| {},
+        |_| {},
+        |_| {},
+    )?;
     Ok(Recorder {
         blocks,
         _watchdog: watchdog,
@@ -1651,6 +1682,7 @@ pub struct Input {
     // The stream comes first so that the callback has stopped before the
     // buffer's other end is let go.
     blocks: Blocks,
+    alert: Arc<Mutex<Option<String>>>,
     reader: CaptureReader,
     failure: DeviceFailure,
     paced: Arc<AtomicBool>,
@@ -1746,7 +1778,7 @@ impl Input {
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
-        Input::open_choosing(part, None, report)
+        Input::open_choosing(part, None, DEFAULT_DELAY, report)
     }
 
     /// [`Input::open_reporting`], opening the device at `rate` when it
@@ -1766,10 +1798,34 @@ impl Input {
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
-        Input::open_choosing(part, Some(rate), report)
+        Input::open_choosing(part, Some(rate), DEFAULT_DELAY, report)
     }
 
-    fn open_choosing<R>(part: Option<&str>, rate: Option<u32>, report: R) -> Result<Input>
+    /// [`Input::open_at_rate`], for audio sent `delay_ms` after it was
+    /// captured (the capture delay, set by `setting`, which the alert names:
+    /// `--capture-delay-ms`, say). The card's blocks grow only as far as
+    /// that delay covers (see [`Input::block_frames`]); the delay is never
+    /// changed. The other ways to open an input take
+    /// [`DEFAULT_CAPTURE_DELAY_MS`](anyway_stream::capture::DEFAULT_CAPTURE_DELAY_MS).
+    pub fn open_at_rate_within<R>(
+        part: Option<&str>,
+        rate: u32,
+        delay_ms: f64,
+        setting: &str,
+        report: R,
+    ) -> Result<Input>
+    where
+        R: FnMut(&DeviceError) + Send + 'static,
+    {
+        Input::open_choosing(part, Some(rate), (delay_ms, setting), report)
+    }
+
+    fn open_choosing<R>(
+        part: Option<&str>,
+        rate: Option<u32>,
+        (delay_ms, setting): (f64, &str),
+        report: R,
+    ) -> Result<Input>
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
@@ -1846,11 +1902,14 @@ impl Input {
                 move |data: &[f32], info: &InputCallbackInfo| (*take)(data, info),
             )
         });
-        let (grown, failed) = (report.clone(), failure.clone());
+        let (grown, failed, short) = (report.clone(), failure.clone(), report.clone());
+        let alert = Arc::new(Mutex::new(None::<String>));
+        let (alerted, words) = (alert.clone(), delay_short_words(delay_ms, setting));
         let blocks = Blocks::start(
             first,
             rate,
             allowed,
+            blocks::largest_within(delay_ms, rate),
             build,
             move |change| report_grown(&grown, change, rate),
             move |why| {
@@ -1858,12 +1917,23 @@ impl Input {
                 lock_report(&report)(&DeviceError {
                     error: &error,
                     grown: None,
+                    delay_short: false,
                 });
                 failed.record(error);
+            },
+            move |_| {
+                *alerted.lock().unwrap_or_else(|p| p.into_inner()) = Some(words.clone());
+                let error = cpal::Error::with_message(cpal::ErrorKind::Xrun, words.clone());
+                lock_report(&short)(&DeviceError {
+                    error: &error,
+                    grown: None,
+                    delay_short: true,
+                });
             },
         )?;
         Ok(Input {
             blocks,
+            alert,
             reader,
             failure,
             paced,
@@ -1945,7 +2015,9 @@ impl Input {
     /// The frames of each block the card is asked for, now; `None` where
     /// the system chooses. On Linux about 10 ms at first (512 frames at 48
     /// kHz), and more after the card kept running over at that: it is then
-    /// opened again at blocks half as large again, up to 50 ms, its audio
+    /// opened again at blocks half as large again, as far as the capture
+    /// delay covers (768 frames at 48 kHz under 25 ms; see
+    /// [`Input::alert`] for a card that still runs over there), its audio
     /// stops for the time that takes, and the report
     /// ([`Input::open_reporting`]) says so ([`DeviceError::block_grown`]).
     ///
@@ -1957,7 +2029,26 @@ impl Input {
     pub fn block_frames(&self) -> Option<u32> {
         Some(self.blocks.frames()).filter(|&frames| frames > 0)
     }
+
+    /// Set once the card keeps running over at the largest block its
+    /// capture delay covers: "the sound card can't keep up at 25 ms: raise
+    /// the capture delay (--capture-delay-ms)", naming the setting it was
+    /// opened with ([`Input::open_at_rate_within`]). The report tells it
+    /// too ([`DeviceError::capture_delay_short`]). The card captures on at
+    /// that block, with breaks; the delay is never raised for it.
+    pub fn alert(&self) -> Option<String> {
+        self.alert
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
+
+/// The capture delay an input is opened for when its owner names none.
+const DEFAULT_DELAY: (f64, &str) = (
+    capture::DEFAULT_CAPTURE_DELAY_MS,
+    "the capture delay setting",
+);
 
 #[cfg(test)]
 mod tests {
@@ -2222,6 +2313,17 @@ mod tests {
             ))
         );
         assert_eq!(failure.passed(), 1);
+    }
+
+    /// The alert names the delay and the setting that raises it; the
+    /// default delay covers 768 frames at 48 kHz.
+    #[test]
+    fn a_card_that_cannot_keep_up_at_the_capture_delay_says_which_setting_to_raise() {
+        assert_eq!(
+            delay_short_words(25.0, "--capture-delay-ms"),
+            "the sound card can't keep up at 25 ms: raise the capture delay (--capture-delay-ms)"
+        );
+        assert_eq!(blocks::largest_within(DEFAULT_DELAY.0, 48_000), 768);
     }
 
     #[test]

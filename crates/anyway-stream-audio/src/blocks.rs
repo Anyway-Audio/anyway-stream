@@ -14,7 +14,10 @@
 //!
 //! So a card is opened at the small block, and its overruns and underruns are counted. At
 //! [`OVERRUNS`] within [`OVERRUN_WINDOW_NS`] it is opened again with blocks half as large again
-//! ([`larger_block`]), as often as that keeps happening, up to [`LONGEST_BLOCK_NS`]. The audio
+//! ([`larger_block`]), as often as that keeps happening, up to [`LONGEST_BLOCK_NS`]; an input
+//! only as far as its capture delay covers ([`largest_within`]: 768 frames at 48 kHz under the
+//! default 25 ms). One that keeps running over at the largest it may have stays there, and its
+//! owner is told to raise the capture delay; that is never changed for it. The audio
 //! stops for the time the system takes to open it, about what the overruns already cost. The
 //! callback is the same one: what it holds (a mixer, a capture buffer) carries on.
 //!
@@ -75,6 +78,35 @@ pub(crate) fn larger_block(
     let next = (frames.saturating_add(frames.div_ceil(2))).next_multiple_of(64);
     let next = next.max(min).min(most);
     (next > frames).then_some(next)
+}
+
+/// The time a capture delay keeps beyond a block's age for the packet's resampling reach
+/// (under 1 ms).
+pub(crate) const REACH_MS: f64 = 1.0;
+
+/// How old a block's first frame can be when the program is given it, in blocks: measured on
+/// a Raspberry Pi 5's loopback card (2026-12-28) at 1.62 blocks at 512 frames (17.3 ms), 1.50
+/// at 768 (24.0 ms) and 1.56 at 1024 (33.3 ms), the system's 4 ms tick on top of the block.
+pub(crate) const AGE_IN_BLOCKS: f64 = 1.5;
+
+/// The largest block an input may grow to under a capture delay of `delay_ms`: one whose
+/// oldest frame, [`AGE_IN_BLOCKS`] blocks old, and the reach still fit in it. 768 frames at
+/// 48 kHz under the default 25 ms. An input is never opened again at more, and the delay is
+/// never changed for it: its owner is told to raise it instead.
+pub(crate) fn largest_within(delay_ms: f64, sample_rate: u32) -> u32 {
+    let ms = ((delay_ms - REACH_MS) / AGE_IN_BLOCKS).max(0.0);
+    (ms * f64::from(sample_rate) / 1000.0).round() as u32
+}
+
+/// The block to open a card at after it ran over at `frames`: [`larger_block`], if it is no
+/// more than `most` frames.
+pub(crate) fn next_block(
+    frames: u32,
+    sample_rate: u32,
+    allowed: &cpal::SupportedBufferSize,
+    most: u32,
+) -> Option<u32> {
+    larger_block(frames, sample_rate, allowed).filter(|&next| next <= most)
 }
 
 /// A block's length in ms, for a line to show.
@@ -213,19 +245,23 @@ pub(crate) struct Blocks {
 
 impl Blocks {
     /// Builds and starts the stream at `first` frames a block (`None`: the system chooses, and
-    /// it is never opened again). After each time it is opened again, `grown` is told, on a
-    /// thread of its own; when that fails at both the larger and the old block, `failed` is.
+    /// it is never opened again), and opens it again at larger ones of up to `most` frames.
+    /// After each time it is, `grown` is told, on a thread of its own; when that fails at both
+    /// the larger and the old block, `failed` is. When it keeps running over at the largest
+    /// block it may have, `stuck` is told once, with that block, and it runs on at it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         first: Option<u32>,
         sample_rate: u32,
         allowed: cpal::SupportedBufferSize,
+        most: u32,
         mut build: Build,
         mut grown: impl FnMut(Grown) + Send + 'static,
         mut failed: impl FnMut(String) + Send + 'static,
+        mut stuck: impl FnMut(u32) + Send + 'static,
     ) -> Result<Blocks> {
         let frames = Arc::new(AtomicU32::new(first.unwrap_or(0)));
-        let Some(first) = first.filter(|&f| larger_block(f, sample_rate, &allowed).is_some())
-        else {
+        let Some(first) = first else {
             let stream = build(first, Watch::none())?;
             stream.play()?;
             return Ok(Blocks {
@@ -250,8 +286,10 @@ impl Blocks {
             .spawn(move || {
                 let mut now = first;
                 while let Ok(Ask::Larger) = asks.recv() {
-                    let Some(next) = larger_block(now, sample_rate, &allowed) else {
-                        continue; // Asked is left set: it is as large as it gets.
+                    let Some(next) = next_block(now, sample_rate, &allowed, most) else {
+                        // Asked is left set: it is as large as it may get, and is told once.
+                        stuck(now);
+                        continue;
                     };
                     let mut slot = lock(&held);
                     // Stopped and let go, so that the callback is back for the next one.
@@ -358,6 +396,33 @@ mod tests {
         // 192 kHz: room is set aside for 8192 frames, which bounds it before 50 ms (9600).
         assert_eq!(larger_block(6912, 192_000, &ANY), Some(MOST_FRAMES));
         assert_eq!(larger_block(MOST_FRAMES, 192_000, &ANY), None);
+    }
+
+    /// The default 25 ms capture delay covers 768 frames at 48 kHz (16 ms, a block at most 24 ms
+    /// old, and the reach): an input grows from 512 to 768 and no further. A longer delay lets
+    /// it grow further; one too short for even the first block lets it grow not at all.
+    #[test]
+    fn an_input_grows_only_as_far_as_its_capture_delay_covers() {
+        let most = largest_within(anyway_stream::capture::DEFAULT_CAPTURE_DELAY_MS, 48_000);
+        assert_eq!(most, 768);
+        assert_eq!(next_block(512, 48_000, &ANY, most), Some(768));
+        assert_eq!(next_block(768, 48_000, &ANY, most), None);
+        let most = largest_within(40.0, 48_000);
+        assert_eq!(most, 1248);
+        assert_eq!(next_block(768, 48_000, &ANY, most), Some(1152));
+        assert_eq!(next_block(1152, 48_000, &ANY, most), None);
+        // 44.1 kHz: 16 ms is 706 frames, so 512 cannot become 768.
+        let most = largest_within(25.0, 44_100);
+        assert_eq!(most, 706);
+        assert_eq!(next_block(512, 44_100, &ANY, most), None);
+        assert_eq!(largest_within(10.0, 48_000), 288);
+        assert_eq!(
+            next_block(512, 48_000, &ANY, largest_within(10.0, 48_000)),
+            None
+        );
+        assert_eq!(largest_within(0.5, 48_000), 0);
+        // An output has no capture delay: only the 50 ms bound.
+        assert_eq!(next_block(1728, 48_000, &ANY, u32::MAX), Some(2400));
     }
 
     #[test]
