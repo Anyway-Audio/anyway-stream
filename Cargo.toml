@@ -14,3 +14,7 @@ repository = "https://github.com/Anyway-Audio/anyway-stream"
 homepage = "https://anyway.audio"
 keywords = ["aes67", "audio", "aoip", "ptp", "rtp"]
 categories = ["multimedia::audio", "network-programming"]
+
+# TEMP: proto from the base worktree (feat/description-words-b16, the same change on beta.16), until the proto beta with Words is released.
+[patch.crates-io]
+anyway-stream-proto = { path = "/home/chase/projects/wt/base-desc-words-b16/crates/anyway-stream-proto" }

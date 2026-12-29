@@ -171,7 +171,7 @@ version = "0.1.0-beta.17"
 dependencies = [
  "anyway-card",
  "anyway-card-bridge",
- "anyway-dns",
+ "anyway-dns 0.1.0-beta.16 (registry+https://github.com/rust-lang/crates.io-index)",
  "anyway-stream",
  "anyway-stream-audio",
  "clap",
@@ -192,6 +192,10 @@ checksum = "db8e663526f9fd0ec880b9da7f01e3cd0749c97b67d86547e1a78870af8483c2"
 dependencies = [
  "toml",
 ]
+
+[[package]]
+name = "anyway-dns"
+version = "0.1.0-beta.16"
 
 [[package]]
 name = "anyway-dns"
@@ -224,7 +228,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "anyway-conformance",
- "anyway-dns",
+ "anyway-dns 0.1.0-beta.16 (registry+https://github.com/rust-lang/crates.io-index)",
  "anyway-link-core",
  "anyway-ptp-servo",
  "anyway-stream-proto",
@@ -253,10 +257,8 @@ dependencies = [
 [[package]]
 name = "anyway-stream-proto"
 version = "0.1.0-beta.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6744f77422e44b126d374870bd4398caf2b2abc022ca36be90eaed278f33c4fe"
 dependencies = [
- "anyway-dns",
+ "anyway-dns 0.1.0-beta.16",
 ]
 
 [[package]]
