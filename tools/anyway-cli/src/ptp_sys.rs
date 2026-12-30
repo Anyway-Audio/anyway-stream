@@ -236,10 +236,12 @@ mod linux {
     use anyway_stream::phc_tools::ptp_sys::{PtpSysStatus, Trust};
     use anyway_stream::phc_tools::run::{self, PtpSysOptions};
     use anyway_stream::phc_tools::Action;
+    use anyway_stream::ptp_condition::Purpose;
     use anyway_stream::ptp_service::PtpConfig;
 
     use super::PtpSysArgs;
     use crate::phc::linux::{opt, seconds, servo};
+    use crate::ptp_status::Reporter;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -284,11 +286,27 @@ mod linux {
             }
         );
         let start = Instant::now();
-        let end = run::run_ptp_sys(
+        // Told what is known after each update; its thread writes it for
+        // `anyway ptp status`, and what changes is said here as the notes are.
+        let mut reporter = None;
+        let end = run::run_ptp_sys_watched(
             &o,
             stop,
             |s| println!("{}", line(start.elapsed().as_secs_f64(), s)),
             |n| eprintln!("note: {n}"),
+            |service, sys| {
+                let purpose = if sys.steers {
+                    Purpose::TimeOfDay
+                } else {
+                    Purpose::Audio
+                };
+                let reporter =
+                    reporter.get_or_insert_with(|| Reporter::start("ptp sys", purpose, service));
+                reporter.tell(sys);
+                for line in reporter.lines() {
+                    eprintln!("{line}");
+                }
+            },
         )?;
         println!("end {}", line(start.elapsed().as_secs_f64(), &end));
         Ok(())
@@ -296,9 +314,10 @@ mod linux {
 
     fn follower(state: LockState) -> &'static str {
         match state {
-            LockState::NoMaster => "no-leader",
+            LockState::NoLeader => "no-leader",
             LockState::Locking => "locking",
             LockState::Locked => "locked",
+            LockState::Unsure => "unsure",
             _ => "other",
         }
     }
@@ -322,11 +341,11 @@ mod linux {
     /// `system_offset_ns` the real system clock's, however steered.
     pub fn line(t: f64, s: &PtpSysStatus) -> String {
         let sys = &s.sys;
-        let (leader, master, class, accuracy, timescale, leader_utc, delay, traceable) =
+        let (leader, leader_port, class, accuracy, timescale, leader_utc, delay, traceable) =
             match &s.leader {
                 Some(l) => (
                     l.grandmaster.to_string(),
-                    format!("{}/{}", l.master.clock, l.master.port),
+                    format!("{}/{}", l.port.clock, l.port.port),
                     l.quality.clock_class.to_string(),
                     format!("0x{:02x}", l.quality.clock_accuracy),
                     if l.quality.ptp_timescale {
@@ -360,10 +379,11 @@ mod linux {
             };
         format!(
             "t={t:.3} mode={} state={} follower={} offset_ns={} system_offset_ns={} mean_ns={} \
-             std_ns={} freq_ppb={:.3} {}={} delay_ns={delay} leader={leader} master={master} \
+             std_ns={} freq_ppb={:.3} {}={} delay_ns={delay} leader={leader} leader_port={leader_port} \
              class={class} accuracy={accuracy} traceable={traceable} timescale={timescale} \
              leader_utc_offset={leader_utc} utc_offset={} utc_offset_source={} readings={} \
-             steps={} failures={} passed_over={} leader_changes={} no_reading={}",
+             steps={} failures={} passed_over={} leader_changes={} no_reading={} \
+             time_error_ns={}",
             if s.observe { "observe" } else { "steer" },
             sys.state.name(),
             follower(s.follower),
@@ -382,6 +402,7 @@ mod linux {
             sys.passed_over,
             s.leader_changes,
             s.no_reading.map_or("-", |n| n.name()),
+            s.time_error_ns.map_or("-".into(), |e| e.to_string()),
         )
     }
 }

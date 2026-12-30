@@ -100,7 +100,7 @@ pub struct BridgeConfig {
     pub clock_id: Option<[u8; 8]>,
     /// Under a policy with PTP and no grandmaster priority, serve the clock
     /// whenever this machine's is the best on the network, by the best
-    /// master clock algorithm: at a computer's priority1 (250, behind a
+    /// timeTransmitter clock algorithm: at a computer's priority1 (250, behind a
     /// Dante unit's 249 and a disciplined grandmaster's 128) with its
     /// true quality (class 248, accuracy unknown), so a better clock (a
     /// GPS-locked grandmaster) leads and this one follows it; on a wired
@@ -654,7 +654,7 @@ pub enum BridgeError {
     /// The PTP service could not start.
     Ptp(String),
     /// No PTP lock within the wait ([`ClockPolicy::Ptp`]).
-    NoMaster,
+    NoLeader,
     /// The host gave up the wait for a PTP lock (`Owned::start_watching`):
     /// the card was released and the PTP service stopped.
     GaveUp,
@@ -738,7 +738,7 @@ impl fmt::Display for BridgeError {
                 }
             },
             BridgeError::Ptp(error) => write!(f, "PTP could not start: {error}"),
-            BridgeError::NoMaster => write!(f, "no PTP master on this network"),
+            BridgeError::NoLeader => write!(f, "no PTP leader on this network"),
             BridgeError::GaveUp => write!(f, "the wait for a PTP lock was given up"),
             BridgeError::Full { capacity } => write!(f, "no room: all {capacity} are taken"),
             BridgeError::UnknownId => write!(f, "no such feed or send"),

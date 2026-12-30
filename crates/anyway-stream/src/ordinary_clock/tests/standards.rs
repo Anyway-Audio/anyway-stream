@@ -34,7 +34,7 @@ fn announce_at(last: u8, priority1: u8, sequence: u16, log: i8) -> Vec<u8> {
 fn polled(clock: &mut OrdinaryClock, from: i64, to: i64) -> Option<i64> {
     (from..to).step_by(10_000_000).find(|&now| {
         clock.poll(now);
-        clock.status().role == Role::Master
+        clock.status().role == Role::Leader
     })
 }
 
@@ -62,15 +62,15 @@ fn priority2_is_announced_and_decides_between_clocks_alike() {
     for (first, leader) in [(128, 0), (129, 1)] {
         let mut network = Network::new(vec![with(1, first), with(2, 128)]);
         network.run(40.0);
-        assert_eq!(network.role(leader), Role::Master, "priority2 {first}");
+        assert_eq!(network.role(leader), Role::Leader, "priority2 {first}");
         assert_eq!(network.role(1 - leader), Role::Follower);
     }
 }
 
-/// 9.3.2.3 b: a master weighed and not chosen has to qualify afresh once
+/// 9.3.2.3 b: a leader weighed and not chosen has to qualify afresh once
 /// the one followed is gone. Kept, it is followed at once.
 #[test]
-fn under_the_standard_election_a_master_not_chosen_leaves_no_record() {
+fn under_the_standard_election_a_leader_not_chosen_leaves_no_record() {
     let next = |election| {
         let mut follower = Follower::with_profile(0, identity(9), PtpProfile::Aes67Defaults);
         follower.set_keeps_records(election);
@@ -79,20 +79,20 @@ fn under_the_standard_election_a_master_not_chosen_leaves_no_record() {
             follower.handle_message(&foreign_announce(1, 10, sequence), now);
             follower.handle_message(&foreign_announce(2, 20, sequence), now + 1);
         }
-        let first = follower.status().master.expect("one is followed");
+        let first = follower.status().leader.expect("one is followed");
         assert_eq!(first.clock, foreign_identity(1));
-        follower.leave_master(5 * S + 2);
-        follower.status().master.map(|m| m.clock)
+        follower.leave_leader(5 * S + 2);
+        follower.status().leader.map(|m| m.clock)
     };
     assert_eq!(next(true), Some(foreign_identity(2)));
     assert_eq!(next(false), None);
 }
 
-/// 9.2.6.12: with its master lost, a strict clock that may serve does, even
-/// where a second master that it had weighed is there; it follows that one
+/// 9.2.6.12: with its leader lost, a strict clock that may serve does, even
+/// where a second leader that it had weighed is there; it follows that one
 /// when it has qualified again.
 #[test]
-fn under_the_standard_election_a_clock_serves_when_its_master_is_lost() {
+fn under_the_standard_election_a_clock_serves_when_its_leader_is_lost() {
     let mut clock = started(strict(5, 200), 1_000);
     let mut sequence = 0;
     let mut hear = |clock: &mut OrdinaryClock, now: i64, both: bool| {
@@ -127,10 +127,10 @@ fn under_the_standard_election_a_clock_serves_when_its_master_is_lost() {
     assert_eq!(clock.status().role, Role::Follower);
 }
 
-/// 9.5.3 b: an Announce from a new master is discarded while the list is
+/// 9.5.3 b: an Announce from a new leader is discarded while the list is
 /// full; the room comes back as the records' windows end.
 #[test]
-fn under_the_standard_election_a_full_list_discards_a_new_master() {
+fn under_the_standard_election_a_full_list_discards_a_new_leader() {
     let followed = |keeps, at: i64| {
         let mut follower = Follower::with_profile(0, identity(9), PtpProfile::Aes67Defaults);
         follower.set_keeps_records(keeps);
@@ -141,7 +141,7 @@ fn under_the_standard_election_a_full_list_discards_a_new_master() {
             let now = at + i64::from(sequence) * S;
             follower.handle_message(&foreign_announce(1, 10, sequence), now);
         }
-        follower.status().master.is_some()
+        follower.status().leader.is_some()
     };
     assert!(followed(true, S), "the oldest gives way");
     assert!(!followed(false, S), "the list is full");
@@ -149,9 +149,9 @@ fn under_the_standard_election_a_full_list_discards_a_new_master() {
     assert!(followed(false, 5 * S));
 }
 
-/// I.3.3 and 9.2.6.12: with the option of 17.8 off, a master is lost three
+/// I.3.3 and 9.2.6.12: with the option of 17.8 off, a leader is lost three
 /// of this clock's own intervals (2 s) after its last Announce and a random
-/// part of up to one more, whatever interval the master states.
+/// part of up to one more, whatever interval the leader states.
 #[test]
 fn under_the_standard_election_a_time_out_counts_the_clocks_own_interval() {
     let lost_after = |election, stated, seed: u64| {
@@ -176,13 +176,13 @@ fn under_the_standard_election_a_time_out_counts_the_clocks_own_interval() {
             assert!((6 * S..=8 * S + S / 50).contains(&after), "{after}");
         }
     }
-    // With the option, the master's: 1 s.
+    // With the option, the leader's: 1 s.
     let option = Election::STANDARD.with_stated_interval(true);
     let after = lost_after(option, 0, 1);
     assert!((3 * S..=4 * S + S / 50).contains(&after), "{after}");
 }
 
-/// 9.3.2.4.5: the same for the window a master qualifies in: four of this
+/// 9.3.2.4.5: the same for the window a leader qualifies in: four of this
 /// clock's own intervals (8 s).
 #[test]
 fn under_the_standard_election_the_window_is_four_of_the_clocks_own_intervals() {
@@ -236,7 +236,7 @@ fn under_the_standard_election_a_clock_that_starts_listens_for_its_receipt_time_
     assert!(starts.len() > 1, "{starts:?}");
 }
 
-/// 9.5.11.2 and ST 2059-2 6.5.3: a master that answers and allows one
+/// 9.5.11.2 and ST 2059-2 6.5.3: a leader that answers and allows one
 /// Delay_Req in 32 s is asked no more often, though no path delay could be
 /// taken from its answers.
 #[test]
@@ -396,7 +396,7 @@ fn a_leap_second_on_a_wrong_day_or_taken_back_is_not_made() {
     }
 }
 
-/// I.3.3: with 17.8 off, a better master at another interval is said, once,
+/// I.3.3: with 17.8 off, a better leader at another interval is said, once,
 /// and a flood of them once a minute; with it on, or at the same interval,
 /// nothing.
 #[test]
@@ -427,11 +427,11 @@ fn a_leader_at_another_announce_interval_is_said_under_the_standard_election() {
     assert_eq!(said(Election::STANDARD, 0x7f, false), 0, "a unicast one");
 }
 
-/// 9.4: a master that announced a leap second on another day than 30 June
+/// 9.4: a leader that announced a leap second on another day than 30 June
 /// or 31 December is not believed on UTC: its offset is kept, for want of a
 /// better, and not announced as valid when its time is carried on.
 #[test]
-fn a_lost_masters_leap_second_on_a_wrong_day_makes_its_offset_not_valid() {
+fn a_lost_leaders_leap_second_on_a_wrong_day_makes_its_offset_not_valid() {
     let after = |day: i64, flags: u16| {
         // Noon of the day before `day`.
         let start_s = day * 86_400 - 43_200 + 37;
@@ -451,7 +451,7 @@ fn a_lost_masters_leap_second_on_a_wrong_day_makes_its_offset_not_valid() {
         network.run(20.0);
         assert!(network.clocks[1].status().locked());
         network.running[0] = false;
-        while network.role(1) != Role::Master {
+        while network.role(1) != Role::Leader {
             network.run(1.0);
         }
         let clock = &network.clocks[1];
@@ -466,10 +466,10 @@ fn a_lost_masters_leap_second_on_a_wrong_day_makes_its_offset_not_valid() {
     assert_eq!(after(LEAP_DAY_END, leap), (37, VALID | leap));
 }
 
-/// 9.3.5: the time properties are the master's while it is followed, though
+/// 9.3.5: the time properties are the leader's while it is followed, though
 /// each differs from this clock's own, and this clock's own after.
 #[test]
-fn the_time_properties_are_the_masters_while_it_is_followed() {
+fn the_time_properties_are_the_leaders_while_it_is_followed() {
     let mut clock = started(strict(5, 200), 1_000);
     let own = clock.data_sets(0).time_properties;
     let flags = FLAG_LEAP61 | FLAG_UTC_OFFSET_VALID | 0x0010 | 0x0020;
@@ -495,9 +495,9 @@ fn the_time_properties_are_the_masters_while_it_is_followed() {
     assert_eq!(again.flags & 0x30, 0, "never traceable");
 }
 
-/// 8.2.2.3: currentDS.offsetFromMaster is the offset last measured.
+/// 8.2.2.3: currentDS.offsetFromTimeTransmitter is the offset last measured.
 #[test]
-fn the_offset_from_the_master_is_read_back() {
+fn the_offset_from_the_leader_is_read_back() {
     let mut network = Network::new(vec![clock(1, true, 100, 1_000), clock(2, false, 128, 0)]);
     network.rx_noise = vec![(1, 40_000)];
     network.run(30.0);
@@ -546,7 +546,7 @@ fn a_clocks_own_messages_heard_again_are_ignored() {
             let mut network = Network::new(clocks.into());
             network.echo = echo;
             network.run(60.0);
-            assert_eq!(network.role(0), Role::Master);
+            assert_eq!(network.role(0), Role::Leader);
             assert!(network.clocks[1].status().locked());
             let times = [network.time(0), network.time(1)];
             let sets = network.clocks[1].data_sets(network.now);
@@ -565,16 +565,16 @@ fn a_clocks_own_messages_heard_again_are_ignored() {
     }
 }
 
-/// I.3.4.2: a follower takes the rate of a master 0.01 % fast or slow.
+/// I.3.4.2: a follower takes the rate of a leader 0.01 % fast or slow.
 #[test]
-fn a_follower_follows_a_master_100_ppm_off() {
+fn a_follower_follows_a_leader_100_ppm_off() {
     for drift in [100e-6, -100e-6] {
         let own = ClockModel {
             drift,
             ..ClockModel::fixed(0, 1_000 * S)
         };
-        let master = OrdinaryClock::new(config(1, true, 100), own);
-        let mut network = Network::new(vec![master, clock(2, false, 128, 0)]);
+        let leader = OrdinaryClock::new(config(1, true, 100), own);
+        let mut network = Network::new(vec![leader, clock(2, false, 128, 0)]);
         network.run(60.0);
         assert!(network.clocks[1].status().locked());
         for _ in 0..60 {
@@ -588,7 +588,7 @@ fn a_follower_follows_a_master_100_ppm_off() {
 }
 
 /// 9.2.5 and figure 33: the clocks the commands run (class 248, or 255 for one
-/// that only follows) are never in PRE_MASTER or PASSIVE: one goes from
+/// that only follows) are never in PRE_TIME_TRANSMITTER or PASSIVE: one goes from
 /// listening to serving with no time between (9.2.6.11: N is 0 for M1 and
 /// M2), and to following from serving. The other states are read back.
 #[test]
@@ -702,15 +702,15 @@ fn an_st_2059_2_follower_locks_by_peer_delay_at_the_sync_interval() {
         .into_iter()
         .chain([(None, Some(2), 4.0), (Some(-7), Some(-2), 0.25)])
     {
-        let mut master = config(1, true, 100);
-        master.domain = 127;
-        master.delay_mechanism = Some(DelayMechanism::P2P);
+        let mut leader = config(1, true, 100);
+        leader.domain = 127;
+        leader.delay_mechanism = Some(DelayMechanism::P2P);
         let follower = st2059_2(|c| {
             c.delay_mechanism = Some(DelayMechanism::P2P);
             c.intervals.log_sync_interval = sync;
             c.log_min_pdelay_req_interval = pdelay;
         });
-        let mut network = Network::new(vec![started(master, 1_000), follower]);
+        let mut network = Network::new(vec![started(leader, 1_000), follower]);
         network.run(80.0);
         assert!(network.clocks[1].status().locked(), "{sync:?} {pdelay:?}");
         let off = network.time(1) - network.time(0);

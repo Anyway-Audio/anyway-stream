@@ -46,23 +46,23 @@ fn rfc3711_b2_aes_cm_keystream() {
 }
 
 // ---------------------------------------------------------------------
-// RFC 3711 Appendix B.3: key derivation (AES-128, 112-bit master salt).
+// RFC 3711 Appendix B.3: key derivation (AES-128, 112-bit root salt).
 
 #[test]
 fn rfc3711_b3_key_derivation() {
-    let master_key: [u8; 16] = arr("E1F97A0D3E018BE0D64FA32C06DE4139");
-    let master_salt: [u8; 14] = arr("0EC675AD498AFEEBB6960B3AABE6");
+    let root_key: [u8; 16] = arr("E1F97A0D3E018BE0D64FA32C06DE4139");
+    let root_salt: [u8; 14] = arr("0EC675AD498AFEEBB6960B3AABE6");
 
     let mut cipher_key = [0u8; 16];
-    kdf(&master_key, &master_salt, 0x00, &mut cipher_key);
+    kdf(&root_key, &root_salt, 0x00, &mut cipher_key);
     assert_eq!(cipher_key.to_vec(), hex("C61E7A93744F39EE10734AFE3FF7A087"));
 
     let mut cipher_salt = [0u8; 14];
-    kdf(&master_key, &master_salt, 0x02, &mut cipher_salt);
+    kdf(&root_key, &root_salt, 0x02, &mut cipher_salt);
     assert_eq!(cipher_salt.to_vec(), hex("30CBBC08863D8C85D49DB34A9AE1"));
 
     let mut auth_key = [0u8; 94];
-    kdf(&master_key, &master_salt, 0x01, &mut auth_key);
+    kdf(&root_key, &root_salt, 0x01, &mut auth_key);
     assert_eq!(
         auth_key.to_vec(),
         hex("CEBE321F6FF7716B6FD4AB49AF256A15
@@ -125,7 +125,7 @@ fn rfc7714_16_1_1_encryption() {
 
     // And through the sender, with the vector's keys put in place.
     let mut sender = SrtpSender::from_parts(
-        MasterKey::from_bytes(&[0; 16], &[0; 12]),
+        RootKey::from_bytes(&[0; 16], &[0; 12]),
         rfc7714_keys(),
         RFC7714_SSRC,
     );
@@ -217,7 +217,7 @@ fn rfc7714_16_1_4_tag_verification() {
 // it (libsrtp-2.8.0-3.fc45, built on OpenSSL), driven from Python through
 // ctypes: srtp_init; an srtp_policy_t with ssrc {ssrc_specific,
 // 0x5501a0b2}, rtp and rtcp both set by
-// srtp_crypto_policy_set_aes_gcm_128_16_auth, key = master key || master
+// srtp_crypto_policy_set_aes_gcm_128_16_auth, key = root key || root
 // salt (28 octets, below), window_size 1024, everything else zero;
 // srtp_create; then srtp_protect on RFC 7714 16's 50-octet packet. The
 // program is not committed, so the value cannot be reproduced from this
@@ -226,13 +226,13 @@ fn rfc7714_16_1_4_tag_verification() {
 
 #[test]
 fn key_derivation_for_a_96_bit_salt_matches_libsrtp() {
-    let master = MasterKey::from_bytes(
+    let root = RootKey::from_bytes(
         &arr("E1F97A0D3E018BE0D64FA32C06DE4139"),
         &arr("0EC675AD498AFEEBB6960B3A"),
     );
     let mut sender = SrtpSender::from_parts(
-        MasterKey::from_bytes(master.key(), master.salt()),
-        SessionKeys::derive(&master),
+        RootKey::from_bytes(root.key(), root.salt()),
+        SessionKeys::derive(&root),
         RFC7714_SSRC,
     );
     let plain = hex(RFC7714_PLAIN);
@@ -241,13 +241,13 @@ fn key_derivation_for_a_96_bit_salt_matches_libsrtp() {
     assert_eq!(sender.protect(&mut buf, plain.len()), Ok(66));
     assert_eq!(buf, hex(LIBSRTP_SEALED));
 
-    let mut receiver = following(receiver_for(&master, RFC7714_SSRC, 0xf17b, 0), 0xf17b);
+    let mut receiver = following(receiver_for(&root, RFC7714_SSRC, 0xf17b, 0), 0xf17b);
     let mut buf = hex(LIBSRTP_SEALED);
     assert_eq!(receiver.unprotect(&mut buf).map(|u| u.len), Ok(50));
     assert_eq!(buf[..50], plain[..]);
 }
 
-// libsrtp 2.8.0's srtp_protect of RFC 7714 16's packet under the master
+// libsrtp 2.8.0's srtp_protect of RFC 7714 16's packet under the root
 // key and salt above (key derivation rate 0, ROC 0).
 const LIBSRTP_SEALED: &str = "8040f17b 8041f8d3 5501a0b2 01b8be2f
                               a69386b0 391f3316 d85e2955 9875821b
@@ -295,12 +295,12 @@ fn payload(i: u64) -> Vec<u8> {
 /// the tests of everything else need not join first.
 fn pair(first: u64) -> (SrtpSender, SrtpReceiver) {
     let sender = SrtpSender::new(SSRC).expect("random key");
-    let receiver = following(receiver_for(sender.master_key(), SSRC, first, 0), first);
+    let receiver = following(receiver_for(sender.root_key(), SSRC, first, 0), first);
     (sender, receiver)
 }
 
 /// A receiver whose coin is seeded, so that each test repeats.
-fn receiver_for(key: &MasterKey, ssrc: u32, floor: u64, rocs_ahead: u32) -> SrtpReceiver {
+fn receiver_for(key: &RootKey, ssrc: u32, floor: u64, rocs_ahead: u32) -> SrtpReceiver {
     SrtpReceiver::seeded(key, ssrc, floor, rocs_ahead, 1)
 }
 
@@ -341,17 +341,17 @@ fn every_sender_draws_its_own_key() {
     let a = SrtpSender::new(SSRC).unwrap();
     let b = SrtpSender::new(SSRC).unwrap();
     assert_eq!((a.ssrc(), b.ssrc()), (SSRC, SSRC));
-    assert!(SrtpReceiver::new(a.master_key(), SSRC, 0, 0).is_ok());
-    assert_ne!(a.master_key().key(), b.master_key().key());
-    assert_ne!(a.master_key().salt(), b.master_key().salt());
-    assert_ne!(a.master_key().key(), &[0; 16]);
+    assert!(SrtpReceiver::new(a.root_key(), SSRC, 0, 0).is_ok());
+    assert_ne!(a.root_key().key(), b.root_key().key());
+    assert_ne!(a.root_key().salt(), b.root_key().salt());
+    assert_ne!(a.root_key().key(), &[0; 16]);
 }
 
 #[test]
 fn a_wrong_key_makes_every_packet_forged() {
     let (mut sender, _) = pair(0);
     let other = SrtpSender::new(SSRC).unwrap();
-    let mut receiver = receiver_for(other.master_key(), SSRC, 0, 0);
+    let mut receiver = receiver_for(other.root_key(), SSRC, 0, 0);
     for i in 0..200u64 {
         let mut p = sealed(&mut sender, 100 + i as u16, i);
         assert_eq!(receiver.unprotect(&mut p), Err(Refused::Forged));
@@ -652,7 +652,7 @@ fn a_late_joiner_is_confirmed_by_a_second_packet() {
     sender.last = Some((3 << 16) + 100);
     let floor = sender.index().unwrap();
     sender.last = Some((4 << 16) + 7);
-    let mut receiver = receiver_for(sender.master_key(), SSRC, floor, 2);
+    let mut receiver = receiver_for(sender.root_key(), SSRC, floor, 2);
     let live = stream(&mut sender, 3);
     let mut p = live[0].clone();
     assert_eq!(receiver.unprotect(&mut p), Err(Refused::Unconfirmed));
@@ -679,7 +679,7 @@ fn a_replayed_old_packet_does_not_capture_a_joiner() {
     let live = stream(&mut sender, 4);
 
     // Below the floor key management gave: never even tried.
-    let mut receiver = receiver_for(sender.master_key(), SSRC, floor, 1);
+    let mut receiver = receiver_for(sender.root_key(), SSRC, floor, 1);
     for o in &old {
         let mut p = o.clone();
         assert_eq!(receiver.unprotect(&mut p), Err(Refused::Forged));
@@ -691,7 +691,7 @@ fn a_replayed_old_packet_does_not_capture_a_joiner() {
 
     // Given a stale floor (0) the old packet verifies, but one packet does
     // not commit, and the live stream, higher, wins.
-    let mut receiver = receiver_for(sender.master_key(), SSRC, 0, 4);
+    let mut receiver = receiver_for(sender.root_key(), SSRC, 0, 4);
     let mut p = old[0].clone();
     assert_eq!(receiver.unprotect(&mut p), Err(Refused::Unconfirmed));
     for (k, l) in live.iter().enumerate() {
@@ -713,7 +713,7 @@ fn a_replayed_old_packet_does_not_capture_a_joiner() {
 fn a_joiner_given_a_wrong_floor_refuses_until_given_the_right_one() {
     let (mut sender, _) = pair(0);
     sender.last = Some((40 << 16) + 7);
-    let mut receiver = receiver_for(sender.master_key(), SSRC, 2 << 16, 4);
+    let mut receiver = receiver_for(sender.root_key(), SSRC, 2 << 16, 4);
     for p in stream(&mut sender, 50) {
         let mut p = p;
         assert_eq!(receiver.unprotect(&mut p), Err(Refused::Forged));
@@ -880,7 +880,7 @@ fn two_old_packets_replayed_at_a_join_do_not_hold_the_receiver() {
     let live = stream(&mut sender, 200);
     // Key management's floor is stale (0); two consecutive old packets
     // confirm each other and the receiver commits there.
-    let mut receiver = receiver_for(sender.master_key(), SSRC, 0, 6);
+    let mut receiver = receiver_for(sender.root_key(), SSRC, 0, 6);
     let mut p = old[0].clone();
     assert_eq!(receiver.unprotect(&mut p), Err(Refused::Unconfirmed));
     let mut p = old[1].clone();
@@ -963,7 +963,7 @@ fn interleaving_attack(seed: u64, captured: bool) -> usize {
     // Following from the stream's packet 5,002 of ROC 1 (not just joined).
     assert_eq!(followed.len(), 2);
     let mut receiver = following(
-        SrtpReceiver::seeded(sender.master_key(), SSRC, 0, 0, seed),
+        SrtpReceiver::seeded(sender.root_key(), SSRC, 0, 0, seed),
         (1 << 16) + 5_002,
     );
     let mut rng = Rng(seed | 1);
@@ -1024,7 +1024,7 @@ fn live_packets_lost_to_the_attack_average_16_over_many_seeds() {
 fn a_joiner_given_many_rocs_still_stays_within_the_cost_bound() {
     let (mut sender, _) = pair(0);
     sender.last = Some((90 << 16) + 1);
-    let mut receiver = receiver_for(sender.master_key(), SSRC, 0, 1000);
+    let mut receiver = receiver_for(sender.root_key(), SSRC, 0, 1000);
     for p in stream(&mut sender, 20) {
         let mut p = p;
         let before = receiver.tag_checks();
@@ -1255,7 +1255,7 @@ fn protect_and_unprotect_allocate_nothing() {
     use crate::send_session::tests::counting::{COUNTING, EVENTS};
     let (mut sender, mut receiver) = pair(65500);
     // Given a floor far off, so that every packet is tried under several.
-    let mut joiner = receiver_for(sender.master_key(), SSRC, 100 << 16, 4);
+    let mut joiner = receiver_for(sender.root_key(), SSRC, 100 << 16, 4);
     let (mut buf, len) = rtp(65_500, &[0x55; 1152], &[3], Some(&[9; 8]));
     let mut copy = [0u8; 2048];
     let mut copy2 = [0u8; 2048];

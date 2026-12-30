@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.17: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.18: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -58,18 +58,18 @@ evidence = ["ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against 
 [[section.statement]]
 id = "6.2-a"
 level = "shall"
-feature = "The best master clock algorithm of IEEE 1588-2008 9.3.2 to 9.3.4"
+feature = "The best timeTransmitter clock algorithm of IEEE 1588-2008 9.3.2 to 9.3.4"
 answer = "partial"
 strict = "yes"
 evidence = [
   "test:figure_34_two_grandmasters_each_step_decides_in_order",
   "test:figure_35_steps_removed_more_than_one_apart",
-  "test:under_the_standard_election_a_better_master_needs_no_sync",
-  "test:under_the_standard_election_a_master_not_chosen_leaves_no_record",
+  "test:under_the_standard_election_a_better_leader_needs_no_sync",
+  "test:under_the_standard_election_a_leader_not_chosen_leaves_no_record",
   "test:under_the_standard_election_the_window_is_four_of_the_clocks_own_intervals",
 ]
 departures = ["ptp.sync-required", "ptp.records-kept", "ptp.stated-interval"]
-note = "Clocks are compared as it says in every mode. A better master that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known. Under strict neither is so. As delivered records of masters not chosen are kept, and time-outs count the interval the master states. Under strict all this is off ([ptp.md](ptp.md))"
+note = "Clocks are compared as it says in every mode. A better leader that has qualified waits for its first Sync before it is followed, and one that announces and sends no Sync is left out of the choice for 10 to 60 s while another is known. Under strict neither is so. As delivered records of leaders not chosen are kept, and time-outs count the interval the leader states. Under strict all this is off ([ptp.md](ptp.md))"
 
 [[section.statement]]
 id = "6.3-a"
@@ -90,7 +90,7 @@ level = "shall"
 feature = "Delay request-response by default"
 answer = "yes"
 evidence = [
-  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
+  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_leader_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
   "test:the_delay_mechanism_is_the_profiles_unless_asked",
 ]
 
@@ -137,7 +137,7 @@ evidence = [
 [[section.statement]]
 id = "6.5.2-c"
 level = "should"
-feature = "slaveOnly for a clock not meant to lead"
+feature = "timeReceiverOnly for a clock not meant to lead"
 answer = "yes"
 evidence = [
   "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
@@ -152,7 +152,7 @@ answer = "yes"
 value = "0 unless set"
 evidence = [
   "test:the_st_2059_2_values_can_be_set_over_their_ranges",
-  "test:a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce",
+  "test:a_leader_is_lost_three_to_four_stated_intervals_after_its_last_announce",
 ]
 note = "What its data sets say, as this clock only follows, and under strict what its time-outs count in. A leader is followed over the whole range"
 
@@ -163,7 +163,7 @@ feature = "announceReceiptTimeout 3 unless set"
 answer = "yes"
 evidence = [
   "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
-  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
+  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_leader_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
 ]
 
 [[section.statement]]
@@ -171,7 +171,7 @@ id = "6.5.2-f"
 level = "shall"
 feature = "announceReceiptTimeout can be set from 2 to 10"
 answer = "yes"
-evidence = ["test:a_configured_receipt_timeout_sets_when_the_master_is_lost"]
+evidence = ["test:a_configured_receipt_timeout_sets_when_the_leader_is_lost"]
 note = "Tested at 2 and at 10"
 
 [[section.statement]]
@@ -213,7 +213,7 @@ strict = "yes"
 evidence = [
   "test:delay_req_intervals_stated_and_not",
   "test:under_the_standard_election_delay_reqs_keep_to_the_interval_without_a_path_delay",
-  "test:a_master_allowing_one_delay_req_in_32_s_is_asked_no_more_often",
+  "test:a_leader_allowing_one_delay_req_in_32_s_is_asked_no_more_often",
 ]
 departures = ["ptp.first-delay-req"]
 note = "At most 8 a second. As delivered it asks every second until a path delay is held, also of a leader that allows fewer"
@@ -225,7 +225,7 @@ feature = "clockClass by table 5 of IEEE 1588-2008: 255 for a clock that only fo
 answer = "yes"
 evidence = [
   "ci-test:pmc_reads_an_st_2059_2_follower in PTP management, against linuxptp's pmc",
-  "test:a_slave_only_clock_reports_class_255_and_never_announces",
+  "test:a_follow_only_clock_reports_class_255_and_never_announces",
 ]
 
 [[section.statement]]
@@ -301,7 +301,7 @@ answer = "yes"
 value = "IPv4"
 evidence = [
   "ci:PTP management, against linuxptp's pmc",
-  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
+  "ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_leader_after_3_to_4_announce_intervals in PTP between two processes, on loopback",
 ]
 
 [[section.statement]]
@@ -329,7 +329,7 @@ id = "6.10.1-b"
 level = "shall"
 feature = "A follower takes multicast"
 answer = "yes"
-evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
+evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_leader_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
 
 [[section.statement]]
 id = "6.10.2-a"
@@ -352,7 +352,7 @@ level = "may"
 feature = "A follower takes the unicast mode"
 answer = "yes"
 evidence = ["test:the_st_2059_2_profile_is_followed_by_address"]
-note = "`--ptp-unicast-master`; negotiated, and with no multicast beside it (6.10.4). In simulation under this profile, and against linuxptp under AES67's"
+note = "`--ptp-unicast-leader`; negotiated, and with no multicast beside it (6.10.4). In simulation under this profile, and against linuxptp under AES67's"
 
 [[section.statement]]
 id = "6.10.1-e"
@@ -375,14 +375,14 @@ title = "Options and the metadata TLV"
 [[section.statement]]
 id = "6.11-a"
 level = "shall"
-feature = "No alternate master and no grandmaster cluster"
+feature = "No alternate timeTransmitter and no grandmaster cluster"
 answer = "yes"
-evidence = ["test:messages_of_another_sdo_or_marked_alternate_master_are_not_used"]
+evidence = ["test:messages_of_another_sdo_or_marked_alternate_time_transmitter_are_not_used"]
 
 [[section.statement]]
 id = "6.11-b"
 level = "may"
-feature = "Path trace, unicast negotiation and discovery, alternate timescales, acceptable masters"
+feature = "Path trace, unicast negotiation and discovery, alternate timescales, acceptable timeTransmitters"
 answer = "partial"
 evidence = ["test:the_st_2059_2_profile_is_followed_by_address"]
 note = "Unicast negotiation and discovery, for a follower; the others are not built"

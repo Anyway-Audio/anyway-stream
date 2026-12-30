@@ -1287,7 +1287,7 @@ impl<C: CardIo, S: Sending> Engine<C, S> {
     /// until the service is locked again: [`Sending::held`]) waits a
     /// packet's time in its call and sends nothing. So that a pass costs
     /// one such wait, not one a send (256 sends: 256 ms a pass, for as
-    /// long as no master is back), the pass ends its sends at the first
+    /// long as no leader is back), the pass ends its sends at the first
     /// call that held: the sends after it are not called in that pass, and
     /// the next pass begins at the slot after it. While every send holds,
     /// each pass makes one call, whose wait paces it a packet's time as a

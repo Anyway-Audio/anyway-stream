@@ -53,10 +53,10 @@ pub(crate) fn stream_findings(
         } => match leaders.get(domain) {
             Some(leader) if leader != grandmaster => out.problems.push(format!(
                 "it is timed by grandmaster {grandmaster} on domain {domain}, but {leader} leads \
-                 there now: its sender has not followed the new master, or there are two"
+                 there now: its sender has not followed the new leader, or there are two"
             )),
             None if !leaders.is_empty() => out.problems.push(format!(
-                "it is timed by a clock on domain {domain}, where no master was heard"
+                "it is timed by a clock on domain {domain}, where no leader was heard"
             )),
             _ => {}
         },

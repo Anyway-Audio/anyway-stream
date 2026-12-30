@@ -595,7 +595,7 @@ the input of the same number. Two things were added to the bench (2026-12-13):
 `card --send "NAME@R" --receive "NAME@R'"` and `bench loop --steps24
 --seconds 60`, the command started 4 s before the bench. Domain 100 runs
 had `--grandmaster --domain 100 --priority1 1` (this Mac the clock, the
-AVIO's domain 0 untouched); domain 0 runs followed the AVIO (PTP master
+AVIO's domain 0 untouched); domain 0 runs followed the AVIO (PTP leader
 xx-xx-xx-FF-FE-xx-xx-xx).
 
 | Run | Bench flags | Exact | Zero (before the lock) | Wrong | Stray | Round trip |
@@ -650,8 +650,8 @@ line said: "not on the network yet"):
 
 On domain 101, with nothing else on it. Two ways:
 
-1. A stream with no PTP behind it, then a master. `anyway --domain 101
-   send --name "Anyway Late" --free-run --level -90` (no master is needed
+1. A stream with no PTP behind it, then a leader. `anyway --domain 101
+   send --name "Anyway Late" --free-run --level -90` (no leader is needed
    with `--free-run`: the stream is timed by this Mac's clock and its
    description names a local clock, not PTP), then `card --domain 101
    --receive "Anyway Late@1-2"` with no `--grandmaster`, `bench record`
@@ -659,7 +659,7 @@ On domain 101, with nothing else on it. Two ways:
    --priority1 1 ptp`. The command printed "No PTP lock: the card follows
    the first stream's own clock until PTP locks.", found the stream 11 s
    later (its first SAP announcement), followed its clock ("stream-timed by
-   "Anyway Late"", -90.0 dBFS in, lost 0), and when the master came:
+   "Anyway Late"", -90.0 dBFS in, lost 0), and when the leader came:
    "The clock is now PTP (grandmaster xx-xx-xx-FF-FE-xx-xx-xx); the card
    settles on it and the streams are joined again.", resyncs 0 to 1, locked
    to PTP 9 s later and stayed locked, resyncs 1, to the end. The stream
@@ -667,17 +667,17 @@ On domain 101, with nothing else on it. Two ways:
    packets (the stream names no PTP clock) while the card follows PTP; that
    needs resampling". That is the design (no resampling in this plan), so
    this way shows the clock change and the one resync but cannot show audio
-   carrying on: a stream that names PTP needs a master to be stamped by.
-2. The card first, then a master that sends. `card --domain 101 --receive
-   "Anyway Late2@1-2"` (no master: "no clock yet"), `bench record`, and
+   carrying on: a stream that names PTP needs a leader to be stamped by.
+2. The card first, then a leader that sends. `card --domain 101 --receive
+   "Anyway Late2@1-2"` (no leader: "no clock yet"), `bench record`, and
    10 s in `anyway --grandmaster --domain 101 --priority1 1 send --name
-   "Anyway Late2" --level -90`. The command took PTP as soon as the master
+   "Anyway Late2" --level -90`. The command took PTP as soon as the leader
    appeared (no resync: it had no clock to leave), joined the stream, locked
    9 s later, and received -90.0 dBFS with lost 0, late 0 for the remaining
    45 s.
 
-After a master that had just started appeared, the line took 9 to 10 s to
-lock. For comparison, with the AVIO's long-running master it locked 6.7 and
+After a leader that had just started appeared, the line took 9 to 10 s to
+lock. For comparison, with the AVIO's long-running leader it locked 6.7 and
 8.2 s after the bench began IO, and with this Mac's grandmaster started with
 the command 1.8 s after.
 
@@ -794,7 +794,7 @@ playing it; channel names seen in a DAW.
 ### On Wi-Fi
 
 Run by the controller before these (Mac on Wi-Fi en0 only, domain 0, the
-AVIO's master heard with 13 to 17 ms of jitter): the line never settled, the
+AVIO's leader heard with 13 to 17 ms of jitter): the line never settled, the
 card's rate swung by about ±110 ppm, every send stayed silent for the whole
 run, and the receive was refused with its reason. With a lock that noisy the
 card cannot follow PTP. `--stream-clock` (receives timed by their own
@@ -806,7 +806,7 @@ packets while the card is not, which would need resampling).
 A PTP lock heard after the start now takes the card's clock only once it
 has been steady enough to follow (jitter not above 1 ms, the threshold the
 library uses for receives) for 3 s; while it is noisy the card stays on the
-clock it has and the command says once that a master was heard but its lock
+clock it has and the command says once that a leader was heard but its lock
 is too unsteady to follow, with the jitter. (In the Wi-Fi run above, made
 before this rule, the noisy lock took the clock and the sends went silent.)
 
@@ -1398,7 +1398,7 @@ Resyncs 0, lost 0 and late 0 on every status line; each run ended
 - A card owned by Anyway Route (the Cielo engine before the rename) adds "It is the Anyway Route engine: stop the
   Anyway Stream service first."
 - Without `--grandmaster` the PTP service gets priority1 255 (no effect: it
-  cannot be master).
+  cannot be leader).
 - Under the default policy with no sends, a PTP service that cannot start is
   reported after the bridge has briefly started.
 
@@ -1508,7 +1508,7 @@ out, with no owner.
 
 **Giving up the lock wait.** `anyway --interface <Wi-Fi address> --domain
 100 card --receive "Nobody Here@1-2"` (the default policy: no
-`--grandmaster`, no `--free-run`) on a domain with no master printed
+`--grandmaster`, no `--free-run`) on a domain with no leader printed
 
     Owning the Anyway Card: 16 in, 16 out.
     PTP: waiting up to 15 s for a lock...

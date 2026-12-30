@@ -8,9 +8,11 @@
 //! network: one join of a test group and a few small packets to it (see
 //! [`loopback`]), and, as `anyway discover` does, multicast DNS queries
 //! for RAVENNA sessions and an RTSP DESCRIBE to each device that lists
-//! one. Otherwise it listens: PTP, SAP and IGMP. It sends no PTP at all.
+//! one. Otherwise it listens: PTP, SAP and IGMP. It sends no PTP and sets
+//! nothing, unless `--stamp-test` asks for the test of the card's stamps
+//! ([`stamps`]).
 
-mod host;
+pub(crate) mod host;
 mod igmp;
 mod link;
 mod loopback;
@@ -18,6 +20,7 @@ mod ptp;
 pub(crate) mod report;
 mod sessions;
 mod sockets;
+mod stamps;
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -25,6 +28,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyway_stream::browse::{Browser, Lookup, StreamEvent, Via};
 use anyway_stream::net;
+use anyway_stream::proto::sdp::RefClock;
+use anyway_stream::ptp_condition::{EthernetListener, EthernetLook};
+use anyway_stream::timestamping::check;
 
 use report::{Check, RunFacts, Status};
 
@@ -41,12 +47,24 @@ pub(crate) struct Options<'a> {
     pub(crate) domain: u8,
     pub(crate) seconds: u64,
     pub(crate) json: bool,
+    /// `--stamp-test`: send PTP on a free domain and time the card's stamps.
+    pub(crate) stamp_test: bool,
     pub(crate) lookup: &'a Lookup,
 }
 
 /// How long to listen, from `--seconds` and `--long`.
 pub(crate) fn listen_seconds(seconds: Option<u64>, long: bool) -> u64 {
     seconds.unwrap_or(if long { LONG_SECONDS } else { DEFAULT_SECONDS })
+}
+
+/// The stamp test's domain is free only if nobody was heard on it for a
+/// while.
+fn seconds_for(seconds: u64, stamp_test: bool) -> u64 {
+    if stamp_test {
+        seconds.max(stamps::LISTEN_AT_LEAST)
+    } else {
+        seconds
+    }
 }
 
 /// This machine's clock now, as TAI nanoseconds (UTC plus TAI − UTC as
@@ -83,14 +101,25 @@ fn listen_ptp(interface: Ipv4Addr, start: Instant, seconds: u64) -> PtpResult {
     };
     let general = open(anyway_stream::proto::ptp::GENERAL_PORT)?;
     let event = open(anyway_stream::proto::ptp::EVENT_PORT)?;
+    let _known = check::announce_listener(&event);
     let readable = sockets::enable_tos(&event) & sockets::enable_tos(&general);
     for socket in [&general, &event] {
         let _ = socket.set_read_timeout(Some(Duration::from_millis(20)));
     }
     let done = stop_at(start, seconds);
     let mut heard = ptp::Heard::default();
+    // PTP that is not over IP, which these sockets do not hear.
+    let mut ethernet = EthernetListener::open(interface);
+    heard.ethernet_look = match &ethernet {
+        Ok(_) => EthernetLook::Looked,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => EthernetLook::NotPermitted,
+        Err(_) => EthernetLook::NotLooked,
+    };
     let mut buf = [0u8; 1500];
     while !done() {
+        if let Ok(ethernet) = &mut ethernet {
+            heard.ethernet = ethernet.look(net::local_now_ns());
+        }
         for socket in [&event, &general] {
             match sockets::recv(socket, &mut buf) {
                 Ok((n, Some(from), dscp)) => {
@@ -356,12 +385,9 @@ fn system_facts(name: &str, interface: Ipv4Addr) -> SystemFacts {
     } else {
         facts.eee_unread = Some("Energy-Efficient Ethernet is read on a wired port only".into());
     }
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "<path to anyway>".into());
     out.permissions = Some(host::linux_permissions_check(
         &host::linux_permissions(),
-        &exe,
+        &this_program(),
     ));
     out.time_programs = host::running_time_programs();
     out.firewall = linux_firewall(name);
@@ -482,6 +508,43 @@ fn linux_firewall(name: &str) -> Check {
     }
 }
 
+/// This program's path, for the commands that give it rights.
+fn this_program() -> String {
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<path to anyway>".into())
+}
+
+/// Whether this program may set a card's stamps (Linux's `cap_net_admin`).
+fn may_set_the_card() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        host::linux_permissions()
+            .caps
+            .is_some_and(|caps| host::has_cap(caps, host::CAP_NET_ADMIN))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// The PTP domains that the stamp test keeps off: every one heard, those
+/// that streams name as their clock's, and `asked` (`--domain`).
+fn domains_in_use(
+    heard: &ptp::Heard,
+    sessions: &[sessions::Seen],
+    asked: u8,
+) -> std::collections::BTreeSet<u8> {
+    let mut in_use = heard.domains();
+    in_use.insert(asked);
+    in_use.extend(sessions.iter().filter_map(|s| match s.stream.ref_clock {
+        RefClock::Ptp { domain, .. } => Some(domain),
+        _ => None,
+    }));
+    in_use
+}
+
 fn running_as_root() -> bool {
     #[cfg(unix)]
     {
@@ -501,8 +564,10 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
         domain,
         seconds,
         json,
+        stamp_test,
         lookup,
     } = options;
+    let seconds = seconds_for(seconds, stamp_test);
     let name = net::interfaces()
         .into_iter()
         .find(|(_, a)| *a == interface)
@@ -512,42 +577,78 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
         "Checking this computer and its network for {seconds} s. Sent: a join of the test group \
          {} and a small test packet to it each second; joins of the PTP, SAP and multicast DNS \
          groups to listen; multicast DNS queries for RAVENNA sessions, as `discover` asks, and a \
-         description from each device that lists one. No PTP is sent and no setting is changed.{}",
+         description from each device that lists one. {}{}",
         loopback::GROUP,
+        if stamp_test {
+            "The stamp test comes last: if this system and the card allow it, it sends PTP and \
+             sets the card, and says exactly what before it does. Until then no PTP is sent and \
+             no setting is changed."
+        } else {
+            "No PTP is sent and no setting is changed."
+        },
         if cfg!(windows) {
             " Windows may ask once whether to let this program receive."
         } else {
             ""
         }
     );
+    // The card before any socket of this run could be taken for a PTP program.
+    let card = check::inspect(interface);
+    // Listened to when it stamps already: which versions come stamped.
+    let set_on = card
+        .as_ref()
+        .ok()
+        .filter(|card| card.stamps_received())
+        .and_then(|card| card.set_on());
     // The ports first, before this run's own listeners hold them.
     let port_states: Vec<(u16, &str, host::PortState)> = host::PORTS
         .iter()
         .map(|(port, what)| (*port, *what, host::probe_port(*port)))
         .collect();
     let start = Instant::now();
-    let (ptp_heard, igmp_heard, loop_outcome, sessions_heard, host) = std::thread::scope(|scope| {
-        let ptp = scope.spawn(|| listen_ptp(interface, start, seconds));
-        let igmp = scope.spawn(|| listen_igmp(&name, start, seconds));
-        let mcast = scope.spawn(|| multicast_test(interface, start, seconds));
-        let sessions = scope.spawn(|| listen_sessions(interface, lookup, start, seconds));
-        let host = scope.spawn(|| host_facts(&name, interface));
-        (
-            ptp.join()
-                .unwrap_or_else(|_| Err(ptp::NotHeard::Other("the listener stopped".into()))),
-            igmp.join()
-                .unwrap_or_else(|_| igmp::Listened::Failed("the listener stopped".into())),
-            mcast.join().unwrap_or_default(),
-            sessions.join().unwrap_or(SessionsHeard {
-                seen: Vec::new(),
-                left_out: Vec::new(),
-                ravenna_unavailable: None,
-                error: Some("the listener stopped".into()),
-            }),
-            host.join().ok(),
-        )
-    });
+    let (ptp_heard, igmp_heard, loop_outcome, sessions_heard, host, arrivals) =
+        std::thread::scope(|scope| {
+            let ptp = scope.spawn(|| listen_ptp(interface, start, seconds));
+            let igmp = scope.spawn(|| listen_igmp(&name, start, seconds));
+            let mcast = scope.spawn(|| multicast_test(interface, start, seconds));
+            let sessions = scope.spawn(|| listen_sessions(interface, lookup, start, seconds));
+            let host = scope.spawn(|| host_facts(&name, interface));
+            let arrivals = set_on.map(|set| {
+                scope.spawn(move || {
+                    check::listen(interface, set.rx_filter, &stop_at(start, seconds))
+                })
+            });
+            (
+                ptp.join()
+                    .unwrap_or_else(|_| Err(ptp::NotHeard::Other("the listener stopped".into()))),
+                igmp.join()
+                    .unwrap_or_else(|_| igmp::Listened::Failed("the listener stopped".into())),
+                mcast.join().unwrap_or_default(),
+                sessions.join().unwrap_or(SessionsHeard {
+                    seen: Vec::new(),
+                    left_out: Vec::new(),
+                    ravenna_unavailable: None,
+                    error: Some("the listener stopped".into()),
+                }),
+                host.join().ok(),
+                arrivals
+                    .and_then(|thread| thread.join().ok()?.ok())
+                    .unwrap_or_default(),
+            )
+        });
     let listened = start.elapsed().as_secs().min(seconds).max(1);
+    let may_set = may_set_the_card();
+    let live = if stamp_test {
+        let in_use = match &ptp_heard {
+            Ok((heard, _)) => Ok(domains_in_use(heard, &sessions_heard.seen, domain)),
+            Err(
+                ptp::NotHeard::Permission(e) | ptp::NotHeard::Held(e) | ptp::NotHeard::Other(e),
+            ) => Err(e.clone()),
+        };
+        stamps::run(interface, may_set, in_use)
+    } else {
+        stamps::Live::NotAsked
+    };
 
     let mut checks: Vec<Check> = Vec::new();
     if let Some(host) = &host {
@@ -569,6 +670,20 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
         }
     }
     checks.extend(ptp_checks);
+    let around = stamps::Around {
+        name: &name,
+        link: net::link_kind(interface),
+        os: std::env::consts::OS,
+        may_set,
+        setcap: host::setcap_line(
+            "cap_net_admin,cap_net_bind_service,cap_sys_nice",
+            &this_program(),
+        ),
+    };
+    let card = card
+        .as_ref()
+        .map_err(|e| std::io::Error::new(e.kind(), e.to_string()));
+    checks.push(stamps::check(&around, card, arrivals, &live));
 
     // Time.
     let (synchronised, programs) = host
@@ -675,11 +790,57 @@ mod tests {
     }
 
     #[test]
+    fn the_stamp_test_listens_5_s_at_least() {
+        assert_eq!(seconds_for(1, true), 5);
+        assert_eq!(seconds_for(130, true), 130);
+        assert_eq!(seconds_for(1, false), 1);
+    }
+
+    #[test]
+    fn the_stamp_test_keeps_off_every_domain_heard_named_or_asked_for() {
+        use anyway_stream::proto::ptp::{self as wire, ClockIdentity, PortIdentity};
+        let mut heard = ptp::Heard::default();
+        // A follower alone uses its domain too.
+        let header = wire::Header {
+            message_type: wire::DELAY_REQ,
+            domain: 100,
+            flags: 0,
+            correction: 0,
+            source: PortIdentity {
+                clock: ClockIdentity([1; 8]),
+                port: 1,
+            },
+            sequence_id: 1,
+            log_interval: 0x7f,
+        };
+        let bytes = wire::write(&header, &wire::Message::DelayReq { origin_ns: 0 }).unwrap();
+        heard.record(Ipv4Addr::new(192, 0, 2, 7), &bytes, 0, 0, None);
+        let sdp = "v=0\r\no=- 1 1 IN IP4 192.0.2.7\r\ns=x\r\nc=IN IP4 239.69.0.1/32\r\nt=0 0\r\n\
+                   m=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\na=ptime:1\r\n\
+                   a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-00-00-01:101\r\n\
+                   a=mediaclk:direct=0\r\n";
+        let stream = anyway_stream::proto::sdp::Sdp::parse(sdp)
+            .unwrap()
+            .streams()
+            .remove(0);
+        let seen = sessions::Seen {
+            stream,
+            from: Ipv4Addr::new(192, 0, 2, 7).into(),
+            via: "sap",
+            key: "k".into(),
+        };
+        let in_use = domains_in_use(&heard, &[seen], 102);
+        assert_eq!(in_use.iter().copied().collect::<Vec<_>>(), [100, 101, 102]);
+        assert_eq!(stamps::free_domain(&in_use), Some(103));
+    }
+
+    #[test]
     fn the_flags_are_bounded() {
         let crate::Command::Doctor {
             seconds,
             long,
             json,
+            stamp_test,
         } = parse(&["anyway", "doctor", "--seconds", "600", "--json"])
             .unwrap()
             .command
@@ -687,6 +848,9 @@ mod tests {
             panic!("not doctor");
         };
         assert_eq!((seconds, long, json), (Some(600), false, true));
+        // PTP is sent only when asked for by its own flag.
+        assert!(!stamp_test);
+        assert!(parse(&["anyway", "doctor", "--stamp-test"]).is_ok());
         assert!(parse(&["anyway", "doctor", "--seconds", "0"]).is_err());
         assert!(parse(&["anyway", "doctor", "--seconds", "601"]).is_err());
         let both = parse(&["anyway", "doctor", "--seconds", "9", "--long"]);

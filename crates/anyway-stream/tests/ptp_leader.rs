@@ -8,7 +8,7 @@
 //! Built only with the `test-hooks` feature, ignored by default, and each
 //! test does nothing unless `ANYWAY_STREAM_PTP_TESTS=1`:
 //!
-//! `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-stream --features test-hooks --test ptp_master -- --ignored --nocapture`
+//! `ANYWAY_STREAM_PTP_TESTS=1 cargo test -p anyway-stream --features test-hooks --test ptp_leader -- --ignored --nocapture`
 //!
 //! On a busy machine add `--release`, as CI does on Linux: without it, reading
 //! 60 subframes of AES3 takes longer than the 125 µs between two packets.
@@ -584,7 +584,7 @@ fn a_clock_serving_by_quality_leads_a_clock_of_last_resort_with_a_better_identit
     // And keeps leading: the child yields rather than taking it back.
     std::thread::sleep(Duration::from_secs(8));
     assert!(by_quality.status().serving());
-    assert_eq!(by_quality.status().role, Role::Master);
+    assert_eq!(by_quality.status().role, Role::Leader);
 }
 
 #[test]
@@ -654,7 +654,7 @@ fn a_follower_pinned_at_run_time_leads_carrying_the_time_without_restarting() {
     }
     // And it keeps leading: the child does not take the role back.
     std::thread::sleep(Duration::from_secs(8));
-    assert_eq!(clock.status().role, Role::Master);
+    assert_eq!(clock.status().role, Role::Leader);
     println!("measured: {before} ns from the child's time when pinned");
     assert!(before.abs() < 1_000_000, "{before}");
     // Nothing stepped on either side: not this clock as it took over, not
@@ -806,13 +806,13 @@ fn a_serving_clock_told_it_slept_stops_listens_and_serves_on() {
 }
 
 /// A stream sent on two legs (SMPTE ST 2022-7) timed by a follower, whose
-/// master then goes, while the first leg (the PTP leg) is failing as if
+/// leader then goes, while the first leg (the PTP leg) is failing as if
 /// its interface were gone: the stream carries on, on the second leg, from
 /// the last clock model, with no resync and its RTP timestamps regular.
 /// What the README says of PTP on one leg.
 #[test]
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
-fn a_two_leg_send_carries_on_from_the_last_model_when_the_ptp_leg_and_its_master_go() {
+fn a_two_leg_send_carries_on_from_the_last_model_when_the_ptp_leg_and_its_leader_go() {
     anyway_stream::judged::judged(|| {
         use anyway_stream::send_session::{SecondaryLeg, SendConfig, SendSession, Tone};
         if !enabled() {
@@ -876,7 +876,7 @@ fn a_two_leg_send_carries_on_from_the_last_model_when_the_ptp_leg_and_its_master
         };
         assert!(send_for(&mut session, &mut tone, 1) <= 1);
 
-        // The PTP leg goes: its master killed, and the first leg's sends
+        // The PTP leg goes: its leader killed, and the first leg's sends
         // failing as from a gone interface.
         let _ = server.child.kill();
         let _ = server.child.wait();
@@ -894,7 +894,7 @@ fn a_two_leg_send_carries_on_from_the_last_model_when_the_ptp_leg_and_its_master
             session.leg_sent(1) - sent_before,
             session.leg_away(0)
         );
-        assert!(lost_lock, "the follower lost its master in 10 s");
+        assert!(lost_lock, "the follower lost its leader in 10 s");
         assert_eq!(resyncs, 0, "the stream went on from the last model");
         assert!(session.leg_away(0) && !session.leg_away(1));
         assert!(session.leg_sent(1) - sent_before >= 9_500);
@@ -910,7 +910,7 @@ fn a_two_leg_send_carries_on_from_the_last_model_when_the_ptp_leg_and_its_master
 
 #[test]
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
-fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals()
+fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_leader_after_3_to_4_announce_intervals()
 {
     if !enabled() {
         return;
@@ -939,38 +939,38 @@ fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_a
     assert!(
         !before
             .iter()
-            .any(|e| matches!(e, PtpEvent::MasterLost { .. })),
+            .any(|e| matches!(e, PtpEvent::LeaderLost { .. })),
         "{before:?}"
     );
 
     let _ = server.child.kill();
     let _ = server.child.wait();
     let killed = mono_ns();
-    // When the follower said the master was lost, by the event's own time
+    // When the follower said the leader was lost, by the event's own time
     // (stamped by the service's poll, every 2 ms), on the monotonic clock.
     let lost_at = loop {
         let found = follower.events(&mut cursor).into_iter().find_map(|timed| {
-            matches!(timed.event, PtpEvent::MasterLost { .. }).then_some(timed.at_local_ns)
+            matches!(timed.event, PtpEvent::LeaderLost { .. }).then_some(timed.at_local_ns)
         });
         if let Some(at) = found {
             break at + delta;
         }
         assert!(
             mono_ns() - killed < 20 * SECOND,
-            "the master was never lost"
+            "the leader was never lost"
         );
         std::thread::sleep(Duration::from_millis(10));
     };
     let after_kill = (lost_at - killed) as f64 / 1e9;
     println!(
         "measured: server served {to_serve:.2} s after starting; the ST 2059-2 follower \
-         locked {to_lock:.2} s after starting, in domain 127; the master was lost \
+         locked {to_lock:.2} s after starting, in domain 127; the leader was lost \
          {after_kill:.3} s after the server was killed"
     );
     // The server announced every 1 s (log 0), so its last Announce came at
     // most 1 s before the kill, and the loss is due 3 to 4 s after it
     // (three intervals and a random part of up to one): from 2 to 4 s
-    // after the kill. The AES67 follower holds a master at least 6 s (5 s
+    // after the kill. The AES67 follower holds a leader at least 6 s (5 s
     // after the kill at the soonest). Bounds widened for a loaded machine:
     // an Announce of the server's sent late brings the loss earlier, a
     // poll of the follower's run late brings it later.
@@ -996,7 +996,7 @@ fn an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_a
 /// Announce: 6 to 8 s, so 4 to 8 s after the kill.
 #[test]
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
-fn under_the_annex_a_defaults_a_follower_locks_and_loses_the_master_after_3_to_4_intervals() {
+fn under_the_annex_a_defaults_a_follower_locks_and_loses_the_leader_after_3_to_4_intervals() {
     if !enabled() {
         return;
     }
@@ -1019,21 +1019,21 @@ fn under_the_annex_a_defaults_a_follower_locks_and_loses_the_master_after_3_to_4
     let killed = mono_ns();
     let lost_at = loop {
         let found = follower.events(&mut cursor).into_iter().find_map(|timed| {
-            matches!(timed.event, PtpEvent::MasterLost { .. }).then_some(timed.at_local_ns)
+            matches!(timed.event, PtpEvent::LeaderLost { .. }).then_some(timed.at_local_ns)
         });
         if let Some(at) = found {
             break at + delta;
         }
         assert!(
             mono_ns() - killed < 30 * SECOND,
-            "the master was never lost"
+            "the leader was never lost"
         );
         std::thread::sleep(Duration::from_millis(10));
     };
     let after_kill = (lost_at - killed) as f64 / 1e9;
     println!(
         "measured: under the Annex A defaults, server served {to_serve:.2} s after \
-         starting; follower locked {to_lock:.2} s after starting; the master was lost \
+         starting; follower locked {to_lock:.2} s after starting; the leader was lost \
          {after_kill:.3} s after the server was killed"
     );
     // The last Announce came at most 2 s before the kill; the loss is due
@@ -1612,7 +1612,7 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
         changed
     };
     // Traceable: said, after the named line, on each leg; at open, or
-    // once the follower has read the master's Announce.
+    // once the follower has read the leader's Announce.
     send_until(&mut session, &mut named_only, 5, &|d| {
         d.matches(&both).count() == 2
     });
@@ -1637,7 +1637,7 @@ fn a_live_sender_says_traceable_time_while_its_grandmaster_does_on_both_legs() {
     );
     assert_eq!(named_only.description().matches(&named).count(), 2);
 
-    // The master stops saying so (30 s after it started): a new version,
+    // The leader stops saying so (30 s after it started): a new version,
     // naming it only, on both legs.
     let changed = send_until(&mut session, &mut named_only, 40, &|d| {
         !d.contains(traceable)
@@ -1751,7 +1751,7 @@ fn a_live_sender_says_traceable_time_no_more_once_its_grandmaster_is_gone() {
 
 #[test]
 #[ignore = "two processes serving PTP on loopback; set ANYWAY_STREAM_PTP_TESTS=1 and pass --ignored"]
-fn a_clock_with_an_allow_list_does_not_follow_an_unlisted_master_until_the_list_is_off() {
+fn a_clock_with_an_allow_list_does_not_follow_an_unlisted_leader_until_the_list_is_off() {
     if !enabled() {
         return;
     }

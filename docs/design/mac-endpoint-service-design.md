@@ -121,14 +121,14 @@ What a host (the command, or Cielo) gets:
   reopens it. Each send's address and session identity are given by the host, so they can be
   the same after every restart.
 - **State, read without blocking the audio**: the clock (free-running, settling, locked to
-  which master, jitter; the reason while settling), each feed and send (packets, lost, late,
+  which leader, jitter; the reason while settling), each feed and send (packets, lost, late,
   peak, silent-and-why), the card (counts, input frames missing, the owner's lead, resyncs),
   and events as they happen (lock gained, lost, taken over; card gone stale; reattached).
 - **Card size and names**: set the channel counts and channel names through it, so the host
   needs no second handle on the card.
 - **Stop**: sends withdrawn, streams left, card released, as the command does now.
 
-Clock policy (my call): a host says one of "follow PTP on this domain, and until a master is
+Clock policy (my call): a host says one of "follow PTP on this domain, and until a leader is
 heard run on this Mac's clock" (the service's default, today's `--free-run`), the same plus
 "serve as grandmaster at priority N when no better clock is there" (the service's default
 adds this at 254, the lowest, so two Macs alone work and any real device takes over), or
@@ -136,7 +136,7 @@ adds this at 254, the lowest, so two Macs alone work and any real device takes o
 
 **The PTP domain** is given at start (the service stores it with the device's settings,
 default 0). A stream whose description names another domain or another clock is not
-played: its feed reads "other clock" with the domain or master it names (my call).
+played: its feed reads "other clock" with the domain or leader it names (my call).
 
 **Changing interface or clock policy** is a stop and a start of the bridge (the card is
 released and claimed again, sends withdrawn and announced again); it is not done while
@@ -204,7 +204,7 @@ the channels that were not touched.
   as Cielo's design says. The engine's own log goes to the system log.
 - The engine listens for AES70 on the chosen interface, as Cielo does now.
 - **Interface choice** (my call): stored in the patch store. Unset, the engine picks the
-  wired interface with a PTP master heard on it, else any wired interface, else Wi-Fi; it
+  wired interface with a PTP leader heard on it, else any wired interface, else Wi-Fi; it
   moves when the stored or picked interface goes away and says so in the history.
 - **On Wi-Fi only: receive only** (the maintainer, 2026-12-13). The bridge runs on the stream clock
   with PTP off; subscriptions play; every send, the default one included, is not opened
@@ -293,7 +293,7 @@ layout or how it is opened, so it goes before the installer.
 
 ## What a screen would read (nothing is built for it here)
 
-From AES70 alone: device name; clock state and master; the card's counts and names; each
+From AES70 alone: device name; clock state and leader; the card's counts and names; each
 send and each subscription with its state; the device-level states above; the event
 history. A menu bar item later is a small AES70 controller for the local engine.
 
@@ -315,7 +315,7 @@ installs a driver.
 
 ## Calls I made, for the maintainer to check
 
-- Clock with no master: the service serves as grandmaster at the lowest priority.
+- Clock with no leader: the service serves as grandmaster at the lowest priority.
 - A per-user launch agent, not a boot-time daemon.
 - `anyway card` stays and is refused while the service owns the card.
 - The default send is made once, when the patch store is first created, and is not made

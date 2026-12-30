@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.17: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.18: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -266,7 +266,7 @@ id = "7.2-b"
 level = "should"
 feature = "A clock not meant to lead is set to follow only"
 answer = "partial"
-evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_master_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
+evidence = ["ci-test:an_st_2059_2_follower_locks_in_domain_127_and_loses_the_leader_after_3_to_4_announce_intervals in PTP between two processes, on loopback"]
 note = "With `--ptp-profile st2059-2` or `--no-serve`. As delivered a computer on a wired link serves when it is the best clock there"
 
 [[section.statement]]
@@ -277,7 +277,7 @@ answer = "yes"
 value = "`--no-serve`"
 evidence = [
   "test:grandmaster_is_at_the_computer_priority_unless_asked_and_every_command_takes_no_serve",
-  "test:a_follow_only_clock_never_becomes_master",
+  "test:a_follow_only_clock_never_becomes_leader",
 ]
 
 [[section.statement]]
@@ -287,7 +287,7 @@ feature = "Any message rate ST 2059-2 allows is followed"
 answer = "yes"
 evidence = [
   "test:estimates_drift_at_every_sync_rate_of_the_st_2059_2_profile",
-  "test:a_master_is_lost_three_to_four_stated_intervals_after_its_last_announce",
+  "test:a_leader_is_lost_three_to_four_stated_intervals_after_its_last_announce",
 ]
 note = "The whole range in simulation only; the Announce rates under `--ptp-profile st2059-2`"
 

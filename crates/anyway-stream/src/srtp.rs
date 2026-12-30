@@ -3,13 +3,13 @@
 
 //! The SRTP packet transform `AEAD_AES_128_GCM` (RFC 3711 with RFC 7714),
 //! on its own: plain state over a caller's buffer, no I/O, no clock, and
-//! no allocation per packet. A sender makes its own master key; a receiver
+//! no allocation per packet. A sender makes its own root key; a receiver
 //! is given it (key management is a later stage). Nothing in a session uses
 //! this module yet.
 //!
 //! What it does, by clause:
 //!
-//! * Session keys from a master key and a 96-bit master salt with the
+//! * Session keys from a root key and a 96-bit root salt with the
 //!   AES-CM PRF key derivation of RFC 3711 4.3.1 and 4.3.3, as RFC 7714
 //!   section 11 requires, at key derivation rate 0 (derived once). The
 //!   96-bit salt is padded on the right to the 112 bits that derivation
@@ -34,7 +34,7 @@
 //! GCM under one key must never see one IV twice (RFC 7714 8.4; RFC 3711
 //! 9.1). [`SrtpSender`] makes that impossible rather than asking for care:
 //!
-//! * It draws its own master key and salt from the system's random source
+//! * It draws its own root key and salt from the system's random source
 //!   when it is made. No sender is made from key bytes (only a receiver
 //!   is, from what key management carries), so no two senders share a key
 //!   (barring a 2^-128 coincidence).
@@ -134,10 +134,10 @@ use aes::cipher::BlockCipherEncrypt;
 use aes_gcm::{AeadInOut, Aes128Gcm, KeyInit};
 use zeroize::Zeroize;
 
-/// Master key length for `AEAD_AES_128_GCM` (RFC 7714 12, Table 2).
-pub(crate) const MASTER_KEY_LEN: usize = 16;
-/// Master salt length (RFC 7714 12, Table 2: 96 bits).
-pub(crate) const MASTER_SALT_LEN: usize = 12;
+/// Root key length for `AEAD_AES_128_GCM` (RFC 7714 12, Table 2).
+pub(crate) const ROOT_KEY_LEN: usize = 16;
+/// Root salt length (RFC 7714 12, Table 2: 96 bits).
+pub(crate) const ROOT_SALT_LEN: usize = 12;
 /// The AEAD tag (RFC 7714 10 and 13.2: 16 octets, never truncated).
 pub(crate) const TAG_LEN: usize = 16;
 /// The last packet index one key may protect (RFC 3711 3.3.1; RFC 7714
@@ -176,17 +176,17 @@ pub(crate) enum Malformed {
     NoRoomForTag,
 }
 
-/// A master key and master salt. Wiped when dropped; never printed (no
+/// A root key and root salt. Wiped when dropped; never printed (no
 /// `Debug`, no `Display`).
-pub(crate) struct MasterKey {
-    key: [u8; MASTER_KEY_LEN],
-    salt: [u8; MASTER_SALT_LEN],
+pub(crate) struct RootKey {
+    key: [u8; ROOT_KEY_LEN],
+    salt: [u8; ROOT_SALT_LEN],
 }
 
-impl MasterKey {
+impl RootKey {
     /// A key received from key management, for a receiver. A sender never
     /// takes one: it makes its own ([`SrtpSender::new`]).
-    pub(crate) fn from_bytes(key: &[u8; MASTER_KEY_LEN], salt: &[u8; MASTER_SALT_LEN]) -> Self {
+    pub(crate) fn from_bytes(key: &[u8; ROOT_KEY_LEN], salt: &[u8; ROOT_SALT_LEN]) -> Self {
         Self {
             key: *key,
             salt: *salt,
@@ -194,11 +194,11 @@ impl MasterKey {
     }
 
     /// A fresh key and salt from the system's random source (RFC 3711
-    /// 4.3.1: the master key and salt MUST be random).
+    /// 4.3.1: the root key and salt MUST be random).
     fn generate() -> Result<Self, KeyError> {
         let mut key = Self {
-            key: [0; MASTER_KEY_LEN],
-            salt: [0; MASTER_SALT_LEN],
+            key: [0; ROOT_KEY_LEN],
+            salt: [0; ROOT_SALT_LEN],
         };
         getrandom::fill(&mut key.key).map_err(KeyError)?;
         getrandom::fill(&mut key.salt).map_err(KeyError)?;
@@ -206,17 +206,17 @@ impl MasterKey {
     }
 
     /// The key's bytes, for key management to carry.
-    pub(crate) fn key(&self) -> &[u8; MASTER_KEY_LEN] {
+    pub(crate) fn key(&self) -> &[u8; ROOT_KEY_LEN] {
         &self.key
     }
 
     /// The salt's bytes, for key management to carry.
-    pub(crate) fn salt(&self) -> &[u8; MASTER_SALT_LEN] {
+    pub(crate) fn salt(&self) -> &[u8; ROOT_SALT_LEN] {
         &self.salt
     }
 }
 
-impl Drop for MasterKey {
+impl Drop for RootKey {
     fn drop(&mut self) {
         // RFC 7714 13.1: keys erased when no longer needed.
         self.key.zeroize();
@@ -230,7 +230,7 @@ pub(crate) struct KeyError(getrandom::Error);
 
 impl core::fmt::Display for KeyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "no random master key: {}", self.0)
+        write!(f, "no random root key: {}", self.0)
     }
 }
 
@@ -251,7 +251,7 @@ pub(crate) enum ProtectError {
 
 /// The sending side of one SRTP stream (one SSRC, one key of its own).
 pub(crate) struct SrtpSender {
-    master: MasterKey,
+    root: RootKey,
     keys: SessionKeys,
     ssrc: u32,
     /// The index of the last packet protected.
@@ -259,27 +259,27 @@ pub(crate) struct SrtpSender {
 }
 
 impl SrtpSender {
-    /// A sender for `ssrc` with a fresh master key and salt from the
+    /// A sender for `ssrc` with a fresh root key and salt from the
     /// system's random source, its session keys derived once (key
     /// derivation rate 0).
     pub(crate) fn new(ssrc: u32) -> Result<Self, KeyError> {
-        let master = MasterKey::generate()?;
-        let keys = SessionKeys::derive(&master);
-        Ok(Self::from_parts(master, keys, ssrc))
+        let root = RootKey::generate()?;
+        let keys = SessionKeys::derive(&root);
+        Ok(Self::from_parts(root, keys, ssrc))
     }
 
-    fn from_parts(master: MasterKey, keys: SessionKeys, ssrc: u32) -> Self {
+    fn from_parts(root: RootKey, keys: SessionKeys, ssrc: u32) -> Self {
         Self {
-            master,
+            root,
             keys,
             ssrc,
             last: None,
         }
     }
 
-    /// The master key, for key management to give the receivers.
-    pub(crate) fn master_key(&self) -> &MasterKey {
-        &self.master
+    /// The root key, for key management to give the receivers.
+    pub(crate) fn root_key(&self) -> &RootKey {
+        &self.root
     }
 
     /// The SSRC this sender protects.
@@ -438,7 +438,7 @@ impl SrtpReceiver {
     /// (as it already does for timestamps that disagree with the
     /// description), and count those apart.
     pub(crate) fn new(
-        key: &MasterKey,
+        key: &RootKey,
         ssrc: u32,
         floor: u64,
         rocs_ahead: u32,
@@ -454,7 +454,7 @@ impl SrtpReceiver {
     /// As [`Self::new`], with the coin's key given: for tests only, so
     /// that a test's coin tosses repeat.
     #[cfg(test)]
-    fn seeded(key: &MasterKey, ssrc: u32, floor: u64, rocs_ahead: u32, seed: u64) -> Self {
+    fn seeded(key: &RootKey, ssrc: u32, floor: u64, rocs_ahead: u32, seed: u64) -> Self {
         let mut coin_key = [0u8; 16];
         coin_key[8..].copy_from_slice(&seed.to_be_bytes());
         Self::from_keys(SessionKeys::derive(key), ssrc, floor, rocs_ahead, &coin_key)
@@ -731,21 +731,21 @@ impl SrtpReceiver {
 /// the crate's `zeroize` feature) and session salt.
 struct SessionKeys {
     aead: Aes128Gcm,
-    salt: [u8; MASTER_SALT_LEN],
+    salt: [u8; ROOT_SALT_LEN],
 }
 
 impl SessionKeys {
     /// RFC 3711 4.3.1 for RFC 7714 11: the session encryption key (label
     /// 0x00, 128 bits) and session salt (label 0x02, 96 bits). The 96-bit
-    /// master salt is padded with 16 zero bits on the right to make the
+    /// root salt is padded with 16 zero bits on the right to make the
     /// 112-bit salt the KDF expects (RFC 7714 verified erratum 4938).
-    fn derive(master: &MasterKey) -> Self {
+    fn derive(root: &RootKey) -> Self {
         let mut salt = [0u8; 14];
-        salt[..MASTER_SALT_LEN].copy_from_slice(&master.salt);
-        let mut key = [0u8; MASTER_KEY_LEN];
-        let mut session_salt = [0u8; MASTER_SALT_LEN];
-        kdf(&master.key, &salt, LABEL_ENCRYPTION, &mut key);
-        kdf(&master.key, &salt, LABEL_SALT, &mut session_salt);
+        salt[..ROOT_SALT_LEN].copy_from_slice(&root.salt);
+        let mut key = [0u8; ROOT_KEY_LEN];
+        let mut session_salt = [0u8; ROOT_SALT_LEN];
+        kdf(&root.key, &salt, LABEL_ENCRYPTION, &mut key);
+        kdf(&root.key, &salt, LABEL_SALT, &mut session_salt);
         let keys = Self::from_session(&key, &session_salt);
         salt.zeroize();
         key.zeroize();
@@ -754,7 +754,7 @@ impl SessionKeys {
     }
 
     /// From a session key and salt as they are, as RFC 7714 16 gives them.
-    fn from_session(key: &[u8; 16], salt: &[u8; MASTER_SALT_LEN]) -> Self {
+    fn from_session(key: &[u8; 16], salt: &[u8; ROOT_SALT_LEN]) -> Self {
         Self {
             aead: Aes128Gcm::new(key.into()),
             salt: *salt,
@@ -921,7 +921,7 @@ fn parse_header(packet: &[u8]) -> Result<Header, Malformed> {
 
 /// RFC 7714 8.1: the 12-octet IV is the session salt XOR
 /// (0x0000 || SSRC || ROC || SEQ); ROC || SEQ is the 48-bit index.
-fn iv(salt: &[u8; MASTER_SALT_LEN], ssrc: u32, index: u64) -> [u8; 12] {
+fn iv(salt: &[u8; ROOT_SALT_LEN], ssrc: u32, index: u64) -> [u8; 12] {
     let mut iv = [0u8; 12];
     iv[2..6].copy_from_slice(&ssrc.to_be_bytes());
     iv[6..12].copy_from_slice(&index.to_be_bytes()[2..8]);
@@ -948,16 +948,16 @@ fn aes_cm_keystream(key: &[u8; 16], iv: &[u8; 16], out: &mut [u8]) {
 }
 
 /// RFC 3711 4.3.1 at key derivation rate 0, with 4.3.3's PRF: `r` is 0,
-/// `key_id = label || r` (56 bits), `x = key_id XOR master_salt` with
+/// `key_id = label || r` (56 bits), `x = key_id XOR root_salt` with
 /// their least significant bits aligned, and the output is the AES-CM
-/// keystream under the master key from IV `x * 2^16`, truncated to `out`.
-fn kdf(master_key: &[u8; 16], master_salt: &[u8; 14], label: u8, out: &mut [u8]) {
+/// keystream under the root key from IV `x * 2^16`, truncated to `out`.
+fn kdf(root_key: &[u8; 16], root_salt: &[u8; 14], label: u8, out: &mut [u8]) {
     // x is 112 bits: the salt, with the label 7 octets from its end (6
     // octets of r, all 0, after it). x * 2^16 puts two zero octets after.
     let mut iv = [0u8; 16];
-    iv[..14].copy_from_slice(master_salt);
+    iv[..14].copy_from_slice(root_salt);
     iv[14 - 7] ^= label;
-    aes_cm_keystream(master_key, &iv, out);
+    aes_cm_keystream(root_key, &iv, out);
     iv.zeroize();
 }
 

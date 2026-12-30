@@ -74,7 +74,7 @@ is not a finite number of milliseconds.
 `frequencyTraceable` alone is not enough: it says the leader's rate is
 traceable, not its time of day, and this program sets the time of day.
 
-A new leader (another grandmaster, or another master port) restarts the
+A new leader (another grandmaster, or another leader port) restarts the
 servo: its first decision steps the clock if it is more than 20 µs off,
 as at the start, under the rules above and the step guard below. The
 reading after each step is passed over (`passed_over`), as its
@@ -286,19 +286,65 @@ One line each update (each second by default), key=value pairs:
 
 `t` (seconds since the start), `mode` (`steer` or `observe`), `state`
 (`starting`, `locking`, `locked`, `holdover`), `follower` (`no-leader`,
-`locking`, `locked`), `offset_ns` (the servo's: the system clock, or its
+`locking`, `locked`, `unsure`: it gives a time that may be off, by
+`time_error_ns`), `offset_ns` (the servo's: the system clock, or its
 copy, less the leader's time on UTC), `system_offset_ns`, `mean_ns` and
 `std_ns` (of the last 16 offsets), `freq_ppb`, `asked` or `would` (the
-servo's step and frequency), `delay_ns` (the path delay to the master),
-`leader` (the grandmaster's clock identity), `master` (the port
+servo's step and frequency), `delay_ns` (the path delay to the leader),
+`leader` (the grandmaster's clock identity), `leader_port` (the port
 followed), `class` and `accuracy` (its clockClass and clockAccuracy, as
 it announces them), `timescale` (`ptp` or `arb`), `leader_utc_offset`,
 `utc_offset` and `utc_offset_source` (the figure in use), `readings`,
 `traceable` (`time,frequency`, `time`, `frequency` or `no`), `steps`,
 `failures`, `passed_over`, `leader_changes` and `no_reading`
 (`not-locked`, `untraceable`, `arbitrary-timescale`, `too-far`,
-`after-step`, `step-refused`, `after-sleep`). Holdover starts after 3 s without
+`after-step`, `step-refused`, `after-sleep`), and `time_error_ns` (how far
+off the follower's time may be, by the Syncs and the Delay_Reqs; not in it: half
+of what one direction always takes longer than the other). Holdover starts after 3 s without
 a reading (the follower lost its lock or its leader).
+
+## Is it ready?
+
+`anyway ptp status` ([COMMAND.md](COMMAND.md#anyway-ptp-status)) says what a
+running `ptp sys` does, and why it is not ready. A service that needs the time of
+day can wait for it:
+
+    anyway ptp status --for time-of-day --wait 300
+
+With software stamps it can take some minutes until the computer's clock is held
+closely enough, and on a busy computer it may never be: in our network namespaces
+it took 70 to 170 s, and in some runs it had not in 300 s. What it says then is
+`time_settling`, and after 300 s `time_not_settled`.
+
+It answers **ready for the time of day** only while all of this holds:
+
+* this program steers (never with `--observe`, never beside another program with
+  `--alongside`), and it tells the kernel "synchronised" ([above](#what-the-kernel-is-told)):
+  the leader calls its time traceable, on the PTP time scale, and says how far off
+  it may be. So a leader followed only by `--untraceable` is never ready;
+* TAI less UTC comes from `--utc-offset`, the leap-second file or the kernel, not
+  from the 37 built in here, and a figure that the leader marks as valid is the
+  same;
+* the leader was not 37 s, 36 s or decades off when this program started. That is
+  compared once, before the first step, and only if the kernel said then that the
+  computer's clock was kept to UTC: afterwards the leader would be compared with
+  itself. Each new leader is compared again, before it first sets the clock, if
+  the ones before it were right. **A leader that calls itself traceable and is 37 s off is still followed
+  at the start**, as the first step has no limit; it is said, and `ready` stays
+  no.
+
+If the computer did not know the time itself, as after a start without NTP, the
+date is not checked, and that is said: "yes, on the leader's word alone", with how
+far its clock was from the leader's time before it was set (`date_not_checked`).
+The exit status is 0 then. It is not ready only if the leader was 37 s or 36 s
+behind, within half a second: that is no chance, but which of the two is wrong is
+not known.
+
+"Ready" says that nothing known speaks against the time. It does not say that it
+is right.
+
+What changes is printed on standard error as well, as the notes are; the status
+line on standard output is as it was.
 
 ## Accuracy to expect
 

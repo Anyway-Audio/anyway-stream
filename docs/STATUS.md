@@ -69,7 +69,7 @@ identity is new), #162 (a self-assessed statement for AES67-2023) and
 Merged between `v0.1.0-beta.6` and `v0.1.0-beta.7`: #128, PTP hardware
 timestamps on Linux; #129, `anyway-ptp-servo`; #137, the shared
 `ptp::quality` and the other audit fixes; #139, SAP hold times; #140 and
-#141, PTP management follow-ups and slave-only clockClass 255; #142,
+#141, PTP management follow-ups and follow-only clockClass 255; #142,
 dependencies and MSRV 1.95; #143, `anyway ptp query`; #144, `anyway phc`;
 #145, `Input::probe`; #147, TS-DF and the 125 µs sender timing in CI; and,
 with no crate change, #146 (the network guide) and #148 (a short CI
@@ -79,7 +79,7 @@ Merged between `v0.1.0-beta.5` and `v0.1.0-beta.6`: #112, proto without
 the standard library; #113, `anyway receive` of both ST 2022-7 legs; #116,
 the describe server's protocol in proto; #117, musl; #121, reserved PTP
 domains and every `ts-refclk` line; #122, PTP management GET,
-`--aes67-defaults` and the first master qualifying; #123, the PTP
+`--aes67-defaults` and the first leader qualifying; #123, the PTP
 controls from SMPTE ER 1009; #124, the media-level `c=`; #125, iOS builds
 (closes #126); and, with no crate change, #115, #118, #119, #120 and
 #127.
@@ -142,7 +142,7 @@ RTSP, priority1 at run time, a lasting clock identity, SIGTERM and SIGHUP.
 0.1.0-beta.3 (iOS interface flags, no API change); the Mac card crates
 stay as they are. It is published from `main` by `publish.yml` and tagged
 `v0.1.0-beta.6` (and `anyway-dns-v0.1.0-beta.3`) on the commit published.
-Its changes: PTP management GET, `--aes67-defaults`, the first master
+Its changes: PTP management GET, `--aes67-defaults`, the first leader
 qualifying, the ER 1009 controls, both ST 2022-7 legs received, the
 media-level `c=`, proto without `std`, musl and iOS builds.
 `0.1.0-beta.7` (2026-12-21) moves the same five crates and
@@ -384,7 +384,7 @@ and wakes:
   macOS `CLOCK_MONOTONIC_RAW` less `CLOCK_UPTIME_RAW`; elsewhere
   nothing). A growth of over 50 ms is a sleep (`SLEEP_THRESHOLD_NS`).
 - **PTP following**: at the first pass after waking the fit is dropped and
-  the master kept; no time is given (`try_clock` gives `Some(None)`, the
+  the leader kept; no time is given (`try_clock` gives `Some(None)`, the
   snapshot says not locked, the grandmaster is still named) until
   relocked, about a second; then `TimeStepped` by about the sleep and
   `generation` one up, always, however small the step. `PtpEvent::Resumed`
@@ -393,12 +393,12 @@ and wakes:
   PTP service and every send session read it through a cursor of their
   own, so they agree on whether and how often the machine slept.
 - **PTP serving**: stops at once (no Announce, Sync, Follow_Up or
-  Delay_Resp with the old time) and listens 6 s as at start. A master
+  Delay_Resp with the old time) and listens 6 s as at start. A leader
   heard then (one that took over meanwhile, worse or better) is followed
   until locked; from a worse one the role is taken back carrying its time
   on, so nothing on the network steps, whatever the error in the
   kernel's measure of the sleep (simulated: 100 ms and 1 s off, no
-  follower steps; the usual order of masters at the end). Hearing none,
+  follower steps; the usual order of leaders at the end). Hearing none,
   it serves its own time moved on by the sleep.
 - **Stale messages**: on the pass that notices a sleep, both receiving
   threads discard what is queued on their sockets unread
@@ -418,7 +418,7 @@ and wakes:
   two read one record, so they cannot disagree on whether there was a
   sleep; a service whose threads have died is another failure, which the
   CLI's still-waiting line shows. `held()` and `resumes()` count. Free-run moves
-  its time on by the sleep. A follow-only send whose master never comes
+  its time on by the sleep. A follow-only send whose leader never comes
   back holds for good, and the CLI says so once a minute after 10 s.
 - **CLI**: `anyway ptp` prints the clock's events as they happen;
   `anyway send` says when a hold begins and ends and counts holds apart
@@ -479,7 +479,7 @@ a second). macOS: nothing of `anyway_stream::sleep` has run on a Mac.
   memberships a Linux socket may keep for an unplugged adapter's old
   interface index, which over many plug cycles could reach
   `igmp_max_memberships` (a join then fails with `ENOBUFS`); PTP carries
-  its fit through an outage until the master is lost (6 s).
+  its fit through an outage until the leader is lost (6 s).
 - `anyway-bench` counts packets missed while its interface was away as
   lost (for a bench of the network that is the network's loss); its
   protocol is unchanged.
@@ -810,18 +810,18 @@ research behind the route is not in the repository.
   runs; not seen when the machine was quiet, nor when only one side may
   serve (what the tests now do). The review found no defect by reading
   the code; the likely cause is starvation: under load no Announce
-  arrives for 6 s, so the master is taken as lost, its measurements are
+  arrives for 6 s, so the leader is taken as lost, its measurements are
   cleared, and the cycle repeats before 8 samples gather. Unverified;
-  if it happens on a real network, the report's PTP events (master lost,
+  if it happens on a real network, the report's PTP events (leader lost,
   followed, locked, counted per step) should show it.
-- PTP, a master that announces but sends no Sync (branch
+- PTP, a leader that announces but sends no Sync (branch
   `hostile-input`, gate P-B-21): its Syncs are said not to come once one
   is 8 intervals overdue (its stated one held to 62.5 ms to 2 s, or its
   longest recent gap up to 2 s; 1 s before its first; at least 2 s), an
   Announce shows it still there, and one more Sync window (2 intervals,
   at least 1 s) passes: 3 to 4 s after the last Sync at 8 a second, 9 to
   11 s for one that never sends any. `PtpEvent::NoSync`; no time given,
-  no lock claimed. With no other qualified master known it stays
+  no lock claimed. With no other qualified leader known it stays
   followed, its last fit held, not barred, and no clock serves in its
   place (a forged one alone keeps the network unlocked for as long as it
   announces); a Sync within 16 s locks again at once, a later one starts
@@ -831,88 +831,88 @@ research behind the route is not in the repository.
   on the in-memory network (three clocks: the only grandmaster with a
   5 s gap is neither barred nor replaced by the clock of last resort,
   and both followers lock again within a second, with no step), not on
-  a wire. The numbers are the owner's to confirm. Before, such a master
+  a wire. The numbers are the owner's to confirm. Before, such a leader
   was kept with the follower locked on its old fit for as long as it
   announced. A serving clock under load (see "PTP serving under load")
   sends every Follow_Up, so its followers do not take it for one that
   sends no Sync.
 - PTP serve-when-alone, following: for a follow-only user it is as in
   0.1.0-alpha.4, pinned by tests against alpha.4's measured figures (a
-  master dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
+  leader dropped 6 s after its last Announce at 1 s, 8 s at 2 s, 16 s at
   4 s; lock kept through 5 lost Announces at 1 s), with four
-  differences. A better master is followed once it qualifies (two
+  differences. A better leader is followed once it qualifies (two
   Announces within four of its intervals), not on its first Announce, so
   that an identity heard once unseats nobody. When the
-  master times out, another qualified clock still announcing is followed
+  leader times out, another qualified clock still announcing is followed
   at once. Gaps known to be short are not lengthened by an outage. And
-  the largest of a master's last four measured gaps (at most 16 s)
-  lengthens its time-out, also for a master dropped before its gaps were
-  known, judged by the gap that brings it back: a master that says 1 s
+  the largest of a leader's last four measured gaps (at most 16 s)
+  lengthens its time-out, also for a leader dropped before its gaps were
+  known, judged by the gap that brings it back: a leader that says 1 s
   and sends every 8, 16 or 30 s is dropped once in 600 s (alpha.4: 19
   times). That last is the one way a follower can do worse than alpha.4:
-  a dead master whose gaps are not yet known, or that understated its
+  a dead leader whose gaps are not yet known, or that understated its
   interval, is held longer than 6 s, extrapolating time and not failing
   over. Heard once, back after a gap of G s and then dead: 4 x G (12, 28,
   40 s for 3, 7, 10 s), 64 s for G from 16 to 64 s, 6 s from 65 s on;
   stating 1 s and sending every 8, 16, 30 s, then dead: 32, 64, 64 s; a
-  new device reusing a slow master's port identity within 64 s inherits
+  new device reusing a slow leader's port identity within 64 s inherits
   its record. Bound 64 s.
 - PTP: a stray better Announce every 7 s (no Sync) kept a follower
   unlocked almost all the time (570 s of 600; alpha.4 560 s; 136 s in
   0.1.0 with qualifying). Now (`ptp-handover`, merged in #32; make before
   break) the stray qualifies (its third Announce), waits for its first
-  Sync with the master's lock kept, and is barred 10, 20, 40, then 60 s
+  Sync with the leader's lock kept, and is barred 10, 20, 40, then 60 s
   when its Syncs are found missing: unlocked 0 s of 600 on the sans-IO
   follower
   (`a_stray_better_announce_every_7_s_no_longer_keeps_a_follower_unlocked`).
-  A better master that does sync is followed at its first Sync and
+  A better leader that does sync is followed at its first Sync and
   locked about 1 s later at 8 Syncs a second
-  (`a_better_master_that_syncs_takes_over_at_its_first_sync`). The
-  parent reported stays the old master during the wait, unlike 1588's
+  (`a_better_leader_that_syncs_takes_over_at_its_first_sync`). The
+  parent reported stays the old leader during the wait, unlike 1588's
   UNCALIBRATED state (docs/robustness.md). Not measured for a clock
   that would serve.
 - PTP serve-when-alone, waiting to serve: a clock that would serve,
-  having no master, waits after a better clock's last Announce as long as
+  having no leader, waits after a better clock's last Announce as long as
   a follower would hold it (4 x the largest of its stated interval and
   last four gaps, at least 6 s), or 48 s while fewer than two gaps of it
   are known (status `NotServing::HeardBetterClock`); records go 64 s
   after their last Announce. These costs fall only on a clock that would
-  serve: the network has no master for 48 s when a master heard once or
+  serve: the network has no leader for 48 s when a leader heard once or
   twice vanishes (a cable pulled just after it appeared), up to 64 s
   when one returns from an outage and dies at once, and 59.5 s when a
-  1 s master dies within four Announces of a 15 s gap; one stray better
+  1 s leader dies within four Announces of a 15 s gap; one stray better
   Announce delays serving from 6 s to 49 s. A device sending one better
   Announce every 48 s or less keeps a listening endpoint from serving at
   all, and unseats one already serving with three packets (108 to 110 s
   of serving in 600 at 47 to 48 s). Same class as the Announce-without-
   Sync item above, and cheaper than identity forgery. Since the Sync rule
-  such a device, once followed and with another master there, is barred
+  such a device, once followed and with another leader there, is barred
   and no longer holds a clock back from serving while barred; the
   figures above are from before it and not measured again.
 - PTP serve-when-alone: irregular announcers (1 s and 7, 15 or 31 s in
   turn, 2 and 14 s, 1, 1, 1, 13 s), once heard, are served beside at
   most once, for at most 9 s in 600; joining mid-gap adds the serve
-  before the master is heard (2 serves and 14.2 s at 1, 1, 1, 13; 25 s
+  before the leader is heard (2 serves and 14.2 s at 1, 1, 1, 13; 25 s
   in a 31 s gap); with random gaps of 0.5 to 12 s, 0 to 22.7 s over 80 runs
-  before the master qualifies (the review saw 31.1 s; not a bound).
-  Followers lose such a master once, in its first long gap, except at 1,
-  1, 1, 13 s (37 times in 600 s, as alpha.4's rule gives). A master
+  before the leader qualifies (the review saw 31.1 s; not a bound).
+  Followers lose such a leader once, in its first long gap, except at 1,
+  1, 1, 13 s (37 times in 600 s, as alpha.4's rule gives). A leader
   announcing every 50 s (outside the AES67 profile) is served beside for
   about 50 to 150 s of 600, depending on phase, before it first
   qualifies. With Announces lost at
-  random, 0 s of two masters in 600 at 30% loss, 0 and 2 s at 50%. Twins
+  random, 0 s of two leaders in 600 at 30% loss, 0 and 2 s at 50%. Twins
   with one identity started in the same instant with the same
-  `sequence_seed` are never told apart (114 s of two masters in 120);
+  `sequence_seed` are never told apart (114 s of two leaders in 120);
   with the random seed `PtpService` gives each, equal first Announce
   numbers are about 1 in 65,536.
 - PTP serve-when-alone, wired into `PtpService::start_with` and the
   command (`ptp-service`, merged). Measured between two processes on one
   Linux machine, over loopback on high ports and a group of their own
-  (time to live 0, unprivileged; `crates/anyway-stream/tests/ptp_master.rs`,
+  (time to live 0, unprivileged; `crates/anyway-stream/tests/ptp_leader.rs`,
   `--features test-hooks`, `ANYWAY_STREAM_PTP_TESTS=1`, three runs; CI's Linux
   job runs it too): a clock of last resort serves
   6.0 s after it starts; a follower started beside it locks in 1.9 to
-  2.0 s (2.87 to 2.88 s since the first master must qualify, measured
+  2.0 s (2.87 to 2.88 s since the first leader must qualify, measured
   2026-12-20 in a network namespace); offset within 2.9 to 10.7 µs
   (largest, over 10 s; 0.3 to 0.8 µs on 2026-12-20); with the
   server killed, the follower serves 5.1 to 5.4 s later (5.47 s with the
@@ -998,7 +998,7 @@ research behind the route is not in the repository.
   outside the bridge, an iPhone USB tether, Internet Sharing's bridge,
   a third-party USB Wi-Fi driver.
 - PTP serving by default in the command: two `anyway` commands on one
-  machine with no master both serve when alone, each under its own identity
+  machine with no leader both serve when alone, each under its own identity
   from the card (the second takes the next lasting one); the lower one wins and the other follows it. The
   card bridge and Cielo still start PTP as before (task 8).
 - PTP serve-when-alone: anyone on the network can send Announces with an
@@ -1019,7 +1019,7 @@ research behind the route is not in the repository.
   directory could hold 80 MiB; the RAVENNA DNS-server browser's sessions
   and hosts were unbounded (and cost sessions x hosts a message); PTP's
   list of identity-twin signs grew with a flood; a flood of new PTP
-  identities could push a qualified backup master out of the foreign
+  identities could push a qualified backup leader out of the foreign
   table. From review round 1: names from the network reached the
   terminal raw (escape sequences, OSC 52, bidi overrides; now shown
   escaped everywhere, `--receive` matching the raw or the printed

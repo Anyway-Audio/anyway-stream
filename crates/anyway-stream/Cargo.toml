@@ -18,8 +18,8 @@ readme = "../../README.md"
 # requirement, never `=`: Anyway Base's API only grows within 0.1 (its CI
 # checks it), so this crate, Anyway Control and Anyway Route can each be
 # built against any later release of it.
-# From 0.1.0-beta.16 it has `ptp::signaling`.
-anyway-stream-proto = "0.1.0-beta.16"
+# From 0.1.0-beta.17 it has `sdp::Words`.
+anyway-stream-proto = "0.1.0-beta.17"
 # Its socket driver, for RAVENNA browsing over multicast DNS.
 anyway-dns = { version = "0.1.0-beta.16", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
@@ -38,7 +38,7 @@ socket2 = { version = "0.6", features = ["all"] }
 if-addrs = "0.16"
 # The system's random source: a clock identity made up, and the secret
 # that keys a lasting one; a link's cookies and tokens; for `srtp`, each
-# sender's own master key.
+# sender's own root key.
 getrandom = "0.4"
 # The SRTP packet transform (feature `srtp`, off by default): AES-128-GCM
 # (RFC 7714) from RustCrypto, the AES block cipher for RFC 3711's key
@@ -80,7 +80,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
-# For this crate's own tests only (tests/ptp_master.rs,
+# For this crate's own tests only (tests/ptp_leader.rs,
 # tests/ravenna_loopback.rs): exposes a way to run a PTP clock, and a
 # RAVENNA browser's multicast DNS, on other ports and a group of a test's
 # own. Not a stable interface, off by default, and not for library users.
@@ -112,7 +112,7 @@ name = "unicast_ptp"
 required-features = ["test-hooks"]
 
 [[test]]
-name = "ptp_master"
+name = "ptp_leader"
 required-features = ["test-hooks"]
 
 [[test]]

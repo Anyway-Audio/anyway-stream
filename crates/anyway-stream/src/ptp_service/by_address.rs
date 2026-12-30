@@ -40,7 +40,7 @@ pub(super) fn refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String>
     if unicast.serve || unicast.clients.iter().next().is_some() {
         return serving_refusal(config, interface);
     }
-    if unicast.masters.is_empty() {
+    if unicast.leaders.is_empty() {
         return None;
     }
     if config.serve != Serve::Never {
@@ -71,7 +71,7 @@ pub(super) fn refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String>
         ));
     }
     unicast
-        .masters
+        .leaders
         .iter()
         .find_map(|address| unreachable_from(address, interface))
 }
@@ -86,7 +86,7 @@ fn serving_refusal(config: &PtpConfig, interface: Ipv4Addr) -> Option<String> {
                 .into(),
         );
     }
-    if !unicast.masters.is_empty() {
+    if !unicast.leaders.is_empty() {
         return Some(
             "a clock that follows by address gives no time to others, by address or \
              otherwise: give clock addresses, or serve"
@@ -548,12 +548,15 @@ impl ByAddress {
             let _one_at_a_time = recover(&pair.general_sending);
             let socket = SockRef::from(&pair.general);
             let _ = socket.set_ttl_v4(ttl);
-            let _ = marked_send(
+            let sent = marked_send(
                 bytes.first().is_some_and(|b| clock_class(b & 0x0f)),
                 &self.marking_lost,
                 |tos| socket.set_tos_v4(tos),
                 || send_now(&pair.general, &bytes, to),
             );
+            if self.alone && given.is_some() {
+                clock.unsent.note(Port::General, sent.is_ok());
+            }
             return Vec::new();
         }
         // One at a time there: the kernel's numbers are counted.
@@ -573,7 +576,11 @@ impl ByAddress {
                 Ok(None) | Err(_) => Vec::new(),
             };
         }
-        match (pair.departures.send(&pair.event, send), transmit.report) {
+        let sent = pair.departures.send(&pair.event, send);
+        if self.alone {
+            clock.unsent.note(Port::Event, sent.is_ok());
+        }
+        match (sent, transmit.report) {
             (Ok(departure), Some(report)) => clock.left(report, departure),
             _ => Vec::new(),
         }
@@ -788,6 +795,10 @@ pub(super) fn launch_follower(
         stop,
         kernel_timestamps,
         domain: config.domain,
+        interface,
+        asked_to_lead: false,
+        started_ns: local_now_ns(),
+        on_link_only: false,
         refused: plan.refused,
         link: plan.link,
         away,
@@ -800,12 +811,25 @@ pub(super) fn launch_follower(
         on_link_warning: None,
         advertised: None,
         by_address: Some(sockets),
+        leads: Arc::default(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_that_may_serve_by_address_is_not_refused() {
+        let here = Ipv4Addr::new(127, 0, 0, 1);
+        let mut config = PtpConfig::prefer(110, 100);
+        config.unicast.serve = true;
+        assert_eq!(refusal(&config, here), None);
+        let client = std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+        config.unicast.clients = UnicastClients::new(&[client]).unwrap();
+        // One it cannot reach from there is refused, with why.
+        assert!(refusal(&config, here).is_some_and(|why| why.contains("cannot be reached")));
+    }
 
     fn asks(domain: u8) -> Vec<u8> {
         let name = |last| anyway_stream_proto::ptp::PortIdentity {

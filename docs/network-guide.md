@@ -47,7 +47,7 @@ If a switch offers a PTP profile, pick the one that matches your devices. For AE
 
 ## 2. Leader-only ports
 
-A port set leader-only (many makers call it "master-only"; naming differs and is **UNVERIFIED** per maker) will serve time to the host behind it but never accept a clock from it. A host that sends Announce messages there cannot win the best-clock election on that switch.
+A port set to lead only (timeTransmitterOnly in IEEE 1588g; what makers call it differs and is **UNVERIFIED** per maker) will serve time to the host behind it but never accept a clock from it. A host that sends Announce messages there cannot win the best-clock election on that switch.
 
 - Set every port that faces a computer, a stage box or any device that should only follow, to leader-only.
 - Leave open only the port or ports where the real grandmasters sit, and the uplinks between switches.

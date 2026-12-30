@@ -150,7 +150,7 @@ pub(crate) const STEADY_HOLD_NS: i64 = 3_000_000_000;
 pub(crate) enum LateLock {
     /// Keep the clock the card has (no lock, or not steady for long enough).
     Wait,
-    /// Keep the clock the card has, and say once that a master was heard
+    /// Keep the clock the card has, and say once that a leader was heard
     /// whose lock is too unsteady to follow.
     TooNoisy { jitter_ns: f64 },
     /// The lock has been steady for the hold: PTP takes the card's clock.

@@ -34,7 +34,7 @@ impl ClockModel {
     /// The PTP time, in nanoseconds, at local time `local_ns` (nanoseconds).
     /// Saturates at the `i64` limits rather than panicking.
     pub fn ptp_ns(&self, local_ns: i64) -> i64 {
-        // Saturating: a model built from a hostile master's times must not
+        // Saturating: a model built from a hostile leader's times must not
         // panic, and is wrong whatever it gives.
         let elapsed = local_ns.saturating_sub(self.local_ref);
         self.ptp_ref

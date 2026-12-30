@@ -128,7 +128,10 @@ fn a_unicast_stream_ends_with_its_receiver_and_goes_on_with_the_next() {
     assert!(session.leg_stopped_packets(0) - held > 2_000);
     if session.keep_alive(0).unwrap().status().can_ping {
         assert!(!session.stopped() && silent);
-        assert!((35..=80).contains(&packets.len()), "{}", packets.len());
+        // One look: 20 a second, for 3.5 s and until a ping asked for at its
+        // end is answered, 7 s at most (the rules in keepalive/judge.rs, 4).
+        // On a busy machine that answer comes late.
+        assert!((35..=145).contains(&packets.len()), "{}", packets.len());
         let (first, last) = (packets[0], packets[packets.len() - 1]);
         assert_eq!(
             u32::from(last.0.wrapping_sub(first.0)) * 48,
