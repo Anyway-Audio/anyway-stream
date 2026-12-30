@@ -10,9 +10,9 @@ checksum = "db8e663526f9fd0ec880b9da7f01e3cd0749c97b67d86547e1a78870af8483c2"
 
 [[package]]
 name = "anyway-dns"
-version = "0.1.0-beta.16"
+version = "0.1.0-beta.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c6961c5838c78b6d5d2d7d155eb68097ad786ab54a3cc5abf6d4080c22b2445"
+checksum = "671c9ae93b9195ec1df053a4eeb1c5ccc2239042621b7ed7eb8228d6305615a3"
 dependencies = [
  "if-addrs",
  "libc",
@@ -59,9 +59,9 @@ dependencies = [
 
 [[package]]
 name = "anyway-stream-proto"
-version = "0.1.0-beta.16"
+version = "0.1.0-beta.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6744f77422e44b126d374870bd4398caf2b2abc022ca36be90eaed278f33c4fe"
+checksum = "14349f8a78bf3852e6f1560b3d510e8eea2d28daec8692352f22bb7066cf94dd"
 dependencies = [
  "anyway-dns",
 ]
