@@ -13,13 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
-## Anyway Stream 0.1.0-beta.18 (2026-12-28)
+## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
 `anyway-cli` 0.1.0-beta.18. The Mac card crates stay at
 `anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
-release requires Anyway Base's 0.1.0-beta.16 of its crates, or any later
-0.1, and is built and tested with 0.1.0-beta.16.
+release requires `anyway-stream-proto` 0.1.0-beta.17 and Anyway Base's other
+crates at 0.1.0-beta.16, or any later 0.1, and is built and tested with
+0.1.0-beta.17.
 
 What is in it, what one hears and sees first:
 
@@ -83,8 +84,8 @@ Known limits:
 are not one for each channel, or not 1 to 31 bytes, or have a comma, NUL, CR or LF
 (`SendError::ChannelNames`); keywords of more than 64 bytes or with a NUL, CR or LF
 (`SendError::Keywords`). `send_session::check_channel_name` and `check_keywords` ask
-first. Without either the description is unchanged. Needs the `anyway-stream-proto`
-that has `sdp::Words` and `Sdp::keywords`.
+first. Without either the description is unchanged. Needs `anyway-stream-proto`
+0.1.0-beta.17 (`sdp::Words`, `Sdp::keywords`).
 
 ### Added: a send described anew while it sends
 

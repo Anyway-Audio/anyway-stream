@@ -18,8 +18,8 @@ readme = "../../README.md"
 # requirement, never `=`: Anyway Base's API only grows within 0.1 (its CI
 # checks it), so this crate, Anyway Control and Anyway Route can each be
 # built against any later release of it.
-# From 0.1.0-beta.16 it has `ptp::signaling`.
-anyway-stream-proto = "0.1.0-beta.16"
+# From 0.1.0-beta.17 it has `sdp::Words`.
+anyway-stream-proto = "0.1.0-beta.17"
 # Its socket driver, for RAVENNA browsing over multicast DNS.
 anyway-dns = { version = "0.1.0-beta.16", features = ["std"] }
 # The clock servos of `anyway phc sys` and `anyway phc gnss` (phc_tools).
