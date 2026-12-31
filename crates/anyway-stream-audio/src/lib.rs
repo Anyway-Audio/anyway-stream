@@ -607,33 +607,74 @@ fn stream_config(supported: cpal::SupportedStreamConfig) -> cpal::StreamConfig {
     config
 }
 
-/// How long after its capture audio of a card's own hardware can be sent, in
-/// ms: its block of about 5 ms, the resampler's reach (1 ms) and a spare. Two
-/// USB cards had handed a block over 6.7 ms after its first frame at worst in
-/// five minutes, and 9.0 ms with every processor busy and no real-time
-/// priority (2026-12-31).
-const HARDWARE_CAPTURE_DELAY_MS: f64 = 12.0;
+/// How long after its capture audio read in short blocks can be sent, in ms: a
+/// block of about 5 ms, the resampler's reach (1 ms) and a spare. Two USB cards
+/// had handed a block over 6.7 ms after its first frame at worst in five
+/// minutes, and 9.0 ms with every processor busy and no real-time priority
+/// (2026-12-31).
+const SHORT_CAPTURE_DELAY_MS: f64 = 12.0;
 
-/// An input's configuration, and the delay after capture its audio can be
-/// sent at. A card's own hardware on Linux is asked for blocks of about 5 ms,
-/// half of what [`stream_config`] asks for. Everything else, a sound server
-/// above all, hands its audio over as late as it likes, and keeps the
-/// default delay; so does a card that would not take the shorter block.
-fn input_config(
-    supported: cpal::SupportedStreamConfig,
-    hardware: bool,
-) -> (cpal::StreamConfig, f64) {
+/// An input's configuration, and the delay after capture its audio can be sent
+/// at. With `short`, blocks of about 5 ms, half of what [`stream_config`] asks
+/// for, if the card would take them; else as ever, at the default delay.
+fn input_config(supported: cpal::SupportedStreamConfig, short: bool) -> (cpal::StreamConfig, f64) {
     let rate = supported.sample_rate();
     // block_frames asks for 10 ms at the rate it is given.
-    let short = block_frames(rate / 2, supported.buffer_size());
+    let frames = block_frames(rate / 2, supported.buffer_size());
     let mut config = stream_config(supported);
-    let within = short.filter(|f| u64::from(*f) * 1000 <= u64::from(rate) * 6);
-    match within {
-        Some(frames) if hardware && cfg!(target_os = "linux") => {
+    match frames.filter(|f| u64::from(*f) * 1000 <= u64::from(rate) * 6) {
+        Some(frames) if short => {
             config.buffer_size = cpal::BufferSize::Fixed(frames);
-            (config, HARDWARE_CAPTURE_DELAY_MS)
+            (config, SHORT_CAPTURE_DELAY_MS)
         }
         _ => (config, capture::DEFAULT_CAPTURE_DELAY_MS),
+    }
+}
+
+/// Whether the input of this id is a USB sound card's own hardware, by Linux's
+/// list of cards at `cards` (`/proc/asound`). Short blocks were measured on
+/// these alone. cpal keeps two blocks in a card's buffer, and the kernel's
+/// loopback card, which runs by the system's 4 ms tick, overran 1,508 times in
+/// 25 s at two of 256 frames (Raspberry Pi 5, 2026-12-31).
+fn is_usb_card(id: &str, cards: &std::path::Path) -> bool {
+    let Some(card) = id.strip_prefix("alsa:hw:CARD=") else {
+        return false;
+    };
+    let card = card.split(',').next().unwrap_or_default();
+    // A card is named by its number or by its short name, which is a link there.
+    let folder = match card.parse::<u32>() {
+        Ok(number) => format!("card{number}"),
+        Err(_) => card.to_string(),
+    };
+    !folder.is_empty() && !folder.contains(['/', '.']) && cards.join(folder).join("usbid").exists()
+}
+
+/// The inputs that did not keep up at short blocks since this program started,
+/// by id: they are opened as ever from then on.
+static NOT_SHORT: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+fn lock_not_short() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    NOT_SHORT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The overruns of an input read in short blocks: at three within ten seconds
+/// it does not keep up.
+#[derive(Default)]
+struct ShortOverruns {
+    times: [i64; 3],
+    seen: usize,
+}
+
+impl ShortOverruns {
+    /// Notes one at local time `now_ns`; whether it is one too many.
+    fn too_many(&mut self, now_ns: i64) -> bool {
+        self.times[self.seen % 3] = now_ns;
+        self.seen += 1;
+        // The oldest of the three is the one written next.
+        self.seen >= 3 && now_ns - self.times[self.seen % 3] <= 10_000_000_000
     }
 }
 
@@ -669,6 +710,14 @@ impl DeviceFailure {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(text);
+    }
+
+    /// Has the device count as failed though it carries on.
+    fn give_up(&self, why: &str) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(why.to_string());
     }
 
     /// How many passing errors were reported.
@@ -1665,7 +1714,7 @@ impl Input {
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
-        Input::open_choosing(part, None, report)
+        Input::open_choosing(part, None, false, report)
     }
 
     /// [`Input::open_reporting`], opening the device at `rate` when it
@@ -1685,16 +1734,42 @@ impl Input {
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
-        Input::open_choosing(part, Some(rate), report)
+        Input::open_choosing(part, Some(rate), false, report)
     }
 
-    fn open_choosing<R>(part: Option<&str>, rate: Option<u32>, report: R) -> Result<Input>
+    /// [`Input::open_reporting`], reading a USB sound card's own hardware on
+    /// Linux (an ALSA `hw:` device) in blocks of about 5 ms, not 10, so that its
+    /// audio can be sent sooner: [`Input::capture_delay_ms`] says when. Every
+    /// other input is opened as `open_reporting` opens it.
+    ///
+    /// The card's buffer is half as long then. One that overruns three times
+    /// within ten seconds has failed ([`Input::failed`] says so), and opened
+    /// again by this call it is read as ever, until the program ends: for a
+    /// program that opens a failed input again, and asks for the delay anew.
+    pub fn open_short<R>(part: Option<&str>, report: R) -> Result<Input>
+    where
+        R: FnMut(&DeviceError) + Send + 'static,
+    {
+        Input::open_choosing(part, None, true, report)
+    }
+
+    fn open_choosing<R>(
+        part: Option<&str>,
+        rate: Option<u32>,
+        short: bool,
+        report: R,
+    ) -> Result<Input>
     where
         R: FnMut(&DeviceError) + Send + 'static,
     {
         let device = input_device(part)?;
         let default = device.default_input_config()?;
-        let hardware = known_hardware(&device_id(&device));
+        let id = device_id(&device);
+        let hardware = known_hardware(&id);
+        let short = short
+            && cfg!(target_os = "linux")
+            && is_usb_card(&id, std::path::Path::new("/proc/asound"))
+            && !lock_not_short().contains(&id);
         let mut listed = true;
         let supported = match rate {
             Some(rate) if rate != default.sample_rate() => {
@@ -1715,7 +1790,7 @@ impl Input {
             _ => default,
         };
         let format = supported.sample_format();
-        let (config, delay_ms) = input_config(supported, hardware);
+        let (config, delay_ms) = input_config(supported, short);
         let channels = config.channels as usize;
         let rate = config.sample_rate;
         if channels == 0 {
@@ -1729,6 +1804,9 @@ impl Input {
         let (mut writer, reader) = capture::buffer(channels, rate, rate as usize * 2);
         let failure = DeviceFailure::default();
         let recorded = failure.clone();
+        // Only blocks that did come out short are given up.
+        let mut overruns = (delay_ms == SHORT_CAPTURE_DELAY_MS).then(ShortOverruns::default);
+        let given_up = failure.clone();
         let paced = Arc::new(AtomicBool::new(false));
         let marked = paced.clone();
         let mut pacer = Pacer::new(rate, Direction::Input);
@@ -1741,7 +1819,17 @@ impl Input {
             format,
             move |error| {
                 failing.error();
+                let overrun = error.kind() == cpal::ErrorKind::Xrun;
                 reported(error);
+                if overrun
+                    && overruns
+                        .as_mut()
+                        .is_some_and(|o| o.too_many(local_now_ns()))
+                {
+                    overruns = None;
+                    lock_not_short().insert(id.clone());
+                    given_up.give_up("it overran at blocks of 5 ms: open it again for longer ones");
+                }
             },
             move |data: &[f32], info: &InputCallbackInfo| {
                 // A device with no clock is held to its rate first (see `pace`). A paced block
@@ -1816,7 +1904,7 @@ impl Input {
 
     /// How long after its capture this device's audio can be sent, in ms: the
     /// capture delay to give a [`capture::CaptureSource`] that reads it. 12 for
-    /// a card's own hardware on Linux ([`Input::is_hardware`]), else
+    /// one read in short blocks ([`Input::open_short`]), else
     /// [`capture::DEFAULT_CAPTURE_DELAY_MS`]. Inputs sent at different delays
     /// are out of step with each other by the difference: a program whose
     /// inputs are to stay in step with others' uses the default for all.
@@ -2447,28 +2535,71 @@ mod tests {
         assert_eq!(out, [0.0, 0.5, -1.0]);
     }
 
-    /// Shorter blocks and a shorter delay go together, and only where both are known to hold.
+    /// Only a card that Linux lists as a USB one: the loopback card, which overran at short
+    /// blocks, HD audio, a sound server's plug-in and a card that is not there are not.
     #[test]
-    fn a_cards_own_hardware_alone_is_read_in_short_blocks_and_sent_sooner() {
+    fn only_a_usb_card_opened_directly_is_read_in_short_blocks() {
+        let cards = std::env::temp_dir().join(format!("anyway-cards-{}", std::process::id()));
+        for (card, usb) in [
+            ("card0", true),
+            ("USB", true),
+            ("card2", false),
+            ("Loopback", false),
+        ] {
+            std::fs::create_dir_all(cards.join(card)).unwrap();
+            if usb {
+                std::fs::write(cards.join(card).join("usbid"), "1235:8202").unwrap();
+            }
+        }
+        let usb = |id: &str| is_usb_card(id, &cards);
+        assert!(usb("alsa:hw:CARD=0,DEV=0"));
+        assert!(usb("alsa:hw:CARD=USB,DEV=0"));
+        for other in [
+            "alsa:hw:CARD=2,DEV=0",
+            "alsa:hw:CARD=Loopback,DEV=1",
+            "alsa:hw:CARD=9,DEV=0",
+            "alsa:plughw:CARD=0,DEV=0",
+            "alsa:pipewire",
+            "alsa:hw:CARD=,DEV=0",
+            "alsa:hw:CARD=../card0,DEV=0",
+        ] {
+            assert!(!usb(other), "{other}");
+        }
+        std::fs::remove_dir_all(&cards).unwrap();
+    }
+
+    #[test]
+    fn three_overruns_within_ten_seconds_are_too_many_for_short_blocks() {
+        let s = 1_000_000_000;
+        let mut o = ShortOverruns::default();
+        assert_eq!([0, 6, 11, 17].map(|t| o.too_many(t * s)), [false; 4]);
+        assert!(o.too_many(20 * s), "11, 17 and 20 s");
+        let mut o = ShortOverruns::default();
+        assert_eq!([1, 1, 1].map(|t| o.too_many(t)), [false, false, true]);
+    }
+
+    /// Shorter blocks and a shorter delay go together, and only where the card takes both.
+    #[test]
+    fn short_blocks_and_the_shorter_delay_go_together() {
         let card = |rate, min, max| {
             let size = cpal::SupportedBufferSize::Range { min, max };
             cpal::SupportedStreamConfig::new(2, rate, size, cpal::SampleFormat::I32)
         };
-        let told = |c, hardware| {
-            let (config, delay) = input_config(c, hardware);
+        let told = |c, short| {
+            let (config, delay) = input_config(c, short);
             (config.buffer_size, delay)
         };
         let default = capture::DEFAULT_CAPTURE_DELAY_MS;
+        let fixed = cpal::BufferSize::Fixed;
+        assert_eq!(told(card(48_000, 8, 192_000), true), (fixed(256), 12.0));
+        assert_eq!(told(card(44_100, 8, 192_000), true), (fixed(256), 12.0));
+        assert_eq!(told(card(96_000, 8, 192_000), true), (fixed(512), 12.0));
+        // As ever when not asked for, or when the card's shortest block is longer.
+        assert_eq!(told(card(48_000, 8, 192_000), false).1, default);
+        assert_eq!(told(card(48_000, 1024, 4096), true).1, default);
         if cfg!(target_os = "linux") {
-            let fixed = cpal::BufferSize::Fixed;
-            assert_eq!(told(card(48_000, 8, 192_000), true), (fixed(256), 12.0));
-            assert_eq!(told(card(44_100, 8, 192_000), true), (fixed(256), 12.0));
-            assert_eq!(told(card(96_000, 8, 192_000), true), (fixed(512), 12.0));
-            assert_eq!(told(card(48_000, 8, 192_000), false), (fixed(512), default));
-            // One whose shortest block is longer.
-            assert_eq!(told(card(48_000, 1024, 4096), true), (fixed(1024), default));
-        } else {
-            assert_eq!(told(card(48_000, 8, 192_000), true).1, default);
+            assert_eq!(told(card(48_000, 8, 192_000), false).0, fixed(512));
+            assert_eq!(told(card(48_000, 1024, 4096), true).0, fixed(1024));
         }
     }
 

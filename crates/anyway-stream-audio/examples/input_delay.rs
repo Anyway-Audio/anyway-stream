@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let device = args.next().ok_or("which input? (see `anyway devices`)")?;
     let seconds: i64 = args.next().map_or(Ok(30), |s| s.parse())?;
-    let input = Input::open(Some(&device))?;
+    let input = Input::open_short(Some(&device), |e| eprintln!("{e}"))?;
     let delay = args
         .next()
         .map_or(Ok(input.capture_delay_ms()), |s| s.parse())?;
@@ -72,5 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         at(0.5),
         input.priority(),
     );
+    // One that did not keep up is opened again, as a program would.
+    if let Some(why) = input.failed() {
+        drop(input);
+        let again = Input::open_short(Some(&device), |_| {})?;
+        println!(
+            "given up: {why}\nopened again: {} ms",
+            again.capture_delay_ms()
+        );
+    }
     Ok(())
 }
