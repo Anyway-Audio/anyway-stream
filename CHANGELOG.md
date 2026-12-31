@@ -13,6 +13,12 @@ under them and stay as written.
 
 ## Unreleased
 
+- **A sound card opened directly on Linux (an ALSA `hw:` device) can be sent 13 ms
+  sooner.** `Input` reads it in blocks of about 5 ms, not 10, and
+  `Input::capture_delay_ms` says the delay to send it at: 12 ms, and 25 as before
+  for every other input. Inputs sent at different delays are out of step by the
+  difference; a program that wants them in step uses 25 for all.
+
 ## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

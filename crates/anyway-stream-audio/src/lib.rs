@@ -607,6 +607,36 @@ fn stream_config(supported: cpal::SupportedStreamConfig) -> cpal::StreamConfig {
     config
 }
 
+/// How long after its capture audio of a card's own hardware can be sent, in
+/// ms: its block of about 5 ms, the resampler's reach (1 ms) and a spare. Two
+/// USB cards had handed a block over 6.7 ms after its first frame at worst in
+/// five minutes, and 9.0 ms with every processor busy and no real-time
+/// priority (2026-12-31).
+const HARDWARE_CAPTURE_DELAY_MS: f64 = 12.0;
+
+/// An input's configuration, and the delay after capture its audio can be
+/// sent at. A card's own hardware on Linux is asked for blocks of about 5 ms,
+/// half of what [`stream_config`] asks for. Everything else, a sound server
+/// above all, hands its audio over as late as it likes, and keeps the
+/// default delay; so does a card that would not take the shorter block.
+fn input_config(
+    supported: cpal::SupportedStreamConfig,
+    hardware: bool,
+) -> (cpal::StreamConfig, f64) {
+    let rate = supported.sample_rate();
+    // block_frames asks for 10 ms at the rate it is given.
+    let short = block_frames(rate / 2, supported.buffer_size());
+    let mut config = stream_config(supported);
+    let within = short.filter(|f| u64::from(*f) * 1000 <= u64::from(rate) * 6);
+    match within {
+        Some(frames) if hardware && cfg!(target_os = "linux") => {
+            config.buffer_size = cpal::BufferSize::Fixed(frames);
+            (config, HARDWARE_CAPTURE_DELAY_MS)
+        }
+        _ => (config, capture::DEFAULT_CAPTURE_DELAY_MS),
+    }
+}
+
 /// Whether an error a device reports means it has stopped playing for
 /// good: it is gone, its host is, or its stream must be built again.
 /// Everything else (a buffer underrun, a route that changed and was
@@ -1549,6 +1579,7 @@ pub struct Input {
     pub description: String,
     channels: usize,
     rate: u32,
+    delay_ms: f64,
     hardware: bool,
     listed: bool,
 }
@@ -1684,7 +1715,7 @@ impl Input {
             _ => default,
         };
         let format = supported.sample_format();
-        let config = stream_config(supported);
+        let (config, delay_ms) = input_config(supported, hardware);
         let channels = config.channels as usize;
         let rate = config.sample_rate;
         if channels == 0 {
@@ -1732,6 +1763,7 @@ impl Input {
             description,
             channels,
             rate,
+            delay_ms,
             hardware,
             listed,
         })
@@ -1780,6 +1812,16 @@ impl Input {
     /// The device's sample rate.
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+
+    /// How long after its capture this device's audio can be sent, in ms: the
+    /// capture delay to give a [`capture::CaptureSource`] that reads it. 12 for
+    /// a card's own hardware on Linux ([`Input::is_hardware`]), else
+    /// [`capture::DEFAULT_CAPTURE_DELAY_MS`]. Inputs sent at different delays
+    /// are out of step with each other by the difference: a program whose
+    /// inputs are to stay in step with others' uses the default for all.
+    pub fn capture_delay_ms(&self) -> f64 {
+        self.delay_ms
     }
 
     /// A reader of the captured audio, of [`Input::channels`] channels at
@@ -2403,6 +2445,31 @@ mod tests {
         let mut out = [0f32; 3];
         from_device(&[0i16, 16384, i16::MIN], &mut out);
         assert_eq!(out, [0.0, 0.5, -1.0]);
+    }
+
+    /// Shorter blocks and a shorter delay go together, and only where both are known to hold.
+    #[test]
+    fn a_cards_own_hardware_alone_is_read_in_short_blocks_and_sent_sooner() {
+        let card = |rate, min, max| {
+            let size = cpal::SupportedBufferSize::Range { min, max };
+            cpal::SupportedStreamConfig::new(2, rate, size, cpal::SampleFormat::I32)
+        };
+        let told = |c, hardware| {
+            let (config, delay) = input_config(c, hardware);
+            (config.buffer_size, delay)
+        };
+        let default = capture::DEFAULT_CAPTURE_DELAY_MS;
+        if cfg!(target_os = "linux") {
+            let fixed = cpal::BufferSize::Fixed;
+            assert_eq!(told(card(48_000, 8, 192_000), true), (fixed(256), 12.0));
+            assert_eq!(told(card(44_100, 8, 192_000), true), (fixed(256), 12.0));
+            assert_eq!(told(card(96_000, 8, 192_000), true), (fixed(512), 12.0));
+            assert_eq!(told(card(48_000, 8, 192_000), false), (fixed(512), default));
+            // One whose shortest block is longer.
+            assert_eq!(told(card(48_000, 1024, 4096), true), (fixed(1024), default));
+        } else {
+            assert_eq!(told(card(48_000, 8, 192_000), true).1, default);
+        }
     }
 
     #[test]
