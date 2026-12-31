@@ -69,9 +69,9 @@ use anyway_stream::ptp_service::{
 };
 use anyway_stream::ptp_unicast::{UnicastClients, UnicastState, UnicastStatus, UnicastTable};
 use anyway_stream::receive_session::{
-    Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
-    ReceiverClass, RedundancyOptions, StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS,
-    STREAM_ALLOWANCE_MS, STREAM_RECORD_BEHIND_MS,
+    play_allowance_ms, Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions,
+    ReceiveSession, ReceiveTarget, ReceiverClass, RedundancyOptions, StreamDescription, Timing,
+    Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS, STREAM_RECORD_BEHIND_MS,
 };
 use anyway_stream::receiver::ReceiverStats;
 use anyway_stream::redescribe::DescriptionSource;
@@ -647,8 +647,9 @@ enum Command {
         #[arg(long)]
         seconds: Option<u64>,
         /// Delay from a sample's timestamp to its playout (default: 10; when
-        /// playing, the sound card's own delay, measured, plus 10). Raised
-        /// when playing if the card cannot meet it. At most 2000
+        /// playing, the sound card's own delay, measured, plus 4 and the
+        /// packet's length). Raised when playing if the card or the
+        /// network needs more. At most 2000
         #[arg(long, value_parser = link_offset_ms)]
         link_offset_ms: Option<f64>,
         /// Play the stream on the default sound card output
@@ -3753,7 +3754,10 @@ fn receive(
                     ms_to_frames(redundancy.network_allowance_ms()),
                     ms_to_frames(anyway_stream::playout::MAX_OFFSET_MS as f64),
                 ),
-                None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
+                None => LinkOffset::automatic(
+                    rate,
+                    ms_to_frames(play_allowance_ms(stream.frames_per_packet, rate)),
+                ),
             };
             let player = audio::start_playback_anchored_with(
                 name,

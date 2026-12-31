@@ -40,8 +40,25 @@ pub use crate::transit_seen::TransitSeen;
 use crate::transit_seen::{Seen, SeenReader};
 
 /// What a link offset leaves for the audio's trip across the network, on
-/// top of whatever the sound card itself needs.
+/// top of whatever the sound card itself needs: for a stream on two or more
+/// legs, and for a recording. What is played from one leg is allowed less,
+/// [`play_allowance_ms`].
 pub const NETWORK_ALLOWANCE_MS: f64 = 10.0;
+/// What the trip itself is allowed for a stream played from one leg, beside
+/// the packet's own length. In an hour on a wired network the latest packet
+/// of three senders took under 1 ms beside its length.
+const PLAY_TRIP_MS: f64 = 4.0;
+
+/// What a player should allow the network for a stream on one leg timed by
+/// PTP, on top of the sound card's delay: 4 ms and the packet's own length,
+/// which is on its way only once it is whole. 5 ms for packets of 1 ms.
+///
+/// The same for every receiver, and not what each has seen: two speakers on
+/// two computers would else be out of step. Late audio raises it
+/// ([`crate::playout::LinkOffset::automatic`]).
+pub fn play_allowance_ms(packet_frames: u32, sample_rate: u32) -> f64 {
+    PLAY_TRIP_MS + f64::from(packet_frames) * 1e3 / f64::from(sample_rate.max(1))
+}
 /// The same when the stream is timed from its own packets, which is what
 /// a receiver on Wi-Fi does: packets there come in bursts.
 pub const STREAM_ALLOWANCE_MS: f64 = 60.0;
@@ -3625,6 +3642,14 @@ impl Drop for ReceiveSession {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_player_allows_the_trip_and_the_packets_length() {
+        assert_eq!(play_allowance_ms(48, 48_000), 5.0);
+        assert_eq!(play_allowance_ms(6, 48_000), 4.125);
+        assert_eq!(play_allowance_ms(192, 48_000), 8.0);
+        assert_eq!(play_allowance_ms(96, 96_000), 5.0);
+    }
 
     #[test]
     fn the_stream_clock_is_chosen_when_ptp_cannot_be_trusted() {
