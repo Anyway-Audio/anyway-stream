@@ -45,13 +45,14 @@ use crate::transit_seen::{Seen, SeenReader};
 /// [`play_allowance_ms`].
 pub const NETWORK_ALLOWANCE_MS: f64 = 10.0;
 /// What the trip itself is allowed for a stream played from one leg, beside
-/// the packet's own length. In an hour on a wired network the latest packet
-/// of three senders took under 1 ms beside its length.
-const PLAY_TRIP_MS: f64 = 4.0;
+/// the packet's own length. In an hour on a wired network the latest packets
+/// of three senders took 0.2, 3.0 and 3.1 ms beside their length: a hardware
+/// unit's, an idle Mac's and a Linux laptop's with every processor busy.
+const PLAY_TRIP_MS: f64 = 5.0;
 
 /// What a player should allow the network for a stream on one leg timed by
-/// PTP, on top of the sound card's delay: 4 ms and the packet's own length,
-/// which is on its way only once it is whole. 5 ms for packets of 1 ms.
+/// PTP, on top of the sound card's delay: 5 ms and the packet's own length,
+/// which is on its way only once it is whole. 6 ms for packets of 1 ms.
 ///
 /// The same for every receiver, and not what each has seen: two speakers on
 /// two computers would else be out of step. Late audio raises it
@@ -3645,10 +3646,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_player_allows_the_trip_and_the_packets_length() {
-        assert_eq!(play_allowance_ms(48, 48_000), 5.0);
-        assert_eq!(play_allowance_ms(6, 48_000), 4.125);
-        assert_eq!(play_allowance_ms(192, 48_000), 8.0);
-        assert_eq!(play_allowance_ms(96, 96_000), 5.0);
+        assert_eq!(play_allowance_ms(48, 48_000), 6.0);
+        assert_eq!(play_allowance_ms(6, 48_000), 5.125);
+        assert_eq!(play_allowance_ms(192, 48_000), 9.0);
+        assert_eq!(play_allowance_ms(96, 96_000), 6.0);
     }
 
     #[test]

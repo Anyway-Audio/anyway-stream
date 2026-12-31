@@ -647,7 +647,7 @@ enum Command {
         #[arg(long)]
         seconds: Option<u64>,
         /// Delay from a sample's timestamp to its playout (default: 10; when
-        /// playing, the sound card's own delay, measured, plus 4 and the
+        /// playing, the sound card's own delay, measured, plus 5 and the
         /// packet's length). Raised when playing if the card or the
         /// network needs more. At most 2000
         #[arg(long, value_parser = link_offset_ms)]

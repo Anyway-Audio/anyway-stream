@@ -19,10 +19,10 @@ under them and stay as written.
   overruns so is given up, and read as before when it is opened again. Every other input
   stays at 25 ms. Inputs sent at different delays are out of step by the difference.
 
-- **A stream timed by PTP plays 5 ms sooner.** `anyway receive --play` allows the network 4 ms
-  and the packet's length (`play_allowance_ms`: 5 ms for packets of 1 ms), not 10. Late audio
+- **A stream timed by PTP plays 4 ms sooner.** `anyway receive --play` allows the network 5 ms
+  and the packet's length (`play_allowance_ms`: 6 ms for packets of 1 ms), not 10. Late audio
   raises it, with one short gap, as before. Two legs and recordings keep what they had. A receiver
-  of an older version plays 5 ms later than one of this: update those that play together.
+  of an older version plays 4 ms later than one of this: update those that play together.
 
 ## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 
