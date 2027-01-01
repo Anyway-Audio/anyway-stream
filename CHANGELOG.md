@@ -15,13 +15,15 @@ under them and stay as written.
 
 - **Record a show: `anyway record DIR STREAM...`, or `--all`.** Every channel of
   every stream goes to disk as a WAV file of its own (24 bits, or 32-bit float
-  for a float stream, every value as it was sent; RF64 above 4 GB), or each stream to one with `--file-per-stream`. Streams on one PTP
-  clock line up to the sample; others by when their packets come, and that is
-  said. A gap is silence of the exact length, listed in `recording.txt` and
-  marked in the files, and so is a jump of the timestamps when a sender restarts.
-  In the library: `ReceiveOptions::keep_float_bits`. A crash costs the last second or two, a full or slow
-  disk stops nothing, nothing is overwritten. Exit status 3 when something is
-  missing. Not tried on a Raspberry Pi yet: [docs/recording.md](docs/recording.md).
+  for a float stream, every value as it was sent; RF64 above 4 GB), or each
+  stream to one with `--file-per-stream`. Streams on one PTP clock line up to
+  the sample; others by when their packets come, and that is said. A gap is
+  silence of the exact length, listed in `recording.txt` and marked in the
+  files, and so is a jump of the timestamps when a sender restarts. In the
+  library: `ReceiveOptions::keep_float_bits`. A crash costs the last second or
+  two, a full or slow disk stops nothing, nothing is overwritten. Exit status 3
+  when something is missing. Not tried on a Raspberry Pi yet:
+  [docs/recording.md](docs/recording.md).
 
 - **A USB sound card opened directly on Linux (an ALSA `hw:` device) can be sent 13 ms
   sooner**, by a program that asks: `Input::open_short` reads it in blocks of about 5 ms,
