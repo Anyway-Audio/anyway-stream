@@ -48,7 +48,7 @@ and how they are labelled:
   fetched with a browser is stopped by Gatekeeper until
   `xattr -d com.apple.quarantine anyway`. Intel Macs: build from source.
 - Windows: a `.zip` on the release page, **not supported yet** (see
-  [platforms.md](platforms.md)): it is built and tested on loopback only.
+  [platforms.md](platforms.md)): it has sent on a real network, and receives only with a firewall rule.
 - By hand instead of the script: download the archive and `SHA256SUMS`,
   check it with `grep ' anyway-<version>-<target>' SHA256SUMS | sha256sum -c`
   (macOS: `shasum -a 256 -c`), unpack it, and copy `anyway` onto your

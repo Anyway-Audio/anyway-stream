@@ -756,11 +756,12 @@ research behind the route is not in the repository.
   The real machine refused too, then, later the same day, sent to any
   group on loopback (its loopback join table then held some 265 groups
   left by earlier runs, and one in use by the system's SSDP service);
-  the test now takes either answer on Windows. The session tests hold a member. **Open:**
-  a real sender's groups are joined only by other machines. Loopback-only,
-  the rule changes nothing for it; unproven until a real Windows machine
-  sends on a real interface.
-- **Not done.** The command has never run on Windows on a real network. Arrival times are
+  the test now takes either answer on Windows. The session tests hold a member. On a
+  real interface a group nobody had joined was sent to without an error
+  (2027-01-01).
+- **Not done.** Receiving and PTP on a real network with
+  the current code: it sent there on 2027-01-01, but had no firewall rule to
+  receive ([platforms.md](platforms.md#windows)). Arrival times are
   read by the program (no `SIO_TIMESTAMPING`), no destination address
   for PTP and RTP (`IP_PKTINFO` is read for multicast DNS only, with
   `WSARecvMsg`), no hardware address or link kind (so, by the code, a

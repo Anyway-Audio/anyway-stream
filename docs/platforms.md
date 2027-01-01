@@ -11,7 +11,7 @@ Moved here from the README on 2026-12-19, unchanged but for links. What runs whe
 |---|---|---|---|
 | Linux | In beta 1. Run on real hardware on one machine, an x86-64 laptop with a USB network adapter, kernel 7.3, PipeWire 1.6: on Fedora 44 for the checks of 2026-12-12, on Fedora 45 from 2026-12-13 (the 8-hour receive included). CI: the container image `fedora:45` (pinned by digest), on x86-64. A Raspberry Pi 5 (Debian 13, aarch64, kernel 6.18) has received a hardware sender's stream for ten minutes and a Anyway Stream stream for five with nothing lost (receive only so far). | In beta 1, as the library. | The PipeWire card (`send --card`, `receive --card`, build feature `pipewire`): on its own track, first version, tried on that one machine. |
 | macOS | In beta 1. Run on real hardware on one Mac, on macOS 27.2.1 and 27.3, Apple silicon. Intel Macs never run. CI: GitHub's macOS runner. | In beta 1, as the library. | The Core Audio card (`anyway card`, plug-in in `macos-driver/`): on its own track, single-user Macs only for now. |
-| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Never run on a real network. | Planned, not yet supported. Sent and received a stream on loopback on that machine (2026-12-16); never run on a real network. | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
+| Windows | Planned, not yet supported (#25). The workspace's tests, the loopback PTP and multicast DNS tests included, pass on one real machine (Windows 11 Pro, x86-64, MSVC toolchain, 2026-12-16), on loopback only; CI runs the same. Sent on a real network (2027-01-01); receiving and PTP there only with beta.4, see [Windows](#windows). | Planned, not yet supported. Sent a stream exact for 10 minutes on a real network (2027-01-01); received there only with beta.4. | Planned. Stage 1 of the kernel driver (`windows-driver/`) builds with the EWDK and passed its first gate in a test-signed virtual machine (2026-12-17: loaded, 10 min render and capture, 20 install cycles, Driver Verifier on); not signed for release, no link to the engine yet. |
 
 Other Linux distributions: the code builds there in principle, but none has
 been tried. Windows is planned and not yet supported. Intel Macs have never
@@ -87,17 +87,31 @@ What exists today:
 
 What does not exist yet:
 
-- The command has not been run on Windows on a real network: no stream
-  has been sent, received or timed there except on loopback. On
-  loopback, Windows may refuse a send to a multicast group that no
-  socket of the machine has joined: the send fails with
-  `WSAENETUNREACH` (10051), which Anyway Stream reads as a gone interface.
-  CI's runner and the real machine above showed this; later the same
-  machine sent to any group on loopback. The tests join the group first.
-  A real sender on a real interface sends to groups that only other
-  machines have joined. If the refusal happens only on loopback, it
-  changes nothing for that sender. That is not proven until a real
-  Windows machine sends on a real network. Arrival times are read by
-  the program, not stamped by the system.
+- Receiving and following PTP on a real network with the current code.
+  Windows' firewall drops what arrives for a program without an inbound
+  rule, and the machine had none for this build: see "On a real network"
+  below. Arrival times are read by the program, not stamped by the system.
 - No sound card. An ASIO driver (for programs that use ASIO), then a
   kernel driver (a card every program sees), are planned and not started.
+
+On a real network (2027-01-01, Windows 11 Pro, x86-64, a Realtek 1 Gb/s
+port, a Linux laptop on the same switched network; 48 kHz, L24, 2 channels,
+1 ms packets, each sender on its own clock):
+
+- **Sending, the code after 0.1.0-beta.18:** twice 10 minutes, 600,000
+  packets each, none lost, repeated or out of order, and every one of the
+  57,600,000 samples as it was made. At the receiver half the packets came
+  within 0.41 ms of the earliest, 99.9 % within 1.34 ms, the latest 2.3 ms
+  after it. The sender's own figure: 0.35 ms late typically, 2.1 ms at worst.
+  Its processor time: 3 to 4 % of one processor. A group that no machine had
+  joined was sent to without an error.
+- **Receiving, 0.1.0-beta.4 only,** which had a firewall rule from an earlier
+  bench: 10 minutes while the same machine sent, 599,995 packets, none lost
+  or late, every recorded sample right. Packets were read up to 32 ms late.
+  Another 10 minutes were cut by the laptop going to sleep; up to there
+  nothing was lost.
+- **Following PTP, 0.1.0-beta.4 only:** locked for the whole 31 minutes to a
+  leader with a GNSS receiver; jitter 108 µs in the median, 262 µs at most;
+  measured delay 178 to 464 µs (stamps by the program).
+- The current build without a rule hears no PTP and no audio, and
+  `anyway doctor` names the firewall and the command that opens it.
