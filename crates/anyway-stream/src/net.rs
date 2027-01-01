@@ -1800,7 +1800,9 @@ fn dns_server_in(resolv_conf: &str) -> Option<Ipv4Addr> {
 /// it hears that group only; without it the socket hears what is sent to
 /// this computer on the port too, and can also be used to send. On
 /// Windows, which cannot bind a group address, it is bound to 0.0.0.0, or
-/// to 127.0.0.1 when `interface` is loopback.
+/// to 127.0.0.1 when `interface` is loopback. On an Apple
+/// system a port below 1024 is bound by 0.0.0.0 too: only so may an
+/// ordinary user bind it.
 pub fn open_receiver(
     destination: Ipv4Addr,
     port: u16,
@@ -1860,7 +1862,10 @@ pub fn open_receiver_from(
         // Before the bind: from then on packets are queued.
         set_multicast_all(&socket, false);
     }
-    let bind_to = if destination.is_multicast() && bind_group && cfg!(unix) {
+    // A Mac lets an ordinary user bind a port below 1024 (PTP's) by any
+    // address only.
+    let apple_low = cfg!(target_vendor = "apple") && port < 1024;
+    let bind_to = if destination.is_multicast() && bind_group && cfg!(unix) && !apple_low {
         destination
     } else if cfg!(windows) && interface.is_loopback() {
         // Windows cannot bind a group address. On loopback, the
@@ -3404,6 +3409,16 @@ mod tai_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A Mac lets an ordinary user bind a port below 1024 by any address
+    /// only: a receiver asked to bind its group there still opens
+    /// (PTP's 319 and 320; 398 here, which nothing else holds).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_opens_a_group_receiver_on_a_port_below_1024() {
+        let group = std::net::Ipv4Addr::new(239, 255, 77, 7);
+        super::open_receiver(group, 398, std::net::Ipv4Addr::LOCALHOST, true).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_system_drops_what_is_not_from_the_sources_given() {

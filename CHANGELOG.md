@@ -24,6 +24,12 @@ under them and stay as written.
   raises it, with one short gap, as before. Two legs and recordings keep what they had. A receiver
   of an older version plays 4 ms later than one of this: update those that play together.
 
+- **`anyway doctor` on a Mac listens to PTP.** It said the system refused ports
+  319 and 320, and named `setcap`, a Linux step, though the ports were usable:
+  it bound the PTP group's address, which a Mac refuses an ordinary user below
+  port 1024. `net::open_receiver` binds any address there. `setcap` is named on
+  Linux only.
+
 ## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

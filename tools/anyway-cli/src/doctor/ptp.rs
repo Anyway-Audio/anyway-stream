@@ -321,7 +321,11 @@ pub(crate) fn checks(
                     format!(
                         "could not listen to PTP: the system refused ports 319 and 320 ({error})"
                     ),
-                    Some("see the `permissions` check (setcap)".to_string()),
+                    Some(if cfg!(target_os = "linux") {
+                        "see the `permissions` check (setcap)".to_string()
+                    } else {
+                        "see the `permissions` check".to_string()
+                    }),
                 ),
                 NotHeard::Held(error) => (
                     format!(
