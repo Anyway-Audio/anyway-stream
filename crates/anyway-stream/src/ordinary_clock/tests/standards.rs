@@ -727,52 +727,108 @@ fn an_st_2059_2_follower_locks_by_peer_delay_at_the_sync_interval() {
     }
 }
 
-/// 9.2: a port whose link was gone listens again before it may serve, as
-/// another clock may lead the network it comes back to.
-#[test]
-fn a_clock_whose_link_came_back_listens_before_it_serves_again() {
+fn announces_or_syncs(sent: &[Transmit]) -> bool {
+    sent.iter().any(|t| {
+        matches!(
+            ptp::parse(&t.bytes).unwrap().1,
+            ptp::Message::Announce { .. } | ptp::Message::Sync { .. }
+        )
+    })
+}
+
+/// A clock alone that has served for 5 s, its link back just now.
+fn came_back() -> (OrdinaryClock, i64) {
     let mut clock = started(config(5, true, 100), 1_000);
     let leads = polled(&mut clock, 0, 20 * S).expect("alone, it serves");
-    let generation = clock.status().generation;
     let back = leads + 5 * S;
     assert!(polled(&mut clock, leads, back).is_some());
     clock.link_came_back(back);
-    assert_eq!(clock.status().role, Role::Listening);
-    assert!(clock.poll(back + 10_000_000).is_empty(), "nothing is sent");
-    let again = polled(&mut clock, back, back + 20 * S).expect("still alone");
-    assert!(again - back >= 2 * S, "after {} ns", again - back);
-    assert_eq!(
-        clock.status().generation,
-        generation,
-        "its time did not step"
-    );
+    (clock, back)
 }
 
-/// 9.2: the better clock heard while it listens is followed, and nothing of
-/// this one's was sent to its network.
+/// 9.2: a port whose link was gone listens before it sends again, as another
+/// clock may lead the network it comes back to; this computer keeps its time.
 #[test]
-fn a_clock_whose_link_came_back_to_a_better_leader_follows_it_unheard() {
-    let mut clock = started(config(5, true, 100), 1_000);
-    let leads = polled(&mut clock, 0, 20 * S).expect("alone, it serves");
-    clock.link_came_back(leads);
+fn a_lone_leader_whose_link_came_back_is_silent_and_its_time_is_given_throughout() {
+    let (mut clock, back) = came_back();
+    let (generation, time) = (clock.status().generation, clock.clock().unwrap());
+    let mut first_sent = None;
+    for step in 0..1_500i64 {
+        let now = back + step * 10_000_000;
+        let sent = clock.poll(now);
+        assert_eq!(clock.clock(), Some(time), "at {step}");
+        assert!(clock.status().locked());
+        if announces_or_syncs(&sent) {
+            first_sent.get_or_insert(now);
+        }
+        if first_sent.is_none() {
+            assert!(clock.status().listening_after_link, "at {step}");
+            assert!(sent.is_empty(), "at {step}");
+            let asked = clock.handle_message(&delay_req(7, step as u16), now);
+            assert!(asked.is_empty(), "a Delay_Req is answered at {step}");
+        }
+    }
+    let silent = first_sent.expect("still alone, it sends again") - back;
+    assert!(silent >= 2 * S, "after {silent} ns");
+    let status = clock.status();
+    assert!(!status.listening_after_link);
+    assert_eq!((status.role, status.generation), (Role::Leader, generation));
+}
+
+/// Two quiet seconds, then another clock's Announces, once a second.
+fn hears(clock: &mut OrdinaryClock, back: i64, priority1: u8) -> Vec<Transmit> {
     let mut sent = Vec::new();
-    // Two quiet seconds, then the other's Announces, once a second.
-    for step in 0..800i64 {
-        let now = leads + step * 10_000_000;
+    for step in 0..500i64 {
+        let now = back + step * 10_000_000;
         if step >= 200 && step % 100 == 0 {
             let sequence = (step / 100) as u16;
-            clock.handle_message(&foreign_announce(1, 10, sequence), now);
+            clock.handle_message(&foreign_announce(1, priority1, sequence), now);
         }
         sent.extend(clock.poll(now));
     }
-    assert!(
-        sent.iter().all(|t| !matches!(
-            ptp::parse(&t.bytes).unwrap().1,
-            ptp::Message::Announce { .. } | ptp::Message::Sync { .. }
-        )),
-        "it announces itself"
-    );
-    assert_eq!(clock.status().role, Role::Follower);
+    sent
+}
+
+/// The better clock heard while it listens is followed, and nothing of this
+/// one's was sent to its network. So is a worse one that already serves
+/// there (to take the role back from it without a step).
+#[test]
+fn a_clock_whose_link_came_back_follows_the_leader_it_hears_unheard() {
+    for priority1 in [10, 200] {
+        let (mut clock, back) = came_back();
+        let sent = hears(&mut clock, back, priority1);
+        assert!(!announces_or_syncs(&sent), "priority1 {priority1}");
+        let status = clock.status();
+        assert_eq!(status.role, Role::Follower, "priority1 {priority1}");
+        assert!(!status.listening_after_link);
+    }
+}
+
+/// A link that comes back every 2 s keeps this clock silent on it, and never
+/// takes the time from this computer.
+#[test]
+fn a_link_that_flaps_does_not_take_the_time_away() {
+    let (mut clock, back) = came_back();
+    let time = clock.clock().unwrap();
+    for step in 0..3_000i64 {
+        let now = back + step * 10_000_000;
+        if step % 200 == 0 {
+            clock.link_came_back(now);
+        }
+        assert!(clock.poll(now).is_empty(), "at {step}");
+        assert_eq!(clock.clock(), Some(time), "at {step}");
+    }
+}
+
+/// The local clock stood still in a sleep: no time until it has listened,
+/// whatever the link did just before.
+#[test]
+fn a_sleep_after_a_link_came_back_is_a_sleep() {
+    let (mut clock, back) = came_back();
+    clock.resumed(back + S, 30 * S);
+    let status = clock.status();
+    assert_eq!(status.role, Role::Listening);
+    assert!(!status.listening_after_link && clock.clock().is_none());
 }
 
 /// A clock that follows keeps its leader: there is nothing it could say to
@@ -786,4 +842,5 @@ fn a_follower_whose_link_came_back_keeps_its_leader() {
     assert_eq!(clock.status().role, Role::Follower);
     clock.link_came_back(4 * S);
     assert_eq!(clock.status().role, Role::Follower);
+    assert!(!clock.status().listening_after_link);
 }
