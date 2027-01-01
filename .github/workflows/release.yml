@@ -17,6 +17,7 @@
 # By hand (workflow_dispatch), on any branch, and on a pull request that
 # changes this file, install.sh or third-party-notices.py, it is a dry run:
 # the same builds and SHA256SUMS, kept as the run's artifacts, and no release.
+# Only a run by hand on main signs the Mac command; elsewhere nothing is signed.
 #
 # The token: no job has more than `contents: read` (each job says what it
 # has), but the `release` job, on a tag push only: it writes this
@@ -24,9 +25,16 @@
 # provenance attestation of every release file and of SHA256SUMS (GitHub
 # artifact attestations: `id-token` and `attestations`), from the very files
 # it then uploads. docs/verifying-downloads.md says how a download is checked
-# against it, and what is still trusted. No secrets are used: nothing here is
-# signed with a key of ours (if macOS signing comes, it goes into a job of its
-# own under an environment, as in Anyway Route's release.yml).
+# against it, and what is still trusted.
+#
+# The only secrets read are the macOS signing ones
+# (docs/packaging/macos-signing.md), by the job "mac-sign" alone, under the
+# environment `signing`, on a tag push or a run by hand on main; on anything
+# else it does not run, and the job "mac-unsigned" stands in for it. That job
+# checks out nothing and runs nothing from the repository or from a build: it is
+# handed the archive and runs Apple's tools on what is in it. With a secret
+# missing it fails, and nothing is released (but in a fork that sets the
+# variable MACOS_UNSIGNED_RELEASE: then the Mac command is not signed).
 #
 # What a release is built with is pinned: the Rust toolchain (RUST_TOOLCHAIN
 # below), the runners by image version, the actions by commit. Each archive's
@@ -39,6 +47,13 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      mac_sign_runner:
+        description: "The Mac that signs: GitHub's Intel one, or its Apple silicon one when no Intel Mac starts"
+        required: true
+        type: choice
+        options: ["macos-26-intel", "macos-26"]
+        default: "macos-26-intel"
   # A pull request that changes the release machinery runs the same dry
   # run, so it is tried before it is merged (workflow_dispatch works only
   # once the file is on the default branch).
@@ -73,6 +88,8 @@ env:
   # tests go to MAC_TEST_RUNNER_FOR_INTEL_BUILD instead: an Apple silicon Mac that is not
   # GitHub's, thrown away after the job. It builds nothing that is released and reads no
   # secret.
+  # The Mac that signs (the job "mac-sign") is not named here: it is GitHub's Intel one, or in
+  # a run by hand the one the input `mac_sign_runner` picks.
   MAC_BUILD_RUNNER: macos-26-intel
   MAC_TEST_RUNNER: macos-latest
   MAC_TEST_RUNNER_FOR_INTEL_BUILD: ${{ vars.RUNNERS == 'github' && 'macos-26' || 'warp-macos-26-arm64-6x' }}
@@ -221,31 +238,6 @@ jobs:
           fi
           "$bin" --help >/dev/null
 
-      # TODO(G2, macOS Developer ID signing and notarization): not done yet,
-      # so the Mac binary is unsigned beyond the linker's ad-hoc signature,
-      # and a copy downloaded by a browser is quarantined by Gatekeeper
-      # (README, "Install"). Where the keys live is the owner's ruling
-      # (beta plan G2; recommendation: the Mac's keychain, signing by hand).
-      # If it is done here instead, it is not a step of this job, which runs
-      # cargo and every dependency's build script: it is a job of its own,
-      # under an environment `signing` (main and v* tags only, a required
-      # reviewer), that is handed the built file and runs only Apple's tools
-      # on it, as the job "mac-sign" of Anyway Route's release.yml. There,
-      # with the certificate (.p12) and an App Store Connect API key as that
-      # environment's secrets, imported into a temporary keychain:
-      #   codesign --force --options runtime --timestamp \
-      #     --sign "Developer ID Application: <name> (<team id>)" "$bin"
-      #   ditto -c -k --keepParent "$bin" anyway-notarize.zip
-      #   xcrun notarytool submit anyway-notarize.zip --key ... --key-id ... \
-      #     --issuer ... --wait
-      # A bare executable cannot be stapled (stapler takes apps, pkgs and
-      # disk images), so Gatekeeper looks the ticket up online; the signed
-      # pkg of G2 can be stapled. Signing must come after the build and
-      # before packing, so the archive's checksum is of the signed file.
-      - name: macOS signing (not yet; track G2)
-        if: runner.os == 'macOS'
-        run: echo "::notice::the macOS binary is not Developer ID signed or notarized yet (track G2)"
-
       - name: Third-party licence notices
         run: |
           set -euo pipefail
@@ -272,15 +264,238 @@ jobs:
           echo "file=$name.$ARCHIVE" >>"$GITHUB_OUTPUT"
           if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$name.$ARCHIVE"); else sum=$(shasum -a 256 "$name.$ARCHIVE"); fi
           echo "sha256_${TARGET//-/_}=${sum%% *}" >>"$GITHUB_OUTPUT"
+      # The Mac archive goes to the job "mac-sign" (or "mac-unsigned"), which makes the release's
+      # own from it: its name here does not begin with anyway-, so it is no release file.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: anyway-${{ matrix.target }}
+          name: ${{ runner.os == 'macOS' && 'mac-kit' || 'anyway' }}-${{ matrix.target }}
           path: dist/${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+
+  # The Mac command signed, notarized, and packed again (docs/packaging/macos-signing.md),
+  # as in Anyway Route's release.yml. The only job that reads the signing secrets, and it is
+  # kept apart from everything that runs code: it checks out nothing, builds nothing,
+  # downloads no tool and runs nothing from the archive; it runs Apple's own programs
+  # (codesign, notarytool, ditto, security) and tar on what the build job handed it. So no
+  # build script, dependency or repository script is ever on the runner that holds the keys.
+  #
+  # It runs only on a tag push or a run by hand on main, and always under the environment
+  # `signing`, named here outright: the secrets belong there (limited there to main and v*
+  # tags, with a required reviewer: a person approves each signing). Otherwise the job
+  # "mac-unsigned" below hands the same archive on, with no environment and no secret. With a
+  # secret missing this job fails, saying which, so nothing is released (a fork with no
+  # Developer ID sets the repository variable MACOS_UNSIGNED_RELEASE to `true`, and it then
+  # packs unsigned).
+  #
+  # The Mac is GitHub's Intel one, but where a run by hand picks the other: `runs-on` names one
+  # of the two labels written in the line, both GitHub's own machines, so no value of the
+  # input can send the keys to another. The processor does not matter here; that the signed
+  # command runs on Apple silicon is shown by the job "install.sh on ...", which a release
+  # waits for.
+  #
+  # One of the two is always skipped, so every job after them says for itself when it runs
+  # (`!cancelled() && !failure()`). Their two `if`s are the signing gate: mac-unsigned's must
+  # stay the exact opposite of mac-sign's, so that one of them always runs and never both.
+  mac-sign:
+    name: macOS signing
+    needs: [version, build]
+    if: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+    # One of the two labels written here, whatever the input holds; the Intel Mac without one.
+    runs-on: ${{ inputs.mac_sign_runner == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
+    timeout-minutes: 60
+    environment: signing
+    permissions: {}
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      signed: ${{ steps.mac-sign.outputs.app != '' }}
+    env:
+      NAME: anyway-${{ needs.version.outputs.version }}-aarch64-apple-darwin
+      KIT_SHA256: ${{ needs.build.outputs.sha256_aarch64_apple_darwin }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-kit-aarch64-apple-darwin
+          path: kit-in
+      - name: Unpack the archive (files only; nothing from it is run in this job)
+        run: |
+          set -euo pipefail
+          [ "${#KIT_SHA256}" = 64 ] || { echo "::error::the build job gave no SHA-256"; exit 1; }
+          echo "$KIT_SHA256  kit-in/$NAME.tar.gz" | shasum -a 256 -c
+          mkdir kit
+          tar -xzf "kit-in/$NAME.tar.gz" -C kit
+          test -f "kit/$NAME/anyway"
+      - name: macOS signing keychain
+        id: mac-sign
+        # Whether the secrets are there is decided here, in the shell, by their lengths (never
+        # their values). With any missing the job fails, naming them: a release never goes out
+        # with unsigned Mac files because a secret was lost or misplaced. A fork that has no
+        # Developer ID sets the repository variable MACOS_UNSIGNED_RELEASE to `true` (Settings,
+        # Secrets and variables, Actions, Variables): then it ends with a notice, the signing
+        # steps after it skip (they need its outputs), and the Mac files are packed unsigned.
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATES_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          # Apple's Developer ID intermediate (Developer ID Certification Authority, G2, to
+          # 2031-09-17), by the SHA-256 of the file, which is the certificate's fingerprint on
+          # https://www.apple.com/certificateauthority/.
+          DEVELOPER_ID_G2_SHA256: f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
+          UNSIGNED_ALLOWED: ${{ vars.MACOS_UNSIGNED_RELEASE }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$P12" ] || missing="$missing MACOS_CERTIFICATES_P12"
+          [ -n "$P12_PASSWORD" ] || missing="$missing MACOS_CERTIFICATES_PASSWORD"
+          [ -n "$API_KEY_P8" ] || missing="$missing APPLE_API_KEY_P8"
+          [ -n "$API_KEY_ID" ] || missing="$missing APPLE_API_KEY_ID"
+          [ -n "$API_ISSUER_ID" ] || missing="$missing APPLE_API_ISSUER_ID"
+          if [ -n "$missing" ]; then
+            if [ "$UNSIGNED_ALLOWED" = true ]; then
+              echo "::notice::macOS signing skipped (the variable MACOS_UNSIGNED_RELEASE is true): empty or not set:$missing"
+              exit 0
+            fi
+            echo "::error::macOS signing: empty or not set in the environment 'signing':$missing. Nothing is signed or released (docs/packaging/macos-signing.md). A fork with no Developer ID: set the repository variable MACOS_UNSIGNED_RELEASE to true."
+            exit 1
+          fi
+          # The intermediate first, before any key is on the runner: in case the .p12 does not
+          # carry it (without it the identities are not valid and find-identity -v lists none).
+          # Refused unless it is the certificate pinned above.
+          curl --proto '=https' --proto-redir '=https' -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          echo "$DEVELOPER_ID_G2_SHA256  $RUNNER_TEMP/DeveloperIDG2CA.cer" | shasum -a 256 -c
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_password=$(openssl rand -hex 24)
+          printf '%s' "$P12" | base64 --decode >"$RUNNER_TEMP/certs.p12"
+          security create-keychain -p "$kc_password" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_password" "$kc"
+          security import "$RUNNER_TEMP/certs.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certs.p12"
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc" || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_password" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          app=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -n 1)
+          [ -n "$app" ] || { echo "::error::the .p12 has no Developer ID Application identity"; exit 1; }
+          echo "app=$app" >>"$GITHUB_OUTPUT"
+          echo "keychain=$kc" >>"$GITHUB_OUTPUT"
+      - name: macOS signing of the command
+        if: steps.mac-sign.outputs.app != ''
+        env:
+          IDENTITY: ${{ steps.mac-sign.outputs.app }}
+        run: |
+          set -euo pipefail
+          bin="kit/$NAME/anyway"
+          # Under the hardened runtime Core Audio input is refused without audio-input, and
+          # `anyway send --input` reads a sound card.
+          cat >"$RUNNER_TEMP/entitlements.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.device.audio-input</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$RUNNER_TEMP/entitlements.plist"
+          codesign --force --options runtime --timestamp --identifier audio.anyway.stream \
+            --entitlements "$RUNNER_TEMP/entitlements.plist" --sign "$IDENTITY" "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
+          codesign -dv "$bin" 2>&1 | grep -E 'Identifier|TeamIdentifier|flags'
+      # notarytool takes an archive, a package or a disk image, so the command goes up in a zip
+      # made for that alone. A bare executable cannot be stapled: macOS asks Apple for its
+      # ticket, which is what the last check does.
+      - name: macOS notarization
+        if: steps.mac-sign.outputs.app != ''
+        env:
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          mkdir notarize
+          cp -p "kit/$NAME/anyway" notarize/
+          ditto -c -k --keepParent notarize "$RUNNER_TEMP/notarize.zip"
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$API_KEY_P8" >"$key"
+          result=$(xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --key "$key" --key-id "$API_KEY_ID" --issuer "$API_ISSUER_ID" --wait --output-format json) || true
+          echo "$result"
+          status=$(printf '%s' "$result" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("status", "none"))' 2>/dev/null || echo none)
+          if [ "$status" != Accepted ]; then
+            id=$(printf '%s' "$result" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)
+            [ -n "$id" ] && xcrun notarytool log "$id" --key "$key" --key-id "$API_KEY_ID" --issuer "$API_ISSUER_ID" || true
+            rm -f "$key"
+            echo "::error::notarization: $status"; exit 1
+          fi
+          rm -f "$key"
+          bin="kit/$NAME/anyway"
+          online=no
+          for _ in 1 2 3 4 5 6; do
+            if codesign --verify --strict --verbose=2 -R='notarized' --check-notarization "$bin"; then online=yes; break; fi
+            sleep 20
+          done
+          [ "$online" = yes ] || { echo "::error::$bin: accepted by notarytool, but macOS finds no notarization for it"; exit 1; }
+      - name: Pack
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # COPYFILE_DISABLE: no macOS ._ files in the archive.
+          COPYFILE_DISABLE=1 tar -czf "out/$NAME.tar.gz" -C kit "$NAME"
+          ls -l out
+          sum=$(shasum -a 256 "out/$NAME.tar.gz")
+          echo "sha256=${sum%% *}" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anyway-aarch64-apple-darwin
+          path: out/${{ env.NAME }}.tar.gz
+          if-no-files-found: error
+      - name: Remove the signing keychain
+        if: always() && steps.mac-sign.outputs.keychain != ''
+        env:
+          KC: ${{ steps.mac-sign.outputs.keychain }}
+        run: security delete-keychain "$KC" || true
+
+  # The unsigned twin of "mac-sign", for every run that job is not for: the build job's archive
+  # as it is, under the name of a release file. No environment, no secret, nothing checked out,
+  # and no Mac needed.
+  mac-unsigned:
+    name: macOS archive, unsigned
+    needs: [version, build]
+    if: ${{ !((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      sha256: ${{ steps.same.outputs.sha256 }}
+    env:
+      NAME: anyway-${{ needs.version.outputs.version }}-aarch64-apple-darwin
+      KIT_SHA256: ${{ needs.build.outputs.sha256_aarch64_apple_darwin }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-kit-aarch64-apple-darwin
+          path: kit-in
+      - name: It is the archive the build job made
+        id: same
+        run: |
+          set -euo pipefail
+          [ "${#KIT_SHA256}" = 64 ] || { echo "::error::the build job gave no SHA-256"; exit 1; }
+          echo "$KIT_SHA256  kit-in/$NAME.tar.gz" | sha256sum -c
+          echo "sha256=$KIT_SHA256" >>"$GITHUB_OUTPUT"
+          echo "::notice::the macOS command is not signed in this run: only a tag or a run by hand on main signs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anyway-aarch64-apple-darwin
+          path: kit-in/${{ env.NAME }}.tar.gz
           if-no-files-found: error
 
   checksums:
     name: SHA256SUMS
-    needs: [version, build]
+    needs: [version, build, mac-sign, mac-unsigned]
+    # One of mac-sign and mac-unsigned ran, and nothing failed.
+    if: ${{ !cancelled() && !failure() && (needs.mac-sign.result == 'success' || needs.mac-unsigned.result == 'success') }}
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -295,10 +510,10 @@ jobs:
         id: sums
         env:
           VERSION: ${{ needs.version.outputs.version }}
-          # What each build job said its archive's SHA-256 is.
+          # What each build job said its archive's SHA-256 is (the Mac's: the job that signed it, or its twin).
           SUM_x86_64_unknown_linux_gnu: ${{ needs.build.outputs.sha256_x86_64_unknown_linux_gnu }}
           SUM_aarch64_unknown_linux_gnu: ${{ needs.build.outputs.sha256_aarch64_unknown_linux_gnu }}
-          SUM_aarch64_apple_darwin: ${{ needs.build.outputs.sha256_aarch64_apple_darwin }}
+          SUM_aarch64_apple_darwin: ${{ needs.mac-sign.outputs.sha256 || needs.mac-unsigned.outputs.sha256 }}
           SUM_x86_64_pc_windows_msvc: ${{ needs.build.outputs.sha256_x86_64_pc_windows_msvc }}
         run: |
           set -euo pipefail
@@ -335,6 +550,9 @@ jobs:
   install-script:
     name: install.sh on ${{ matrix.os }}
     needs: [version, checksums]
+    # Said outright, here and in the job "release": a job is else skipped when one further up
+    # was, and one of mac-sign and mac-unsigned always is.
+    if: ${{ !cancelled() && !failure() && needs.checksums.result == 'success' }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read # the checkout
@@ -384,8 +602,8 @@ jobs:
 
   release:
     name: GitHub release
-    needs: [version, checksums, install-script]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, mac-sign, checksums, install-script]
+    if: ${{ !cancelled() && !failure() && needs.checksums.result == 'success' && needs.install-script.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the release and upload its files
@@ -430,6 +648,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.version.outputs.version }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
+          MAC_SIGNED: ${{ needs.mac-sign.outputs.signed }}
         run: |
           set -euo pipefail
           cd dist
@@ -441,13 +660,15 @@ jobs:
             gh release upload "$TAG" "${files[@]}"
           else
             notes=$(mktemp)
+            mac_signed="The macOS command is not signed with a Developer ID or notarized."
+            [ "$MAC_SIGNED" = true ] && mac_signed="The macOS command is signed with a Developer ID and notarized by Apple."
             cat >"$notes" <<EOF
           Anyway Stream $VERSION. What changed: [CHANGELOG.md](https://github.com/$GH_REPO/blob/$TAG/CHANGELOG.md). The hardware checks run and not run are added to this note by the maintainer (docs/RELEASING.md).
 
           The \`anyway\` command, prebuilt:
 
           - Linux x86-64 and arm64 (glibc 2.35 or later), macOS on Apple silicon: \`scripts/install.sh\` downloads, checks and installs it (README, "Install").
-          - The macOS binary is not signed with a Developer ID or notarized yet.
+          - $mac_signed
           - Windows x86-64: built and tested on loopback only, **not supported yet**.
 
           Check a download against SHA256SUMS: \`grep ' anyway-$VERSION-<target>' SHA256SUMS | sha256sum -c\` (macOS: \`shasum -a 256 -c\` in place of \`sha256sum -c\`). That shows the download is whole, not where it came from. Check that this repository's release workflow built it, at this tag (GitHub CLI): \`gh attestation verify <file> --repo $GH_REPO --signer-workflow $GH_REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG --deny-self-hosted-runners\` ([what that proves](https://github.com/$GH_REPO/blob/$TAG/docs/verifying-downloads.md)).

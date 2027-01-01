@@ -55,6 +55,10 @@ under them and stay as written.
   raises it, with one short gap, as before. Two legs and recordings keep what they had. A receiver
   of an older version plays 4 ms later than one of this: update those that play together.
 
+- **The macOS command is signed with a Developer ID and notarized by Apple**, so a copy
+  downloaded with a browser runs too. A release without the signing secrets fails
+  ([docs/packaging/macos-signing.md](docs/packaging/macos-signing.md)).
+
 - **`anyway doctor` on a Mac listens to PTP.** It said the system refused ports
   319 and 320, and named `setcap`, a Linux step, though the ports were usable:
   it bound the PTP group's address, which a Mac refuses an ordinary user below

@@ -41,8 +41,10 @@ and how they are labelled:
   Ubuntu 22.04, where they are built, has PipeWire 0.3.48, older than the card
   needs. Their `--card` says so and ends. (Anyway Route's Linux packages do
   have a PipeWire card.)
-- macOS: not signed with a Developer ID or notarized yet. Installed by the
-  script it runs as it is (curl does not mark it as downloaded); a copy
+- macOS: signed with a Developer ID and notarized from the first release after
+  0.1.0-beta.18; macOS asks Apple for the notarization the first time it runs.
+  Up to that one it is not signed: installed by the script it runs as it is
+  (curl does not mark it as downloaded), and a copy
   fetched with a browser is stopped by Gatekeeper until
   `xattr -d com.apple.quarantine anyway`. Intel Macs: build from source.
 - Windows: a `.zip` on the release page, **not supported yet** (see
