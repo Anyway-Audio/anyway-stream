@@ -2687,6 +2687,7 @@ impl PtpService {
                                     rejoins.fetch_add(1, Ordering::Relaxed);
                                     // It may be back under another index.
                                     clock.link_backs.fetch_add(1, Ordering::Relaxed);
+                                    clock.with(|clock| clock.link_came_back(local_now_ns()));
                                     reset_due = true;
                                     retry.reset();
                                 }
