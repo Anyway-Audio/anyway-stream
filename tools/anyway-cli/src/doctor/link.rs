@@ -107,7 +107,8 @@ fn media_speed(word: &str) -> Option<u64> {
 
 /// The PowerShell asked on Windows: one `key=value` line each.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn windows_script(address: Ipv4Addr) -> String {
+pub(crate) fn windows_script(address: Ipv4Addr, program: &str) -> String {
+    let program = program.replace('\'', "''");
     format!(
         "$ErrorActionPreference='SilentlyContinue'; \
          $a = Get-NetIPAddress -IPAddress '{address}' | Select-Object -First 1; \
@@ -118,7 +119,14 @@ pub(crate) fn windows_script(address: Ipv4Addr) -> String {
          Get-NetAdapterAdvancedProperty -Name $n.Name | Where-Object {{ $_.DisplayName -match 'Energy|EEE|Green' }} | \
          ForEach-Object {{ 'eee=' + $_.DisplayName + '|' + $_.DisplayValue }}; \
          'category=' + (Get-NetConnectionProfile -InterfaceIndex $a.InterfaceIndex).NetworkCategory }}; \
-         Get-NetFirewallProfile | ForEach-Object {{ 'firewall=' + $_.Name + '|' + $_.Enabled + '|' + $_.DefaultInboundAction }}"
+         $f = New-Object -ComObject HNetCfg.FwPolicy2; \
+         foreach ($b in 1,2,4) {{ 'firewall=' + $b + '|' + $f.FirewallEnabled($b) + '|' + \
+         $f.DefaultInboundAction($b) + '|' + $f.BlockAllInboundTraffic($b) }}; \
+         foreach ($r in $f.Rules) {{ if ($r.Enabled -and $r.Direction -eq 1 -and \
+         ($r.Protocol -eq 17 -or $r.Protocol -eq 256) -and -not $r.serviceName -and \
+         (($r.ApplicationName -and [Environment]::ExpandEnvironmentVariables($r.ApplicationName) -ieq '{program}') \
+         -or (-not $r.ApplicationName -and $r.LocalPorts -and $r.LocalPorts -ne '*'))) {{ \
+         'rule=' + $r.Action + '|' + $r.Profiles + '|' + $r.LocalPorts + '|' + $r.RemoteAddresses + '|' + $r.Name }} }}"
     )
 }
 
@@ -164,20 +172,90 @@ pub(crate) fn windows_facts(output: &str) -> Facts {
     facts
 }
 
-/// The Windows firewall's profiles, from what [`windows_script`]
-/// printed: (name, enabled, default inbound action).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn windows_firewall(output: &str) -> Vec<(String, bool, String)> {
-    output
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("firewall="))
-        .filter_map(|v| {
-            let mut parts = v.split('|');
-            let name = parts.next()?.to_string();
-            let enabled = parts.next()?.eq_ignore_ascii_case("true");
-            let inbound = parts.next().unwrap_or("").to_string();
-            Some((name, enabled, inbound))
+/// One kind of network's firewall settings on Windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsProfile {
+    /// Its bit in a rule's profiles: 1 Domain, 2 Private, 4 Public.
+    pub(crate) bit: u32,
+    pub(crate) on: bool,
+    /// What arrives is dropped unless a rule lets it in (as delivered).
+    pub(crate) drops: bool,
+    /// Everything is dropped, whatever the rules say.
+    pub(crate) drops_all: bool,
+}
+
+impl WindowsProfile {
+    /// Its name, as PowerShell writes it.
+    pub(crate) fn name(&self) -> &'static str {
+        match self.bit {
+            1 => "Domain",
+            2 => "Private",
+            _ => "Public",
+        }
+    }
+}
+
+/// An inbound rule of the Windows firewall for UDP that is switched on and
+/// is this program's, or any program's for certain ports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsRule {
+    pub(crate) allows: bool,
+    pub(crate) profiles: u32,
+    /// `*`, or ports and ranges with commas between.
+    pub(crate) ports: String,
+    /// `*`, or the only addresses it is for.
+    pub(crate) from: String,
+    pub(crate) name: String,
+}
+
+impl WindowsRule {
+    /// Whether it is for what arrives on `port`.
+    pub(crate) fn is_for(&self, port: u16) -> bool {
+        self.ports.split(',').map(str::trim).any(|entry| {
+            let (low, high) = entry.split_once('-').unwrap_or((entry, entry));
+            matches!(entry, "*" | "")
+                || matches!((low.parse(), high.parse()), (Ok(l), Ok(h)) if (l..=h).contains(&port))
         })
+    }
+}
+
+/// The Windows firewall's settings, from what [`windows_script`] printed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_firewall(output: &str) -> Vec<WindowsProfile> {
+    let read = |value: &str| {
+        let mut parts = value.split('|');
+        let bit = parts.next()?.parse().ok()?;
+        let on = parts.next()?.eq_ignore_ascii_case("true");
+        Some(WindowsProfile {
+            bit,
+            on,
+            drops: parts.next()? != "1",
+            drops_all: parts.next()?.eq_ignore_ascii_case("true"),
+        })
+    };
+    let lines = output.lines();
+    lines
+        .filter_map(|l| read(l.trim().strip_prefix("firewall=")?))
+        .collect()
+}
+
+/// The Windows firewall's rules that matter here, from what
+/// [`windows_script`] printed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_rules(output: &str) -> Vec<WindowsRule> {
+    let read = |value: &str| {
+        let mut parts = value.splitn(5, '|');
+        Some(WindowsRule {
+            allows: parts.next()? == "1",
+            profiles: parts.next()?.parse().ok()?,
+            ports: parts.next()?.to_string(),
+            from: parts.next()?.to_string(),
+            name: parts.next()?.to_string(),
+        })
+    };
+    let lines = output.lines();
+    lines
+        .filter_map(|l| read(l.trim().strip_prefix("rule=")?))
         .collect()
 }
 
@@ -375,7 +453,8 @@ mod tests {
     fn windows_output_is_read() {
         let text = "name=Ethernet\r\nspeed=1000000000\r\nmedia=802.3\r\nduplex=True\r\nmtu=1500\r\n\
                     eee=Energy-Efficient Ethernet|Enabled\r\neee=Green Ethernet|Disabled\r\n\
-                    category=Private\r\nfirewall=Domain|True|NotConfigured\r\nfirewall=Public|False|Block\r\n";
+                    category=Private\r\nfirewall=1|True|0|False\r\nfirewall=4|False|1|True\r\n\
+                    rule=1|2147483647|*|*|Anyway | bench\r\nrule=0|2|319-320, 5004|LocalSubnet|No\r\n";
         let facts = windows_facts(text);
         assert_eq!(facts.wired, Some(true));
         assert_eq!(facts.speed_mbps, Some(1000));
@@ -383,13 +462,25 @@ mod tests {
         assert_eq!(facts.mtu, Some(1500));
         assert_eq!(facts.eee, Some(Eee::On));
         assert_eq!(windows_category(text).as_deref(), Some("Private"));
+        let profile = |bit, on, drops, drops_all| WindowsProfile {
+            bit,
+            on,
+            drops,
+            drops_all,
+        };
         assert_eq!(
             windows_firewall(text),
             vec![
-                ("Domain".to_string(), true, "NotConfigured".to_string()),
-                ("Public".to_string(), false, "Block".to_string())
+                profile(1, true, true, false),
+                profile(4, false, false, true)
             ]
         );
+        let rules = windows_rules(text);
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].allows && rules[0].is_for(319));
+        assert_eq!(rules[0].name, "Anyway | bench");
+        assert!(!rules[1].allows && rules[1].is_for(320) && rules[1].is_for(5004));
+        assert!(!rules[1].is_for(321));
         assert_eq!(windows_facts("media=Native 802.11\n").wired, Some(false));
         assert_eq!(windows_facts("eee=EEE|Off\n").eee, Some(Eee::Off));
     }

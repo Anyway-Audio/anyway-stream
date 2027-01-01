@@ -1907,6 +1907,35 @@ pub fn open_receiver_from(
     Ok((socket.into(), joined))
 }
 
+/// The PowerShell command that lets `program` receive through the Windows
+/// firewall, which drops what arrives for a program without a rule of its
+/// own (PTP, announcements and audio alike), though the socket opens and
+/// joins its group without an error. To be run as administrator. Of the
+/// network's `profile` only (`Private`, `Public` or `Domain`), or of all.
+/// The same text on every system; nothing is run or changed here.
+pub fn windows_firewall_command(program: &str, profile: Option<&str>) -> String {
+    format!(
+        "New-NetFirewallRule -DisplayName 'Anyway' -Direction Inbound -Action Allow -Profile {} \
+         -Program '{}'",
+        profile.unwrap_or("Any"),
+        // A quote in a quoted PowerShell string is written twice.
+        program.replace('\'', "''")
+    )
+}
+
+/// What to look at first on Windows when nothing arrives, ending in
+/// [`windows_firewall_command`] for this program.
+pub(crate) fn windows_firewall_first() -> String {
+    let program = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "<path to this program>".into());
+    format!(
+        "First the Windows firewall: it drops PTP for a program without an inbound rule. \
+         anyway doctor reads the rules. To allow this program, in PowerShell as administrator: {}",
+        windows_firewall_command(&program, None)
+    )
+}
+
 /// A socket for a unicast stream sent to `address`, one of this machine's,
 /// on `port`, bound to that address rather than to any: so that two
 /// streams sent to two of its addresses on one port each reach their own

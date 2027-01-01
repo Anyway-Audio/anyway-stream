@@ -2676,7 +2676,14 @@ impl Quiet {
             return None;
         }
         self.told = true;
-        Some(if self.heard_s == 0 {
+        Some(if self.heard_s == 0 && cfg!(windows) {
+            format!(
+                "No packets have arrived in {QUIET_S} s. First the Windows firewall: it drops \
+                 them for a program without an inbound rule; anyway doctor says whether this one \
+                 has one, and the command that makes it. Then check that the sender is running \
+                 and that the network sends multicast this way."
+            )
+        } else if self.heard_s == 0 {
             format!(
                 "No packets have arrived in {QUIET_S} s. Check that the sender is running, that \
                  this machine's firewall lets the stream's port in, and that the network \

@@ -424,7 +424,8 @@ fn system_facts(name: &str, interface: Ipv4Addr) -> SystemFacts {
 fn system_facts(name: &str, interface: Ipv4Addr) -> SystemFacts {
     let _ = name;
     let mut out = SystemFacts::unread();
-    let script = link::windows_script(interface);
+    let program = this_program();
+    let script = link::windows_script(interface, &program);
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let powershell = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
     match host::run_bounded(
@@ -445,7 +446,9 @@ fn system_facts(name: &str, interface: Ipv4Addr) -> SystemFacts {
             );
             out.firewall = host::windows_firewall_check(
                 &link::windows_firewall(&text),
+                &link::windows_rules(&text),
                 link::windows_category(&text).as_deref(),
+                &program,
             );
         }
         None => out.link.eee_unread = Some("PowerShell did not answer in time".into()),
@@ -729,21 +732,43 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
 
     // This machine.
     checks.push(host::ports_check(&port_states));
+    // What opens a firewall found shut on Windows.
+    let mut shut: Option<String> = None;
     if let Some(host) = &host {
         let mut firewall = host.firewall.clone();
         // Evidence that the firewall lets something in: it was heard.
         let heard_any = ptp_view.map(|h| !h.clocks.is_empty()).unwrap_or(false)
             || !sessions_heard.seen.is_empty()
             || !loop_outcome.peers.is_empty();
+        let shut_here = cfg!(windows) && firewall.status == Status::Fail;
         if heard_any {
-            firewall.details.push(
+            firewall.details.push(if shut_here {
+                "something was heard all the same: another rule lets that much in (often \
+                 multicast DNS, for every program)"
+                    .into()
+            } else {
                 "PTP, sessions or another machine's test were heard here, so that much gets in"
-                    .into(),
-            );
+                    .into()
+            });
         }
+        // A rule this program did not read (a domain's policy) may do so.
+        let ptp_heard = ptp_view.is_ok_and(|h| !h.clocks.is_empty());
+        if shut_here && ptp_heard {
+            firewall.status = Status::Warn;
+        }
+        shut = (cfg!(windows) && firewall.status == Status::Fail)
+            .then(|| firewall.fix.clone())
+            .flatten();
         checks.push(firewall);
         checks.extend(host.permissions.clone());
         checks.push(host.realtime.clone());
+    }
+
+    // Nothing else can be judged behind a shut firewall.
+    if let (Some(open), Some(ptp)) = (&shut, checks.iter_mut().find(|c| c.id == "ptp")) {
+        if ptp.status != Status::Ok {
+            ptp.fix = Some(format!("first the Windows firewall (see above): {open}"));
+        }
     }
 
     let facts = RunFacts {
@@ -755,13 +780,17 @@ pub(crate) fn run(options: Options<'_>) -> i32 {
         seconds: listened,
         root: running_as_root(),
     };
-    let checks = report::complete(checks, |id| match id {
+    let mut checks = report::complete(checks, |id| match id {
         "permissions" => {
             "not needed on this system: only Linux asks for a permission for PTP's ports"
                 .to_string()
         }
         _ => "not checked: this part of the run did not come back".to_string(),
     });
+    // Shut, it is the first thing to read.
+    if let (Some(_), Some(at)) = (&shut, checks.iter().position(|c| c.id == "firewall")) {
+        checks[..=at].rotate_right(1);
+    }
     let text = if json {
         report::json(&facts, &checks)
     } else {

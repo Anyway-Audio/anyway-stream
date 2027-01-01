@@ -262,6 +262,13 @@ fn ports(event: bool, general: bool) -> &'static str {
     }
 }
 
+/// How a person runs the doctor here: on Windows there is no `sudo`.
+const DOCTOR: &str = if cfg!(windows) {
+    "anyway doctor"
+} else {
+    "sudo anyway doctor"
+};
+
 impl Reason {
     /// Its fixed code: what programs, metrics and alerts go by. It never
     /// changes.
@@ -760,9 +767,9 @@ impl Reason {
                 why: NotFollowed::RanksBelow,
                 ..
             } => "To follow it, start this clock with --no-serve.".into(),
-            Reason::HeardNotFollowed { .. } => "Run sudo anyway doctor: it says what that clock \
-                 sends."
-                .into(),
+            Reason::HeardNotFollowed { .. } => {
+                format!("Run {DOCTOR}: it says what that clock sends.")
+            }
             Reason::LeaderSilent { .. } => "Wait: if it stays away, another clock takes over. \
                  Look at that device and its cable."
                 .into(),
@@ -811,6 +818,11 @@ impl Reason {
                 "It is asked again. If it stays so, look at that clock.".into()
             }
             Reason::AskedWrongRate { .. } => "Set its rates to the AES67 profile.".into(),
+            Reason::NoLeader { .. } if cfg!(windows) => format!(
+                "{}. If it has a rule: switch PTP on at a device (on Dante devices: AES67 mode), \
+                 and check that this interface is in the audio network.",
+                crate::net::windows_firewall_first()
+            ),
             Reason::NoLeader { .. } => "Switch PTP on at a device (on Dante devices: AES67 mode). \
                  Check that this interface is in the audio network and that the firewall lets in \
                  UDP ports 319 and 320: sudo anyway doctor."
@@ -864,9 +876,10 @@ impl Reason {
             Reason::Adjusting => "Wait. It takes up to 10 s.".into(),
             Reason::Gathering { .. } => "Wait. It usually takes 2 to 10 s.".into(),
             Reason::StillListening { .. } => "Wait. It takes 6 s or a little more.".into(),
-            Reason::NotKnownWhy { .. } => "Run sudo anyway doctor and look at what it says of \
-                 ptp. If it finds nothing, start this clock again."
-                .into(),
+            Reason::NotKnownWhy { .. } => format!(
+                "Run {DOCTOR} and look at what it says of ptp. If it finds nothing, start this \
+                 clock again."
+            ),
             Reason::SharedClock => "Stop one of them.".into(),
             Reason::TimeScaleOwn => "For audio do nothing. Let NTP keep the time of day.".into(),
             Reason::TimeNotVouched => {
@@ -914,11 +927,11 @@ impl Reason {
             Reason::TwoLeaders { .. } => "They do not hear each other. Look for a firewall, a \
                  VLAN or a switch between them. Until then devices may follow different clocks."
                 .into(),
-            Reason::LeadsAlone => "This is right if this computer is meant to give the time. If a \
-                 device should give it, look at its domain and at the firewall: sudo anyway \
-                 doctor."
-                .into(),
-            Reason::EthernetNotLooked => "To look, run sudo anyway doctor.".into(),
+            Reason::LeadsAlone => format!(
+                "This is right if this computer is meant to give the time. If a device should \
+                 give it, look at its domain and at the firewall: {DOCTOR}."
+            ),
+            Reason::EthernetNotLooked => format!("To look, run {DOCTOR}."),
             Reason::AnotherProgram => {
                 "Nothing, if it is in another PTP domain or only follows. Two that may both lead \
                  in one domain do not always hear each other: start one of them so that it only \

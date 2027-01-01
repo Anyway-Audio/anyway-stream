@@ -13,6 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
+- **Windows: the firewall is named first when nothing is heard.** Windows drops
+  PTP, announcements and audio for a program without an inbound rule, and says
+  nothing: `anyway ptp` showed `PTP no leader` beside a leader. `anyway doctor`
+  now reads the rules for this program (before, it said "not checked"), fails
+  when none lets it receive, puts that first and prints the command that makes
+  one. The notes of `ptp` and `receive` name the firewall first too. Nothing is
+  changed by itself. New: `net::windows_firewall_command`.
+
 - **Sender reports (RTCP) to a multicast group, when asked for**: `anyway send
   --rtcp all`, or `SendConfig::multicast_reports`. About one every 5 s to the
   port after the stream's (AES67-2023 clause 6.3). Off as delivered: a receiver

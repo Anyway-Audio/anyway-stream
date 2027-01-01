@@ -225,7 +225,8 @@ impl Narration {
 
 /// A line with anything that could drive a terminal escaped.
 fn shown_line(line: &str) -> String {
-    shown(line).to_string()
+    // A backslash stays one: the line may hold a Windows path to be copied.
+    shown(line).to_string().replace("\\\\", "\\")
 }
 
 fn ready_line(purpose: Purpose, ready: bool) -> String {
