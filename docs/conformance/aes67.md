@@ -8,11 +8,11 @@ Self-assessed: no outside body has tested or certified it. Clause numbers and st
 
 ## The claim
 
-- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 23 in force below, and 4 open requirements.
-- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below, and 2 open requirements.
+- **As delivered:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 23 in force below, and 2 open requirements.
+- **Under `--conformance aes67=strict`:** Anyway Stream implements AES67-2023 (PTP on the IEEE 1588-2019 basis), with these departures: the 8 in force below.
 - **Not claimed:** the media profile of Annex A. Statement 4.1-1 is not answered yes.
 - **Answers, as delivered:** 163 in all: 14 No, 2 Not verified, 7 Partial, 101 Yes, 10 information only, 29 n/a.
-- **Evidence, as delivered:** 60 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
+- **Evidence, as delivered:** 62 distinct pieces (tests, CI steps, records). The most requirements that rest on one alone: 6; over 8 would leave them open.
 - **Checked for:** 0.1.0-beta.18
 - **PTP basis:** IEEE 1588-2019, as AES67-2023 4.0 allows.
 - **Covers:** `anyway send`, `anyway receive` and `anyway ptp`, and the library `anyway-stream` under them. `anyway card`, the virtual sound card, takes no other profile than the default one.
@@ -91,8 +91,7 @@ The form has no statement for:
 
 ## Open requirements
 
-- Requirements that bind as delivered and are not answered yes on evidence: 4.0-1 (partial), 6.2-11 (no test shows it), 7.2.0-1 (no test shows it), 7.5-5 (partial).
-- Requirements that bind under strict and are not answered yes on evidence: 6.2-11 (no test shows it), 7.2.0-1 (no test shows it).
+- Requirements that bind as delivered and are not answered yes on evidence: 4.0-1 (partial), 7.5-5 (partial).
 
 ## Identification
 
@@ -164,9 +163,9 @@ The form has no statement for:
 | 6.2-6 | If they cannot, only the defaults are used | shall | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | As 6.2-4 |
 | 6.2-7 | One marking for several classes can be set | may | n/a | n/a |  | No marking can be set |
 | 6.2-8 | Further classes can be set | may | No | No |  | Not built |
-| 6.2-9 | A sender's RTCP is marked as its stream | should | Yes | Yes | code `crates/anyway-stream/src/keepalive/mod.rs`; **no test shows it** | On unicast streams, the only ones it is sent on |
-| 6.2-10 | A receiver's RTCP is marked as a stream | should | Yes | Yes | code `crates/anyway-stream/src/keepalive/reporter.rs`; **no test shows it** | On unicast streams, the only ones it is sent on |
-| 6.2-11 | A receiver does not depend on the marking it sees | shall | Yes | Yes | code `crates/anyway-stream/src/receiver.rs`; **no test shows it** | Nothing reads the marking of a packet that arrives |
+| 6.2-9 | A sender's RTCP is marked as its stream | should | Yes | Yes | CI step "PTP, RTP, SAP and IGMP over the pair" | Read off the wire for reports to a group (`send --rtcp all`); a unicast stream's are marked by the same code |
+| 6.2-10 | A receiver's RTCP is marked as a stream | should | Yes | Yes | code `crates/anyway-stream/src/keepalive/reporter.rs`; **no test shows it** | On unicast streams: a receiver reports on no other |
+| 6.2-11 | A receiver does not depend on the marking it sees | shall | Yes | Yes | test `a_stream_is_received_however_its_packets_are_marked` | Nothing reads the marking of a packet that arrives |
 
 ### G.3.4.3 Transport layer
 
@@ -187,8 +186,8 @@ The form has no statement for:
 | 6.3-9 | A sender adds no header extension | should | Yes | Yes | test `packets_carry_the_audio_and_count_up` |  |
 | 6.3-10 | A receiver copes with CSRCs and extensions | shall | Yes | Yes | test `skips_csrc_extension_and_padding` (Anyway Base, `anyway-stream-proto`) | A unit test; no device that sends them has been tried |
 | 6.3-10a | Added header material comes off the 1,440 bytes | shall | n/a | n/a |  | None is ever added |
-| 6.3-11 | RTCP from senders and receivers | should | Partial | Partial | test `the_two_ends_find_each_other_and_a_goodbye_ends_it`; test `the_figures_are_rfc_3550s_across_the_wrap` | `aes67.rtcp`. On unicast streams; none on multicast ones |
-| 6.3-12 | RTCP's share of the bandwidth | should | Partial | Partial | test `reports_leave_as_far_apart_as_rfc_3550_has_it` | `aes67.rtcp`. On unicast streams: about 5 s between reports, by chance from 2 to 6; every 2 s while a sender looks for a receiver that is gone |
+| 6.3-11 | RTCP from senders and receivers | should | Partial | Partial | test `the_two_ends_find_each_other_and_a_goodbye_ends_it`; test `the_figures_are_rfc_3550s_across_the_wrap`; test `a_group_is_reported_to_only_when_asked` | `aes67.rtcp`. On unicast streams, both ends. On multicast ones a sender reports only when asked (`send --rtcp all`), as a report goes before the description (RFC 7273 5.2) and the standards do not agree on its time scale; a receiver never does, as AES67-2023 itself says that none is required |
+| 6.3-12 | RTCP's share of the bandwidth | should | Partial | Partial | test `reports_leave_as_far_apart_as_rfc_3550_has_it` | `aes67.rtcp`. About 5 s between reports, by chance from 2 to 6; every 2 s while a unicast sender looks for a receiver that is gone. A sender's share does not go by the number of receivers (RFC 3550 6.3.1) |
 | 6.3-13 | A unicast sender stops within 60 s of its receiver going | should | Partial | Partial | test `one_that_was_heard_and_falls_silent_is_stopped_within_60_s`; test `one_never_heard_goes_on_with_a_warning_and_stops_under_strict`; test `a_refused_port_stops_after_30_s_and_stays_stopped`; test `eight_streams_to_one_closed_machine_stay_stopped`; test `many_streams_to_one_closed_machine_all_stop` | `aes67.unicast-keepalive`. `anyway send`; a program that uses the library asks for it. A receiver whose machine is gone, or says that the port is closed. A machine that is there but never says so (many firewalls) is sent to on and on, also under strict. Many streams to one machine without reports share its refusals: the last of 8 may take some 75 s, of 64 about 4 minutes. A receiver never heard is sent to with a warning, and is given up under strict. Between real programs: `scripts/keepalive-lab.py`, on Linux |
 | 6.3-14 | How a receiver without RTCP is watched | information | - | - |  | **ICMP echo every 5 s; "port unreachable" from its machine; on Linux the system's ARP table too. Tried on Linux, and on Windows within one machine** |
 
@@ -209,7 +208,7 @@ The form has no statement for:
 
 | Statement | Feature | Level | As delivered | Under strict | Evidence | Departures and notes |
 |---|---|---|---|---|---|---|
-| 7.2.0-1 | A sender keeps one packet time for a session | shall | Yes | Yes | code `crates/anyway-stream/src/send_session.rs`; **no test shows it** | It is fixed when the session starts, and nothing changes it |
+| 7.2.0-1 | A sender keeps one packet time for a session | shall | Yes | Yes | test `a_sender_keeps_its_packet_time_through_a_session` | It is fixed when the session starts, and nothing changes it |
 | 7.2.0-2 | A receiver follows a change of packet time in a session | may | Yes | Yes | test `a_change_of_packet_time_loses_nothing_when_timed_by_ptp` (CI step "PTP between two processes, on loopback"); test `a_change_of_packet_time_in_a_stream_loses_nothing` | Changed from packet to packet, 125 µs to 4 ms |
 | 7.2.0-3 | A receiver does not lean on the described packet time | should | Yes | Yes | test `a_wrong_packet_time_in_the_description_loses_nothing_when_timed_by_ptp` (CI step "PTP between two processes, on loopback"); test `a_wrong_packet_time_in_the_description_loses_nothing` | 1 ms said of a stream sent at 125 µs, and the other way round |
 | 7.2.0-5 | The documentation lists the packet times sent and received | shall | Yes | Yes | `docs/formats.md` |  |

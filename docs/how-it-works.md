@@ -320,6 +320,34 @@ again proves nothing new. All of it runs on a thread beside the one that sends;
 sending socket the error would take the place of a packet. The rules are in
 [COMMAND.md](COMMAND.md#is-the-receiver-still-there-unicast---dest).
 
+### Reports to a multicast group
+
+AES67-2023 clause 6.3 recommends RTCP on every stream, and ST 2110-10 clause
+6.2 allows it. To a group nothing is sent unless asked for (`send --rtcp all`,
+`SendConfig::multicast_reports`):
+
+- A report gives a wall clock time and the RTP timestamp of that instant. The
+  description says the same already (`a=mediaclk:direct=0`, and exactly), but
+  a receiver is to believe the report before it (RFC 7273 section 5.2).
+- The standards do not agree on that time. RFC 3550 section 6.4.1 has it in UTC,
+  ST 2110-10 clause 4.15 on the reference clock, which for PTP is TAI. A
+  receiver that reads it the other way is 37 s off. No other maker's
+  has been tried.
+
+Asked for, each leg reports about every 5 s, at random from 2 to 6, to the
+port after the stream's, marked and reaching as far as the stream: about 70
+bytes. The time is PTP's in UTC, not the computer's own, so that a receiver
+that follows RFC 3550 and knows the leap seconds ends where the description
+does. It runs on a thread of its own and says no goodbye, which RFC 3550
+section 6.3.7 allows, as another sender may go on with the stream.
+
+A receiver here never reports to a group. Every other receiver would get each
+report, and the sender, which would have to join its own group to read them,
+does nothing with them. RFC 3550 section 6.2 lets receivers' reports be turned off
+where that is fitting, though it does not recommend it; AES67-2023 says that
+neither it nor RFC 3550 requires them (annex F). Reports of other makers' devices on
+the network disturb no receiver.
+
 ## The grandmaster's identity, and timestamps
 
 `--grandmaster` serves at `--priority1` (default 250, a computer's; 248 or

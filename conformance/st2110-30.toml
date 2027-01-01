@@ -123,8 +123,9 @@ id = "6.2.1-a"
 level = "shall"
 feature = "Streams and their descriptions keep to AES67"
 answer = "partial"
+strict = "yes"
 evidence = ["ci:SDPoker over every shape"]
-note = "As far as the AES67 statement goes ([aes67.md](aes67.md)): it has open requirements, as delivered and under strict"
+note = "As far as the AES67 statement goes ([aes67.md](aes67.md)): as delivered two of its requirements are met in part, 4.0-1 and 7.5-5; under strict none is open"
 
 [[section.statement]]
 id = "6.2.1-b"

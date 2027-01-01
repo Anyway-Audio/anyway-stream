@@ -13,6 +13,15 @@ under them and stay as written.
 
 ## Unreleased
 
+- **Sender reports (RTCP) to a multicast group, when asked for**: `anyway send
+  --rtcp all`, or `SendConfig::multicast_reports`. About one every 5 s to the
+  port after the stream's (AES67-2023 clause 6.3). Off as delivered: a receiver
+  is to believe a report before the description, and the standards do not agree
+  on its time scale
+  ([docs/how-it-works.md](docs/how-it-works.md#reports-to-a-multicast-group)).
+  Receivers report to no group. Under `--conformance aes67=strict` the AES67
+  statement has no open requirement any more: two that no test showed have one.
+
 - **Record a show: `anyway record DIR STREAM...`, or `--all`.** Every channel of
   every stream goes to disk as a WAV file of its own (24 bits, or 32-bit float
   for a float stream, every value as it was sent; RF64 above 4 GB), or each

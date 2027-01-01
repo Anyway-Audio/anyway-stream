@@ -150,6 +150,8 @@ fn fragments() -> bool {
 /// Whether `send` and `receive` send RTCP reports on a unicast stream, set
 /// from `--rtcp` once.
 static RTCP: AtomicBool = AtomicBool::new(true);
+/// Whether `send` reports to a multicast group too (`--rtcp all`).
+static RTCP_MULTICAST: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -158,6 +160,14 @@ static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 enum OnOff {
     On,
     Off,
+}
+
+/// What `send --rtcp` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SendRtcp {
+    On,
+    Off,
+    All,
 }
 
 /// Set from `--ptp-on-link-only` once, before any PTP service starts.
@@ -882,9 +892,10 @@ enum Command {
         /// With a unicast --dest: send RTCP reports to the port after
         /// --port every 5 s or so, which a receiver of Anyway Stream
         /// answers. off: for a receiver that uses that port for another
-        /// stream
-        #[arg(long, value_enum, default_value_t = OnOff::On)]
-        rtcp: OnOff,
+        /// stream. all: to a multicast group too (sender reports, AES67-2023
+        /// clause 6.3), for a receiver that needs them
+        #[arg(long, value_enum, default_value_t = SendRtcp::On)]
+        rtcp: SendRtcp,
         /// Serve the stream's description (SDP) on this machine's
         /// --interface address, at /sdp/SESSION-ID.sdp and
         /// /by-name/NAME, over HTTP (GET) and RTSP (DESCRIBE) alike,
@@ -1619,7 +1630,8 @@ fn run(mut cli: Cli) -> Result<()> {
             keep_alive,
             rtcp,
         } => {
-            RTCP.store(rtcp == OnOff::On, Ordering::Relaxed);
+            RTCP.store(rtcp != SendRtcp::Off, Ordering::Relaxed);
+            RTCP_MULTICAST.store(rtcp == SendRtcp::All, Ordering::Relaxed);
             let describing = Describing {
                 keep_alive,
                 channel_order,
@@ -5412,6 +5424,7 @@ fn send(
     config.fragments = fragments();
     config.keep_alive = receiver_watch::policy(describing.keep_alive);
     config.reports = RTCP.load(Ordering::Relaxed);
+    config.multicast_reports = RTCP_MULTICAST.load(Ordering::Relaxed);
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {

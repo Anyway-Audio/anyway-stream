@@ -337,8 +337,8 @@ id = "6.2-9"
 level = "should"
 feature = "A sender's RTCP is marked as its stream"
 answer = "yes"
-evidence = ["code:crates/anyway-stream/src/keepalive/mod.rs"]
-note = "On unicast streams, the only ones it is sent on"
+evidence = ["ci:PTP, RTP, SAP and IGMP over the pair"]
+note = "Read off the wire for reports to a group (`send --rtcp all`); a unicast stream's are marked by the same code"
 
 [[section.statement]]
 id = "6.2-10"
@@ -346,14 +346,14 @@ level = "should"
 feature = "A receiver's RTCP is marked as a stream"
 answer = "yes"
 evidence = ["code:crates/anyway-stream/src/keepalive/reporter.rs"]
-note = "On unicast streams, the only ones it is sent on"
+note = "On unicast streams: a receiver reports on no other"
 
 [[section.statement]]
 id = "6.2-11"
 level = "shall"
 feature = "A receiver does not depend on the marking it sees"
 answer = "yes"
-evidence = ["code:crates/anyway-stream/src/receiver.rs"]
+evidence = ["test:a_stream_is_received_however_its_packets_are_marked"]
 note = "Nothing reads the marking of a packet that arrives"
 
 [[section]]
@@ -495,9 +495,10 @@ answer = "partial"
 evidence = [
   "test:the_two_ends_find_each_other_and_a_goodbye_ends_it",
   "test:the_figures_are_rfc_3550s_across_the_wrap",
+  "test:a_group_is_reported_to_only_when_asked",
 ]
 departures = ["aes67.rtcp"]
-note = "On unicast streams; none on multicast ones"
+note = "On unicast streams, both ends. On multicast ones a sender reports only when asked (`send --rtcp all`), as a report goes before the description (RFC 7273 5.2) and the standards do not agree on its time scale; a receiver never does, as AES67-2023 itself says that none is required"
 
 [[section.statement]]
 id = "6.3-12"
@@ -506,7 +507,7 @@ feature = "RTCP's share of the bandwidth"
 answer = "partial"
 evidence = ["test:reports_leave_as_far_apart_as_rfc_3550_has_it"]
 departures = ["aes67.rtcp"]
-note = "On unicast streams: about 5 s between reports, by chance from 2 to 6; every 2 s while a sender looks for a receiver that is gone"
+note = "About 5 s between reports, by chance from 2 to 6; every 2 s while a unicast sender looks for a receiver that is gone. A sender's share does not go by the number of receivers (RFC 3550 6.3.1)"
 
 [[section.statement]]
 id = "6.3-13"
@@ -571,7 +572,7 @@ id = "7.2.0-1"
 level = "shall"
 feature = "A sender keeps one packet time for a session"
 answer = "yes"
-evidence = ["code:crates/anyway-stream/src/send_session.rs"]
+evidence = ["test:a_sender_keeps_its_packet_time_through_a_session"]
 note = "It is fixed when the session starts, and nothing changes it"
 
 [[section.statement]]

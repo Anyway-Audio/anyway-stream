@@ -99,7 +99,8 @@ wait ends (`receive` in `main.rs`).
 * Other traffic: `send` sends the stream's RTP to its group (UDP, `--port`)
   and announces it over SAP to 239.255.255.255 port 9875 (not for a
   unicast `--dest`). To a unicast `--dest` it also sends RTCP to the port
-  after `--port` and a ping, each about every 5 s; `receive` sends the sender
+  after `--port` and a ping, each about every 5 s (to a group RTCP only with
+  `--rtcp all`); `receive` sends the sender
   of a unicast stream an RTCP report as often (`--rtcp off` and `--keep-alive
   off` end each). `discover` and `receive` by name send multicast DNS
   queries to 224.0.0.251 port 5353, or, with `--dns-domain`, unicast DNS
@@ -600,7 +601,7 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--secondary-dest <GROUP>` | `239.69.x.y` from the second leg's address | The second leg's destination: a multicast group, or a unicast address when `--dest` is one too (one leg multicast and the other unicast is refused). Without `--secondary-interface` the second leg is sent from `--interface` and needs a destination of its own: another port is not enough (ST 2110-10 clause 8.5). |
 | `--secondary-port <N>` | the value of `--port` | The second leg's UDP port. |
 | `--keep-alive <stop\|watch\|off>` | stop | With a unicast `--dest`: what is done when the receiver is gone: see "Is the receiver still there?" below. `watch` only says it, and never stops; `off` asks the receiver nothing. |
-| `--rtcp <on\|off>` | on | With a unicast `--dest`: send short RTCP reports to the port after `--port`, about every 5 s. An Anyway Stream receiver answers them. `off` for a receiver that uses that port for another stream. |
+| `--rtcp <on\|off\|all>` | on | With a unicast `--dest`: send short RTCP reports to the port after `--port`, about every 5 s. An Anyway Stream receiver answers them. `off` for a receiver that uses that port for another stream. `all`: to a multicast group too, sender reports only (AES67-2023 clause 6.3). Use it only for a receiver that needs them: see [how it works](how-it-works.md#reports-to-a-multicast-group). |
 | `--sdp-out <FILE>` | none | Write the stream's SDP description to this file, or to standard output for `-`, when the stream starts and again at each new version (a new grandmaster, or its time becoming or ceasing to be traceable). A file is replaced whole (written beside it, then renamed over it). With `-`, standard output carries the description only and the status lines go to standard error. |
 | `--channel-order <ORDER>` | none | Declare how the channels group, in an `a=fmtp` line (SMPTE ST 2110-30 clause 6.2.2, the `SMPTE2110` convention): Table 1's symbols separated by commas, first channel first, covering every channel (`M`, `DM`, `ST`, `LtRt`, `51`, `71`, `222`, `SGRP`, or `U01` to `U64` for channels of no defined group; and `AES3`, an AES3 signal of any kind in two channels, with AM824 only: SMPTE ST 2110-31 clause 6.2). For example `ST`, or `51,ST` for 8 channels. Without it, receivers take every channel as undefined. |
 | `--timestamp-mode` | off | Say in an `a=fmtp` line that the timestamps are made anew when sent (`TSMODE=NEW`) and the transmission delay in µs (`TSDELAY`): the packet time, and with `--input` the `--capture-delay-ms` too, as a captured packet is stamped with its capture instant (SMPTE ST 2110-10 clauses 7.8, 8.7). Refused with `--card`, where the delay from a program's playing is not known. Without it, receivers presume `NEW`. |
