@@ -5066,6 +5066,36 @@ mod tests {
         );
     }
 
+    /// Windows, whose sockets cannot be bound to a group, gives each only
+    /// what was sent to the group it joined: two streams on port 5004 do not
+    /// reach each other's session.
+    #[test]
+    #[cfg(windows)]
+    fn windows_gives_a_socket_only_the_groups_it_joined() {
+        let groups = [
+            Ipv4Addr::new(239, 255, 83, 220),
+            Ipv4Addr::new(239, 255, 83, 221),
+        ];
+        let first = open_receiver(groups[0], 0, Ipv4Addr::LOCALHOST, true).expect("a socket");
+        let port = first.local_addr().unwrap().port();
+        let second = open_receiver(groups[1], port, Ipv4Addr::LOCALHOST, true).expect("a socket");
+        let sender = open_sender(Ipv4Addr::LOCALHOST, 1, 0).expect("a loopback sender");
+        sender.send_to(b"first", (groups[0], port)).unwrap();
+        sender.send_to(b"second", (groups[1], port)).unwrap();
+        for (socket, own) in [(&first, &b"first"[..]), (&second, b"second")] {
+            let mut buf = [0u8; 16];
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let (length, _) = socket.recv_from(&mut buf).expect("its own group's");
+            assert_eq!(&buf[..length], own);
+            socket
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            assert!(socket.recv_from(&mut buf).is_err(), "another group's");
+        }
+    }
+
     /// Held to an interface and let go of it with no rights, a socket keeps
     /// its port, also one the system chose, and its group.
     #[test]

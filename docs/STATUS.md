@@ -767,12 +767,11 @@ research behind the route is not in the repository.
   Windows machine only follows PTP, never serves it), DSCP marking
   unchecked. No sound card: an ASIO driver, then a kernel driver, are
   planned and not started.
-- **ST 2022-7 receive, UNVERIFIED ON WINDOWS.** Two multicast legs on one
-  port: whether Windows hands one group's packets to a socket that joined
-  another group on the same port is not known (Microsoft's `SO_REUSEADDR`
-  page does not say). Without `IP_PKTINFO` a leg cannot leave such
-  packets out, so they would be offered to the merger as its own. To be
-  checked on a real Windows machine, not on loopback. Two
+- **ST 2022-7 receive, NOT RUN ON WINDOWS.** Two sockets on one port that
+  joined two groups each got only their own group's packets on a real
+  Windows 11 machine (2027-01-01, its own sends, on loopback and on a
+  network adapter), so two legs do not take each other's. One group on two
+  adapters is not checked: without `IP_PKTINFO` a leg cannot tell. Two
   unicast legs on one port are each bound to their own address, which
   Windows documents as not conflicting; also not run.
 
