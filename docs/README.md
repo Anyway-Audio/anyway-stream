@@ -16,6 +16,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 - [install.md](install.md): every way to install the `anyway` command, and what each leaves out.
 - [COMMAND.md](COMMAND.md): every subcommand, flag, default and exit code, what goes on the network, and trying it against hardware.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): when something does not work.
+- [recording.md](recording.md): recording many channels of several streams to disk, as tracks that line up (`anyway record`).
 - [linking-sites.md](linking-sites.md): audio between two sites: `anyway link` over a VPN, and SRT or RIST gateways.
 
 - [ptp-audio.md](ptp-audio.md): the network card's clock on the audio leader, for PipeWire's AES67 and Inferno (`anyway ptp audio`).
@@ -52,6 +53,7 @@ are in the [wiki](https://github.com/Anyway-Audio/anyway-stream/wiki).
 - [migrating-to-1.0.md](migrating-to-1.0.md): the API breaks from 0.1.0-beta.1 on, with code before and after.
 - [SEVERITY.md](SEVERITY.md): how defects are ranked.
 - [RELEASING.md](RELEASING.md): how a release is made.
+- [packaging/macos-signing.md](packaging/macos-signing.md): the secrets that sign the Mac programs, and how to try them.
 - [verifying-downloads.md](verifying-downloads.md): checking a download against the release's build attestation, what the install script checks, and what is still trusted.
 - [licensing.md](licensing.md): the licence, in short, and the earlier releases' licences.
 - [STATUS.md](STATUS.md): work in flight across the sessions.

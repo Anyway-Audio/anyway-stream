@@ -408,14 +408,14 @@ Existing tags stay as they are: unsigned, immutable.
   pointing at the CHANGELOG; the maintainer then edits the note (step 9).
   If a release was made by hand first, the files are added to it; a file
   of the same name already there makes the step fail rather than be
-  replaced. Only this job has write access (`contents: write`), and no
-  secret is used.
-- **macOS signing:** not done yet (track G2). The Mac binary carries only
-  the linker's ad-hoc signature; the release note and docs/install.md say it
-  is not notarized. The workflow has a marked place for `codesign` and
-  `notarytool` before the archive is made. A bare executable cannot be
-  stapled, so a notarized binary is checked by Gatekeeper online; the
-  signed installer package of G2 can be stapled.
+  replaced. Only this job has write access (`contents: write`), and it
+  reads no secret.
+- **macOS signing:** the job `mac-sign` signs the command with a Developer ID
+  and has Apple notarize it, on a tag and in a run by hand on `main`, where a
+  person approves it (environment `signing`). With a secret missing it fails
+  and nothing is released. The secrets, and how to try it:
+  [packaging/macos-signing.md](packaging/macos-signing.md). Not run yet
+  (2027-01-01).
 - **Windows** binaries are labelled "not supported yet" in the release
   note until Windows is supported ([platforms.md](platforms.md)).
 

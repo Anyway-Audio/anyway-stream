@@ -83,6 +83,7 @@ Read them before running the command on a network that carries live audio.
 | `receive` (stream names a PTP clock, no `--stream-clock`, media clock derived from the reference) | follows a better clock, else serves | after 6 s serves, **on the domain written in the stream's description, not `--domain`** (when it names one), if wired | none: it waits up to 15 s for a time, then goes on |
 | `receive --no-serve` or `--ptp-profile st2059-2` | follows | listens, never serves | none |
 | `receive` with `--stream-clock`, a stream that names no PTP clock, or a media clock that is the sender's own (`mediaclk:sender`) | no PTP is started | no PTP is started | none |
+| `record` | as `receive`, for the streams that name the domain most of them name | as `receive` | none |
 | `card` (macOS) | follows a better clock, else serves | after 6 s serves, if wired | `--ptp-profile st2059-2` refused |
 | `card --no-serve` | follows | listens, never serves; sends wait 15 s for a lock, then stop with an error | yes, as stated |
 
@@ -551,6 +552,26 @@ command stops with an error.
 | `--redundancy-class <a\|b\|d>` | a | For a stream sent twice: the receiver class (ST 2022-7 clause 7), the largest difference between the legs' delays ridden through: `a` 10 ms, `b` 50 ms; `d` (150 µs) is taken as `a`, which meets it. The network is allowed the class's bound plus 10 ms (20 or 60 ms), fixed at the start: a leg failing never raises the delay. Class C is not received yet. |
 | `--card-headroom` | off | Let samples beyond full scale through to a float sound card (`--play`, `--device`, `--card`) unclamped. Refused for a card of integer samples, which is always clamped to its full scale, and refused without `--play`, `--device` or `--card`. By default every card output is clamped to full scale, and samples that are not numbers are made silence; the status line says `N samples clamped, M non-finite` when either happened. |
 
+## `anyway record <DIR> [STREAM]...`
+
+Records several streams at once, each channel to a file of its own, all
+beginning at the same sample: [recording.md](recording.md). A `STREAM` is a
+part of an announced name, an SDP file (all its streams), an address a stream
+is sent to (`239.1.2.3` or `239.1.2.3:5004`), or an `rtsp://` address. PTP runs
+as for `receive`, on the domain most of the streams name.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--all` | off | Record every stream that is announced. One sent to another computer only is left out, and said. |
+| `--look <SECONDS>` | 35 | How long to look for the streams. With `--all` the recording begins after that; else as soon as all are found, and one that is not found is an error. |
+| `--file-per-stream` | off | One file for each stream, with all its channels. |
+| `--seconds <N>` | until Ctrl-C | The length of the recording. |
+| `--stream-clock` | off | Ignore PTP: line every stream up by when its packets come. |
+| `--secondary-interface <ADDR>`, `--primary-only`, `--redundancy-class <a\|b\|d>`, `--rtcp <on\|off>` | as for `receive` | For streams sent twice, and unicast ones. |
+
+The files are 24-bit PCM, and 32-bit float for an F32 stream, whose every value is
+kept, also one above full scale or that is no number.
+
 ## `anyway send`
 
 Sends a stream, announced over SAP when its destination is multicast: a test tone by default,
@@ -572,7 +593,7 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--free-run` | off | Send without a PTP leader, timed by this machine's clock. |
 | `--input` | off | Send the default sound card input instead of a tone. Opened at `--rate` when the input offers it, else at its own rate and resampled; it says which at start. Only an ALSA `hw:` input is said to convert nothing; for any other (a PipeWire or PulseAudio plug-in) it says a sound server may convert. Even at the same rate the card's drift is steered out, so the samples are not the card's own bit for bit. |
 | `--input-device <ID\|NAME>` | none | Send this input: an id, or part of a name that fits one device. |
-| `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size and the resampler's look-ahead of 48 card frames (1.09 ms at 44.1 kHz, 1.00 ms at 48 kHz; 32 frames, 0.33 to 0.36 ms less, up to 0.1.0-beta.2). A card at about 1.84 times the stream's rate or more is halved first and read further ahead: for a 44.1 or 48 kHz stream, 1.47 to 1.57 ms from a 96, 192, 384 or 768 kHz card, 2.01 to 2.12 ms from 88.2, 176.4, 352.8 or 705.6 kHz. |
+| `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size and the resampler's look-ahead of 48 card frames (1.09 ms at 44.1 kHz, 1.00 ms at 48 kHz; 32 frames, 0.33 to 0.36 ms less, up to 0.1.0-beta.2). A card at about 1.84 times the stream's rate or more is halved first and read further ahead: for a 44.1 or 48 kHz stream, 1.47 to 1.57 ms from a 96, 192, 384 or 768 kHz card, 2.01 to 2.12 ms from 88.2, 176.4, 352.8 or 705.6 kHz. On Linux a card that overruns three times within 10 s is opened again at longer blocks, as far as this delay covers; a line says when it did, or that the delay has to be raised. |
 | `--card [NAME]` | off; `Anyway` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. The card asks PipeWire's graph for `--rate`; when the graph runs at another rate (it moves only to a rate in `default.clock.allowed-rates`, with nothing else playing) PipeWire resamples, and the status line ends "resampled by PipeWire" rather than "native rate", with what would make it native said once. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle, which is also the delay added: the whole number of packets nearest it. 1 to 20. 1 leaves a program no room to wake late. |
 | `--secondary-interface <ADDR>` | none | Send every packet a second time, on a second leg from this interface address (SMPTE ST 2022-7), announced as one duplicated stream. PTP runs on `--interface` only. Tested on loopback, Anyway Stream to Anyway Stream only. |
@@ -926,7 +947,7 @@ The output holds addresses, clock identities and stream names: see
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments (`doctor` adds 3 and 4, and `link status` and `ptp status` 3, above):
+program with bad arguments (`doctor` adds 3 and 4, `link status` and `ptp status` 3, above, and `record` 3 when something is missing):
 
 | Code | When |
 |---|---|
@@ -939,7 +960,7 @@ clock answering `ptp query`; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
 `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
 stream, `--sdp` or `--rtsp`; a description with no audio stream this build
-can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; no PTP leader
+can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; a stream `record` was asked for and did not find; no PTP leader
 within 15 s on `send` that cannot serve (`--no-serve`, `st2059-2`, wifi or
 unknown link; see the table); every packet failing to send; a
 receive that ends because its stream stopped ("stopped receiving: ...");
