@@ -16,8 +16,27 @@ under them and stay as written.
 - **A USB sound card opened directly on Linux (an ALSA `hw:` device) can be sent 13 ms
   sooner**, by a program that asks: `Input::open_short` reads it in blocks of about 5 ms,
   not 10, and `Input::capture_delay_ms` says the delay to send it at, 12 ms. A card that
-  overruns so is given up, and read as before when it is opened again. Every other input
+  keeps overrunning so (see the next entry) has failed, as 12 ms covers no longer block, and
+  is read as before when it is opened again, until the program ends. Every other input
   stays at 25 ms. Inputs sent at different delays are out of step by the difference.
+
+- **Linux cards that keep running over at 10 ms blocks get larger ones.**
+  A raw ALSA card is still asked for blocks of about 10 ms (512 frames at
+  48 kHz). After three overruns or underruns within ten seconds it is
+  opened again at blocks half as large again (an output up to 50 ms; an
+  input only as far as its capture delay covers: 768 frames at 48 kHz
+  under the default 25 ms); the audio stops for the time that takes. An
+  input that still runs over there stays at it and alerts, naming the
+  setting: "the sound card can't keep up at 25 ms: raise the capture
+  delay (--capture-delay-ms)", or that the card takes no longer block.
+  The capture delay is never changed by itself. On a Raspberry Pi 5
+  the loopback card overran 5 to 31 times in 20 s at 512 frames and never
+  at 768. New: `Input::block_frames`, `Output::block_frames`,
+  `Recorder::block_frames`, `Input::passing_errors` and
+  `DeviceError::block_grown`, `DeviceError::capture_delay_short`,
+  `Input::alert` and `Input::open_at_rate_within`; an input's report says
+  when its block grew.
+  Faster machines whose cards keep up stay at 10 ms.
 
 - **A stream timed by PTP plays 4 ms sooner.** `anyway receive --play` allows the network 5 ms
   and the packet's length (`play_allowance_ms`: 6 ms for packets of 1 ms), not 10. Late audio

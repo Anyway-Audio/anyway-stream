@@ -217,9 +217,13 @@ fn sending(args: &LinkArgs) -> Result<Sending> {
     if !args.input && args.input_device.is_none() {
         return Ok((None, None));
     }
-    let input = audio::Input::open_at_rate(args.input_device.as_deref(), args.rate, |error| {
-        crate::lines::say_line(input_error_line(error))
-    })?;
+    let input = audio::Input::open_at_rate_within(
+        args.input_device.as_deref(),
+        args.rate,
+        args.capture_delay_ms,
+        "--capture-delay-ms",
+        |error| crate::lines::say_line(input_error_line(error)),
+    )?;
     eprintln!("Capturing from {}", input.description);
     let source = CaptureSource::for_stream(
         input.reader(),

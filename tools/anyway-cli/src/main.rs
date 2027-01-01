@@ -5439,9 +5439,13 @@ fn send(
         )),
         Source::Input { device, delay_ms } => {
             // Printed as the device reports them, fatal or passing.
-            let input = audio::Input::open_at_rate(device.as_deref(), format.rate, |error| {
-                say!("{}", input_error_line(error))
-            })?;
+            let input = audio::Input::open_at_rate_within(
+                device.as_deref(),
+                format.rate,
+                delay_ms,
+                "--capture-delay-ms",
+                |error| say!("{}", input_error_line(error)),
+            )?;
             say!("Capturing from {}", input.description);
             say!(
                 "{}",

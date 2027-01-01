@@ -34,7 +34,11 @@ use crate::stamp_line::StampLine;
 
 /// How long after capture a sample is sent, by default: it must cover the
 /// sound card's block (10 ms is asked for on Linux) and the time the card
-/// takes to deliver it.
+/// takes to deliver it. A Linux card that keeps running over its buffer at
+/// that is opened again at larger blocks, which `anyway-stream-audio`'s
+/// `Input::block_frames` tells: 768 frames at 48 kHz still fits (a block
+/// was at most 24.0 ms old when given, on a Raspberry Pi 5), larger ones
+/// need a longer delay.
 pub const DEFAULT_CAPTURE_DELAY_MS: f64 = 25.0;
 
 /// Which time a packet of captured audio is stamped with.
