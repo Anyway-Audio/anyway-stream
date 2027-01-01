@@ -13,6 +13,12 @@ under them and stay as written.
 
 ## Unreleased
 
+- **`anyway doctor` on a Mac listens to PTP.** It said the system refused ports
+  319 and 320, and named `setcap`, a Linux step, though the ports were usable:
+  it bound the PTP group's address, which a Mac refuses an ordinary user below
+  port 1024. `net::open_receiver` binds any address there. `setcap` is named on
+  Linux only.
+
 ### What breaks
 
 - **Scripts that read PTP's words.** `anyway ptp query`, `anyway ptp sys` and
