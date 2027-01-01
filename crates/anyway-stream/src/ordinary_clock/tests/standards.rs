@@ -726,3 +726,64 @@ fn an_st_2059_2_follower_locks_by_peer_delay_at_the_sync_interval() {
         }
     }
 }
+
+/// 9.2: a port whose link was gone listens again before it may serve, as
+/// another clock may lead the network it comes back to.
+#[test]
+fn a_clock_whose_link_came_back_listens_before_it_serves_again() {
+    let mut clock = started(config(5, true, 100), 1_000);
+    let leads = polled(&mut clock, 0, 20 * S).expect("alone, it serves");
+    let generation = clock.status().generation;
+    let back = leads + 5 * S;
+    assert!(polled(&mut clock, leads, back).is_some());
+    clock.link_came_back(back);
+    assert_eq!(clock.status().role, Role::Listening);
+    assert!(clock.poll(back + 10_000_000).is_empty(), "nothing is sent");
+    let again = polled(&mut clock, back, back + 20 * S).expect("still alone");
+    assert!(again - back >= 2 * S, "after {} ns", again - back);
+    assert_eq!(
+        clock.status().generation,
+        generation,
+        "its time did not step"
+    );
+}
+
+/// 9.2: the better clock heard while it listens is followed, and nothing of
+/// this one's was sent to its network.
+#[test]
+fn a_clock_whose_link_came_back_to_a_better_leader_follows_it_unheard() {
+    let mut clock = started(config(5, true, 100), 1_000);
+    let leads = polled(&mut clock, 0, 20 * S).expect("alone, it serves");
+    clock.link_came_back(leads);
+    let mut sent = Vec::new();
+    // Two quiet seconds, then the other's Announces, once a second.
+    for step in 0..800i64 {
+        let now = leads + step * 10_000_000;
+        if step >= 200 && step % 100 == 0 {
+            let sequence = (step / 100) as u16;
+            clock.handle_message(&foreign_announce(1, 10, sequence), now);
+        }
+        sent.extend(clock.poll(now));
+    }
+    assert!(
+        sent.iter().all(|t| !matches!(
+            ptp::parse(&t.bytes).unwrap().1,
+            ptp::Message::Announce { .. } | ptp::Message::Sync { .. }
+        )),
+        "it announces itself"
+    );
+    assert_eq!(clock.status().role, Role::Follower);
+}
+
+/// A clock that follows keeps its leader: there is nothing it could say to
+/// the network it comes back to.
+#[test]
+fn a_follower_whose_link_came_back_keeps_its_leader() {
+    let mut clock = started(config(5, false, 0), 0);
+    for sequence in 0..4u16 {
+        clock.handle_message(&foreign_announce(1, 10, sequence), i64::from(sequence) * S);
+    }
+    assert_eq!(clock.status().role, Role::Follower);
+    clock.link_came_back(4 * S);
+    assert_eq!(clock.status().role, Role::Follower);
+}

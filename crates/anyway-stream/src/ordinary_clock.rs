@@ -4338,6 +4338,24 @@ impl OrdinaryClock {
         self.update_role(now_ns);
     }
 
+    /// The link is back after it was gone (see [`crate::link`]): a clock
+    /// that serves, or was about to, listens first as at start (IEEE
+    /// 1588-2019 9.2), since another may lead the network it comes back to.
+    /// It follows what it hears meanwhile, takes the role back from a worse
+    /// one carrying its time on, and serves again if it hears none. A clock
+    /// that follows keeps its leader. [`PtpService`](crate::ptp_service)
+    /// calls this.
+    pub fn link_came_back(&mut self, now_ns: i64) {
+        if !self.config.leader_capable || self.role == Role::Follower {
+            return;
+        }
+        self.role = Role::Listening;
+        self.listen_until = Some(now_ns.saturating_add(self.listen_ns()));
+        self.rejoining = self.config.election.follow_first;
+        // Notices that no time is given now, so the next one is compared.
+        self.update_role(now_ns);
+    }
+
     /// Notes the time being given while locked, so that taking over
     /// continues it; if a slew is under way it stops where it is.
     fn note_followed(&mut self, now_ns: i64) {
