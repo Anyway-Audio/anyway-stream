@@ -392,7 +392,8 @@ impl Track {
         }
         if self.silences.open().is_some_and(|gap| {
             let over = gap.at + gap.frames;
-            over < self.front && !self.holes.iter().any(|hole| hole.0 == over)
+            // One that reaches the end is over too: nothing looks again once all is taken.
+            (over < self.front || over >= end) && !self.holes.iter().any(|hole| hole.0 == over)
         }) || last
         {
             let gap = self.silences.close();
@@ -415,7 +416,7 @@ impl Track {
             ));
         }
         self.tell_silence(say);
-        self.tell_slow(last, disk, say);
+        self.tell_slow(last, end, disk, say);
         let far = self.front - self.reached >= i64::from(self.rate) / 2;
         if !written && (far || last) && self.front > self.reached {
             self.reached = self.front;
@@ -616,7 +617,7 @@ impl Track {
         }
     }
 
-    fn tell_slow(&mut self, last: bool, disk: &Disk, say: &mut Vec<String>) {
+    fn tell_slow(&mut self, last: bool, end: i64, disk: &Disk, say: &mut Vec<String>) {
         let Some(gap) = self.slow.open().copied() else {
             return;
         };
@@ -628,7 +629,8 @@ impl Track {
                 at_text(gap.at as u64, self.rate)
             ));
         }
-        if last || gap.at + gap.frames < self.front {
+        let over = gap.at + gap.frames;
+        if last || over < self.front || over >= end {
             self.slow_said = false;
             say.push(format!(
                 "The disk has caught up: \"{}\" lacks {}",

@@ -565,6 +565,43 @@ fn streams_without_a_common_clock_are_lined_up_by_arrival() {
     assert_eq!(own, judged(&recorded.tracks[1]).1.iter().map(|g| g.1).sum());
 }
 
+/// Every fourth packet lost, another one in each stream: one of them is the
+/// last of the recording. That gap is listed like the others, also when it is
+/// given up a look before the recording closes: the look at the end is held up
+/// here, so that looks follow between the two.
+#[test]
+fn a_gap_that_reaches_the_end_is_listed() {
+    const fn fourth(name: &'static str, script: Script) -> Stream {
+        Stream {
+            name,
+            offset: Some(0),
+            script,
+        }
+    }
+    const LOSSES: [Stream; 4] = [
+        fourth("lost 0", |ms| (ms % 4 != 0).then_some(PLAIN)),
+        fourth("lost 1", |ms| (ms % 4 != 1).then_some(PLAIN)),
+        fourth("lost 2", |ms| (ms % 4 != 2).then_some(PLAIN)),
+        fourth("lost 3", |ms| (ms % 4 != 3).then_some(PLAIN)),
+    ];
+    let began = std::cell::Cell::new(None);
+    let held = std::cell::Cell::new(false);
+    let recorded = recorded_with("end", &LOSSES, 2, |ms, _| {
+        let first = began.get().unwrap_or(ms);
+        began.set(Some(first));
+        if ms - first >= 1_960 && !held.replace(true) {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    });
+    let mut at_the_end = 0;
+    for (stream, tracks) in LOSSES.iter().zip(&recorded.tracks) {
+        let (_, silent) = judged(tracks);
+        assert_eq!(listed(&recorded.list, stream.name), silent);
+        at_the_end += usize::from(silent.last().is_some_and(|g| g.0 + g.1 == tracks[0].len()));
+    }
+    assert!(at_the_end > 0);
+}
+
 /// A sender that restarts with timestamps that are off: its audio is where
 /// they say, and how far they jumped against when its packets come is in the
 /// list and a marker, where the new audio begins. One whose timestamps are
