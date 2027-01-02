@@ -136,6 +136,11 @@ fn compared(
     one_file: bool,
     seconds: u64,
 ) -> Vec<u32> {
+    // One at a time: without optimisation a recorder of 64 channels takes most of a processor
+    // core, and two of them on a small machine fall behind by more than a session keeps. What is
+    // tested is the bits, not the speed.
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _alone = ALONE.lock().unwrap_or_else(|failed| failed.into_inner());
     let clock = common();
     let beside = Stream {
         name: "beside",

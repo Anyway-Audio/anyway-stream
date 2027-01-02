@@ -1007,7 +1007,8 @@ fn events_heard(n: &Networks, seconds: u64) -> usize {
 
 /// The interface of a clock that serves is made again within a second (an
 /// adapter plugged in again), and its address moves to a new interface
-/// beside the old: it goes on serving, by multicast and by unicast.
+/// beside the old: it listens first, sending nothing, as another may lead the
+/// network by now, and then goes on serving, by multicast and by unicast.
 #[test]
 #[ignore = "needs namespaces: scripts/two-networks.sh"]
 fn z_a_clock_goes_on_serving_when_its_interface_is_made_again() {
@@ -1032,17 +1033,22 @@ fn z_a_clock_goes_on_serving_when_its_interface_is_made_again() {
         ),
     ] {
         ip(&change);
-        std::thread::sleep(Duration::from_secs(3));
+        // Seen within a second or so; then it listens for 6 s.
+        std::thread::sleep(Duration::from_secs(2));
+        let listening = events_heard(&n, 3);
+        std::thread::sleep(Duration::from_secs(4));
         let events = events_heard(&n, 3);
         // The far end asks for the address anew.
         inside(n.a, || ip("neigh flush dev far\n"));
         let answered = answers(Some(n.a), SENDER_A, HERE_A);
         println!(
-            "measured: {events} event messages in 3 s, {answered} of 10 answered, {} resets, away {}",
+            "measured: {listening} event messages while it listens, {events} in 3 s after, \
+             {answered} of 10 answered, {} resets, away {}",
             clock.interface_resets(),
             clock.interface_away()
         );
         told.push((
+            listening,
             events > 10,
             answered,
             clock.interface_resets(),
@@ -1055,7 +1061,7 @@ fn z_a_clock_goes_on_serving_when_its_interface_is_made_again() {
         "link del three\naddr add {HERE_A}/24 dev {card}\n"
     ));
     std::fs::write("/proc/sys/net/ipv4/conf/all/arp_ignore", "0").unwrap();
-    assert_eq!(told, [(true, 10, 1, false), (true, 10, 2, false)]);
+    assert_eq!(told, [(0, true, 10, 1, false), (0, true, 10, 2, false)]);
 }
 
 /// Two interfaces hold the address when the stream is started, and the one

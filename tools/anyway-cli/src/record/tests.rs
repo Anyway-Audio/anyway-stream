@@ -693,10 +693,14 @@ fn a_jump_of_the_timestamps_at_a_restart_is_noted() {
     }
 }
 
-/// A stream with a clock of its own whose timestamps jump by 15 ms three
+/// A stream with a clock of its own whose timestamps jump by 15 ms five
 /// times, each noted, and that then restarts with quite other ones, without a
 /// pause: what is recorded is not written over, and how late the new audio
 /// lies is noted.
+///
+/// On a machine so busy that the recorder had not yet taken the last 75 ms
+/// when the stream restarted, there is nothing to write over and no note of
+/// it: then it is tried again.
 #[test]
 fn a_restart_that_would_write_over_what_is_recorded_goes_on_behind_it() {
     const STREAMS: [Stream; 1] = [Stream {
@@ -708,39 +712,49 @@ fn a_restart_that_would_write_over_what_is_recorded_goes_on_behind_it() {
                 2_500..3_700 => 720,
                 3_700..4_900 => 1_440,
                 4_900..6_100 => 2_160,
+                6_100..7_300 => 2_880,
+                7_300..8_500 => 3_600,
                 _ => 2_000_000_000,
             };
             Some(Sent { offset, ..PLAIN })
         },
     }];
-    let recorded = recorded("behind", &STREAMS, 7);
+    fn noted(list: &str) -> Vec<&str> {
+        let lines = list.lines();
+        lines.filter(|l| l.contains("sender restarted: ")).collect()
+    }
+    let mut tries = ["behind", "behind-2", "behind-3"].iter();
+    let recorded = loop {
+        let name = tries.next().expect("too busy three times");
+        let recorded = recorded(name, &STREAMS, 9);
+        if noted(&recorded.list).len() == 6 {
+            break recorded;
+        }
+        eprintln!("{name}: {}", recorded.list);
+    };
     let list = &recorded.list;
-    let noted: Vec<&str> = list
-        .lines()
-        .filter(|line| line.contains("sender restarted: "))
-        .collect();
-    assert_eq!(noted.len(), 4, "{list}");
-    for line in &noted[..3] {
+    let noted = noted(list);
+    for line in &noted[..5] {
         assert!(line.contains("later than before"), "{list}");
     }
-    assert!(noted[3].contains("later than its packets came"), "{list}");
-    let far = noted[3].split_once('(').unwrap().1;
+    assert!(noted[5].contains("later than its packets came"), "{list}");
+    let far = noted[5].split_once('(').unwrap().1;
     let far: i64 = far.split_once(' ').unwrap().0.parse().unwrap();
     // Less by what of the old sender's last audio was not taken yet.
-    assert!((97..=2_160 + 96).contains(&far), "{list}");
+    assert!((97..=3_600 + 96).contains(&far), "{list}");
     // The new audio is there from its first packet on, but for what was taken
     // to be the old sender's still.
-    let at = noted[3].split_once("from sample ").unwrap().1;
+    let at = noted[5].split_once("from sample ").unwrap().1;
     let at: usize = at.split_once(' ').unwrap().0.parse().unwrap();
     let cut = |from: usize, to: usize| -> Vec<Vec<i32>> {
         let tracks = &recorded.tracks[0];
         tracks.iter().map(|t| t[from..to].to_vec()).collect()
     };
-    let new = judged(&cut(at, 7 * RATE as usize));
+    let new = judged(&cut(at, 9 * RATE as usize));
     let old = judged(&cut(at - 4_800, at));
     assert_eq!((new.1.len(), old.1.len()), (0, 0), "{list}");
     let lost = new.0 - (old.0 + 4_800);
-    assert!((0..=2_160).contains(&lost), "{lost}: {list}");
+    assert!((0..=3_600).contains(&lost), "{lost}: {list}");
 }
 
 /// The clock set by an hour in the middle, either way: the tracks neither
@@ -864,8 +878,8 @@ fn a_track_over_4_gib_becomes_rf64() {
     let mut b = [0u8; 4];
     file.read_exact_at(&mut b, 80 + data + data % 2).unwrap();
     assert_eq!(&b, b"cue ");
-    // The hole costs nothing.
-    assert!(length.blocks() * 512 < 1 << 20, "{}", length.blocks());
+    // The hole costs nothing (17 MB on macOS, which keeps holes in large pieces).
+    assert!(length.blocks() * 512 < 1 << 26, "{}", length.blocks());
 }
 
 /// A disk that does not come back: whoever records is refused at once, and

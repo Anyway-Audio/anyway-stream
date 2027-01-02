@@ -14,3 +14,12 @@ repository = "https://github.com/Anyway-Audio/anyway-stream"
 homepage = "https://anyway.audio"
 keywords = ["aes67", "audio", "aoip", "ptp", "rtp"]
 categories = ["multimedia::audio", "network-programming"]
+
+# Tests run streams in real time. Without any optimisation, a stream of 64
+# channels takes more than a small machine has (GitHub's, 2027-01-02), and the
+# recorder's tests fell behind. Debug assertions and overflow checks stay on.
+[profile.dev.package.anyway-stream]
+opt-level = 1
+
+[profile.dev.package.anyway-cli]
+opt-level = 1
