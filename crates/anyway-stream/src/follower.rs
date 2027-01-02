@@ -14,6 +14,7 @@
 //! [`Follower::delay_req_sent`].
 
 mod astray;
+mod path_change;
 mod way;
 
 use std::collections::VecDeque;
@@ -1381,6 +1382,30 @@ impl GrandmasterQuality {
     }
 }
 
+/// A path delay to the leader followed that has changed and stayed changed
+/// ([`Status::path_delay_change`]). The path delay is the mean of both
+/// directions, and no message of PTP shows which of them changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PathDelayChange {
+    /// The path delay before, ns: the one this leader was first locked to with.
+    pub before_ns: i64,
+    /// The path delay in use now, ns.
+    pub now_ns: i64,
+    /// When it changed (local time): when the first path delay was measured that
+    /// was away from the old one for good.
+    pub changed_at_ns: i64,
+}
+
+impl PathDelayChange {
+    /// The most that the change may have put the time given off by, ns: all of
+    /// it if one direction alone changed, nothing if both did alike. One
+    /// direction longer by G makes the mean, and the error, larger by G / 2.
+    pub fn largest_error_ns(&self) -> i64 {
+        self.now_ns.saturating_sub(self.before_ns).saturating_abs()
+    }
+}
+
 /// A snapshot for display and logging.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -1415,9 +1440,16 @@ pub struct Status {
     /// How far off the time given may be, ns, as far as the leader's Syncs and
     /// the answers to our Delay_Reqs show it. What shows in none of them is not
     /// in it: half of what the way takes longer in one direction than in the
-    /// other, if that has been so for two minutes. `None` while there is no
-    /// time.
+    /// other, if that has been so for two minutes
+    /// ([`Status::path_delay_change`] says when that may be). `None` while there
+    /// is no time.
     pub time_error_ns: Option<i64>,
+    /// The path delay to this leader has changed and stayed changed, by more
+    /// than 50 us and 4 times the usual scatter of the Syncs: if one direction
+    /// alone did, the time is off. It stands until the path delay is near the old
+    /// one again, by half of that, for 128 s, or another leader is followed. The
+    /// state says nothing of it.
+    pub path_delay_change: Option<PathDelayChange>,
     /// Leader rate relative to the local clock, in parts per million.
     pub drift_ppm: f64,
     /// Sync messages from the leader followed measured since the follower
@@ -2155,6 +2187,8 @@ pub struct Follower {
     way_over: Option<i64>,
     /// Whether they do so by less already.
     way_doubted: bool,
+    /// Whether the path delay has changed for good.
+    path_change: path_change::PathChange,
     /// The follower as it was before it told a time that is off from noise,
     /// for comparison.
     #[cfg(test)]
@@ -2305,6 +2339,7 @@ impl Follower {
             way_off: false,
             way_over: None,
             way_doubted: false,
+            path_change: path_change::PathChange::default(),
             #[cfg(test)]
             as_before: false,
         }
@@ -4542,7 +4577,17 @@ impl Follower {
     }
 
     fn unsure(&self) -> bool {
-        self.astray.is_said() || self.way_off || self.left_ns().abs() > GLIDE_SAID_NS
+        self.astray.is_said()
+            || self.way_off
+            || self.left_ns().abs() > GLIDE_SAID_NS
+            || self.too_fast()
+    }
+
+    /// Whether the leader's time runs at [`DRIFT_LIMIT`] from the local clock: it
+    /// may run faster still, and the line then stays behind it, by more and more
+    /// or by as much as its latest Syncs pull it back.
+    fn too_fast(&self) -> bool {
+        self.fit.is_some_and(|fit| fit.drift.abs() >= DRIFT_LIMIT)
     }
 
     /// [`way::Way::error_ns`] of the time given once a correction under way is
@@ -4571,7 +4616,10 @@ impl Follower {
         if !(moving || young || self.way.has_moved()) || self.steady_ns == 0.0 {
             self.steady_ns = usual_ns;
         }
-        let noise_ns = WAY_OFF_SCATTERS * usual_ns.min(self.steady_ns);
+        // Nor is a way that goes to and fro: the scatter about the line is then
+        // made of it, but the Syncs one after another do not differ.
+        let between_ns = self.way.noise_ns(fit.drift).unwrap_or(f64::INFINITY);
+        let noise_ns = WAY_OFF_SCATTERS * usual_ns.min(self.steady_ns).min(between_ns);
         let error_ns = self.way_error_ns().0;
         let half = |over: bool| if over { 0.5 } else { 1.0 };
         let most = |least_ns: f64| least_ns.max(noise_ns) + 2.0 * self.way.stamp_ns();
@@ -4586,7 +4634,21 @@ impl Follower {
         let claimed = self.agreed_at.is_none_or(|at| at >= fit.x0);
         let at_once = self.astray.is_said() || claimed;
         self.way_off = over && (self.way_off || lasts || at_once);
+        let most_ns = most(WAY_OFF_NS).ceil() as i64;
         self.way.is_unsure(self.way_doubted);
+        // A change of the path delay counts from where the same difference would
+        // be called unsure: it is as much noise, or as little.
+        let calm = !moving && self.locked();
+        if let (Some(leader), Some(delay_ns)) = (&self.leader, self.delay_ns) {
+            self.path_change.look(
+                leader.port,
+                fit.x0,
+                calm,
+                most_ns,
+                delay_ns,
+                &self.delays.kept,
+            );
+        }
     }
 
     /// See [`Status::time_error_ns`].
@@ -4623,6 +4685,10 @@ impl Follower {
             negative_path_delays: self.negative_path_delays,
             jitter_ns: self.fit.map_or(0.0, |f| f.rms_ns),
             time_error_ns: self.time_error_ns(),
+            path_delay_change: self
+                .leader
+                .as_ref()
+                .and_then(|m| self.path_change.of(m.port)),
             drift_ppm: self.fit.map_or(0.0, |f| f.drift * 1e6),
             sync_count: self.sync_count,
         }

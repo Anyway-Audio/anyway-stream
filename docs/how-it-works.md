@@ -906,6 +906,8 @@ does it, the line was 0.5 ms off and seconds late, and called locked.
   over 50 us off, and if they are late, once they span 1 s: a copy over the
   network is mostly over by then. It is `Locked` again after 2 s and 8 Syncs
   without.
+- *The rate is at its end.* No more than 500 ppm is followed. While the line runs at
+  that, the leader may run faster still, and the time is `Unsure`.
 - *The way to the leader says it*, by two rules. An exchange of a Sync and a
   Delay_Req says where the leader's time is, to within what it took longer than
   the quickest of the last two minutes, so the time given is off by no more than
@@ -928,6 +930,10 @@ does it, the line was 0.5 ms off and seconds late, and called locked.
   is two minutes old, though it may be right by then: a right time called unsure
   is better than a wrong one called locked. Over 10 ms it stays so for as long as
   the way does.
+- *What counts as noise.* More than 4 times the usual scatter about the line, and
+  over 50 us, is `Unsure`. A way that goes to and fro by 1 ms every 5 to 10 s makes
+  that scatter itself, so the noise is never taken for more than what Syncs differ by
+  from the one before.
 - *There is a time all along.* Nothing a stream goes by changes: no event, no new
   generation. A path delay over 10 ms is never used, by multicast the one from
   before is kept, and how far off the time may be with it is said.
@@ -942,6 +948,16 @@ does it, the line was 0.5 ms off and seconds late, and called locked.
   longer slowly, where exchanges are rare: by 2 us a second, with a Delay_Req
   every 8 s or more rarely, the time was called locked while up to 0.33 ms off,
   as the line follows the Syncs and takes it for the leader's rate.
+- *What is said instead.* One direction longer by G moves the mean path delay by G / 2
+  and the time by as much; both longer by G move the mean by G and the time not at
+  all. So a path delay that changed and stays changed bounds the error by its own
+  change, and `Status::path_delay_change` has it, before and now, for as long as it
+  lasts: over 50 us and 4 times the usual scatter, the same as for `Unsure` above, for
+  16 s. The path delay compared with is the one that held 16 s after the first lock to
+  this leader, through a lock lost, a sleep or a silence; small steps do not move it.
+  It is over after 128 s within half of that, so that a path going to and fro by a
+  millisecond every few seconds does not make it come and go. The state stays
+  `Locked`: `anyway ptp status` shows it as `path_delay_changed` beside "ready".
 - *Put right.* When a Delay_Req since then says the same as the Syncs (which no
   queue makes happen), the line is made of the Syncs since then alone, once
   there are 8 over 2 s and they lie as close to it as the others did. The time

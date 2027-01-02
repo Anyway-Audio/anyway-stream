@@ -621,7 +621,7 @@ pub(super) fn metrics(clocks: &[Found]) -> String {
         },
     );
     type Value = fn(&Written) -> Option<i64>;
-    let values: [(&str, &str, Value); 6] = [
+    let values: [(&str, &str, Value); 7] = [
         (
             "anyway_ptp_offset_seconds",
             "The last time message less the time followed: agreement with the leader, not accuracy.",
@@ -641,6 +641,16 @@ pub(super) fn metrics(clocks: &[Found]) -> String {
             "anyway_ptp_path_delay_age_seconds",
             "How old the last measurement of the way is.",
             |w| w.path_delay_age_ns,
+        ),
+        (
+            "anyway_ptp_path_delay_change_error_seconds",
+            "The largest time error, if only one direction of a path delay that changed did.",
+            |w| {
+                let mut reasons = w.reasons.iter();
+                let changed = reasons.find(|r| r.code == "path_delay_changed")?;
+                let error = changed.fields.iter().find(|f| f.name == "error_us")?;
+                error.number.map(|us| (us * 1e3).round() as i64)
+            },
         ),
         (
             "anyway_ptp_leader_minus_computer_seconds",

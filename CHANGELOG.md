@@ -109,6 +109,39 @@ crates at 0.1.0-beta.16, or any later 0.1, and is built and tested with
   come. A whole stream begins as fast as before, and so does one with less loss than that. A feed with more
   loss waits for as long as another is heard on its output.
 
+- **`ptp sys` with software timestamps: "locked" and "ready for the time of day" no
+  longer go on and off by noise.** One offset past 2 µs ended the lock, and software
+  timestamps pass that every few seconds: on a Raspberry Pi 5 the state changed 36
+  times in 5 minutes on a steady clock, and the kernel was told "not synchronised"
+  each time. It locks as before, and now stays locked until the last eight offsets
+  are usually more than 4 µs off, or one is more than 20 µs off. The estimated error
+  given to the kernel is at least what the last eight offsets usually were. The same
+  holds for `phc sys`.
+- **PTP: a leader whose time runs too fast to follow is not called locked.** The
+  rate followed ends at 500 ppm. A leader corrected at that rate, where our crystal
+  is off the same way, or at more, left the time behind it, and it said `locked`
+  for most of that: 39 s of 60 and up to 1.8 ms off with a Sync a second
+  (simulated). It is `unsure` now while the rate is at its end, and streams go on as
+  before.
+- **PTP: a path delay that has changed for good is shown, as a possible time error.**
+  Where one direction alone became longer, the clock was `unsure` for two minutes and
+  then `locked`, off by half of it for as long as it lasted: 9.5 ms for 19 ms more, with
+  an error of about 50 µs stated. PTP's messages do not show which direction changed, so
+  `anyway ptp status` now has a note, `path_delay_changed`, with the path delay before
+  and now, when it changed and the largest error that can come of it; also in `--json`
+  and `--metrics` (`anyway_ptp_path_delay_change_error_seconds`). The state, "ready",
+  `--wait` and the exit status stay as they were. It clears after 128 s at the old path
+  delay, with another leader or on restart. In the library: `follower::PathDelayChange`,
+  `follower::Status::path_delay_change` and `ptp_condition::Reason::PathDelayChanged`.
+- **PTP: a path that keeps changing is no longer taken for noise.** Where the path
+  delay went up and down by 1 ms every 5 s, the time was called `locked` while up to
+  0.6 ms off (simulated), though the error stated allowed for it. It is `unsure` now;
+  every 10 s, where it still says `locked` for a part of the time, for far less of it.
+  Networks with random noise alone are judged as before. Streams go on as they did.
+- `anyway ptp status` with `--interface` or `--domain`: when none of the clocks that
+  run is the one asked for, it names those that do, and no longer says that none
+  runs.
+
 ## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and

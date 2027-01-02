@@ -327,6 +327,15 @@ impl Recent {
         Some((ss / (self.len - 1) as f64).sqrt())
     }
 
+    /// The median magnitude of the last `n`: what the values usually are,
+    /// whatever a single one is. `None` with none.
+    pub(crate) fn usual(&self, n: usize) -> Option<f64> {
+        let mut last: Vec<f64> = self.last(n).map(f64::abs).collect();
+        last.sort_by(f64::total_cmp);
+        let (above, below) = (last.get(last.len() / 2)?, last.get((last.len() - 1) / 2)?);
+        Some((above + below) / 2.0)
+    }
+
     /// The largest magnitude held.
     pub fn max_abs(&self) -> Option<f64> {
         self.held().iter().map(|v| v.abs()).reduce(f64::max)
@@ -336,6 +345,17 @@ impl Recent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_usual_is_the_median_magnitude() {
+        let mut r = Recent::default();
+        assert_eq!(r.usual(8), None);
+        for (v, usual) in [(-4.0, 4.0), (2.0, 3.0), (900.0, 4.0), (-6.0, 5.0)] {
+            r.push(v);
+            assert_eq!(r.usual(8), Some(usual));
+        }
+        assert_eq!(r.usual(1), Some(6.0));
+    }
 
     #[test]
     fn recent_keeps_the_last_sixteen() {

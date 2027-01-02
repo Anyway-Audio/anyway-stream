@@ -11,7 +11,7 @@ use super::beside::tests::{announce, port, sync};
 use super::beside::HeardBeside;
 use super::*;
 use crate::clock::ClockModel;
-use crate::follower::GrandmasterQuality;
+use crate::follower::{GrandmasterQuality, PathDelayChange};
 use crate::ordinary_clock::{ClockConfig, OrdinaryClock, RefusedGrandmaster, REFUSED_KEPT};
 use crate::ptp_unicast::{UnicastAddress, UnicastLeader, MAX_LEADERS};
 
@@ -387,6 +387,14 @@ fn cases() -> Vec<(&'static str, Condition)> {
         after(&with(locked(), &|f| f.lock = Lock::Unsure), 3),
     );
     case(
+        "path_delay_changed",
+        after(&with(locked(), &path_delay_changed), 3),
+    );
+    case(
+        "path_delay_changed",
+        after(&with(steering(), &path_delay_changed), 3),
+    );
+    case(
         "noisy",
         after(&with(locked(), &|f| f.status.follower.jitter_ns = 4.2e6), 3),
     );
@@ -715,6 +723,45 @@ fn an_unsure_clock_is_ready_for_audio_as_long_as_the_sound_does_not_mind() {
     }
 }
 
+/// 19 ms more one way, two minutes ago.
+fn path_delay_changed(facts: &mut Facts) {
+    facts.status.follower.path_delay_change = Some(PathDelayChange {
+        before_ns: 21_000,
+        now_ns: 9_521_000,
+        changed_at_ns: facts.now_ns - 127 * S,
+    });
+}
+
+/// It is told beside "ready" and changes nothing of it, nor of the state,
+/// however large it is; and its age goes by when the path delay changed.
+#[test]
+fn a_path_delay_that_changed_for_good_is_a_note_beside_ready() {
+    for facts in [locked(), steering()] {
+        let good = after(&facts, 6);
+        let mut changed = facts;
+        path_delay_changed(&mut changed);
+        let told = after(&changed, 6);
+        assert_eq!((told.state, told.audio), (State::Locked, Ready::Yes));
+        assert_eq!(
+            (good.state, good.audio, good.time_of_day),
+            (told.state, told.audio, told.time_of_day)
+        );
+        assert_eq!(good.audio_since_ns, told.audio_since_ns);
+        let [Standing {
+            reason: Reason::PathDelayChanged {
+                seconds, error_ns, ..
+            },
+            audio: Level::Note,
+            time_of_day: Level::Note,
+            ..
+        }] = &told.reasons[..]
+        else {
+            panic!("{:?}", told.reasons);
+        };
+        assert_eq!((*seconds, *error_ns), (133, 9_500_000));
+    }
+}
+
 #[test]
 fn an_old_delay_is_a_note_until_it_is_too_old() {
     let old: Vec<Ready> = cases()
@@ -942,6 +989,12 @@ fn it_never_says_more_than_the_clock_does() {
             facts.status.leader_contested += u64::from(one(random(60)));
             facts.status.no_sync += u64::from(one(random(60)));
             facts.status.follower.jitter_ns = if one(random(30)) { 3e6 } else { 900.0 };
+            let changed = PathDelayChange {
+                before_ns: 21_000,
+                now_ns: random(10_000_000) as i64,
+                changed_at_ns: 0,
+            };
+            facts.status.follower.path_delay_change = one(random(3)).then_some(changed);
             facts.difference = one(random(4)).then_some((random(80) as i64 * -S, Compared::Now));
             let condition = judge(&facts, &mut memory);
             if condition.state == State::Locked {

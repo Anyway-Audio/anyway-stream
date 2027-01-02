@@ -641,6 +641,32 @@ def leader_silent(rig):
 
 
 @case
+def path_delay_changed(rig):
+    """3 ms more from the switch to here alone: 1.5 ms off, unsure for two
+    minutes, then locked and ready, with a note for as long as it lasts and two
+    minutes more."""
+    rig.leader()
+    rig.anyway("--no-serve")
+    ready(rig)
+    time.sleep(40)
+    check(not rig.look()[1]["reasons"], rig.look()[1]["reasons"])
+    sh("tc qdisc add dev net-sw root netem delay 3ms")
+    clock, took = until(rig, "path_delay_changed", 200, level="note", after_lock=True)
+    check(clock["state"] == "locked", clock)
+    fields = next(r["fields"] for r in clock["reasons"] if r["code"] == "path_delay_changed")
+    check(1400 < fields["error_us"] < 1700 and fields["before_us"] < 300, fields)
+    said = text_of(rig) + text_of(rig, "--json") + text_of(rig, "--metrics")
+    sh("tc qdisc del dev net-sw root")
+    began = time.monotonic()
+    while any(r["code"] == "path_delay_changed" for r in rig.look()[1]["reasons"]):
+        check(time.monotonic() - began < 180, "it still stands")
+        time.sleep(0.5)
+    gone = time.monotonic() - began
+    check(gone > 120, f"gone after {gone:.0f} s")
+    return f"ready with it {took} s after the change\n{said}\ngone {gone:.0f} s after the old delay was back"
+
+
+@case
 def noisy(rig):
     rig.leader("--jitter", "20")
     rig.anyway("--no-serve")

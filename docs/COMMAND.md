@@ -428,6 +428,7 @@ by 1 ms at most), `holding` (it runs on alone), `locking`, `listening`,
 | `announce_no_sync`, `sync_no_announce`, `sync_no_follow_up`, `leader_silent` | A part of the leader's messages, or all of them, do not arrive. |
 | `delay_unanswered`, `delay_old`, `way_not_measured_since`, `peer_unanswered`, `delay_way_differs_we_e2e`, `delay_way_may_differ`, `delay_way_differs_we_p2p`, `way_too_long` | The way to the leader cannot be measured, or not any more, or is over 10 ms. |
 | `leader_copied`, `own_identity_used`, `two_leaders`, `another_program` | Two of something there should be one of. |
+| `path_delay_changed` | The path delay to this leader changed and stayed changed. A note: the clock stays ready. See below. |
 | `noisy`, `leader_moves`, `step_held` | The leader's time messages are uneven or late, or its time or the way to it moved. |
 | `leader_1970`, `leader_37`, `leader_36`, `leader_off`, `utc_offset_wrong`, `time_not_compared` | The leader's date. Compared with this computer's clock only while that is kept to UTC by somebody else. |
 | `time_not_vouched`, `time_scale_own`, `accuracy_not_said`, `utc_offset_not_known`, `step_refused`, `shared_clock`, `date_not_checked`, `time_not_settled` | `ptp sys` only. |
@@ -435,6 +436,31 @@ by 1 ms at most), `holding` (it runs on alone), `locking`, `listening`,
 | `still_listening`, `gathering`, `adjusting`, `time_settling` | It has just begun: wait. |
 | `leader_here`, `card_settling`, `card_apart`, `card_refuses` | Only where the card's clock is set (`ptp audio`, `--ptp-steer-card-clock`): the leader is a program on this computer, whose messages no card stamps; the card's clock is not on the leader's time yet; it has not been for 15 s (longer with slow Syncs); the card refuses to be set. |
 | `not_known_why` | It is not ready after 15 s (longer with a leader that sends slowly), and nothing is found to be wrong. |
+
+**`path_delay_changed`: a possible time error.** PTP measures the mean of both
+directions. If one direction alone becomes longer, the time is off by the whole
+change of the mean; if both do alike, by nothing; the messages do not show which.
+After about two minutes the clock is `locked` again either way, and
+`time_error_ns` has nothing of it. So this stands beside "ready":
+
+```
+- Path delay to the leader 00-1D-C1-FF-FE-00-00-01: 21 µs before, 9.5 ms now, changed 133 s ago. Possible time error: up to 9.5 ms, if only one direction changed.
+  Source: PTP mean path delay, which does not show the direction. Check the route, switches and load between here and the leader. Clears after 128 s at the old delay, with another leader, or on restart.
+```
+
+- *When.* The path delay in use is more than 50 µs and 4 times the usual scatter of
+  the Syncs from the one this leader was first locked to with (more where the system
+  stamps no departure), for 16 s and at least three measurements, with the clock
+  locked. Small changes add up: the delay compared with stays the same.
+- *Until* it has been within half of that for 128 s without a break, another leader
+  is followed, or the clock is started again. Time alone does not clear it.
+- *Not seen*: a smaller change; one before the clock had been locked for 16 s; and one
+  direction longer by as much as the other is shorter.
+- With `--json` its `fields` are `leader`, `before_us`, `now_us`, `seconds` (since the
+  change) and `error_us` (the largest error); with `--metrics` it is
+  `anyway_ptp_reason{code="path_delay_changed"}` and
+  `anyway_ptp_path_delay_change_error_seconds`. The state, `ready`, `--wait` and the
+  exit status do not change.
 
 ## `anyway ptp audio`
 
