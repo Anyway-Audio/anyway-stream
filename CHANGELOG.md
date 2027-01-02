@@ -11,7 +11,14 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
-## Unreleased
+## Anyway Stream 0.1.0-beta.19 (2027-01-02)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.19. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires `anyway-stream-proto` 0.1.0-beta.17 and Anyway Base's other
+crates at 0.1.0-beta.16, or any later 0.1, and is built and tested with
+0.1.0-beta.17.
 
 - **Windows: the firewall is named first when nothing is heard.** Windows drops
   PTP, announcements and audio for a program without an inbound rule, and says
