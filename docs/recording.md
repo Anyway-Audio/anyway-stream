@@ -60,6 +60,11 @@ samples, where the new audio begins. Whether the timestamps or the network's
 delay changed cannot be told from here, so nothing is moved. A stream without a
 common clock that is off by more than 20 ms is put where its packets come instead.
 
+A stream without a common clock that restarts is listened to for a second to find
+its place; what it sent meanwhile is then recorded too. If it restarts **again**
+within that second or so, what it sent between the two restarts is lost, and
+listed as "not received".
+
 The exit status says it to a script: 0, nothing is missing; 3, recorded, but
 something is missing (see `recording.txt`); 1, it could not record.
 

@@ -698,6 +698,9 @@ fn a_jump_of_the_timestamps_at_a_restart_is_noted() {
 /// pause: what is recorded is not written over, and how late the new audio
 /// lies is noted.
 ///
+/// The restarts are 1.7 s apart: the recorder takes 1 s to find a stream's
+/// place again, and what was sent between two restarts in less is lost.
+///
 /// On a machine so busy that the recorder had not yet taken the last 75 ms
 /// when the stream restarted, there is nothing to write over and no note of
 /// it: then it is tried again.
@@ -709,11 +712,11 @@ fn a_restart_that_would_write_over_what_is_recorded_goes_on_behind_it() {
         script: |ms| {
             let offset = match ms {
                 ..2_500 => 0,
-                2_500..3_700 => 720,
-                3_700..4_900 => 1_440,
-                4_900..6_100 => 2_160,
-                6_100..7_300 => 2_880,
-                7_300..8_500 => 3_600,
+                2_500..4_200 => 720,
+                4_200..5_900 => 1_440,
+                5_900..7_600 => 2_160,
+                7_600..9_300 => 2_880,
+                9_300..11_000 => 3_600,
                 _ => 2_000_000_000,
             };
             Some(Sent { offset, ..PLAIN })
@@ -726,7 +729,7 @@ fn a_restart_that_would_write_over_what_is_recorded_goes_on_behind_it() {
     let mut tries = ["behind", "behind-2", "behind-3"].iter();
     let recorded = loop {
         let name = tries.next().expect("too busy three times");
-        let recorded = recorded(name, &STREAMS, 9);
+        let recorded = recorded(name, &STREAMS, 12);
         if noted(&recorded.list).len() == 6 {
             break recorded;
         }
@@ -750,7 +753,7 @@ fn a_restart_that_would_write_over_what_is_recorded_goes_on_behind_it() {
         let tracks = &recorded.tracks[0];
         tracks.iter().map(|t| t[from..to].to_vec()).collect()
     };
-    let new = judged(&cut(at, 9 * RATE as usize));
+    let new = judged(&cut(at, 12 * RATE as usize));
     let old = judged(&cut(at - 4_800, at));
     assert_eq!((new.1.len(), old.1.len()), (0, 0), "{list}");
     let lost = new.0 - (old.0 + 4_800);
