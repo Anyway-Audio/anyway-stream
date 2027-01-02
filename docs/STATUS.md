@@ -759,9 +759,9 @@ research behind the route is not in the repository.
   the test now takes either answer on Windows. The session tests hold a member. On a
   real interface a group nobody had joined was sent to without an error
   (2027-01-01).
-- **Not done.** Receiving and PTP on a real network with
-  the current code: it sent there on 2027-01-01, but had no firewall rule to
-  receive ([platforms.md](platforms.md#windows)). Arrival times are
+- **On a real network** it sent, received and followed PTP on 2027-01-01,
+  10 minutes at a time ([platforms.md](platforms.md#windows)).
+- **Not done.** Arrival times are
   read by the program (no `SIO_TIMESTAMPING`), no destination address
   for PTP and RTP (`IP_PKTINFO` is read for multicast DNS only, with
   `WSARecvMsg`), no hardware address or link kind (so, by the code, a
