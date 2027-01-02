@@ -483,7 +483,9 @@ impl PtpSys {
         let followed = self
             .time_error_ns
             .filter(|_| self.follower == LockState::Unsure);
-        let est_error_us = us(offset.abs() + followed.unwrap_or(0) as f64);
+        // One offset may be near nothing by chance: what they usually are counts.
+        let offset = offset.abs().max(self.sync.usual_ns().unwrap_or(0.0));
+        let est_error_us = us(offset + followed.unwrap_or(0) as f64);
         let path = path.max(0) as f64;
         KernelSync::Synchronised {
             est_error_us,

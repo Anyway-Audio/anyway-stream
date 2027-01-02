@@ -181,7 +181,8 @@ the figures may be another program's), at every update:
   that reaches 16 s (about 9 hours), when the kernel sets `STA_UNSYNC`
   itself. Start it again, or anything else that keeps the clock, to
   put the status right sooner.
-* The estimated error (`esterror`) is the offset left; the maximum
+* The estimated error (`esterror`) is the offset left, or what the last
+  eight usually were (their median) if that is more; the maximum
   error (`maxerror`) is that, the accuracy the leader announces, and
   the whole path delay (an asymmetric path can hide all of it). Nothing
   better is claimed than the leader gives. Unsynchronised, both are the
@@ -285,7 +286,8 @@ refuse. Each line gives:
 One line each update (each second by default), key=value pairs:
 
 `t` (seconds since the start), `mode` (`steer` or `observe`), `state`
-(`starting`, `locking`, `locked`, `holdover`), `follower` (`no-leader`,
+(`starting`, `locking`, `locked`, `holdover`: see
+[phc-tools.md](phc-tools.md)), `follower` (`no-leader`,
 `locking`, `locked`, `unsure`: it gives a time that may be off, by
 `time_error_ns`), `offset_ns` (the servo's: the system clock, or its
 copy, less the leader's time on UTC), `system_offset_ns`, `mean_ns` and

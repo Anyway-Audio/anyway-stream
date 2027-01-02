@@ -13,6 +13,14 @@ under them and stay as written.
 
 ## Unreleased
 
+- **`ptp sys` with software timestamps: "locked" and "ready for the time of day" no
+  longer go on and off by noise.** One offset past 2 µs ended the lock, and software
+  timestamps pass that every few seconds: on a Raspberry Pi 5 the state changed 36
+  times in 5 minutes on a steady clock, and the kernel was told "not synchronised"
+  each time. It locks as before, and now stays locked until the last eight offsets
+  are usually more than 4 µs off, or one is more than 20 µs off. The estimated error
+  given to the kernel is at least what the last eight offsets usually were. The same
+  holds for `phc sys`.
 - **PTP: a leader whose time runs too fast to follow is not called locked.** The
   rate followed ends at 500 ppm. A leader corrected at that rate, where our crystal
   is off the same way, or at more, left the time behind it, and it said `locked`

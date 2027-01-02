@@ -106,6 +106,9 @@ sudo anyway phc sys --phc eth0            # or /dev/ptp0, or 0
 * Prints a line a second (`state`, `offset_ns`, `freq_ppb`, `method`,
   `window_ns`, `utc_offset`, `utc_offset_source`, steps, failures). States:
   `starting`, `locking`, `locked`, `holdover` (readings failing for 3 s).
+  It is `locked` once four offsets in a row are within 2 µs, and stays so
+  until the last eight are usually (their median) more than 4 µs off, or one
+  is more than 20 µs off.
 
 `anyway phc offset --phc eth0 --count 600` measures the same offset and
 changes nothing: the judge `scripts/phc2sys-compare.sh` uses for both

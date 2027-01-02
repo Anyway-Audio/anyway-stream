@@ -89,6 +89,17 @@ pub fn system_minus_phc(r: &Reading, timescale: Timescale, utc_offset: &UtcOffse
     r.sys_ns - phc_utc
 }
 
+/// Locked, it stays so while the last [`USUAL_COUNT`] offsets are usually
+/// (their median) within this many times [`SysConfig::locked_within_ns`]: the
+/// noise of software timestamps passes that limit every few seconds on a
+/// clock that is steady.
+const KEPT_WITHIN: f64 = 2.0;
+/// See [`KEPT_WITHIN`].
+const USUAL_COUNT: usize = 8;
+/// One offset past this many times [`SysConfig::locked_within_ns`] is no
+/// noise: it ends the lock by itself.
+const LOST_PAST: f64 = 10.0;
+
 /// How it runs.
 #[derive(Debug, Clone)]
 pub struct SysConfig {
@@ -104,8 +115,9 @@ pub struct SysConfig {
     pub steps: StepPolicy,
     /// Seconds between readings.
     pub interval_s: f64,
-    /// Locked: the last [`SysConfig::locked_count`] offsets within this,
-    /// ns, and the servo locked.
+    /// Locked once the last [`SysConfig::locked_count`] offsets are within
+    /// this, ns, and the servo is locked; then for as long as the last 8 are
+    /// usually (their median) within twice this and none is past ten times it.
     pub locked_within_ns: f64,
     /// See [`SysConfig::locked_within_ns`].
     pub locked_count: usize,
@@ -262,18 +274,40 @@ impl SysSync {
         actions.push(Action::SetFrequency(d.freq_ppb));
         self.offset_ns = Some(offset as f64);
         self.recent.push(after);
-        let n = self.cfg.locked_count;
-        let tight = self.recent.len() >= n
-            && self
-                .recent
-                .last(n)
-                .all(|o| o.abs() <= self.cfg.locked_within_ns);
-        self.state = if tight && d.state == ServoState::Locked {
+        // (A step or a reading after a holdover locks anew.)
+        let held = self.state == SysState::Locked && self.recent.len() > 1;
+        let close = if held {
+            self.stays_close(after)
+        } else {
+            self.comes_close()
+        };
+        self.state = if close && d.state == ServoState::Locked {
             SysState::Locked
         } else {
             SysState::Locking
         };
         actions
+    }
+
+    /// Whether the last offsets are close enough to call it locked.
+    fn comes_close(&self) -> bool {
+        let (n, within) = (self.cfg.locked_count, self.cfg.locked_within_ns);
+        self.recent.len() >= n && self.recent.last(n).all(|o| o.abs() <= within)
+    }
+
+    /// Whether the last offsets, `newest` the newest, are close enough to go
+    /// on calling it locked.
+    fn stays_close(&self, newest: f64) -> bool {
+        let within = self.cfg.locked_within_ns;
+        newest.abs() <= LOST_PAST * within
+            && self
+                .usual_ns()
+                .is_some_and(|usual| usual <= KEPT_WITHIN * within)
+    }
+
+    /// How far off the last offsets usually are, ns.
+    pub(crate) fn usual_ns(&self) -> Option<f64> {
+        self.recent.usual(USUAL_COUNT)
     }
 
     /// A reading failed at time `now_s` (any steady count of seconds).
@@ -492,6 +526,82 @@ mod tests {
             let worst = last.iter().map(|e| e.abs()).fold(0.0, f64::max);
             assert!(worst < 200.0, "{kind:?}: {worst} ns");
         }
+    }
+
+    /// The offsets (ns) of 200 s on a Raspberry Pi 5 with software timestamps,
+    /// a second apart, from the first second within 2 us on (2027-01-02, a quiet
+    /// wired network). Two outside comparisons showed its clock steady.
+    #[rustfmt::skip]
+    const SOFTWARE_STAMPS: &[i64] = &[
+        -1739, -1601, -1145, -185, -1365, -725, 813, -116, 772, 258, -771,
+        1209, 4965, 1634, 1397, 2024, 4795, 3470, 846, 628, 1014, 2474, 2708,
+        1561, 400, -1176, -2968, -1606, 633, 132, -2140, -580, -1470, -301,
+        -801, -2207, -139, -4708, -3198, -1289, 1930, 2623, -165, 752, 2580,
+        1114, -866, -516, 1662, -943, -1718, -3188, -3395, -2982, -1598, -938,
+        104, 2334, 170, 2916, 3639, 1970, 3076, 1778, 786, 730, 1657, 1404,
+        329, 981, 733, 943, -126, 2264, 1968, 439, 1221, 372, 1047, -249, 353,
+        -4839, -1830, -367, -156, -854, 434, -1181, -1974, -2141, -1939,
+        -2911, -2437, -234, 390, -4288, -1006, -964, -580, 684, 596, 1326,
+        3589, -71, 2158, -741, 1750, -1101, -594, -2418, -411, -2809, -1677,
+        -954, -1660, -3118, -2903, -3037, -301, -373, -169, -2078, -1006,
+        -580, 2535, 2391, 1766, 665, 4565, 4722, 2270, 1299, 2929, 3282, 1375,
+        -50, -474, -1751, -1150, -2162, -3165, -2583, -284, 1683, 1217, -157,
+        -1156, 319, 1309, 962, -54, 1378, 640, -518, -782, -1128, -264, -57,
+        -833, 55, 1958, 3379, -2814, 166, 1888, 1621, 770, -139, 426, -691,
+        647, -753, -1852, 85, 519, -12, 2376, 1694, -1149, -441, 2139, 1687,
+        -1087, -1077, 3492, 2965, 2486, -961, -40, 1677, 872, 569, 3008, 1510,
+        -1117, -531, -1120, -1436, -1436, -2293,
+    ];
+
+    /// The states a second apart, as the offsets given are read.
+    fn states(offsets: impl IntoIterator<Item = i64>) -> Vec<SysState> {
+        let mut sync = SysSync::new(SysConfig::default(), 0.0);
+        let tai = 37_000_000_000_i64;
+        let mut phc = 1_800_000_000_000_000_000_i64 + tai;
+        let mut out = Vec::new();
+        for offset in offsets {
+            phc += 1_000_000_000;
+            sync.reading(Reading {
+                sys_ns: phc - tai + offset,
+                phc_ns: phc,
+                window_ns: 0,
+                method: Method::Basic,
+            });
+            out.push(sync.status().state);
+        }
+        out
+    }
+
+    #[test]
+    fn the_noise_of_software_stamps_does_not_end_the_lock() {
+        let states = states(SOFTWARE_STAMPS.iter().copied());
+        let first = states.iter().position(|s| *s == SysState::Locked);
+        let first = first.expect("never locked");
+        assert!(first < 10, "locked only after {first} s");
+        let lost = states[first..].iter().filter(|s| **s != SysState::Locked);
+        assert_eq!(lost.count(), 0, "{states:?}");
+    }
+
+    #[test]
+    fn a_real_offset_ends_the_lock() {
+        // After 60 s the system clock is off by this much more, for good.
+        for (by, within_s) in [(8_000, 8), (-8_000, 8), (25_000, 1), (-25_000, 1)] {
+            let moved = |(i, o): (usize, &i64)| o + if i < 60 { 0 } else { by };
+            let states = states(SOFTWARE_STAMPS.iter().enumerate().map(moved));
+            assert_eq!(states[59], SysState::Locked);
+            let seen = states[60..].iter().position(|s| *s != SysState::Locked);
+            let seen = seen.expect("never seen") + 1;
+            assert!(seen <= within_s, "{by} ns: seen after {seen} s");
+            // And it is not called locked again while it stays so.
+            let again = states[60 + seen..].contains(&SysState::Locked);
+            assert!(!again, "{by} ns: {states:?}");
+        }
+    }
+
+    #[test]
+    fn it_locks_only_on_four_close_offsets_in_a_row() {
+        let s = states([1_000, 1_000, 3_000, 1_000, 1_000, 1_000, 1_000]);
+        assert_eq!(s.iter().position(|s| *s == SysState::Locked), Some(6));
     }
 
     #[test]
