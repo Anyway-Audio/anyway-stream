@@ -15,8 +15,11 @@ They are written from the kernel's interface (`linux/ptp_clock.h`,
 Documentation/driver-api/ptp.rst), the NMEA 0183 sentence formats and the
 documented behaviour of linuxptp's programs (their manual pages), not from
 linuxptp's code. The servos are `anyway-ptp-servo`'s (Kalman by default,
-`--servo pi` for one that behaves as linuxptp's default PI servo). The
-cores do no I/O and are tested with synthetic readings, pulses and
+`--servo pi` for a PI servo with linuxptp's documented gains and
+defaults, which does not behave the same in every case; its first version
+was replaced, see
+[Provenance](https://github.com/Anyway-Audio/anyway-base/blob/main/crates/anyway-ptp-servo/README.md#provenance-of-the-pi-servo)).
+The cores do no I/O and are tested with synthetic readings, pulses and
 sentences (`crates/anyway-stream/src/phc_tools`).
 
 `anyway_stream::phc_tools` re-exports `anyway_ptp_servo::ServoKind`, so

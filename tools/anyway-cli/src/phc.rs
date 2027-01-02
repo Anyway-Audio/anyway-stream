@@ -34,7 +34,7 @@ pub enum PhcCommand {
 pub enum ServoArg {
     /// A Kalman filter (the default).
     Kalman,
-    /// A PI servo, as linuxptp's default one behaves.
+    /// A PI servo with linuxptp's documented gains and defaults.
     Pi,
 }
 
