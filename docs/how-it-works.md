@@ -952,7 +952,7 @@ does it, the line was 0.5 ms off and seconds late, and called locked.
   and the time by as much; both longer by G move the mean by G and the time not at
   all. So a path delay that changed and stays changed bounds the error by its own
   change, and `Status::path_delay_change` has it, before and now, for as long as it
-  lasts: over 50 us and 4 times the usual scatter, the same as for `Unsure` above, for
+  lasts: over 50 us and 4 times the noise, counted the same as for `Unsure` above, for
   16 s. The path delay compared with is the one that held 16 s after the first lock to
   this leader, through a lock lost, a sleep or a silence; small steps do not move it.
   It is over after 128 s within half of that, so that a path going to and fro by a

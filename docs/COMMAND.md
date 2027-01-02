@@ -449,7 +449,7 @@ After about two minutes the clock is `locked` again either way, and
 ```
 
 - *When.* The path delay in use is more than 50 µs and 4 times the usual scatter of
-  the Syncs from the one this leader was first locked to with (more where the system
+  the Syncs (or what they differ by from the one before, if that is less) from the one this leader was first locked to with (more where the system
   stamps no departure), for 16 s and at least three measurements, with the clock
   locked. Small changes add up: the delay compared with stays the same.
 - *Until* it has been within half of that for 128 s without a break, another leader

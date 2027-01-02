@@ -137,7 +137,9 @@ crates at 0.1.0-beta.16, or any later 0.1, and is built and tested with
   delay went up and down by 1 ms every 5 s, the time was called `locked` while up to
   0.6 ms off (simulated), though the error stated allowed for it. It is `unsure` now;
   every 10 s, where it still says `locked` for a part of the time, for far less of it.
-  Networks with random noise alone are judged as before. Streams go on as they did.
+  Noise that differs from one Sync to the next is judged as before; noise that changes
+  slowly over many Syncs is called `unsure` more often, and then "ready for audio" and
+  "ready for the time of day" can say no for that time. Streams go on as they did.
 - `anyway ptp status` with `--interface` or `--domain`: when none of the clocks that
   run is the one asked for, it names those that do, and no longer says that none
   runs.
