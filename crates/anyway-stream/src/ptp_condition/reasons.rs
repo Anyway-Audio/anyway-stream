@@ -164,6 +164,15 @@ pub enum Reason {
     LeaderMoves {
         off_ns: Option<i64>,
     },
+    PathDelayChanged {
+        leader: ClockIdentity,
+        before_ns: i64,
+        now_ns: i64,
+        /// Since it changed.
+        seconds: u32,
+        /// The largest error, if one direction alone changed.
+        error_ns: i64,
+    },
     Noisy {
         ms: f64,
     },
@@ -300,6 +309,7 @@ impl Reason {
             Reason::LeaderCopied { .. } => "leader_copied",
             Reason::StepHeld { .. } => "step_held",
             Reason::LeaderMoves { .. } => "leader_moves",
+            Reason::PathDelayChanged { .. } => "path_delay_changed",
             Reason::Noisy { .. } => "noisy",
             Reason::Adjusting => "adjusting",
             Reason::Gathering { .. } => "gathering",
@@ -343,6 +353,7 @@ impl Reason {
             | Reason::EthernetNotLooked
             | Reason::AnotherProgram
             | Reason::StampsSoft
+            | Reason::PathDelayChanged { .. }
             | Reason::TimeNotCompared => (Note, Note),
             Reason::Leader1970 { .. }
             | Reason::Leader37 { .. }
@@ -558,6 +569,19 @@ impl Reason {
                  not known: the leader's clock is being moved, the way to it changed, or its \
                  messages are held up."
                 .into(),
+            Reason::PathDelayChanged {
+                leader,
+                before_ns,
+                now_ns,
+                seconds,
+                error_ns,
+            } => format!(
+                "Path delay to the leader {leader}: {} before, {} now, changed {seconds} s ago. \
+                 Possible time error: up to {}, if only one direction changed.",
+                span(*before_ns),
+                span(*now_ns),
+                span(*error_ns)
+            ),
             Reason::Noisy { ms } => format!(
                 "The time messages arrive very unevenly, by {} ms.",
                 short(*ms)
@@ -860,6 +884,10 @@ impl Reason {
                  network."
                     .into()
             }
+            Reason::PathDelayChanged { .. } => "Source: PTP mean path delay, which does not show \
+                 the direction. Check the route, switches and load between here and the leader. \
+                 Clears after 128 s at the old delay, with another leader, or on restart."
+                .into(),
             Reason::Noisy { .. } => "Use a cable instead of Wi-Fi. Look for a busy switch.".into(),
             Reason::Adjusting => "Wait. It takes up to 10 s.".into(),
             Reason::Gathering { .. } => "Wait. It usually takes 2 to 10 s.".into(),
@@ -1014,6 +1042,19 @@ impl Reason {
             Reason::LeaderMoves { off_ns } => {
                 vec![("us", Field::Number(off_ns.map(|ns| ns as f64 / 1e3)))]
             }
+            Reason::PathDelayChanged {
+                leader,
+                before_ns,
+                now_ns,
+                seconds,
+                error_ns,
+            } => vec![
+                ("leader", text(leader)),
+                ("before_us", number(*before_ns as f64 / 1e3)),
+                ("now_us", number(*now_ns as f64 / 1e3)),
+                ("seconds", number((*seconds).into())),
+                ("error_us", number(*error_ns as f64 / 1e3)),
+            ],
             Reason::Noisy { ms } => vec![("ms", number(*ms))],
             Reason::Gathering { count } => vec![("count", number(*count as f64))],
             Reason::StillListening { seconds } => vec![("seconds", number((*seconds).into()))],
@@ -1175,6 +1216,13 @@ impl Reason {
                 off_ns: Some(120_000),
             },
             Reason::LeaderMoves { off_ns: None },
+            Reason::PathDelayChanged {
+                leader: clock,
+                before_ns: 21_000,
+                now_ns: 9_521_000,
+                seconds: 130,
+                error_ns: 9_500_000,
+            },
             Reason::Noisy { ms: 4.2 },
             Reason::Adjusting,
             Reason::Gathering { count: 3 },

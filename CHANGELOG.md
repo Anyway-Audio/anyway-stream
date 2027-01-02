@@ -19,6 +19,16 @@ under them and stay as written.
   for most of that: 39 s of 60 and up to 1.8 ms off with a Sync a second
   (simulated). It is `unsure` now while the rate is at its end, and streams go on as
   before.
+- **PTP: a path delay that has changed for good is shown, as a possible time error.**
+  Where one direction alone became longer, the clock was `unsure` for two minutes and
+  then `locked`, off by half of it for as long as it lasted: 9.5 ms for 19 ms more, with
+  an error of about 50 µs stated. PTP's messages do not show which direction changed, so
+  `anyway ptp status` now has a note, `path_delay_changed`, with the path delay before
+  and now, when it changed and the largest error that can come of it; also in `--json`
+  and `--metrics` (`anyway_ptp_path_delay_change_error_seconds`). The state, "ready",
+  `--wait` and the exit status stay as they were. It clears after 128 s at the old path
+  delay, with another leader or on restart. In the library: `follower::PathDelayChange`,
+  `follower::Status::path_delay_change` and `ptp_condition::Reason::PathDelayChanged`.
 - `anyway ptp status` with `--interface` or `--domain`: when none of the clocks that
   run is the one asked for, it names those that do, and no longer says that none
   runs.

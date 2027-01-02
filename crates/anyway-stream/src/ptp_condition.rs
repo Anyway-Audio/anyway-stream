@@ -1407,6 +1407,15 @@ fn of_the_leader(facts: &Facts, state: State, seen: &Seen, found: &mut Found) {
         };
         found.0.push((reason, audio, Level::Stops));
     }
+    if let Some(change) = follower.path_delay_change {
+        found.add(Reason::PathDelayChanged {
+            leader: port,
+            before_ns: change.before_ns,
+            now_ns: change.now_ns,
+            seconds: whole_seconds(facts.now_ns - change.changed_at_ns),
+            error_ns: change.largest_error_ns(),
+        });
+    }
     if follower.jitter_ns > NOISY_NS && follower.sync_count >= READY_SYNCS {
         found.add(Reason::Noisy {
             ms: follower.jitter_ns / 1e6,
