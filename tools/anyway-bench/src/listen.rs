@@ -965,12 +965,18 @@ mod tests {
     const HELLO: &[u8] = b"HELLO version=5 os=linux crate=0.1.0 link=wired serve=0";
 
     /// A free TCP port on loopback, for a listener of a test.
+    /// A port nobody listens on, given to one test only.
     fn free_port() -> u16 {
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+        let mut given = GIVEN.lock().unwrap();
+        loop {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            if !given.contains(&port) {
+                given.push(port);
+                return port;
+            }
+        }
     }
 
     /// A peer of a test: connects from `from` to the listener on loopback.
