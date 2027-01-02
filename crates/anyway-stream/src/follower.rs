@@ -4605,7 +4605,10 @@ impl Follower {
         if !(moving || young || self.way.has_moved()) || self.steady_ns == 0.0 {
             self.steady_ns = usual_ns;
         }
-        let noise_ns = WAY_OFF_SCATTERS * usual_ns.min(self.steady_ns);
+        // Nor is a way that goes to and fro: the scatter about the line is then
+        // made of it, but the Syncs one after another do not differ.
+        let between_ns = self.way.noise_ns(fit.drift).unwrap_or(f64::INFINITY);
+        let noise_ns = WAY_OFF_SCATTERS * usual_ns.min(self.steady_ns).min(between_ns);
         let error_ns = self.way_error_ns().0;
         let half = |over: bool| if over { 0.5 } else { 1.0 };
         let most = |least_ns: f64| least_ns.max(noise_ns) + 2.0 * self.way.stamp_ns();

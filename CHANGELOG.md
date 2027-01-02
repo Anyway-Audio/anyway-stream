@@ -37,6 +37,11 @@ under them and stay as written.
   `--wait` and the exit status stay as they were. It clears after 128 s at the old path
   delay, with another leader or on restart. In the library: `follower::PathDelayChange`,
   `follower::Status::path_delay_change` and `ptp_condition::Reason::PathDelayChanged`.
+- **PTP: a path that keeps changing is no longer taken for noise.** Where the path
+  delay went up and down by 1 ms every 5 s, the time was called `locked` while up to
+  0.6 ms off (simulated), though the error stated allowed for it. It is `unsure` now;
+  every 10 s, where it still says `locked` for a part of the time, for far less of it.
+  Networks with random noise alone are judged as before. Streams go on as they did.
 - `anyway ptp status` with `--interface` or `--domain`: when none of the clocks that
   run is the one asked for, it names those that do, and no longer says that none
   runs.

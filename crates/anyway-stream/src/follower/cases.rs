@@ -665,6 +665,31 @@ fn a_leader_too_fast_to_follow_is_not_called_locked() {
     }
 }
 
+/// A way that becomes longer and shorter by turns bends the line again and again.
+/// That is not taken for the usual noise, and the time it draws off not called
+/// locked.
+#[test]
+fn a_way_that_goes_to_and_fro_is_no_noise() {
+    for (every_s, a_second, most_s) in [(5.0, 8.0, 0.0), (10.0, 8.0, 30.0), (5.0, 1.0, 30.0)] {
+        for (low, high) in [(0.0, 1e6), (3e6, 4e6), (8e6, 9e6)] {
+            let by = move |t: f64| match (t / every_s) as u64 % 2 {
+                _ if t < 100.0 => 0.0,
+                0 => low,
+                _ => high,
+            };
+            let mut s = steady(
+                "to and fro",
+                Box::new(move |t, _, r, _| 400.0 * r.u() + by(t)),
+            );
+            (s.dt, s.secs) = (1.0 / a_second, 400.0);
+            let o = run(&s, 1, false);
+            let case = format!("{low} to {high} ns every {every_s} s, {a_second} Syncs a second");
+            assert!(o.worst > 400e3, "{case}: only {:.0} ns off", o.worst);
+            assert!(o.said_locked <= most_s, "{case}: {:.1} s", o.said_locked);
+        }
+    }
+}
+
 /// And on a noisy network nothing flickers: a lock that held is held, and it
 /// is not called unsure.
 #[test]

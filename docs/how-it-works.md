@@ -902,6 +902,10 @@ does it, the line was 0.5 ms off and seconds late, and called locked.
   is two minutes old, though it may be right by then: a right time called unsure
   is better than a wrong one called locked. Over 10 ms it stays so for as long as
   the way does.
+- *What counts as noise.* More than 4 times the usual scatter about the line, and
+  over 50 us, is `Unsure`. A way that goes to and fro by 1 ms every 5 to 10 s makes
+  that scatter itself, so the noise is never taken for more than what Syncs differ by
+  from the one before.
 - *There is a time all along.* Nothing a stream goes by changes: no event, no new
   generation. A path delay over 10 ms is never used, by multicast the one from
   before is kept, and how far off the time may be with it is said.
