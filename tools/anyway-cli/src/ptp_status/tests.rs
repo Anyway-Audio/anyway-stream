@@ -244,6 +244,23 @@ fn what_is_asked_for_decides_the_answer() {
     assert_eq!(args(&[]).exit(&[]), 1);
 }
 
+/// With `--domain 5` beside a clock in domain 110 it said that none runs.
+#[test]
+fn a_clock_that_was_not_asked_for_is_named() {
+    assert_eq!(none_of_these(&[]), NO_CLOCK);
+    let said = none_of_these(&[found(Written {
+        program: "ptp".into(),
+        address: "192.0.2.10".into(),
+        domain: 110,
+        ..good()
+    })]);
+    assert_eq!(
+        said,
+        "No PTP clock of Anyway runs on that interface and in that domain.\n  \
+         Running: ptp, interface 192.0.2.10, PTP domain 110."
+    );
+}
+
 #[test]
 fn options_that_do_not_go_together_are_refused() {
     for given in [

@@ -617,6 +617,35 @@ fn a_slewed_leader_is_not_called_locked() {
     }
 }
 
+/// A leader that runs at the most that is followed, or faster, as one corrected
+/// at 500 ppm does beside a crystal that is off the same way: the line cannot keep
+/// up, for as long as that lasts. It was called locked while over 20 us off for 16
+/// to 69 s. What is left is the first Syncs that show it and, where it gets its lock
+/// back before the rate is at its most, a lag under what is called unsure (50 us).
+#[test]
+fn a_leader_too_fast_to_follow_is_not_called_locked() {
+    for (ppm, dt, most) in [
+        (500.0, 0.125, 15.0),
+        (500.0, 1.0, 5.0),
+        (700.0, 1.0, 5.0),
+        (-700.0, 1.0, 5.0),
+    ] {
+        let phase = move |t: f64| 12e3 * t + ppm * 1e3 * (t - 60.0).clamp(0.0, 60.0);
+        let name = format!("{ppm} ppm for 60 s, a Sync every {dt} s");
+        let mut s = sc(name, Box::new(phase), uni(10e3));
+        s.dt = dt;
+        let (was, is) = both_short(&s);
+        assert!(is.said_locked < most, "{}: {:.1} s", s.name, is.said_locked);
+        assert_eq!(is.lost, was.lost, "{}", s.name);
+        // And it is over when that is.
+        let mut after = s;
+        (after.from, after.secs) = (160.0, 240.0);
+        let after = run(&after, 1, false);
+        assert_eq!((after.unsure, after.lost), (0, 0));
+        assert!(after.unsure_s == 0.0, "{:.1} s", after.unsure_s);
+    }
+}
+
 /// And on a noisy network nothing flickers: a lock that held is held, and it
 /// is not called unsure.
 #[test]

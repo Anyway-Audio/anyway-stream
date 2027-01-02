@@ -4531,7 +4531,17 @@ impl Follower {
     }
 
     fn unsure(&self) -> bool {
-        self.astray.is_said() || self.way_off || self.left_ns().abs() > GLIDE_SAID_NS
+        self.astray.is_said()
+            || self.way_off
+            || self.left_ns().abs() > GLIDE_SAID_NS
+            || self.too_fast()
+    }
+
+    /// Whether the leader's time runs at [`DRIFT_LIMIT`] from the local clock: it
+    /// may run faster still, and the line then stays behind it, by more and more
+    /// or by as much as its latest Syncs pull it back.
+    fn too_fast(&self) -> bool {
+        self.fit.is_some_and(|fit| fit.drift.abs() >= DRIFT_LIMIT)
     }
 
     /// [`way::Way::error_ns`] of the time given once a correction under way is

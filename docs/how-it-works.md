@@ -878,6 +878,8 @@ does it, the line was 0.5 ms off and seconds late, and called locked.
   over 50 us off, and if they are late, once they span 1 s: a copy over the
   network is mostly over by then. It is `Locked` again after 2 s and 8 Syncs
   without.
+- *The rate is at its end.* No more than 500 ppm is followed. While the line runs at
+  that, the leader may run faster still, and the time is `Unsure`.
 - *The way to the leader says it*, by two rules. An exchange of a Sync and a
   Delay_Req says where the leader's time is, to within what it took longer than
   the quickest of the last two minutes, so the time given is off by no more than

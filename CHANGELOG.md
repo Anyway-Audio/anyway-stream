@@ -13,6 +13,16 @@ under them and stay as written.
 
 ## Unreleased
 
+- **PTP: a leader whose time runs too fast to follow is not called locked.** The
+  rate followed ends at 500 ppm. A leader corrected at that rate, where our crystal
+  is off the same way, or at more, left the time behind it, and it said `locked`
+  for most of that: 39 s of 60 and up to 1.8 ms off with a Sync a second
+  (simulated). It is `unsure` now while the rate is at its end, and streams go on as
+  before.
+- `anyway ptp status` with `--interface` or `--domain`: when none of the clocks that
+  run is the one asked for, it names those that do, and no longer says that none
+  runs.
+
 ## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 
 `anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
