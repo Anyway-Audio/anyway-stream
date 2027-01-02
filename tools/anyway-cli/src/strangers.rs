@@ -42,8 +42,8 @@ pub struct Strangers {
 impl Strangers {
     /// For the paths with a source filter; the others take any sender.
     /// Multicast only: a second socket on a unicast port could be given the
-    /// stream's packets in place of the first. Not on Windows, where a
-    /// socket hears every group joined on its port, not its own alone.
+    /// stream's packets in place of the first. Not on Windows:
+    /// not tried there.
     pub fn new(paths: impl IntoIterator<Item = Path>) -> Strangers {
         let filtered = |path: &Path| !path.sources.is_empty() && path.group.is_multicast();
         Strangers {

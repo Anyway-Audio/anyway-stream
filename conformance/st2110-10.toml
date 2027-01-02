@@ -30,7 +30,7 @@ answer = "https://github.com/Anyway-Audio/anyway-stream/issues"
 
 [[identification]]
 item = "Implementation and version"
-answer = "Anyway Stream 0.1.0-beta.18: the `anyway` command and the `anyway-stream` library"
+answer = "Anyway Stream 0.1.0-beta.19: the `anyway` command and the `anyway-stream` library"
 
 [[identification]]
 item = "Systems"
@@ -99,7 +99,7 @@ level = "may"
 feature = "RTCP"
 answer = "yes"
 evidence = ["test:the_two_ends_find_each_other_and_a_goodbye_ends_it"]
-note = "On unicast streams only (`aes67.rtcp` in [aes67.md](aes67.md))"
+note = "On unicast streams; a sender to a group when asked (`send --rtcp all`). `aes67.rtcp` in [aes67.md](aes67.md)"
 
 [[section.statement]]
 id = "6.2-e"

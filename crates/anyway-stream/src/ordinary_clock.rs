@@ -2043,6 +2043,11 @@ pub struct ClockStatus {
     pub follow_ups_withheld: u64,
     /// Always 0, as [`ClockStatus::follow_ups_withheld`].
     pub follow_ups_withheld_beyond_run: u64,
+    /// The clock serves ([`ClockStatus::role`] is [`Role::Leader`]) and its
+    /// link is back after it was gone: it listens, and sends nothing of it,
+    /// though it gives this host its time
+    /// ([`OrdinaryClock::link_came_back`]).
+    pub listening_after_link: bool,
     /// Syncs this clock sent while serving, their departure stamped by
     /// neither the network card nor the kernel, whose send took over
     /// [`LATE_SEND_NS`], as reported to [`OrdinaryClock::sent_between`]:
@@ -2346,6 +2351,9 @@ pub struct OrdinaryClock {
     /// Mixed from the seed time, to vary waits between clocks.
     seed: u64,
     listen_until: Option<i64>,
+    /// While it serves: until when it sends nothing of it, its link being
+    /// back ([`OrdinaryClock::link_came_back`]).
+    quiet_until: Option<i64>,
     next_announce: i64,
     next_sync: i64,
     announce_sequence: u16,
@@ -2600,6 +2608,7 @@ impl OrdinaryClock {
             forged_announces: 0,
             seed: mix(own_time.ptp_ref as u64 ^ config.sequence_seed),
             listen_until: None,
+            quiet_until: None,
             next_announce: 0,
             next_sync: 0,
             announce_sequence: first_sequence(&own_time, config.sequence_seed),
@@ -3172,6 +3181,9 @@ impl OrdinaryClock {
             return self.answer_management(buf, rx_local_ns);
         }
         if header.message_type == ptp::SIGNALING && self.grantor.is_some() {
+            if self.quiet() {
+                return Vec::new();
+            }
             return self.asked_by_address(buf, rx_local_ns);
         }
         let mut out = Vec::new();
@@ -3322,6 +3334,7 @@ impl OrdinaryClock {
                 );
                 self.take_link_delay();
             }
+            Message::DelayReq { .. } if self.quiet() => {}
             Message::DelayReq { .. } if self.answers_client(&header, rx_local_ns, &mut out) => {}
             Message::DelayReq { .. }
                 if self.role == Role::Leader
@@ -3892,6 +3905,9 @@ impl OrdinaryClock {
         {
             self.lesser_heard = None;
         }
+        if self.quiet_until.is_some_and(|until| now_ns >= until) {
+            self.quiet_until = None;
+        }
         self.clear_clash(now_ns);
         self.forget_refused(now_ns);
         self.finish_rejoining(now_ns);
@@ -3925,14 +3941,16 @@ impl OrdinaryClock {
             Role::Listening
         } else {
             // Set above.
-            if self.listen_until.is_some_and(|until| now_ns < until) {
+            if self.listen_until.is_some_and(|until| now_ns < until) && !self.quiet() {
                 Role::Listening
             } else {
                 Role::Leader
             }
         };
         let mut carried_on = false;
-        if role == Role::Leader {
+        if role != Role::Leader {
+            self.quiet_until = None;
+        } else if !self.quiet() {
             self.rejoining = false;
         }
         if role == Role::Leader && self.role != Role::Leader {
@@ -4330,12 +4348,38 @@ impl OrdinaryClock {
             self.role = Role::Listening;
         }
         self.listen_until = Some(now_ns.saturating_add(self.listen_ns()));
+        self.quiet_until = None;
         self.step_on_lock = true;
         self.rejoining = self.config.leader_capable && self.config.election.follow_first;
         self.resumes += 1;
         self.push(now_ns, PtpEvent::Resumed { slept_ns });
         // Notices that no time is given now, so the next one is compared.
         self.update_role(now_ns);
+    }
+
+    /// The link is back after it was gone (see [`crate::link`]): a clock
+    /// that serves sends nothing of a serving port for as long as one that
+    /// starts listens (IEEE 1588-2019 9.2), since another may lead the
+    /// network it comes back to ([`ClockStatus::listening_after_link`]). It
+    /// goes on giving its own time to this host meanwhile, so that what is
+    /// timed here runs on. A leader it hears is followed (a worse one too
+    /// with [`Election::follow_first`], to take the role back from it without
+    /// a step); hearing none, it sends again. A clock that does not serve
+    /// is not touched. [`PtpService`](crate::ptp_service) calls this.
+    pub fn link_came_back(&mut self, now_ns: i64) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let until = now_ns.saturating_add(self.listen_ns());
+        self.listen_until = Some(until);
+        self.quiet_until = Some(until);
+        self.rejoining = self.config.election.follow_first;
+    }
+
+    /// Whether it serves and sends nothing of it
+    /// ([`OrdinaryClock::link_came_back`]).
+    fn quiet(&self) -> bool {
+        self.quiet_until.is_some()
     }
 
     /// Notes the time being given while locked, so that taking over
@@ -4704,7 +4748,8 @@ impl OrdinaryClock {
     /// for a caller that would sleep until then; `None` with none planned.
     /// Time-outs are not in it, so poll a few times a second at least.
     pub fn next_due_ns(&self) -> Option<i64> {
-        let own = (self.role == Role::Leader).then(|| self.next_sync.min(self.next_announce));
+        let sends = self.role == Role::Leader && !self.quiet();
+        let own = sends.then(|| self.next_sync.min(self.next_announce));
         [
             own,
             self.follower.delay_req_due_ns(),
@@ -4714,6 +4759,7 @@ impl OrdinaryClock {
                 .and_then(|unicast| unicast.next_due_ns()),
             self.grantor
                 .as_ref()
+                .filter(|_| !self.quiet())
                 .and_then(|grantor| grantor.next_due_ns()),
         ]
         .into_iter()
@@ -4756,6 +4802,9 @@ impl OrdinaryClock {
         self.update_role(now_ns);
         if self.role != Role::Leader {
             self.poll_clients(now_ns, &mut out);
+            return out;
+        }
+        if self.quiet() {
             return out;
         }
 
@@ -4888,7 +4937,11 @@ impl OrdinaryClock {
                 .collect(),
             // A Sync that left before the clock stopped serving (it slept
             // in between, say) gets no Follow_Up: its time is not known.
-            Sent::Sync(_) | Sent::UnicastSync { .. } if self.role != Role::Leader => Vec::new(),
+            Sent::Sync(_) | Sent::UnicastSync { .. }
+                if self.role != Role::Leader || self.quiet() =>
+            {
+                Vec::new()
+            }
             Sent::UnicastSync { client, sequence } => {
                 let served = self.grantor.as_ref().and_then(|g| g.client(client));
                 let header = self.header(ptp::FOLLOW_UP, 0, sequence, NO_INTERVAL);
@@ -4928,8 +4981,20 @@ impl OrdinaryClock {
     /// time this clock gives and to nothing else.
     pub(crate) fn take_sync_measurement(&mut self) -> Option<crate::follower::SyncMeasurement> {
         let measurement = self.follower.take_measurement()?;
-        (self.role == Role::Follower && self.step_hold.is_none() && self.follower.locked())
-            .then_some(measurement)
+        (self.role == Role::Follower && self.step_hold.is_none() && self.follower.locked()).then(
+            || {
+                let at = measurement.rx_local_ns;
+                let given = self.clock();
+                let left = given
+                    .zip(measurement.given)
+                    .map(|(given, followed)| given.ptp_ns(at).saturating_sub(followed.ptp_ns(at)));
+                crate::follower::SyncMeasurement {
+                    given,
+                    slew_left_ns: left.unwrap_or(0),
+                    ..measurement
+                }
+            },
+        )
     }
 
     /// The map from local time to PTP time: this clock's own when leader,
@@ -4964,6 +5029,7 @@ impl OrdinaryClock {
             generation: self.generation,
             follow_ups_withheld: 0,
             follow_ups_withheld_beyond_run: 0,
+            listening_after_link: self.quiet(),
             late_sync_stamps: self.late_sync_stamps,
             resumes: self.resumes,
             stale_discarded: 0,

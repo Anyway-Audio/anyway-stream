@@ -24,7 +24,7 @@ macOS, `scripts/install.sh` picks the right archive, checks it against
 
     curl -fsSL https://raw.githubusercontent.com/Anyway-Audio/anyway-stream/main/scripts/install.sh -o install.sh
     less install.sh                   # read it first
-    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.18 --prefix ~/apps/anyway
+    sh install.sh                     # or: sh install.sh --version 0.1.0-beta.19 --prefix ~/apps/anyway
 
 `--version` picks a release (default: the newest that has a binary for
 the machine, pre-releases included), `--prefix DIR` installs into
@@ -41,12 +41,14 @@ and how they are labelled:
   Ubuntu 22.04, where they are built, has PipeWire 0.3.48, older than the card
   needs. Their `--card` says so and ends. (Anyway Route's Linux packages do
   have a PipeWire card.)
-- macOS: not signed with a Developer ID or notarized yet. Installed by the
-  script it runs as it is (curl does not mark it as downloaded); a copy
+- macOS: signed with a Developer ID and notarized from the first release after
+  0.1.0-beta.18; macOS asks Apple for the notarization the first time it runs.
+  Up to that one it is not signed: installed by the script it runs as it is
+  (curl does not mark it as downloaded), and a copy
   fetched with a browser is stopped by Gatekeeper until
   `xattr -d com.apple.quarantine anyway`. Intel Macs: build from source.
 - Windows: a `.zip` on the release page, **not supported yet** (see
-  [platforms.md](platforms.md)): it is built and tested on loopback only.
+  [platforms.md](platforms.md)): it has sent and received on a real network, and receives only with a firewall rule.
 - By hand instead of the script: download the archive and `SHA256SUMS`,
   check it with `grep ' anyway-<version>-<target>' SHA256SUMS | sha256sum -c`
   (macOS: `shasum -a 256 -c`), unpack it, and copy `anyway` onto your
@@ -58,7 +60,7 @@ and how they are labelled:
 development files (`alsa-lib-devel` on Fedora, `libasound2-dev` on Debian
 and Ubuntu). While the project is in pre-release the version must be named:
 
-    cargo install anyway-cli@0.1.0-beta.18
+    cargo install anyway-cli@0.1.0-beta.19
 
 The first `cargo install` takes minutes: it downloads the crates and the
 crates.io index. The compile itself takes under a minute on a recent

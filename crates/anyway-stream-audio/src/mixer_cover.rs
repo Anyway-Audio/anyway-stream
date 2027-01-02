@@ -343,6 +343,39 @@ fn what_was_sent_before_a_pause_is_not_heard_after_it() {
     }
 }
 
+/// Nor when the packets it goes on with have new numbers, or are said to be
+/// another sender's, or the first of them are lost: a feed that plays.
+#[test]
+fn nor_when_it_comes_back_with_other_headers() {
+    for (what, ssrc, sequence, lost) in [
+        ("the first five lost", 5, None, 5u32),
+        ("new sequence numbers", 5, Some(40_000), 0),
+        ("a new SSRC", 6, Some(40_000), 0),
+    ] {
+        let mut sim = Sim::new(48_000, 480, Card::Quiet, false, 3);
+        let mut real = Real::new(true);
+        real.run_ms(&mut sim, 500, -0.7);
+        let feed = real.feed(&sim);
+        sim.add(1, feed);
+        real.run_ms(&mut sim, 1_000, -0.7);
+        sim.run_ms(3_000);
+        real.due = sim.play_ns() - sim.base_ns;
+        for _ in 0..lost {
+            real.sender
+                .packet(real.timestamp, &[0.5; 48], &mut real.packet);
+            real.timestamp += 48;
+        }
+        if let Some(sequence) = sequence {
+            real.sender = Packetizer::new(97, Encoding::L24, 1, ssrc, sequence);
+        }
+        let from = sim.out.len();
+        real.run_ms(&mut sim, 1_000, 0.5);
+        let old = sim.out[from..].iter().filter(|s| **s < -0.1).count();
+        assert_eq!(sim.ms(old), 0.0, "{what}");
+        assert!((sim.out.last().unwrap() - 0.5).abs() < 1e-5, "{what}");
+    }
+}
+
 /// A stream retimed from PTP to its own packets has a new clock on a full
 /// buffer: it is the clock that is listened to.
 #[test]
@@ -497,6 +530,52 @@ fn a_poor_stream_takes_its_output_after_two_seconds() {
                             .all(|s| (s - 0.5).abs() < 1e-5));
                     }
                 }
+            }
+        }
+    }
+}
+
+/// But not one that brings next to nothing: with less than half of its audio it
+/// never takes an output from a stream that is heard. It does from one that has
+/// died, and within a second and a half of being whole again.
+#[test]
+fn a_stream_of_a_few_packets_takes_nothing_from_a_whole_one() {
+    // One packet of so many comes; the frames of a packet; blocks.
+    for (one_of, packet, packets) in [
+        (200, 48, false),
+        (200, 48, true),
+        (20, 48, false),
+        (10, 480, true),
+        (3, 48, false),
+        (3, 48, true),
+    ] {
+        for block in [32usize, 480, 1_024] {
+            for dead in [false, true] {
+                let what =
+                    format!("1 of {one_of}, packets {packets}, blocks of {block}, A dead {dead}");
+                let (mut sim, b) = a_plays(block, packets, 6);
+                (sim.senders[1].only, sim.senders[1].packet) = (one_of, packet);
+                sim.run_ms(500);
+                let feed = sim.feed(&b, 1, 0);
+                if dead {
+                    sim.senders[0].next += 3_600 * 48_000;
+                    sim.run_ms(6_000);
+                }
+                let stats = sim.add(2, feed);
+                let from = sim.out.len();
+                if dead {
+                    assert!(begins_in(&mut sim, &stats, 600).is_some(), "{what}");
+                    continue;
+                }
+                sim.run_ms(6_000);
+                assert_eq!(stats.start(), FeedStart::Waiting, "{what}");
+                assert!(
+                    sim.out[from..].iter().all(|s| (s - 0.5).abs() < 1e-5),
+                    "{what}"
+                );
+                sim.senders[1].only = 0;
+                let took = begins_in(&mut sim, &stats, 1_500);
+                assert!(took.is_some(), "{what}: whole, and never");
             }
         }
     }

@@ -53,6 +53,10 @@ struct Sc {
     /// Whether a Delay_Resp is lost.
     drop: Drop,
     p2p: bool,
+    /// Whether it is followed by address.
+    by_address: bool,
+    /// Which clock leads at a time, s.
+    leader: fn(f64) -> u8,
     /// What a Sync's origin is wrong by, ns.
     stamp: Stamp,
 }
@@ -94,6 +98,10 @@ struct Out {
     errs: Vec<f32>,
     /// The time given at each look (local time).
     given: Vec<(i64, ClockModel)>,
+    /// When a change of the path delay began or ceased to stand, s.
+    told: Vec<(f64, bool)>,
+    /// The last look: the status, and the error, ns.
+    last: Option<(Status, f64)>,
 }
 
 /// How far off the time may be with nothing to show it: half of what the
@@ -120,7 +128,7 @@ impl Unseen {
 }
 
 fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
-    let (us, gm) = (tests::port(9), tests::port(1));
+    let us = tests::port(9);
     let ns = |s: f64| (s * 1e9).round() as i64;
     let leaders = |local: i64| P0 + local + (sc.phase)(local as f64 / 1e9).round() as i64;
     let mut o = Out::default();
@@ -130,7 +138,10 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
     if sc.p2p {
         f.set_delay_mechanism(crate::peer_delay::DelayMechanism::P2P);
     }
-    let header = |message_type, sequence_id, log_interval| Header {
+    if sc.by_address {
+        f.set_delay_contract(Some(sc.resp_log));
+    }
+    let header = |gm, message_type, sequence_id, log_interval| Header {
         message_type,
         domain: 0,
         flags: 0,
@@ -153,8 +164,9 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
     for k in 0..(sc.secs / sc.dt) as u64 {
         let t = k as f64 * sc.dt;
         let now = ns(t);
+        let gm = tests::port((sc.leader)(t));
         if k % per_s == 0 || k == 1 {
-            let h = header(ptp::ANNOUNCE, k as u16, 0);
+            let h = header(gm, ptp::ANNOUNCE, k as u16, 0);
             let bytes = ptp::write(&h, &Message::Announce(tests::announce(128, gm))).unwrap();
             f.handle_message(&bytes, now.max(last_rx));
         }
@@ -172,7 +184,7 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
             syncs += 1;
             let origin_ns = leaders(now) + wrong as i64;
             let sync = Message::Sync { origin_ns };
-            let bytes = ptp::write(&header(ptp::SYNC, k as u16, log), &sync).unwrap();
+            let bytes = ptp::write(&header(gm, ptp::SYNC, k as u16, log), &sync).unwrap();
             f.handle_message(&bytes, rx);
             // As the service does after every message.
             f.take_measurement();
@@ -196,7 +208,7 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
                         receive_ns: leaders(at + (sc.path.1 + late) as i64),
                         requesting: ptp::parse(&req).unwrap().0.source,
                     };
-                    let h = header(ptp::DELAY_RESP, sequence, sc.resp_log);
+                    let h = header(gm, ptp::DELAY_RESP, sequence, sc.resp_log);
                     if !f.has_delay() {
                         // Nothing from before the lock counts.
                         unseen = Unseen::default();
@@ -217,6 +229,10 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
             o.lost += u32::from(had && !has);
             had = has;
             let status = f.status();
+            let changed = status.path_delay_change.is_some();
+            if changed != o.told.last().is_some_and(|&(_, stands)| stands) {
+                o.told.push((t, changed));
+            }
             let doubts = status.state == LockState::Unsure;
             o.unsure += u32::from(doubts && !unsure);
             unsure = doubts;
@@ -229,6 +245,7 @@ fn run(sc: &Sc, seed: u64, as_before: bool) -> Out {
             o.timed += 1;
             let e = (given.ptp_ns(at) - leaders(at)) as f64;
             let off = e.abs();
+            o.last = Some((status, off));
             o.errs.push((off / 1e3) as f32);
             o.given.push((at, given));
             o.err2 += e * e;
@@ -396,6 +413,8 @@ fn sc(name: String, phase: Phase, late: Late) -> Sc {
         resp_log: 0,
         drop: Box::new(|_, _| false),
         p2p: false,
+        by_address: false,
+        leader: |_| 1,
         stamp: Box::new(|_| 0.0),
     }
 }
@@ -613,6 +632,60 @@ fn a_slewed_leader_is_not_called_locked() {
             let uncovered = (is.timed - is.covered) as f64 / 1000.0;
             assert!(uncovered <= 5.0 * dt, "{ppm} {dt}: {uncovered:.2} s a run");
             assert_eq!(is.lost, 0);
+        }
+    }
+}
+
+/// A leader that runs at the most that is followed, or faster, as one corrected
+/// at 500 ppm does beside a crystal that is off the same way: the line cannot keep
+/// up, for as long as that lasts. It was called locked while over 20 us off for 16
+/// to 69 s. What is left is the first Syncs that show it and, where it gets its lock
+/// back before the rate is at its most, a lag under what is called unsure (50 us).
+#[test]
+fn a_leader_too_fast_to_follow_is_not_called_locked() {
+    for (ppm, dt, most) in [
+        (500.0, 0.125, 15.0),
+        (500.0, 1.0, 5.0),
+        (700.0, 1.0, 5.0),
+        (-700.0, 1.0, 5.0),
+    ] {
+        let phase = move |t: f64| 12e3 * t + ppm * 1e3 * (t - 60.0).clamp(0.0, 60.0);
+        let name = format!("{ppm} ppm for 60 s, a Sync every {dt} s");
+        let mut s = sc(name, Box::new(phase), uni(10e3));
+        s.dt = dt;
+        let (was, is) = both_short(&s);
+        assert!(is.said_locked < most, "{}: {:.1} s", s.name, is.said_locked);
+        assert_eq!(is.lost, was.lost, "{}", s.name);
+        // And it is over when that is.
+        let mut after = s;
+        (after.from, after.secs) = (160.0, 240.0);
+        let after = run(&after, 1, false);
+        assert_eq!((after.unsure, after.lost), (0, 0));
+        assert!(after.unsure_s == 0.0, "{:.1} s", after.unsure_s);
+    }
+}
+
+/// A way that becomes longer and shorter by turns bends the line again and again.
+/// That is not taken for the usual noise, and the time it draws off not called
+/// locked.
+#[test]
+fn a_way_that_goes_to_and_fro_is_no_noise() {
+    for (every_s, a_second, most_s) in [(5.0, 8.0, 0.0), (10.0, 8.0, 30.0), (5.0, 1.0, 30.0)] {
+        for (low, high) in [(0.0, 1e6), (3e6, 4e6), (8e6, 9e6)] {
+            let by = move |t: f64| match (t / every_s) as u64 % 2 {
+                _ if t < 100.0 => 0.0,
+                0 => low,
+                _ => high,
+            };
+            let mut s = steady(
+                "to and fro",
+                Box::new(move |t, _, r, _| 400.0 * r.u() + by(t)),
+            );
+            (s.dt, s.secs) = (1.0 / a_second, 400.0);
+            let o = run(&s, 1, false);
+            let case = format!("{low} to {high} ns every {every_s} s, {a_second} Syncs a second");
+            assert!(o.worst > 400e3, "{case}: only {:.0} ns off", o.worst);
+            assert!(o.said_locked <= most_s, "{case}: {:.1} s", o.said_locked);
         }
     }
 }
@@ -1003,5 +1076,265 @@ fn a_correction_is_not_heard() {
         assert!(is.0 < 577.0, "{ppm}: {:.0}", is.0);
         // A tone of 1 kHz at half scale moves by 0.0654 a sample.
         assert!(is.1 < 0.0656, "{ppm}: {}", is.1);
+    }
+}
+
+/// Nor is a way that creeps past 10 ms, or was nearly that long before: never
+/// called locked while more than 20 us off, nor off by more than stated.
+#[test]
+fn a_way_that_creeps_past_ten_ms_is_said() {
+    // A debug build is thirty times slower.
+    let few = cfg!(debug_assertions);
+    let ways: &[(f64, f64)] = if few {
+        &[(60.0, 0.0), (5.0, 9e6)]
+    } else {
+        &[(1.0, 0.0), (60.0, 0.0), (600.0, 0.0), (5.0, 9e6)]
+    };
+    for p2p in [false, true] {
+        for &(secs, before) in ways {
+            let late = move |t: f64, _: bool, r: &mut R, _: &mut f64| {
+                400.0 * r.u() + before + (12e6 - before) * ((t - 100.0) / secs).clamp(0.0, 1.0)
+            };
+            let name = format!("from {} to 12 ms in {secs} s, P2P {p2p}", before / 1e6);
+            let mut s = steady(&name, Box::new(late));
+            (s.p2p, s.secs) = (p2p, if few { 250.0 } else { 1000.0 });
+            let is = run(&s, 1, false);
+            assert!(is.worst > 1e6, "{name}: the time does not go off");
+            assert!(is.said_locked < 0.5, "{name}: {:.1} s", is.said_locked);
+            assert!(is.short_run <= SHOWN_SYNCS, "{name}: {}", is.short_run);
+        }
+    }
+}
+
+/// From 100 s on so much more, ns, to the follower and from it, as `by` says.
+fn way(name: &str, by: impl Fn(f64) -> (f64, f64) + Send + Sync + 'static) -> Sc {
+    let late = move |t: f64, forward: bool, r: &mut R, _: &mut f64| {
+        let (there, back) = by(t);
+        400.0 * r.u() + if forward { there } else { back }
+    };
+    let mut s = steady(name, Box::new(late));
+    s.secs = 400.0;
+    s
+}
+
+fn from_100(there: f64, back: f64) -> impl Fn(f64) -> (f64, f64) {
+    move |t| if t > 100.0 { (there, back) } else { (0.0, 0.0) }
+}
+
+/// One direction alone longer by G, for good: the time is off by G / 2, called
+/// locked after two minutes, and that much is said all the while since.
+#[test]
+fn one_direction_longer_for_good_is_said_with_the_error_it_makes() {
+    for (by, log, p2p, by_address) in [
+        (19e6, 0, false, false),
+        (400e3, 0, false, false),
+        (400e3, -3, false, false),
+        (3e6, 5, false, false),
+        (400e3, 0, true, false),
+        (400e3, 0, false, true),
+        (3e6, 0, false, true),
+    ] {
+        for (there, back) in [(by, 0.0), (0.0, by)] {
+            let name = format!("+{there} +{back} ns, 2^{log} s, {p2p}, {by_address}");
+            let mut s = way(&name, from_100(there, back));
+            (s.resp_log, s.p2p, s.by_address) = (log, p2p, by_address);
+            s.secs = if log == 5 { 700.0 } else { 400.0 };
+            let out = run(&s, 1, false);
+            let (status, off) = out.last.unwrap();
+            let change = status.path_delay_change.expect(&name);
+            println!("{name}: {:?}, off {off:.0}, {change:?}", out.told);
+            assert_eq!(status.state, LockState::Locked, "{name}");
+            assert!((off - by / 2.0).abs() < 0.05 * by, "{name}: {off:.0}");
+            let most = change.largest_error_ns() as f64;
+            assert!((most - off).abs() < 5e3, "{name}: {most:.0} {off:.0}");
+            assert!((change.before_ns - 21_000).abs() < 2_000, "{change:?}");
+            assert_eq!(out.told.len(), 1, "{name}: {:?}", out.told);
+            let changed_s = change.changed_at_ns as f64 / 1e9;
+            let delay_req_s = 2.0 * f64::from(log).exp2();
+            assert!(changed_s < 130.0 + delay_req_s, "{name}: {changed_s:.0} s");
+            assert!(changed_s > 99.0, "{name}: {changed_s:.0} s");
+            // It is there before the time is called locked again.
+            let told_s = out.told[0].0;
+            assert!(log > 0 || told_s < 160.0, "{name}: {told_s:.0} s");
+        }
+    }
+}
+
+/// Both directions alike: the time is right. The messages are the same as if one
+/// alone had changed, so it is said too, as what may be.
+#[test]
+fn both_directions_longer_is_said_though_the_time_is_right() {
+    let out = run(&way("both", from_100(200e3, 200e3)), 1, false);
+    let (status, off) = out.last.unwrap();
+    assert_eq!(status.state, LockState::Locked);
+    assert!(off < 5e3, "{off:.0}");
+    let change = status.path_delay_change.unwrap();
+    assert!((change.largest_error_ns() - 200_000).abs() < 2_000);
+    // And shorter.
+    let shorter = |t| {
+        if t > 100.0 {
+            (0.0, 0.0)
+        } else {
+            (200e3, 200e3)
+        }
+    };
+    let out = run(&way("both shorter", shorter), 1, false);
+    let change = out.last.unwrap().0.path_delay_change.unwrap();
+    assert!(change.now_ns < change.before_ns);
+    assert!((change.largest_error_ns() - 200_000).abs() < 2_000);
+}
+
+/// It stands for as long as the change does, and two minutes more.
+#[test]
+fn a_path_delay_back_at_the_old_one_clears_it() {
+    let on = |t: f64| (100.0..1000.0).contains(&t);
+    let by = move |t| (if on(t) { 3e6 } else { 0.0 }, 0.0);
+    let mut s = way("3 ms for 15 min", by);
+    s.secs = 1300.0;
+    let out = run(&s, 1, false);
+    let [(from, true), (to, false)] = out.told[..] else {
+        panic!("{:?}", out.told);
+    };
+    assert!(
+        from < 160.0 && (1125.0..1170.0).contains(&to),
+        "{from} {to}"
+    );
+    // Half the way back is not back.
+    let half = |t: f64| {
+        let by = if t > 400.0 { 1.5e6 } else { 3e6 };
+        (if t > 100.0 { by } else { 0.0 }, 0.0)
+    };
+    let mut s = way("half back", half);
+    s.secs = 800.0;
+    let out = run(&s, 1, false);
+    assert_eq!(out.told.len(), 1, "{:?}", out.told);
+    let change = out.last.unwrap().0.path_delay_change.unwrap();
+    assert!((change.largest_error_ns() - 750_000).abs() < 5_000);
+}
+
+/// Steps and a ramp each too small to count are measured from where it began.
+#[test]
+fn a_path_delay_that_grows_little_by_little_is_said() {
+    for ramp in [false, true] {
+        let by = move |t: f64| {
+            let gone = ((t - 100.0) / 60.0).max(0.0);
+            let steps = if ramp { gone } else { gone.ceil() };
+            (40e3 * steps.min(10.0), 0.0)
+        };
+        let mut s = way("40 us a minute for 10 minutes", by);
+        s.secs = 1000.0;
+        let out = run(&s, 1, false);
+        let (_, off) = out.last.unwrap();
+        let change = out.last.unwrap().0.path_delay_change.unwrap();
+        assert_eq!(out.told.len(), 1, "{:?}", out.told);
+        assert!((change.before_ns - 21_000).abs() < 2_000, "{change:?}");
+        assert!((change.largest_error_ns() - 200_000).abs() < 2_000);
+        assert!((off - 200e3).abs() < 5e3, "{off:.0}");
+    }
+}
+
+/// Another leader has a path of its own: nothing of the old one is said of it,
+/// nor of the old one once that is followed again.
+#[test]
+fn another_leader_clears_it() {
+    let mut s = way("another leader at 300 s", from_100(3e6, 0.0));
+    s.leader = |t| if (300.0..500.0).contains(&t) { 2 } else { 1 };
+    s.secs = 700.0;
+    let out = run(&s, 1, false);
+    let [(_, true), (to, false)] = out.told[..] else {
+        panic!("{:?}", out.told);
+    };
+    assert!((300.0..320.0).contains(&to), "{to}");
+    assert_eq!(out.last.unwrap().0.leader, Some(tests::port(1)));
+    // The same one back after a silence is no other: it stands.
+    let mut s = way("silent for 30 s", from_100(3e6, 0.0));
+    let under = s.late;
+    s.late = Box::new(move |t, forward, r, state| match t {
+        _ if forward && (300.0..330.0).contains(&t) => -1.0,
+        _ => under(t, forward, r, state),
+    });
+    let out = run(&s, 1, false);
+    assert!(out.last.unwrap().0.path_delay_change.is_some());
+    assert_eq!(out.told.len(), 1, "{:?}", out.told);
+}
+
+/// Noise, and loads that are over within a quarter of a minute, are no change.
+#[test]
+fn jitter_and_short_loads_change_no_path_delay() {
+    let seeds = if cfg!(debug_assertions) { 1 } else { 10 };
+    for n in 0..noisy().len() {
+        for (log, p2p, by_address) in [
+            (0, false, false),
+            (-3, false, false),
+            (5, false, false),
+            (0, true, false),
+            (0, false, true),
+        ] {
+            let (name, late) = noisy().swap_remove(n);
+            let mut s = steady(name, late);
+            (s.resp_log, s.p2p, s.by_address) = (log, p2p, by_address);
+            for seed in 1..=seeds {
+                let out = run(&s, seed, false);
+                assert!(
+                    out.told.is_empty(),
+                    "{name}, 2^{log} s, {p2p}, {by_address}, seed {seed}: {:?}",
+                    out.told
+                );
+            }
+        }
+    }
+    for both in [false, true] {
+        let by = move |t: f64| {
+            let more = if t % 60.0 < 10.0 { 300e3 } else { 0.0 };
+            (more, if both { more } else { 0.0 })
+        };
+        let out = run(&way("10 s in 60", by), 1, false);
+        assert!(out.told.is_empty(), "{:?}", out.told);
+    }
+}
+
+/// A path that goes to and fro by 1 ms does not make it come and go.
+#[test]
+fn a_path_that_goes_to_and_fro_is_said_once_at_most() {
+    for (every, log, both) in [
+        (5.0, -3, false),
+        (5.0, 0, false),
+        (10.0, -3, false),
+        (10.0, -3, true),
+        (30.0, -3, false),
+        (30.0, 0, true),
+        (100.0, 0, false),
+    ] {
+        let by = move |t: f64| {
+            let more = if t > 100.0 && (t / every) as u64 % 2 == 1 {
+                1e6
+            } else {
+                0.0
+            };
+            (more, if both { more } else { 0.0 })
+        };
+        let mut s = way(&format!("1 ms every {every} s"), by);
+        (s.secs, s.resp_log) = (1500.0, log);
+        let out = run(&s, 1, false);
+        println!("{}, 2^{log} s, both {both}: {:?}", s.name, out.told);
+        assert!(out.told.len() <= 1, "{}: {:?}", s.name, out.told);
+    }
+}
+
+/// The leader's own clock moving is no change of the path.
+#[test]
+fn a_leader_that_moves_changes_no_path_delay() {
+    for ppm in [185.0, -185.0, 50.0] {
+        let mut s = sc("slew".into(), slewed(ppm * 1e-6, 256.0), uni(400.0));
+        s.secs = 600.0;
+        let out = run(&s, 1, false);
+        assert!(out.told.is_empty(), "{ppm}: {:?}", out.told);
+    }
+    for step in [6e5, -6e5, 3e6, -3e6, 1e8] {
+        let phase = move |t: f64| 12e3 * t + if t > 100.0 { step } else { 0.0 };
+        let mut s = sc("step".into(), Box::new(phase), uni(400.0));
+        s.secs = 400.0;
+        let out = run(&s, 1, false);
+        assert!(out.told.is_empty(), "{step}: {:?}", out.told);
     }
 }

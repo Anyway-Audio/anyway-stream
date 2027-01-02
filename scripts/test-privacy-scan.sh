@@ -105,6 +105,26 @@ else
   fail "git missing: got status $status:"; show
 fi
 
+# Only crates that can be published are packaged: not one whose workspace
+# says false for it, nor one with an empty list of registries.
+crates="$work/crates"
+mkdir -p "$crates"
+printf '[workspace]\nmembers = ["a", "b", "c"]\nresolver = "3"\n[workspace.package]\npublish = false\n' >"$crates/Cargo.toml"
+for crate in "a:publish.workspace = true" "b:publish = []" "c:"; do
+  mkdir -p "$crates/${crate%%:*}/src"
+  printf '[package]\nname = "scan-%s"\nversion = "0.1.0"\nedition = "2024"\n%s\n' "${crate%%:*}" "${crate#*:}" >"$crates/${crate%%:*}/Cargo.toml"
+  : >"$crates/${crate%%:*}/src/lib.rs"
+done
+git -C "$crates" init -q && git -C "$crates" add .
+set +e
+out=$(cd "$crates" && "$scan" --allowlist "$work/allow-empty.txt" 2>&1); status=$?
+set -e
+if [ "$status" = 0 ] && grep -q ', 1 packaged crates' <<<"$out"; then
+  pass "a crate that its workspace does not publish is not packaged"
+else
+  fail "publish.workspace: got status $status:"; show
+fi
+
 # Allow-list entries: a reason each, and exactly their count.
 fresh allow/found && cp "$fix/found/ipv4-home.txt" "$fix/found/ipv4-ten.txt" "$work/allow/found/"
 set +e

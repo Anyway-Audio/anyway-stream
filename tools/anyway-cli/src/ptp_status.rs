@@ -225,7 +225,8 @@ impl Narration {
 
 /// A line with anything that could drive a terminal escaped.
 fn shown_line(line: &str) -> String {
-    shown(line).to_string()
+    // A backslash stays one: the line may hold a Windows path to be copied.
+    shown(line).to_string().replace("\\\\", "\\")
 }
 
 fn ready_line(purpose: Purpose, ready: bool) -> String {
@@ -388,6 +389,24 @@ impl StatusArgs {
 const NO_CLOCK: &str = "No PTP clock of Anyway runs here that you may see.\n  Start one, for \
      example with anyway ptp. A clock in a container or of another user is not seen.";
 
+/// What is said when none of the clocks that run is the one asked for with
+/// `--interface` and `--domain`: which ones there are, if any.
+fn none_of_these(running: &[Found]) -> String {
+    if running.is_empty() {
+        return NO_CLOCK.into();
+    }
+    let mut lines =
+        vec!["No PTP clock of Anyway runs on that interface and in that domain.".into()];
+    lines.extend(running.iter().map(|clock| {
+        let written = &clock.written;
+        format!(
+            "  Running: {}, interface {}, PTP domain {}.",
+            written.program, written.address, written.domain
+        )
+    }));
+    shown_text(&lines.join("\n"))
+}
+
 fn shown_text(text: &str) -> String {
     let lines: Vec<String> = text.lines().map(shown_line).collect();
     lines.join("\n")
@@ -449,7 +468,7 @@ pub fn run(
         print(&show::json(&clocks))?;
     } else if clocks.is_empty() {
         // As every other error: not where the answer of a clock would stand.
-        crate::lines::last_words(NO_CLOCK.into());
+        crate::lines::last_words(none_of_these(&file::clocks(&folders)));
     } else {
         print(&args.text(&clocks))?;
     }

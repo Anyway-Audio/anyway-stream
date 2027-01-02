@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use crate::am824::ChannelStatus;
 use crate::clock::{ClockModel, MediaClock};
+use crate::keepalive::group::GroupReporter;
 use crate::keepalive::{KeepAlive, KeepAliveReader, Watcher};
 use crate::net::{self, local_now_ns};
 use crate::passed_on::PassedOn;
@@ -606,6 +607,13 @@ pub struct SendConfig {
     /// port tell of it. For a receiver that uses that port for something
     /// else.
     pub reports: bool,
+    /// Whether RTCP sender reports go to a multicast group too, on the port
+    /// after the stream's, about every 5 s (AES67-2023 clause 6.3, a
+    /// "should"). `false` unless changed: a receiver is to believe a report
+    /// before the description (RFC 7273 section 5.2), and the standards do not
+    /// agree on the time scale of its time. It is PTP's time in UTC here
+    /// (RFC 3550 section 6.4.1). Receivers of this crate ignore it.
+    pub multicast_reports: bool,
     /// The mark of a stream this computer passes on from another network
     /// (see [`crate::passed_on`]): one more line at the end of the
     /// description. `None` unless changed: the description is as ever.
@@ -684,6 +692,7 @@ impl SendConfig {
             numbered: None,
             keep_alive: KeepAlive::default(),
             reports: true,
+            multicast_reports: false,
             passed_on: None,
         }
     }
@@ -1903,6 +1912,8 @@ struct LegOut {
     /// Watches the receiver of a unicast leg, and the packets not sent
     /// while it is gone.
     watch: Option<Watcher>,
+    /// Reports to the group of a multicast leg, when asked for.
+    reports: Option<GroupReporter>,
     stopped_packets: u64,
 }
 
@@ -1949,6 +1960,7 @@ impl LegOut {
             fail_error_for_test: NETWORK_DOWN,
             drop_sends_for_test: 0,
             watch: None,
+            reports: None,
             stopped_packets: 0,
         };
         Ok((leg, warning, held))
@@ -2309,8 +2321,9 @@ impl SendSession {
     /// and follow the domain the stream asks for (see [check_clock]).
     /// Without one it free-runs on the model given.
     ///
-    /// Opening a multicast stream starts no thread; a unicast one starts
-    /// one for each leg, which watches its receiver ([`crate::keepalive`])
+    /// Opening a multicast stream starts no thread, unless
+    /// [`SendConfig::multicast_reports`] asks for one a leg; a unicast one
+    /// starts one for each leg, which watches its receiver ([`crate::keepalive`])
     /// and ends with the session. It reads the service's grandmaster once
     /// (see [SendSession::send_next] for how it follows it after).
     pub fn open(
@@ -2482,6 +2495,12 @@ impl SendSession {
                 )?;
                 watch.sends_from(&leg.socket);
                 leg.watch = Some(watch);
+            }
+        }
+        if announce && config.multicast_reports {
+            for leg in &mut legs_out {
+                leg.reports =
+                    GroupReporter::start(leg.interface, leg.to, ttl.multicast, config.sample_rate)?;
             }
         }
         let mut in_use = Vec::with_capacity(MAX_LEGS);
@@ -3499,6 +3518,9 @@ impl SendSession {
                     back |= was_away;
                     if let Some(watch) = &mut leg.watch {
                         watch.sent(&self.packet, now);
+                    }
+                    if let Some(reports) = &mut leg.reports {
+                        reports.sent(&self.packet, now, self.model.ptp_ns(now));
                     }
                 }
             }

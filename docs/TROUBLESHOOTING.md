@@ -351,12 +351,24 @@ If nothing is heard:
        sudo firewall-cmd --add-port=319-320/udp     # PTP
        sudo firewall-cmd --add-port=9875/udp        # SAP
        sudo firewall-cmd --add-port=5004/udp        # the audio
-       sudo firewall-cmd --add-port=5005/udp        # RTCP, for unicast streams only
+       sudo firewall-cmd --add-port=5005/udp        # RTCP, for unicast streams
        sudo firewall-cmd --add-port=5353/udp        # multicast DNS (RAVENNA browsing)
        sudo firewall-cmd --add-protocol=igmp        # or a stream stops after about a minute
 
    Without `--permanent` these last until the firewall reloads or the
    machine restarts. Other firewalls: the same ports and IGMP.
+
+   On Windows the firewall drops what arrives for a program that has no
+   inbound rule: PTP, announcements and audio, with no error (`PTP no
+   leader` beside a leader that others follow). Sending needs no rule.
+   `anyway doctor` reads the rules and prints the command that makes one,
+   to be run in PowerShell as administrator:
+
+       New-NetFirewallRule -DisplayName 'Anyway' -Direction Inbound -Action Allow -Profile Private -Program 'C:\path\to\anyway.exe'
+
+   The rule is for the program at that path: one in another folder needs its
+   own. Windows asks by itself only when somebody is signed in at the screen,
+   not over SSH, and Cancel there makes a rule that blocks.
 3. **The device is not in AES67 mode.** A Dante device announces AES67
    streams over SAP only when AES67 mode is on for it in Dante
    Controller, and only for the streams made as AES67 (multicast; the

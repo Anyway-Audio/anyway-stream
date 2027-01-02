@@ -107,6 +107,8 @@ struct State {
     errors: AtomicU32,
     /// Put back after errors: the watch begins again.
     again: AtomicBool,
+    /// The input's stream was built again, on another thread: the watch begins afresh.
+    moved: AtomicBool,
     /// Callbacks so far, and the number of the thread they came on when it was promoted.
     blocks: AtomicU32,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -144,6 +146,17 @@ impl Shared {
         self.0.errors.store(errors, Ordering::Relaxed);
         if errors >= ERRORS {
             self.watch_again(thread);
+        }
+    }
+
+    /// The input's stream is about to be built again (its card opened at larger blocks), so its
+    /// audio comes on another thread, of ordinary priority: that one is watched from the start,
+    /// as a new input's is. The old one is gone and is not put back. Told before the new stream
+    /// runs, on no audio thread.
+    pub fn moved(&self) {
+        let state = &self.0;
+        if self.put_back(InputPriority::Watching) || self.get() == InputPriority::Watching {
+            state.moved.store(true, Ordering::Relaxed);
         }
     }
 
@@ -330,6 +343,10 @@ impl Watch {
             (self.from, self.blocks, self.running) = (None, 0, 0);
             self.needed = WATCHES_AGAIN;
         }
+        if state.moved.swap(false, Ordering::Relaxed) {
+            (self.from, self.blocks, self.running) = (None, 0, 0);
+            self.needed = WATCHES;
+        }
         let real_time = match self.shared.get() {
             InputPriority::Watching => false,
             InputPriority::RealTime => true,
@@ -481,6 +498,32 @@ mod tests {
             );
             assert_eq!(card.asked(), (1, 0));
         }
+    }
+
+    /// A stream built again (its card opened at larger blocks) runs on a new thread: that one is
+    /// watched and promoted as a new input's is, in about three seconds, and the old one, gone,
+    /// is not put back.
+    #[test]
+    fn a_stream_built_again_has_its_new_thread_promoted() {
+        let mut card = Run::new(Fake::default());
+        assert_eq!(card.run(5_000, 10 * MS, 20_000, 1), InputPriority::RealTime);
+        card.watch.shared.moved();
+        assert_eq!(card.watch.shared.get(), InputPriority::Watching);
+        card.thread = Fake::default();
+        assert_eq!(card.run(2_900, 10 * MS, 20_000, 1), InputPriority::Watching);
+        assert_eq!(card.run(1_000, 10 * MS, 20_000, 1), InputPriority::RealTime);
+        assert_eq!(card.asked(), (1, 0));
+        // One the system refused stays refused.
+        let mut refused = Run::new(Fake {
+            refuses: true,
+            ..Fake::default()
+        });
+        assert_eq!(
+            refused.run(5_000, 10 * MS, 20_000, 1),
+            InputPriority::Refused
+        );
+        refused.watch.shared.moved();
+        assert_eq!(refused.watch.shared.get(), InputPriority::Refused);
     }
 
     /// Several blocks at each wake (a sound server's plug-in with a long quantum) are no spinning.

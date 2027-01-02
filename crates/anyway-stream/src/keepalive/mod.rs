@@ -50,6 +50,7 @@ use crate::net::{self, local_now_ns};
 use crate::proto::rtcp::{Compound, Outgoing, SenderInfo, MAX_BYTES};
 use crate::ring::Snapshot;
 
+pub(crate) mod group;
 mod judge;
 pub(crate) mod reporter;
 mod signs;

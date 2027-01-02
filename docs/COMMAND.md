@@ -6,7 +6,7 @@ Copyright (C) 2026 Chase Fiore
 # The `anyway` command
 
 A reference for every subcommand, flag, default and exit code of the
-`anyway` command (crate `anyway-cli`), version 0.1.0-beta.18.
+`anyway` command (crate `anyway-cli`), version 0.1.0-beta.19.
 
 **The flags are not frozen during beta.** By the owner's ruling of
 2026-12-16 they may change in any beta, each time with a note in the
@@ -83,6 +83,7 @@ Read them before running the command on a network that carries live audio.
 | `receive` (stream names a PTP clock, no `--stream-clock`, media clock derived from the reference) | follows a better clock, else serves | after 6 s serves, **on the domain written in the stream's description, not `--domain`** (when it names one), if wired | none: it waits up to 15 s for a time, then goes on |
 | `receive --no-serve` or `--ptp-profile st2059-2` | follows | listens, never serves | none |
 | `receive` with `--stream-clock`, a stream that names no PTP clock, or a media clock that is the sender's own (`mediaclk:sender`) | no PTP is started | no PTP is started | none |
+| `record` | as `receive`, for the streams that name the domain most of them name | as `receive` | none |
 | `card` (macOS) | follows a better clock, else serves | after 6 s serves, if wired | `--ptp-profile st2059-2` refused |
 | `card --no-serve` | follows | listens, never serves; sends wait 15 s for a lock, then stop with an error | yes, as stated |
 
@@ -98,7 +99,8 @@ wait ends (`receive` in `main.rs`).
 * Other traffic: `send` sends the stream's RTP to its group (UDP, `--port`)
   and announces it over SAP to 239.255.255.255 port 9875 (not for a
   unicast `--dest`). To a unicast `--dest` it also sends RTCP to the port
-  after `--port` and a ping, each about every 5 s; `receive` sends the sender
+  after `--port` and a ping, each about every 5 s (to a group RTCP only with
+  `--rtcp all`); `receive` sends the sender
   of a unicast stream an RTCP report as often (`--rtcp off` and `--keep-alive
   off` end each). `discover` and `receive` by name send multicast DNS
   queries to 224.0.0.251 port 5353, or, with `--dns-domain`, unicast DNS
@@ -251,7 +253,7 @@ target/release/anyway receive --sdp stream.sdp                        # no netwo
 | `--ptp-unicast-client <ADDR>` | none | **PTP, by address.** With `--ptp-unicast-serve`: serve the machine at this address too, beyond this machine's own subnet. Up to 32 times. |
 | `--ptp-max-step <MS>` | off | **PTP, step guard.** For `ptp`, `receive` and `send`: while the grandmaster followed stays the same, a jump in its time of more than this many milliseconds (1 to 3 600 000) is not followed. The time held runs on at the leader's rate, and the command says `PTP: grandmaster <id>'s time jumped by ...; held, not followed`. The step is followed again if the leader's time comes back within the limit, or when the grandmaster changes; to follow it otherwise, restart the command. Off by default, because a real grandmaster's step must be followed. A guard against a delay or replay attack (SMPTE ER 1009 5.12); see [trust-and-the-network.md](trust-and-the-network.md). |
 | `--ptp-hardware-timestamps <auto\|off\|required>` | `auto` | **PTP, timestamps.** For every command that runs PTP, on Linux: use the network card's own stamps of PTP event messages where it has a PTP hardware clock (`ethtool -T` shows one: the Raspberry Pi 5, CM4 and CM5 built-in ports, Intel i210 and i226). The card must be set up to stamp, which needs `cap_net_admin` unless it is set up already (by ptp4l, or `hwstamp_ctl -i IFACE -t 1 -r 1`), and its clock `/dev/ptpN` must be readable. The card is asked to stamp every packet, as some cards (the Raspberry Pi 5's) pass over PTP 2.1 under a filter of "PTP version 2"; a setting that is on already is kept, and widened to every packet only when 8 Syncs of the leader in a row come unstamped (or, leading, 8 Delay_Reqs of one PTP version); a card that then stamps nothing is set to PTP's filter, or back. A follower whose Delay_Reqs the card passes over all the same is answered with software stamps, with `required` not at all, and the others keep the card's. If the card was set by hand with `-r 12`, as this page once advised, and `anyway` has no `cap_net_admin`, set it again with `-r 1`. It is put back as it was when `anyway` ends, unless another program changed it or a program that may use it started meanwhile; killed (SIGKILL), it is left on. `auto` falls back to software stamps and says why, as it starts (`PTP: software timestamps: ...`) or while it runs, when the card does not stamp the leader's Syncs or its clock cannot be read any more; `required` does not start without them, and says so when they fail later; `off` never uses them. On macOS, Windows and other systems, software stamps always. |
-| `--ptp-steer-card-clock` | off | **PTP, timestamps.** With hardware stamps, steer the card's clock to the time followed (a PI servo) and take the media clock from it once it is held there. Needs write access to `/dev/ptpN`. Not while ptp4l or phc2sys steers the same clock. |
+| `--ptp-steer-card-clock` | off | **PTP, timestamps.** With hardware stamps, steer the card's clock to the time followed (a PI servo; never by a single message) and take the media clock from it once it is held there. Needs write access to `/dev/ptpN`. Not while ptp4l or phc2sys steers the same clock. |
 | `--dns-domain <DOMAIN>` | off (multicast discovery) | Find streams by asking a DNS server for the RAVENNA sessions of this domain. SAP and multicast DNS are then not used. |
 | `--dns-server <ADDR[:PORT]>` | the server this machine uses | The DNS server to ask. Needs `--dns-domain`. |
 | `-h`, `--help` | | Print help. |
@@ -426,6 +428,7 @@ by 1 ms at most), `holding` (it runs on alone), `locking`, `listening`,
 | `announce_no_sync`, `sync_no_announce`, `sync_no_follow_up`, `leader_silent` | A part of the leader's messages, or all of them, do not arrive. |
 | `delay_unanswered`, `delay_old`, `way_not_measured_since`, `peer_unanswered`, `delay_way_differs_we_e2e`, `delay_way_may_differ`, `delay_way_differs_we_p2p`, `way_too_long` | The way to the leader cannot be measured, or not any more, or is over 10 ms. |
 | `leader_copied`, `own_identity_used`, `two_leaders`, `another_program` | Two of something there should be one of. |
+| `path_delay_changed` | The path delay to this leader changed and stayed changed. A note: the clock stays ready. See below. |
 | `noisy`, `leader_moves`, `step_held` | The leader's time messages are uneven or late, or its time or the way to it moved. |
 | `leader_1970`, `leader_37`, `leader_36`, `leader_off`, `utc_offset_wrong`, `time_not_compared` | The leader's date. Compared with this computer's clock only while that is kept to UTC by somebody else. |
 | `time_not_vouched`, `time_scale_own`, `accuracy_not_said`, `utc_offset_not_known`, `step_refused`, `shared_clock`, `date_not_checked`, `time_not_settled` | `ptp sys` only. |
@@ -433,6 +436,31 @@ by 1 ms at most), `holding` (it runs on alone), `locking`, `listening`,
 | `still_listening`, `gathering`, `adjusting`, `time_settling` | It has just begun: wait. |
 | `leader_here`, `card_settling`, `card_apart`, `card_refuses` | Only where the card's clock is set (`ptp audio`, `--ptp-steer-card-clock`): the leader is a program on this computer, whose messages no card stamps; the card's clock is not on the leader's time yet; it has not been for 15 s (longer with slow Syncs); the card refuses to be set. |
 | `not_known_why` | It is not ready after 15 s (longer with a leader that sends slowly), and nothing is found to be wrong. |
+
+**`path_delay_changed`: a possible time error.** PTP measures the mean of both
+directions. If one direction alone becomes longer, the time is off by the whole
+change of the mean; if both do alike, by nothing; the messages do not show which.
+After about two minutes the clock is `locked` again either way, and
+`time_error_ns` has nothing of it. So this stands beside "ready":
+
+```
+- Path delay to the leader 00-1D-C1-FF-FE-00-00-01: 21 µs before, 9.5 ms now, changed 133 s ago. Possible time error: up to 9.5 ms, if only one direction changed.
+  Source: PTP mean path delay, which does not show the direction. Check the route, switches and load between here and the leader. Clears after 128 s at the old delay, with another leader, or on restart.
+```
+
+- *When.* The path delay in use is more than 50 µs and 4 times the usual scatter of
+  the Syncs (or what they differ by from the one before, if that is less) from the one this leader was first locked to with (more where the system
+  stamps no departure), for 16 s and at least three measurements, with the clock
+  locked. Small changes add up: the delay compared with stays the same.
+- *Until* it has been within half of that for 128 s without a break, another leader
+  is followed, or the clock is started again. Time alone does not clear it.
+- *Not seen*: a smaller change; one before the clock had been locked for 16 s; and one
+  direction longer by as much as the other is shorter.
+- With `--json` its `fields` are `leader`, `before_us`, `now_us`, `seconds` (since the
+  change) and `error_us` (the largest error); with `--metrics` it is
+  `anyway_ptp_reason{code="path_delay_changed"}` and
+  `anyway_ptp_path_delay_change_error_seconds`. The state, `ready`, `--wait` and the
+  exit status do not change.
 
 ## `anyway ptp audio`
 
@@ -537,7 +565,7 @@ command stops with an error.
 | `--wav <FILE>` | none | Record to this WAV file: 24-bit PCM, or 32-bit float for an F32 stream. |
 | `--record-format <pcm24\|f32>` | f32 for an F32 stream, else pcm24 | What `--wav` holds. pcm24 is clipped at full scale; f32 keeps every sample as received. Float is format tag 3 for 1 or 2 channels; either format is `WAVE_FORMAT_EXTENSIBLE` above 2. A recording stops, saying so, at the last whole frame within 4 GiB, the most a WAV file holds. Needs `--wav`. |
 | `--seconds <N>` | until Ctrl-C | Stop after this many seconds of real time. |
-| `--link-offset-ms <MS>` | 10; when playing, what the sound card needs (its own measured delay, one block, and the resampler's look-ahead of 48 stream frames: 1.09 ms at 44.1 kHz, 1.00 ms at 48 kHz, 0.50 ms at 96 kHz; for a stream halved first, at about 1.84 times the card's rate or more: on a 44.1 or 48 kHz card 1.47 ms at 96 kHz, 1.54 ms at 192 kHz, 2.01 ms at 88.2 kHz, 2.08 ms at 176.4 kHz; on an 88.2 or 96 kHz card 0.57 ms at 192 kHz, 0.62 ms at 176.4 kHz) plus 10, or plus 60 while timed from the stream's packets (from the start, or from a retime) | Delay from a sample's timestamp to its playout. 0 to 2000. Raised when playing if the card cannot meet it. The look-ahead was 32 frames up to 0.1.0-beta.2: 0.36 ms more at 44.1 kHz, 0.33 ms at 48 kHz and 0.17 ms at 96 kHz since. |
+| `--link-offset-ms <MS>` | 10; when playing, what the sound card needs (its own measured delay, one block, and the resampler's look-ahead of 48 stream frames: 1.09 ms at 44.1 kHz, 1.00 ms at 48 kHz, 0.50 ms at 96 kHz; for a stream halved first, at about 1.84 times the card's rate or more: on a 44.1 or 48 kHz card 1.47 ms at 96 kHz, 1.54 ms at 192 kHz, 2.01 ms at 88.2 kHz, 2.08 ms at 176.4 kHz; on an 88.2 or 96 kHz card 0.57 ms at 192 kHz, 0.62 ms at 176.4 kHz) plus 5 and the packet's own length (6 for packets of 1 ms; 20 for a stream on two legs; 10 for every stream up to 0.1.0-beta.18), or plus 60 while timed from the stream's packets (from the start, or from a retime) | Delay from a sample's timestamp to its playout. 0 to 2000. Raised when playing if the card cannot meet it. The look-ahead was 32 frames up to 0.1.0-beta.2: 0.36 ms more at 44.1 kHz, 0.33 ms at 48 kHz and 0.17 ms at 96 kHz since. |
 | `--play` | off | Play the stream on the default sound card output. |
 | `--device <ID\|NAME>` | none | Play on this output: an id, or part of a name that fits one device (see `devices`). Implies playing. |
 | `--stream-clock` | off | Time the stream from its own packets and ignore PTP. For Wi-Fi. The delay is steady but not tied to the network's clock. |
@@ -550,6 +578,26 @@ command stops with an error.
 | `--primary-only` | off | For a stream sent twice: receive its first leg alone, as before. Conflicts with `--secondary-interface`. |
 | `--redundancy-class <a\|b\|d>` | a | For a stream sent twice: the receiver class (ST 2022-7 clause 7), the largest difference between the legs' delays ridden through: `a` 10 ms, `b` 50 ms; `d` (150 µs) is taken as `a`, which meets it. The network is allowed the class's bound plus 10 ms (20 or 60 ms), fixed at the start: a leg failing never raises the delay. Class C is not received yet. |
 | `--card-headroom` | off | Let samples beyond full scale through to a float sound card (`--play`, `--device`, `--card`) unclamped. Refused for a card of integer samples, which is always clamped to its full scale, and refused without `--play`, `--device` or `--card`. By default every card output is clamped to full scale, and samples that are not numbers are made silence; the status line says `N samples clamped, M non-finite` when either happened. |
+
+## `anyway record <DIR> [STREAM]...`
+
+Records several streams at once, each channel to a file of its own, all
+beginning at the same sample: [recording.md](recording.md). A `STREAM` is a
+part of an announced name, an SDP file (all its streams), an address a stream
+is sent to (`239.1.2.3` or `239.1.2.3:5004`), or an `rtsp://` address. PTP runs
+as for `receive`, on the domain most of the streams name.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--all` | off | Record every stream that is announced. One sent to another computer only is left out, and said. |
+| `--look <SECONDS>` | 35 | How long to look for the streams. With `--all` the recording begins after that; else as soon as all are found, and one that is not found is an error. |
+| `--file-per-stream` | off | One file for each stream, with all its channels. |
+| `--seconds <N>` | until Ctrl-C | The length of the recording. |
+| `--stream-clock` | off | Ignore PTP: line every stream up by when its packets come. |
+| `--secondary-interface <ADDR>`, `--primary-only`, `--redundancy-class <a\|b\|d>`, `--rtcp <on\|off>` | as for `receive` | For streams sent twice, and unicast ones. |
+
+The files are 24-bit PCM, and 32-bit float for an F32 stream, whose every value is
+kept, also one above full scale or that is no number.
 
 ## `anyway send`
 
@@ -572,14 +620,14 @@ or a sound card input, or what programs play to a PipeWire card.
 | `--free-run` | off | Send without a PTP leader, timed by this machine's clock. |
 | `--input` | off | Send the default sound card input instead of a tone. Opened at `--rate` when the input offers it, else at its own rate and resampled; it says which at start. Only an ALSA `hw:` input is said to convert nothing; for any other (a PipeWire or PulseAudio plug-in) it says a sound server may convert. Even at the same rate the card's drift is steered out, so the samples are not the card's own bit for bit. |
 | `--input-device <ID\|NAME>` | none | Send this input: an id, or part of a name that fits one device. |
-| `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size and the resampler's look-ahead of 48 card frames (1.09 ms at 44.1 kHz, 1.00 ms at 48 kHz; 32 frames, 0.33 to 0.36 ms less, up to 0.1.0-beta.2). A card at about 1.84 times the stream's rate or more is halved first and read further ahead: for a 44.1 or 48 kHz stream, 1.47 to 1.57 ms from a 96, 192, 384 or 768 kHz card, 2.01 to 2.12 ms from 88.2, 176.4, 352.8 or 705.6 kHz. |
+| `--capture-delay-ms <MS>` | 25 | How long after capture a sample is sent. Must cover the sound card's block size and the resampler's look-ahead of 48 card frames (1.09 ms at 44.1 kHz, 1.00 ms at 48 kHz; 32 frames, 0.33 to 0.36 ms less, up to 0.1.0-beta.2). A card at about 1.84 times the stream's rate or more is halved first and read further ahead: for a 44.1 or 48 kHz stream, 1.47 to 1.57 ms from a 96, 192, 384 or 768 kHz card, 2.01 to 2.12 ms from 88.2, 176.4, 352.8 or 705.6 kHz. On Linux a card that overruns three times within 10 s is opened again at longer blocks, as far as this delay covers; a line says when it did, or that the delay has to be raised. |
 | `--card [NAME]` | off; `Anyway` if given with no name | Send what programs play to a PipeWire sound card clocked by the network. Linux, in builds with the `pipewire` feature. The card asks PipeWire's graph for `--rate`; when the graph runs at another rate (it moves only to a rate in `default.clock.allowed-rates`, with nothing else playing) PipeWire resamples, and the status line ends "resampled by PipeWire" rather than "native rate", with what would make it native said once. |
 | `--card-cycle-ms <MS>` | 5 | With `--card`, the length of each cycle, which is also the delay added: the whole number of packets nearest it. 1 to 20. 1 leaves a program no room to wake late. |
 | `--secondary-interface <ADDR>` | none | Send every packet a second time, on a second leg from this interface address (SMPTE ST 2022-7), announced as one duplicated stream. PTP runs on `--interface` only. Tested on loopback, Anyway Stream to Anyway Stream only. |
 | `--secondary-dest <GROUP>` | `239.69.x.y` from the second leg's address | The second leg's destination: a multicast group, or a unicast address when `--dest` is one too (one leg multicast and the other unicast is refused). Without `--secondary-interface` the second leg is sent from `--interface` and needs a destination of its own: another port is not enough (ST 2110-10 clause 8.5). |
 | `--secondary-port <N>` | the value of `--port` | The second leg's UDP port. |
 | `--keep-alive <stop\|watch\|off>` | stop | With a unicast `--dest`: what is done when the receiver is gone: see "Is the receiver still there?" below. `watch` only says it, and never stops; `off` asks the receiver nothing. |
-| `--rtcp <on\|off>` | on | With a unicast `--dest`: send short RTCP reports to the port after `--port`, about every 5 s. An Anyway Stream receiver answers them. `off` for a receiver that uses that port for another stream. |
+| `--rtcp <on\|off\|all>` | on | With a unicast `--dest`: send short RTCP reports to the port after `--port`, about every 5 s. An Anyway Stream receiver answers them. `off` for a receiver that uses that port for another stream. `all`: to a multicast group too, sender reports only (AES67-2023 clause 6.3). Use it only for a receiver that needs them: see [how it works](how-it-works.md#reports-to-a-multicast-group). |
 | `--sdp-out <FILE>` | none | Write the stream's SDP description to this file, or to standard output for `-`, when the stream starts and again at each new version (a new grandmaster, or its time becoming or ceasing to be traceable). A file is replaced whole (written beside it, then renamed over it). With `-`, standard output carries the description only and the status lines go to standard error. |
 | `--channel-order <ORDER>` | none | Declare how the channels group, in an `a=fmtp` line (SMPTE ST 2110-30 clause 6.2.2, the `SMPTE2110` convention): Table 1's symbols separated by commas, first channel first, covering every channel (`M`, `DM`, `ST`, `LtRt`, `51`, `71`, `222`, `SGRP`, or `U01` to `U64` for channels of no defined group; and `AES3`, an AES3 signal of any kind in two channels, with AM824 only: SMPTE ST 2110-31 clause 6.2). For example `ST`, or `51,ST` for 8 channels. Without it, receivers take every channel as undefined. |
 | `--timestamp-mode` | off | Say in an `a=fmtp` line that the timestamps are made anew when sent (`TSMODE=NEW`) and the transmission delay in µs (`TSDELAY`): the packet time, and with `--input` the `--capture-delay-ms` too, as a captured packet is stamped with its capture instant (SMPTE ST 2110-10 clauses 7.8, 8.7). Refused with `--card`, where the delay from a program's playing is not known. Without it, receivers presume `NEW`. |
@@ -841,7 +889,7 @@ What is not available where:
 | `dscp` | yes | yes | SKIP: the received DSCP is not read on Windows |
 | `stamps` | what `ethtool -T` and `ethtool -i` ask the kernel, `/dev/ptpN`, `/proc/net` | SKIP: the system does not say | SKIP: not asked |
 | `time` | the kernel's clock state (glibc builds) | SKIP: whether macOS's time service shows in the kernel's state is not verified | `w32tm /query /status` |
-| `firewall` | firewalld only (`firewall-cmd`): the interface's zone, its ports, services (`ptp`, `mdns`), protocols (`igmp`) and simple rich rules; SKIP, not judged, when the zone has rich rules it does not read (with a source, a limit, and the like), and for other firewalls, which need root to read | the application firewall (`socketfilterfw`): off, on, or blocking all | the profile for this network's category: OK when off; SKIP when on, as whether a rule allows `anyway` is not read |
+| `firewall` | firewalld only (`firewall-cmd`): the interface's zone, its ports, services (`ptp`, `mdns`), protocols (`igmp`) and simple rich rules; SKIP, not judged, when the zone has rich rules it does not read (with a source, a limit, and the like), and for other firewalls, which need root to read | the application firewall (`socketfilterfw`): off, on, or blocking all | the profile for this network's category and the inbound rules for this program (read, never changed; rules of a domain's policy may be missed): OK when it is off or a rule lets this program receive; FAIL when no rule does, when a rule blocks it, or when everything is blocked; WARN when the rules leave out audio or announcements. The fix is the exact `New-NetFirewallRule` command. Shut, the check is printed first, and `ptp` points to it |
 | `permissions` | yes | SKIP: not needed | SKIP: not needed |
 
 **Which PTP versions a card takes.** Linux's filters name "PTP version 2" and
@@ -926,7 +974,7 @@ The output holds addresses, clock identities and stream names: see
 ## Exit codes
 
 From `main` in `tools/anyway-cli/src/main.rs`, and from running the
-program with bad arguments (`doctor` adds 3 and 4, and `link status` and `ptp status` 3, above):
+program with bad arguments (`doctor` adds 3 and 4, `link status` and `ptp status` 3, above, and `record` 3 when something is missing):
 
 | Code | When |
 |---|---|
@@ -939,7 +987,7 @@ clock answering `ptp query`; a bad
 `--clock-id` or `--dns-server`; `--dns-server` without `--dns-domain`;
 `--ptp-profile st2059-2` with `card`; `--grandmaster` or a domain over 127 with `--ptp-profile st2059-2`; `receive` with no
 stream, `--sdp` or `--rtsp`; a description with no audio stream this build
-can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; no PTP leader
+can read (L16, L24, L20 or F32), or a protected one; a name that fits several streams; a stream `record` was asked for and did not find; no PTP leader
 within 15 s on `send` that cannot serve (`--no-serve`, `st2059-2`, wifi or
 unknown link; see the table); every packet failing to send; a
 receive that ends because its stream stopped ("stopped receiving: ...");

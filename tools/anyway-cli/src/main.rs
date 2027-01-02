@@ -27,6 +27,7 @@ mod ptp_status;
 mod ptp_sys;
 mod rate_match;
 mod receiver_watch;
+mod record;
 mod redundant;
 mod strangers;
 mod wav;
@@ -69,9 +70,9 @@ use anyway_stream::ptp_service::{
 };
 use anyway_stream::ptp_unicast::{UnicastClients, UnicastState, UnicastStatus, UnicastTable};
 use anyway_stream::receive_session::{
-    Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions, ReceiveSession, ReceiveTarget,
-    ReceiverClass, RedundancyOptions, StreamDescription, Timing, Why, NETWORK_ALLOWANCE_MS,
-    STREAM_ALLOWANCE_MS, STREAM_RECORD_BEHIND_MS,
+    play_allowance_ms, Health, OnSyncFailure, ReadCursor, ReceiveClock, ReceiveOptions,
+    ReceiveSession, ReceiveTarget, ReceiverClass, RedundancyOptions, StreamDescription, Timing,
+    Why, NETWORK_ALLOWANCE_MS, STREAM_ALLOWANCE_MS, STREAM_RECORD_BEHIND_MS,
 };
 use anyway_stream::receiver::ReceiverStats;
 use anyway_stream::redescribe::DescriptionSource;
@@ -149,6 +150,8 @@ fn fragments() -> bool {
 /// Whether `send` and `receive` send RTCP reports on a unicast stream, set
 /// from `--rtcp` once.
 static RTCP: AtomicBool = AtomicBool::new(true);
+/// Whether `send` reports to a multicast group too (`--rtcp all`).
+static RTCP_MULTICAST: AtomicBool = AtomicBool::new(false);
 /// Set from `--ptp-management` once, before any PTP service starts.
 static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 
@@ -157,6 +160,14 @@ static PTP_MANAGEMENT: AtomicBool = AtomicBool::new(true);
 enum OnOff {
     On,
     Off,
+}
+
+/// What `send --rtcp` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum SendRtcp {
+    On,
+    Off,
+    All,
 }
 
 /// Set from `--ptp-on-link-only` once, before any PTP service starts.
@@ -647,8 +658,9 @@ enum Command {
         #[arg(long)]
         seconds: Option<u64>,
         /// Delay from a sample's timestamp to its playout (default: 10; when
-        /// playing, the sound card's own delay, measured, plus 10). Raised
-        /// when playing if the card cannot meet it. At most 2000
+        /// playing, the sound card's own delay, measured, plus 5 and the
+        /// packet's length). Raised when playing if the card or the
+        /// network needs more. At most 2000
         #[arg(long, value_parser = link_offset_ms)]
         link_offset_ms: Option<f64>,
         /// Play the stream on the default sound card output
@@ -725,6 +737,12 @@ enum Command {
         #[arg(long, value_name = "CLASS", default_value = "a", value_parser = ["a", "b", "d"])]
         redundancy_class: String,
     },
+    /// Record many channels of several streams, each channel to a WAV file of
+    /// its own: all begin at the same sample and are equally long, so they
+    /// line up in an audio editor. Gaps are silence of the exact length,
+    /// listed in recording.txt and marked in the files. Exit status 0 when
+    /// nothing is missing, 3 when something is, 1 when it could not record
+    Record(record::Args),
     /// Send a test tone, a sound card input or a PipeWire card as an
     /// announced stream (by default L24, 48 kHz, 1 ms packets)
     Send {
@@ -874,9 +892,10 @@ enum Command {
         /// With a unicast --dest: send RTCP reports to the port after
         /// --port every 5 s or so, which a receiver of Anyway Stream
         /// answers. off: for a receiver that uses that port for another
-        /// stream
-        #[arg(long, value_enum, default_value_t = OnOff::On)]
-        rtcp: OnOff,
+        /// stream. all: to a multicast group too (sender reports, AES67-2023
+        /// clause 6.3), for a receiver that needs them
+        #[arg(long, value_enum, default_value_t = SendRtcp::On)]
+        rtcp: SendRtcp,
         /// Serve the stream's description (SDP) on this machine's
         /// --interface address, at /sdp/SESSION-ID.sdp and
         /// /by-name/NAME, over HTTP (GET) and RTSP (DESCRIBE) alike,
@@ -1082,6 +1101,7 @@ fn conformance_flags(cli: &Cli) -> conformance::Flags {
             flags.no_ptp = *stream_clock;
             flags.sync_failure_retime = sync_failure.as_deref() == Some("retime");
         }
+        Command::Record(args) => flags.no_ptp = args.stream_clock(),
         Command::Send {
             free_run,
             name_grandmaster,
@@ -1155,6 +1175,7 @@ fn apply_conformance(cli: &mut Cli) -> Result<conformance::Choice> {
             cli.command,
             Command::Ptp { .. }
                 | Command::Receive { .. }
+                | Command::Record(_)
                 | Command::Send { .. }
                 | Command::Card { .. }
         );
@@ -1567,6 +1588,14 @@ fn run(mut cli: Cli) -> Result<()> {
                 },
             )
         }
+        Command::Record(args) => {
+            let code = record::run(args, interface, options, &lookup)?;
+            if code != 0 {
+                lines::finish_said();
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Send {
             name,
             dest,
@@ -1601,7 +1630,8 @@ fn run(mut cli: Cli) -> Result<()> {
             keep_alive,
             rtcp,
         } => {
-            RTCP.store(rtcp == OnOff::On, Ordering::Relaxed);
+            RTCP.store(rtcp != SendRtcp::Off, Ordering::Relaxed);
+            RTCP_MULTICAST.store(rtcp == SendRtcp::All, Ordering::Relaxed);
             let describing = Describing {
                 keep_alive,
                 channel_order,
@@ -2646,7 +2676,14 @@ impl Quiet {
             return None;
         }
         self.told = true;
-        Some(if self.heard_s == 0 {
+        Some(if self.heard_s == 0 && cfg!(windows) {
+            format!(
+                "No packets have arrived in {QUIET_S} s. First the Windows firewall: it drops \
+                 them for a program without an inbound rule; anyway doctor says whether this one \
+                 has one, and the command that makes it. Then check that the sender is running \
+                 and that the network sends multicast this way."
+            )
+        } else if self.heard_s == 0 {
             format!(
                 "No packets have arrived in {QUIET_S} s. Check that the sender is running, that \
                  this machine's firewall lets the stream's port in, and that the network \
@@ -3753,7 +3790,10 @@ fn receive(
                     ms_to_frames(redundancy.network_allowance_ms()),
                     ms_to_frames(anyway_stream::playout::MAX_OFFSET_MS as f64),
                 ),
-                None => LinkOffset::automatic(rate, ms_to_frames(NETWORK_ALLOWANCE_MS)),
+                None => LinkOffset::automatic(
+                    rate,
+                    ms_to_frames(play_allowance_ms(stream.frames_per_packet, rate)),
+                ),
             };
             let player = audio::start_playback_anchored_with(
                 name,
@@ -5391,6 +5431,7 @@ fn send(
     config.fragments = fragments();
     config.keep_alive = receiver_watch::policy(describing.keep_alive);
     config.reports = RTCP.load(Ordering::Relaxed);
+    config.multicast_reports = RTCP_MULTICAST.load(Ordering::Relaxed);
     let packet_ns = i64::from(format.frames) * 1_000_000_000 / i64::from(format.rate);
     let mut session = SendSession::open(interface, config, ptp.clone(), model)?;
     if let Some(warning) = session.dscp_warning() {
@@ -5435,9 +5476,13 @@ fn send(
         )),
         Source::Input { device, delay_ms } => {
             // Printed as the device reports them, fatal or passing.
-            let input = audio::Input::open_at_rate(device.as_deref(), format.rate, |error| {
-                say!("{}", input_error_line(error))
-            })?;
+            let input = audio::Input::open_at_rate_within(
+                device.as_deref(),
+                format.rate,
+                delay_ms,
+                "--capture-delay-ms",
+                |error| say!("{}", input_error_line(error)),
+            )?;
             say!("Capturing from {}", input.description);
             say!(
                 "{}",

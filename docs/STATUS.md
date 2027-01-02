@@ -756,23 +756,23 @@ research behind the route is not in the repository.
   The real machine refused too, then, later the same day, sent to any
   group on loopback (its loopback join table then held some 265 groups
   left by earlier runs, and one in use by the system's SSDP service);
-  the test now takes either answer on Windows. The session tests hold a member. **Open:**
-  a real sender's groups are joined only by other machines. Loopback-only,
-  the rule changes nothing for it; unproven until a real Windows machine
-  sends on a real interface.
-- **Not done.** The command has never run on Windows on a real network. Arrival times are
+  the test now takes either answer on Windows. The session tests hold a member. On a
+  real interface a group nobody had joined was sent to without an error
+  (2027-01-01).
+- **On a real network** it sent, received and followed PTP on 2027-01-01,
+  10 minutes at a time ([platforms.md](platforms.md#windows)).
+- **Not done.** Arrival times are
   read by the program (no `SIO_TIMESTAMPING`), no destination address
   for PTP and RTP (`IP_PKTINFO` is read for multicast DNS only, with
   `WSARecvMsg`), no hardware address or link kind (so, by the code, a
   Windows machine only follows PTP, never serves it), DSCP marking
   unchecked. No sound card: an ASIO driver, then a kernel driver, are
   planned and not started.
-- **ST 2022-7 receive, UNVERIFIED ON WINDOWS.** Two multicast legs on one
-  port: whether Windows hands one group's packets to a socket that joined
-  another group on the same port is not known (Microsoft's `SO_REUSEADDR`
-  page does not say). Without `IP_PKTINFO` a leg cannot leave such
-  packets out, so they would be offered to the merger as its own. To be
-  checked on a real Windows machine, not on loopback. Two
+- **ST 2022-7 receive, NOT RUN ON WINDOWS.** Two sockets on one port that
+  joined two groups each got only their own group's packets on a real
+  Windows 11 machine (2027-01-01, its own sends, on loopback and on a
+  network adapter), so two legs do not take each other's. One group on two
+  adapters is not checked: without `IP_PKTINFO` a leg cannot tell. Two
   unicast legs on one port are each bound to their own address, which
   Windows documents as not conflicting; also not run.
 

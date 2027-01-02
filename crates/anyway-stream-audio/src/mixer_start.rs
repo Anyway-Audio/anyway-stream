@@ -95,6 +95,8 @@ struct Sender {
     /// (0 for none).
     loss: i64,
     every: i64,
+    /// Or only one of so many comes (0 for all).
+    only: i64,
     /// The frames of a packet, and how late each one comes at the least.
     packet: i64,
     delay_ns: i64,
@@ -180,6 +182,7 @@ impl Sim {
             late_ns: MS / 2,
             loss: 0,
             every: 0,
+            only: 0,
             packet: i64::from(self.rate) / 1000,
             delay_ns: 0,
             recovered: packets.then(|| (StreamClock::new(self.rate, false), Arc::default())),
@@ -265,7 +268,9 @@ impl Sim {
                 if sent + late > now_ns {
                     break;
                 }
-                let regular = sender.every > 0 && sender.next / packet % sender.every == 0;
+                let number = sender.next / packet;
+                let regular = sender.every > 0 && number % sender.every == 0
+                    || sender.only > 0 && number % sender.only != 0;
                 if regular || Rng::new(!sender.next as u64).next(100) < sender.loss {
                     sender.next += packet;
                     continue;

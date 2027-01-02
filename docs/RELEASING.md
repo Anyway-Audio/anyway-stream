@@ -408,14 +408,14 @@ Existing tags stay as they are: unsigned, immutable.
   pointing at the CHANGELOG; the maintainer then edits the note (step 9).
   If a release was made by hand first, the files are added to it; a file
   of the same name already there makes the step fail rather than be
-  replaced. Only this job has write access (`contents: write`), and no
-  secret is used.
-- **macOS signing:** not done yet (track G2). The Mac binary carries only
-  the linker's ad-hoc signature; the release note and docs/install.md say it
-  is not notarized. The workflow has a marked place for `codesign` and
-  `notarytool` before the archive is made. A bare executable cannot be
-  stapled, so a notarized binary is checked by Gatekeeper online; the
-  signed installer package of G2 can be stapled.
+  replaced. Only this job has write access (`contents: write`), and it
+  reads no secret.
+- **macOS signing:** the job `mac-sign` signs the command with a Developer ID
+  and has Apple notarize it, on a tag and in a run by hand on `main`, where a
+  person approves it (environment `signing`). With a secret missing it fails
+  and nothing is released. The secrets, and how to try it:
+  [packaging/macos-signing.md](packaging/macos-signing.md). First used
+  for 0.1.0-beta.19.
 - **Windows** binaries are labelled "not supported yet" in the release
   note until Windows is supported ([platforms.md](platforms.md)).
 
@@ -489,12 +489,11 @@ What fits and what does not:
   **UNVERIFIED**; the owner looks at "Settings, Trusted Publishing" of
   crates.io before the first publish. Until then, the first publish of a
   new crate name needs a token ("First publish of the `anyway-*` names").
-- None of the eight `anyway-*` names is on crates.io yet (the plan, not a
-  fact read from the registry: UNVERIFIED until the owner has published).
-  The eight old names (`paradiso`, `paradiso-proto`, `paradiso-dns`, ...)
-  were published on 2026-12-16 (`cargo owner --list` was not read: TO
-  CONFIRM 1); a trusted publisher set up for an old name does not carry to
-  a new one.
+- The `anyway-*` names are on crates.io since their first publish, beta 3
+  (2026-12-18; see "First publish of the `anyway-*` names"). The eight old
+  names (`paradiso`, `paradiso-proto`, `paradiso-dns`, ...) were published on
+  2026-12-16 (`cargo owner --list` was not read: TO CONFIRM 1); a trusted
+  publisher set up for an old name does not carry to a new one.
 - It is configured per crate, not per workspace. For each of the eight
   crates, once the crate exists: crates.io "Settings, Trusted Publishing,
   Add, GitHub": repository owner `Anyway-Audio`, repository name

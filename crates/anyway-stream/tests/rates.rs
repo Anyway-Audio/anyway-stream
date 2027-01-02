@@ -1412,6 +1412,139 @@ fn am824_at_80_us_with_the_most_channels_is_received() {
     }
 }
 
+/// A tone sent to `239.69.249.last`, with a socket that hears its packets.
+fn heard_sender(interface: Ipv4Addr, last: u8, port: u16) -> (SendSession, std::net::UdpSocket) {
+    let mut config = SendConfig::new("heard", 2);
+    config.destination = Some(Ipv4Addr::new(239, 69, 249, last));
+    config.port = port;
+    let sender = SendSession::open(interface, config, None, free_running()).unwrap();
+    let to = sender.stream().destination;
+    let listener = net::open_receiver(to, port, interface, false).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    (sender, listener)
+}
+
+/// AES67-2023 6.2 (6.2-11): a receiver does not depend on the marking it
+/// sees. Every packet of a stream is passed on to another group with the
+/// next of six markings, and all are received.
+#[test]
+fn a_stream_is_received_however_its_packets_are_marked() {
+    let Some(interface) = interface() else { return };
+    let (mut sender, listener) = heard_sender(interface, 63, 40_180);
+    let mut info = sender.stream().clone();
+    info.destination = Ipv4Addr::new(239, 69, 249, 64);
+    let receiver = ReceiveSession::start(interface, &info, None, stream_timed()).unwrap();
+    // Best effort, a low class, the media's, the clock's, and two others.
+    let marked = [0, 8, 34, 46, 18, 56].map(|dscp| {
+        let (socket, warning) = net::open_sender_reporting(interface, 1, dscp).unwrap();
+        assert_eq!(warning, None, "marked {dscp}");
+        socket
+    });
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let (mut packet, mut passed) = ([0u8; 2048], 0u64);
+    while passed < 1_200 {
+        if sender.send_next(&mut tone).resynced {
+            continue;
+        }
+        let length = listener.recv(&mut packet).unwrap();
+        marked[passed as usize % marked.len()]
+            .send_to(&packet[..length], (info.destination, info.port))
+            .unwrap();
+        passed += 1;
+    }
+    assert!(wait_for(|| receiver.counts().packets >= passed));
+    let counts = receiver.counts();
+    assert_eq!(counts.packets, passed, "{counts:?}");
+    assert_eq!(counts.lost, sender.stalled_packets(), "{counts:?}");
+}
+
+/// AES67-2023 7.2.0 (7.2.0-1): a sender keeps its packet time for as long
+/// as its session lasts, also when it is described anew.
+#[test]
+fn a_sender_keeps_its_packet_time_through_a_session() {
+    let Some(interface) = interface() else { return };
+    let (mut sender, listener) = heard_sender(interface, 65, 40_190);
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let (mut packet, mut last) = ([0u8; 2048], None);
+    let (mut read, mut described) = (0, false);
+    while read < 1_500 {
+        if read == 700 && !described {
+            described = sender.describe("heard anew", Vec::new()).unwrap();
+            assert!(described);
+        }
+        if sender.send_next(&mut tone).resynced {
+            continue;
+        }
+        let length = listener.recv(&mut packet).unwrap();
+        // 48 frames of two channels of 3 bytes, 1 ms, in every packet.
+        assert_eq!(length, 12 + 48 * 2 * 3, "packet {read}");
+        let timestamp = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+        let sequence = u16::from_be_bytes([packet[2], packet[3]]);
+        if let Some((before, number)) = last.replace((timestamp, sequence)) {
+            let packets = u32::from(sequence.wrapping_sub(number));
+            assert_eq!(timestamp.wrapping_sub(before), packets * 48);
+        }
+        read += 1;
+    }
+    assert_eq!(sender.stream().frames_per_packet, 48);
+}
+
+/// AES67-2023 6.3: a multicast sender that is asked to reports to its
+/// group, on the port after the stream's, and the
+/// report's two times are one instant. One that is not asked says nothing,
+/// and a receiver of either plays on and reports to nobody.
+#[test]
+fn a_group_is_reported_to_only_when_asked() {
+    let Some(interface) = interface() else { return };
+    let open = |name: &str, last, asked| {
+        let mut config = SendConfig::new(name, 2);
+        config.destination = Some(Ipv4Addr::new(239, 69, 249, last));
+        config.port = 40_170;
+        assert!(!config.multicast_reports, "off unless asked for");
+        config.multicast_reports = asked;
+        SendSession::open(interface, config, None, free_running()).unwrap()
+    };
+    let (mut asked, mut not) = (open("reports", 61, true), open("none", 62, false));
+    let info = asked.stream().clone();
+    let heard = |info: &anyway_stream::proto::sdp::StreamInfo| {
+        let port = info.port + 1;
+        let socket = net::open_receiver(info.destination, port, interface, false).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    };
+    let (reports, silent) = (heard(&info), heard(not.stream()));
+    let receiver = ReceiveSession::start(interface, &info, None, stream_timed()).unwrap();
+    let mut tone = Tone::new(1000.0, -20.0, 48_000, 2);
+    let (mut report, mut all) = ([0u8; 1500], Vec::new());
+    let began = Instant::now();
+    // The first report is due within 3.1 s, the second 6.2 s after it.
+    while began.elapsed() < Duration::from_millis(9_500) {
+        asked.send_next(&mut tone);
+        not.send_next(&mut tone);
+        while let Ok(length) = reports.recv(&mut report) {
+            all.push(report[..length].to_vec());
+        }
+    }
+    assert!((2..=5).contains(&all.len()), "{} reports", all.len());
+    for report in &all {
+        let word = |at: usize| u32::from_be_bytes(report[at..at + 4].try_into().unwrap());
+        // A sender report with no reception block, and an SDES; no goodbye.
+        assert_eq!(report[..4], [0x80, 200, 0, 6]);
+        assert_eq!(report[29], 202);
+        assert_eq!(report.len(), 28 + 4 * (usize::from(report[31]) + 1));
+        let utc = f64::from(word(8)) - 2_208_988_800.0 + f64::from(word(12)) / 4_294_967_296.0;
+        let tai = utc + f64::from(net::tai_offset().seconds);
+        let frames = (tai * 48_000.0).rem_euclid(4_294_967_296.0) - f64::from(word(16));
+        assert!(frames.abs() < 2.0, "{frames} frames apart");
+        assert!(word(20) > 0 && word(24) == word(20) * 288);
+    }
+    assert!(silent.recv(&mut report).is_err(), "nobody asked");
+    assert!(wait_for(|| receiver.counts().packets >= asked.sent()));
+    assert_eq!(receiver.counts().lost, asked.stalled_packets());
+}
+
 /// ST 2110-10 6.2: RTCP on the network, on the stream's own port and the
 /// next, disturbs no receiver.
 #[test]

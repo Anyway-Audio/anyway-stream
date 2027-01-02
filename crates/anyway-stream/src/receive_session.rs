@@ -40,8 +40,26 @@ pub use crate::transit_seen::TransitSeen;
 use crate::transit_seen::{Seen, SeenReader};
 
 /// What a link offset leaves for the audio's trip across the network, on
-/// top of whatever the sound card itself needs.
+/// top of whatever the sound card itself needs: for a stream on two or more
+/// legs, and for a recording. What is played from one leg is allowed less,
+/// [`play_allowance_ms`].
 pub const NETWORK_ALLOWANCE_MS: f64 = 10.0;
+/// What the trip itself is allowed for a stream played from one leg, beside
+/// the packet's own length. In an hour on a wired network the latest packets
+/// of three senders took 0.2, 3.0 and 3.1 ms beside their length: a hardware
+/// unit's, an idle Mac's and a Linux laptop's with every processor busy.
+const PLAY_TRIP_MS: f64 = 5.0;
+
+/// What a player should allow the network for a stream on one leg timed by
+/// PTP, on top of the sound card's delay: 5 ms and the packet's own length,
+/// which is on its way only once it is whole. 6 ms for packets of 1 ms.
+///
+/// The same for every receiver, and not what each has seen: two speakers on
+/// two computers would else be out of step. Late audio raises it
+/// ([`crate::playout::LinkOffset::automatic`]).
+pub fn play_allowance_ms(packet_frames: u32, sample_rate: u32) -> f64 {
+    PLAY_TRIP_MS + f64::from(packet_frames) * 1e3 / f64::from(sample_rate.max(1))
+}
 /// The same when the stream is timed from its own packets, which is what
 /// a receiver on Wi-Fi does: packets there come in bursts.
 pub const STREAM_ALLOWANCE_MS: f64 = 60.0;
@@ -539,6 +557,10 @@ pub struct ReceiveOptions {
     /// from, or to the port after the stream's at its address. A multicast
     /// stream's sender is never sent any.
     pub no_reports: bool,
+    /// Keep every sample of a 32-bit float stream with the bits it came
+    /// with, for a recording: see [`Receiver::keep_float_bits`]. What is
+    /// read may then be NaN or infinite: not for playing.
+    pub keep_float_bits: bool,
 }
 
 /// What a session does on a synchronisation failure
@@ -2294,7 +2316,7 @@ impl ReceiveSession {
         // is further when the stream is timed from its own packets.
         let capacity_frames =
             (rate as usize / if stream_timed { 1 } else { 2 }).max(read_behind_frames as usize * 2);
-        let receiver = Receiver::try_new(ReceiverConfig {
+        let mut receiver = Receiver::try_new(ReceiverConfig {
             payload_type: stream.payload_type,
             encoding: stream.encoding,
             channels: stream.channels as usize,
@@ -2302,6 +2324,7 @@ impl ReceiveSession {
             capacity_frames,
             used: options.used,
         })?;
+        receiver.keep_float_bits(options.keep_float_bits);
         // On two or more legs, the copies are merged before the receiver
         // sees them: its ring is the merger's window.
         let merging = redundancy.map(|redundancy| {
@@ -3625,6 +3648,14 @@ impl Drop for ReceiveSession {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_player_allows_the_trip_and_the_packets_length() {
+        assert_eq!(play_allowance_ms(48, 48_000), 6.0);
+        assert_eq!(play_allowance_ms(6, 48_000), 5.125);
+        assert_eq!(play_allowance_ms(192, 48_000), 9.0);
+        assert_eq!(play_allowance_ms(96, 96_000), 6.0);
+    }
 
     #[test]
     fn the_stream_clock_is_chosen_when_ptp_cannot_be_trusted() {

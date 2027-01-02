@@ -46,7 +46,7 @@ needs a new minor version (`0.2.0`), and there is none between betas.
 | `anyway-cli` (the `anyway` command) | See "The command" below. |
 | `anyway-card`, `anyway-card-layout`, `anyway-card-bridge`, and the PipeWire card | Alpha, on the sound cards' own track. They change on their own schedule. The version number of `anyway-card-bridge` is the workspace's, and does not make it beta. |
 | `anyway-bench` | Not published, not covered. |
-| Windows | Planned, not yet supported. CI builds, lints and tests the workspace there. Its tests pass on one real Windows 11 machine, on loopback only (2026-12-16); nothing has run there on a real network. |
+| Windows | Planned, not yet supported. CI builds, lints and tests the workspace there. Its tests pass on one real Windows 11 machine, on loopback only (2026-12-16). On a real network it has sent, received and followed PTP, 10 minutes at a time (2027-01-01). |
 
 Not covered at any stage:
 

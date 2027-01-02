@@ -244,6 +244,23 @@ fn what_is_asked_for_decides_the_answer() {
     assert_eq!(args(&[]).exit(&[]), 1);
 }
 
+/// With `--domain 5` beside a clock in domain 110 it said that none runs.
+#[test]
+fn a_clock_that_was_not_asked_for_is_named() {
+    assert_eq!(none_of_these(&[]), NO_CLOCK);
+    let said = none_of_these(&[found(Written {
+        program: "ptp".into(),
+        address: "192.0.2.10".into(),
+        domain: 110,
+        ..good()
+    })]);
+    assert_eq!(
+        said,
+        "No PTP clock of Anyway runs on that interface and in that domain.\n  \
+         Running: ptp, interface 192.0.2.10, PTP domain 110."
+    );
+}
+
 #[test]
 fn options_that_do_not_go_together_are_refused() {
     for given in [
@@ -499,6 +516,53 @@ fn json_says_null_for_what_is_not_known() {
         assert!(json.contains(part), "{part}\n{json}");
     }
     assert_eq!(show::json(&[]), "{\"schema\":1,\"clocks\":[]}");
+}
+
+/// A path delay that changed for good: a note beside "yes", with its numbers
+/// for people and for programs, and exit status 0.
+#[test]
+fn a_path_delay_that_changed_is_shown_beside_the_yes() {
+    let mut clock = good();
+    let changed = Reason::PathDelayChanged {
+        leader: ClockIdentity::parse(LEADER).unwrap(),
+        before_ns: 21_000,
+        now_ns: 9_521_000,
+        seconds: 133,
+        error_ns: 9_500_000,
+    };
+    clock.reasons = vec![reason(changed, "note", "note")];
+    let all = [found(clock)];
+    let text = args(&[]).text(&all);
+    let wanted = format!(
+        "Ready for audio: yes. Time of day: this command does not set the computer's clock.\n\
+         - Path delay to the leader {LEADER}: 21 µs before, 9.5 ms now, changed 133 s ago. \
+         Possible time error: up to 9.5 ms, if only one direction changed.\n  Source: PTP mean \
+         path delay, which does not show the direction."
+    );
+    assert!(text.contains(&wanted), "{text}");
+    assert!(text.starts_with("Locked. "), "{text}");
+    assert_eq!(args(&[]).exit(&all), 0);
+    assert_eq!(args(&["--wait", "1", "--leader", "any"]).exit(&all), 0);
+    let json = show::json(&all);
+    for part in [
+        "\"state\":\"locked\"",
+        "\"ready\":{\"audio\":\"yes\"",
+        "\"code\":\"path_delay_changed\",\"level\":\"note\"",
+        "\"before_us\":21,\"now_us\":9521,\"seconds\":133,\"error_us\":9500}",
+    ] {
+        assert!(json.contains(part), "{part}\n{json}");
+    }
+    let which = "domain=\"110\",interface=\"192.0.2.10\"";
+    let metrics = show::metrics(&all);
+    for line in [
+        format!("anyway_ptp_ready{{{which},for=\"audio\"}} 1"),
+        format!("anyway_ptp_reason{{{which},code=\"path_delay_changed\"}} 1"),
+        format!("anyway_ptp_path_delay_change_error_seconds{{{which}}} 0.0095"),
+    ] {
+        assert!(metrics.lines().any(|l| l == line), "{line}\n{metrics}");
+    }
+    let without = show::metrics(&[found(good())]);
+    assert!(!without.contains("path_delay_change"), "{without}");
 }
 
 #[test]

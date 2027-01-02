@@ -37,6 +37,13 @@ const RARER: f64 = 0.1e-6;
 /// Syncs kept, to find those before and after a Delay_Req whose answer comes
 /// late: a second of the fastest.
 const SYNCS: usize = 130;
+/// The noise is taken from what three in four Syncs differ by from the one before:
+/// a way that changes every few seconds is in fewer, even at a Sync a second. Of
+/// normal noise that is so many times its standard deviation (1.150 times the
+/// root of two). From so many Syncs on.
+const NOISE_SHARE: (usize, usize) = (3, 4);
+const NOISE_SIGMAS: f64 = 1.627;
+const NOISE_SYNCS: usize = 9;
 /// Delay_Reqs that wait for the next Sync.
 const WAITING: usize = 16;
 
@@ -296,6 +303,24 @@ impl Way {
         };
     }
 
+    /// The noise of the latest Syncs by what each differs from the one before, ns,
+    /// the leader's time having this drift; `None` with too few.
+    pub(super) fn noise_ns(&self, drift: f64) -> Option<f64> {
+        if self.syncs.len() < NOISE_SYNCS {
+            return None;
+        }
+        let pairs = self.syncs.iter().zip(self.syncs.iter().skip(1));
+        let mut apart: Vec<f64> = pairs
+            .map(|(&(rx0, y0), &(rx, y))| {
+                let by = y.saturating_sub(y0) as f64;
+                (by - drift * rx.saturating_sub(rx0) as f64).abs()
+            })
+            .collect();
+        let nth = (apart.len() - 1) * NOISE_SHARE.0 / NOISE_SHARE.1;
+        let (_, most, _) = apart.select_nth_unstable_by(nth, f64::total_cmp);
+        Some(*most / NOISE_SIGMAS)
+    }
+
     /// Whether the line moved since an exchange last said how far off it is.
     pub(super) fn has_moved(&self) -> bool {
         self.moved
@@ -347,6 +372,26 @@ impl Way {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_way_that_changes_now_and_then_is_no_noise() {
+        // A Sync a second, 20 ppm of drift, and noise to and fro by 100 ns.
+        let noise = |step_ns: i64| {
+            let mut way = Way::default();
+            for i in 0..60_i64 {
+                let y = i * 20_000 + (i % 2) * 100 + (i / 5 % 2) * step_ns;
+                way.sync(i * 1_000_000_000, y, 100.0, None);
+            }
+            way.noise_ns(20e-6).unwrap()
+        };
+        assert!(
+            (noise(0) - 100.0 / NOISE_SIGMAS).abs() < 1.0,
+            "{}",
+            noise(0)
+        );
+        assert_eq!(noise(0), noise(1_000_000));
+        assert_eq!(Way::default().noise_ns(0.0), None);
+    }
 
     /// A way of 20 us, and one of the measurements with our own stamp 250 us off:
     /// it is not the quickest, by either mechanism.

@@ -11,7 +11,138 @@ and Anyway Card (the sound cards) on 2026-12-17. Entries below this note
 that name `paradiso`, `paradiso-proto` and the other old names were written
 under them and stay as written.
 
-## Unreleased
+## Anyway Stream 0.1.0-beta.19 (2027-01-02)
+
+`anyway-stream`, `anyway-stream-audio`, `anyway-card-bridge` and
+`anyway-cli` 0.1.0-beta.19. The Mac card crates stay at
+`anyway-card-layout` 0.1.0-alpha.6 and `anyway-card` 0.1.0-alpha.7. This
+release requires `anyway-stream-proto` 0.1.0-beta.17 and Anyway Base's other
+crates at 0.1.0-beta.16, or any later 0.1, and is built and tested with
+0.1.0-beta.17.
+
+- **Windows: the firewall is named first when nothing is heard.** Windows drops
+  PTP, announcements and audio for a program without an inbound rule, and says
+  nothing: `anyway ptp` showed `PTP no leader` beside a leader. `anyway doctor`
+  now reads the rules for this program (before, it said "not checked"), fails
+  when none lets it receive, puts that first and prints the command that makes
+  one. The notes of `ptp` and `receive` name the firewall first too. Nothing is
+  changed by itself. New: `net::windows_firewall_command`.
+
+- **Sender reports (RTCP) to a multicast group, when asked for**: `anyway send
+  --rtcp all`, or `SendConfig::multicast_reports`. About one every 5 s to the
+  port after the stream's (AES67-2023 clause 6.3). Off as delivered: a receiver
+  is to believe a report before the description, and the standards do not agree
+  on its time scale
+  ([docs/how-it-works.md](docs/how-it-works.md#reports-to-a-multicast-group)).
+  Receivers report to no group. Under `--conformance aes67=strict` the AES67
+  statement has no open requirement any more: two that no test showed have one.
+
+- **Record a show: `anyway record DIR STREAM...`, or `--all`.** Every channel of
+  every stream goes to disk as a WAV file of its own (24 bits, or 32-bit float
+  for a float stream, every value as it was sent; RF64 above 4 GB), or each
+  stream to one with `--file-per-stream`. Streams on one PTP clock line up to
+  the sample; others by when their packets come, and that is said. A gap is
+  silence of the exact length, listed in `recording.txt` and marked in the
+  files, and so is a jump of the timestamps when a sender restarts. In the
+  library: `ReceiveOptions::keep_float_bits`. A crash costs the last second or
+  two, a full or slow disk stops nothing, nothing is overwritten. Exit status 3
+  when something is missing. Not tried on a Raspberry Pi yet:
+  [docs/recording.md](docs/recording.md).
+
+- **A USB sound card opened directly on Linux (an ALSA `hw:` device) can be sent 13 ms
+  sooner**, by a program that asks: `Input::open_short` reads it in blocks of about 5 ms,
+  not 10, and `Input::capture_delay_ms` says the delay to send it at, 12 ms. A card that
+  keeps overrunning so (see the next entry) has failed, as 12 ms covers no longer block, and
+  is read as before when it is opened again, until the program ends. Every other input
+  stays at 25 ms. Inputs sent at different delays are out of step by the difference.
+
+- **Linux cards that keep running over at 10 ms blocks get larger ones.**
+  A raw ALSA card is still asked for blocks of about 10 ms (512 frames at
+  48 kHz). After three overruns or underruns within ten seconds it is
+  opened again at blocks half as large again (an output up to 50 ms; an
+  input only as far as its capture delay covers: 768 frames at 48 kHz
+  under the default 25 ms); the audio stops for the time that takes. An
+  input that still runs over there stays at it and alerts, naming the
+  setting: "the sound card can't keep up at 25 ms: raise the capture
+  delay (--capture-delay-ms)", or that the card takes no longer block.
+  The capture delay is never changed by itself. On a Raspberry Pi 5
+  the loopback card overran 5 to 31 times in 20 s at 512 frames and never
+  at 768. New: `Input::block_frames`, `Output::block_frames`,
+  `Recorder::block_frames`, `Input::passing_errors` and
+  `DeviceError::block_grown`, `DeviceError::capture_delay_short`,
+  `Input::alert` and `Input::open_at_rate_within`; an input's report says
+  when its block grew.
+  Faster machines whose cards keep up stay at 10 ms.
+
+- **A stream timed by PTP plays 4 ms sooner.** `anyway receive --play` allows the network 5 ms
+  and the packet's length (`play_allowance_ms`: 6 ms for packets of 1 ms), not 10. Late audio
+  raises it, with one short gap, as before. Two legs and recordings keep what they had. A receiver
+  of an older version plays 4 ms later than one of this: update those that play together.
+
+- **The macOS command is signed with a Developer ID and notarized by Apple**, so a copy
+  downloaded with a browser runs too. A release without the signing secrets fails
+  ([docs/packaging/macos-signing.md](docs/packaging/macos-signing.md)).
+
+- **`anyway doctor` on a Mac listens to PTP.** It said the system refused ports
+  319 and 320, and named `setcap`, a Linux step, though the ports were usable:
+  it bound the PTP group's address, which a Mac refuses an ordinary user below
+  port 1024. `net::open_receiver` binds any address there. `setcap` is named on
+  Linux only.
+- **Fixed in part** A PTP clock that served while its link was gone announced itself to the network for a moment when the link came back, until it heard the leader there. Where the system takes the address away with the link (macOS, and Linux with NetworkManager or DHCP), it now listens first, as at start (IEEE 1588-2019 9.2): from when the address is seen to be back, within about a second, it sends nothing of a serving port for about 6 s, and goes on giving its host its own time, so nothing there stops. `ClockStatus::listening_after_link` says so. **Left:** where the address stays (a fixed one on many Linux systems) it still sends, as before, until it has heard two Announces of the better leader (up to about 4 s at AES67's default rate), and then follows it.
+
+- **Late time messages no longer move the network card's clock**
+  (`--ptp-steer-card-clock`, `anyway ptp audio`). Several in a row that were late by
+  the same still set it off by as much, up to 12 ms, and back. It now follows the time
+  that the rest of the program goes by, which many messages made; while that is in
+  doubt it runs on at its last good rate, for up to 40 s. It is stepped at the start
+  and when that time has moved by over 1 ms, and else steered by rate, within 200 ppm.
+  `card_locked` is now true on a network that scatters the messages by some
+  microseconds, where it never was, and false while another leader's time is
+  being measured or slewed to.
+
+- **Fixed** a sender that pauses for a second or more and comes back with new sequence numbers and the next
+  timestamp: a feed that played it repeated some 60 ms of what it sent before the pause. (With the next
+  sequence number too: since beta.16.)
+
+- **Fixed** a feed whose stream brings next to nothing, a packet now and then, took its output from a whole
+  stream after 2 s and was almost silent. It takes it now once half of its audio of about the last second has
+  come. A whole stream begins as fast as before, and so does one with less loss than that. A feed with more
+  loss waits for as long as another is heard on its output.
+
+- **`ptp sys` with software timestamps: "locked" and "ready for the time of day" no
+  longer go on and off by noise.** One offset past 2 µs ended the lock, and software
+  timestamps pass that every few seconds: on a Raspberry Pi 5 the state changed 36
+  times in 5 minutes on a steady clock, and the kernel was told "not synchronised"
+  each time. It locks as before, and now stays locked until the last eight offsets
+  are usually more than 4 µs off, or one is more than 20 µs off. The estimated error
+  given to the kernel is at least what the last eight offsets usually were. The same
+  holds for `phc sys`.
+- **PTP: a leader whose time runs too fast to follow is not called locked.** The
+  rate followed ends at 500 ppm. A leader corrected at that rate, where our crystal
+  is off the same way, or at more, left the time behind it, and it said `locked`
+  for most of that: 39 s of 60 and up to 1.8 ms off with a Sync a second
+  (simulated). It is `unsure` now while the rate is at its end, and streams go on as
+  before.
+- **PTP: a path delay that has changed for good is shown, as a possible time error.**
+  Where one direction alone became longer, the clock was `unsure` for two minutes and
+  then `locked`, off by half of it for as long as it lasted: 9.5 ms for 19 ms more, with
+  an error of about 50 µs stated. PTP's messages do not show which direction changed, so
+  `anyway ptp status` now has a note, `path_delay_changed`, with the path delay before
+  and now, when it changed and the largest error that can come of it; also in `--json`
+  and `--metrics` (`anyway_ptp_path_delay_change_error_seconds`). The state, "ready",
+  `--wait` and the exit status stay as they were. It clears after 128 s at the old path
+  delay, with another leader or on restart. In the library: `follower::PathDelayChange`,
+  `follower::Status::path_delay_change` and `ptp_condition::Reason::PathDelayChanged`.
+- **PTP: a path that keeps changing is no longer taken for noise.** Where the path
+  delay went up and down by 1 ms every 5 s, the time was called `locked` while up to
+  0.6 ms off (simulated), though the error stated allowed for it. It is `unsure` now;
+  every 10 s, where it still says `locked` for a part of the time, for far less of it.
+  Noise that differs from one Sync to the next is judged as before; noise that changes
+  slowly over many Syncs is called `unsure` more often, and then "ready for audio" and
+  "ready for the time of day" can say no for that time. Streams go on as they did.
+- `anyway ptp status` with `--interface` or `--domain`: when none of the clocks that
+  run is the one asked for, it names those that do, and no longer says that none
+  runs.
 
 ## Anyway Stream 0.1.0-beta.18 (2026-12-30)
 

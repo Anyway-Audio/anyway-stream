@@ -200,6 +200,9 @@ fn peer_child() {
             what @ ("send" | "send largest" | "send largest whole") => {
                 let mut config = SendConfig::new("wire marking test", 2);
                 config.destination = Some(MEDIA_GROUP);
+                // The first report leaves within 3.1 s.
+                config.multicast_reports = what == "send";
+                let ms = if what == "send" { 3_500 } else { 2_500 };
                 if what != "send" {
                     // 1,440 bytes of audio, the most this library sends.
                     config.channels = 80;
@@ -212,7 +215,7 @@ fn peer_child() {
                     SendSession::open(a, config, None, model).expect("the sender opens");
                 let mut tone = Tone::new(1000.0, -20.0, 48_000, channels);
                 let began = Instant::now();
-                while began.elapsed() < Duration::from_millis(2500) {
+                while began.elapsed() < Duration::from_millis(ms) {
                     sender.send_next(&mut tone);
                 }
                 format!(
@@ -570,7 +573,7 @@ fn followed(
 /// AES67-2023 clause 6.2 (6.2-2, 6.2-3, 6.2-4, 6.2-6), Table 1, and ST
 /// 2059-2 clause 6.9 (59-22), on the wire: every clock-class PTP message
 /// this library sends, event and general, carries DSCP 46; a management
-/// answer 0; RTP 34; SAP 0. And clause 10.2 (10.2-6): the follower's end
+/// answer 0; RTP 34, and its RTCP (6.2-9); SAP 0. And clause 10.2 (10.2-6): the follower's end
 /// asked for PTP's group by IGMP.
 #[test]
 #[ignore = "needs a veth pair across two namespaces: scripts/wire-marking.sh"]
@@ -672,6 +675,11 @@ fn ptp_media_and_discovery_carry_the_dscp_of_aes67_table_1_on_the_wire() {
     });
     assert!(rtp.len() > 1500, "{} RTP packets captured", rtp.len());
     all_marked("RTP", &rtp, AF41);
+    let rtcp = capture.all(|p| {
+        p.source == a && p.destination == MEDIA_GROUP && p.udp().is_some_and(|u| u.1 == 5005)
+    });
+    all_marked("RTCP", &rtcp, AF41);
+    assert!(rtcp.iter().all(|p| p.ttl == rtp[0].ttl), "RTCP goes as far");
     let sap = capture.all(|p| p.source == a && p.udp().is_some_and(|u| u.1 == 9875));
     all_marked("SAP", &sap, DF);
     // PTP stays on its link: a time to live of 1 on every PTP datagram.

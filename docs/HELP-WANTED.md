@@ -21,7 +21,7 @@ most useful thing you can send. Use the
 | **SMPTE ST 2110-30 devices**, and an **ST 2059-2 grandmaster** (one that says its time is traceable, in particular) | Levels AX to CX (96 kHz, 125 µs, up to 64 channels) and the ST 2059-2 profile are shown on loopback only ([st2110-30.md](st2110-30.md)) | 1 with `--ptp-profile st2059-2`, then 2 and 3 at the device's level |
 | **Linux distributions** other than Fedora 44 and 45, other kernels and PipeWire versions, ARM machines | One distribution and kernel tried | 1, 3, and the PipeWire sound card if built |
 | **macOS** versions other than 27.2.1, **Intel Macs** (never run) | One Mac, Apple silicon | 1, 2, 3 |
-| **Windows machines** | Windows is planned, not yet supported: CI builds and tests it, and its tests pass on one Windows 11 machine on loopback; it has never run on a real network (#25) | 1 and 2, as a first sign of life; expect problems |
+| **Windows machines** | Windows is planned, not yet supported: CI builds and tests it, and its tests pass on one Windows 11 machine on loopback; on a real network one machine has sent, received and followed PTP for 10 minutes at a time (#25) | 1 and 2, as a first sign of life; expect problems |
 | **Two machines running Anyway Stream**, other systems and switches | The bench tool's standard plan has passed between one Linux laptop and one Mac over a wired link; nowhere else | 4 |
 | **Take-over and hand-back between Anyway Stream clocks** on a network with no other leader | Shown on one wired bench only, in a PTP domain of its own on a shared switch: between a Linux laptop and a Mac, and among three computers (a Linux laptop and two Raspberry Pi 5, 2026-12-16). Never on other switches or systems, nor beside other makers' clocks | `anyway ptp --seconds 600` on both, stop one after a minute, start it again |
 | **Long runs**: more than an hour each way between two machines, a device's stream for hours | Eight-hour receives of one device's stream (a Dante AVIO USB-C adapter): once on Linux (2026-12-14) and twice on macOS (2026-12-17; 2026-12-20 on the 0.1.0-beta.5 code), none losing a packet. Between two machines, an hour each way | 3 with `--seconds 3600` or more; 4 with the soak plan, as shown under 4 |
@@ -34,10 +34,10 @@ run (the lines the command printed) is welcome too.
 
 ## What to run
 
-**Use 0.1.0-beta.18 (the current release) or later.** 0.1.0-alpha.4 does not have
+**Use 0.1.0-beta.19 (the current release) or later.** 0.1.0-alpha.4 does not have
 `--no-serve` and prints no `Counted:` line, so the commands below would
 be refused by it. Install the command with
-`cargo install anyway-cli@0.1.0-beta.18`; the bench tool is not
+`cargo install anyway-cli@0.1.0-beta.19`; the bench tool is not
 published, so build it (and, if you like, the command) from a checkout:
 
     git clone https://github.com/Anyway-Audio/anyway-stream && cd anyway-stream

@@ -235,6 +235,13 @@ def all_files(root):
 def packaged_files(root, tracked):
     """(source path, crate) for every file of every publishable crate."""
     out, crates = [], 0
+    root_publish = None  # What `publish.workspace = true` stands for.
+    if "Cargo.toml" in tracked:
+        try:
+            with open(os.path.join(root, "Cargo.toml"), "rb") as f:
+                root_publish = tomllib.load(f).get("workspace", {}).get("package", {}).get("publish")
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            fail(f"cannot read Cargo.toml: {e}")
     for manifest in tracked:
         if os.path.basename(manifest) != "Cargo.toml":
             continue
@@ -244,7 +251,12 @@ def packaged_files(root, tracked):
         except (OSError, tomllib.TOMLDecodeError) as e:
             fail(f"cannot read {manifest}: {e}")
         package = data.get("package")
-        if package is None or package.get("publish") is False:
+        if package is None:
+            continue
+        publish = package.get("publish")
+        if isinstance(publish, dict) and publish.get("workspace") is True:
+            publish = root_publish
+        if publish is False or publish == []:  # An empty list of registries is none.
             continue
         name = package["name"]
         readme = package.get("readme")

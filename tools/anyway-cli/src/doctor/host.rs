@@ -11,6 +11,9 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use anyway_stream::net;
+
+use super::link::{WindowsProfile, WindowsRule};
 use super::report::{Check, Status};
 
 /// Runs a program with no input and returns its exit code and standard
@@ -584,50 +587,105 @@ pub(crate) fn mac_firewall_check(global: &str, block_all: &str) -> Check {
     .detail("if you once answered Deny for `anyway`, allow it in System Settings, Network, Firewall, Options")
 }
 
-/// The `firewall` check on Windows, from the profiles.
+/// The `firewall` check on Windows: whether the profile of this network
+/// (`category`) lets `program` receive, by `rules`. A rule that blocks goes
+/// before every rule that allows, as in Windows.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn windows_firewall_check(
-    profiles: &[(String, bool, String)],
+    profiles: &[WindowsProfile],
+    rules: &[WindowsRule],
     category: Option<&str>,
+    program: &str,
 ) -> Check {
+    let of = |status, words: String| Check::new("firewall", status, words);
     if profiles.is_empty() {
-        return Check::new(
-            "firewall",
+        return of(
             Status::Skip,
-            "not checked: the firewall's profiles could not be read",
+            "not checked: the Windows firewall's settings could not be read".into(),
         );
     }
-    let active = category.map(|c| if c.starts_with("Domain") { "Domain" } else { c });
-    let shown: Vec<String> = profiles
-        .iter()
-        .map(|(n, on, inbound)| {
-            format!(
-                "{n}: {}{}",
-                if *on { "on" } else { "off" },
-                if inbound.is_empty() {
-                    String::new()
-                } else {
-                    format!(", inbound {inbound}")
-                }
-            )
-        })
-        .collect();
-    let profile = active.and_then(|a| profiles.iter().find(|(n, ..)| n == a));
-    let check = match profile {
-        Some((name, false, _)) => Check::new("firewall", Status::Ok, format!("the Windows firewall is off for this network ({name})")),
-        Some((name, true, _)) => Check::new(
-            "firewall",
+    let wanted = category.map(|c| if c.starts_with("Domain") { "Domain" } else { c });
+    let Some(profile) = wanted.and_then(|w| profiles.iter().find(|p| p.name() == w)) else {
+        return of(
             Status::Skip,
+            "not checked: the Windows firewall's profile for this network is not known".into(),
+        );
+    };
+    let name = profile.name();
+    if !profile.on {
+        return of(
+            Status::Ok,
+            format!("the Windows firewall is off for this network ({name} profile)"),
+        );
+    }
+    if profile.drops_all {
+        return of(
+            Status::Fail,
+            format!("the Windows firewall drops everything that arrives on a {name} network"),
+        )
+        .detail("the rules for programs do not count while that is set")
+        .fix(
+            "Windows Security, Firewall & network protection, this network: turn off \"Blocks all \
+             incoming connections\"",
+        );
+    }
+    let here: Vec<&WindowsRule> = rules
+        .iter()
+        .filter(|r| r.profiles & profile.bit != 0)
+        .collect();
+    let command = net::windows_firewall_command(program, Some(name));
+    let for_any = |allows: bool, port: u16| {
+        let mut of_port = here.iter().filter(|r| r.allows == allows && r.is_for(port));
+        of_port.next().copied()
+    };
+    if let Some((port, rule)) = PORTS
+        .iter()
+        .find_map(|(port, _)| Some((port, for_any(false, *port)?)))
+    {
+        return of(
+            Status::Fail,
             format!(
-                "not checked: the Windows firewall is on for this network ({name} profile), and \
-                 whether it allows `anyway` is not read"
+                "a rule of the Windows firewall blocks UDP {port} for this program ({name} \
+                 profile): \"{}\"",
+                rule.name
             ),
         )
-        .detail("Windows asks once per program whether to let it receive; until allowed, PTP, SAP and audio are dropped")
-        .fix("if nothing is heard, allow `anyway` for this network in Windows Security, Firewall, Allow an app; a Public network allows the least"),
-        None => Check::new("firewall", Status::Skip, "not checked: the Windows firewall's profile for this network is not known"),
-    };
-    check.details(shown)
+        .detail("a rule that blocks goes before every rule that allows; Windows makes one when its question is answered with Cancel")
+        .fix(format!(
+            "in wf.msc, Inbound Rules, switch off \"{}\"; then, in PowerShell as administrator, \
+             unless a rule allows it: {command}",
+            rule.name
+        ));
+    }
+    let closed: Vec<String> = PORTS
+        .iter()
+        .filter(|(port, _)| profile.drops && for_any(true, *port).is_none())
+        .map(|(port, what)| format!("UDP {port} ({what}) is not let in"))
+        .collect();
+    if !closed.is_empty() {
+        let time = [319, 320].iter().any(|port| for_any(true, *port).is_none());
+        return of(
+            if time { Status::Fail } else { Status::Warn },
+            format!("the Windows firewall has no rule that lets this program receive ({name} profile)"),
+        )
+        .details(closed)
+        .detail("Windows drops what it does not let in without an error to the program; sending needs no rule")
+        .fix(format!("in PowerShell as administrator: {command}"));
+    }
+    let mut check = of(
+        Status::Ok,
+        format!("the Windows firewall lets this program receive ({name} profile)"),
+    );
+    let mut limited: Vec<&WindowsRule> = Vec::new();
+    for rule in PORTS.iter().filter_map(|(port, _)| for_any(true, *port)) {
+        if !matches!(rule.from.as_str(), "*" | "") && !limited.contains(&rule) {
+            limited.push(rule);
+        }
+    }
+    for rule in limited {
+        check = check.detail(format!("only from {}: \"{}\"", rule.from, rule.name));
+    }
+    check
 }
 
 // ---------------------------------------------------------------- ports
@@ -821,24 +879,68 @@ mod tests {
             mac_firewall_check("Firewall is enabled. (State = 1)", "Block all DISABLED!").status,
             Status::Ok
         );
-        let profiles = vec![
-            ("Domain".to_string(), true, "NotConfigured".to_string()),
-            ("Private".to_string(), false, String::new()),
-            ("Public".to_string(), true, "Block".to_string()),
+    }
+
+    #[test]
+    fn the_windows_firewall_is_judged_by_its_rules_for_this_program() {
+        let profile = |bit, on, drops_all| WindowsProfile {
+            bit,
+            on,
+            drops: true,
+            drops_all,
+        };
+        let profiles = [
+            profile(1, true, true),
+            profile(2, true, false),
+            profile(4, false, false),
         ];
+        let rule = |allows, profiles, ports: &str| WindowsRule {
+            allows,
+            profiles,
+            ports: ports.into(),
+            from: "*".into(),
+            name: "Anyway bench".into(),
+        };
+        let program = r"C:\it's\anyway.exe";
+        let of = |rules: &[WindowsRule], category| {
+            windows_firewall_check(&profiles, rules, category, program)
+        };
+        // No rule, and one for another kind of network only.
+        for rules in [vec![], vec![rule(true, 4, "*")]] {
+            let check = of(&rules, Some("Private"));
+            assert_eq!(check.status, Status::Fail);
+            assert!(check.summary.contains("no rule"), "{}", check.summary);
+            assert_eq!(
+                check.fix.unwrap(),
+                "in PowerShell as administrator: New-NetFirewallRule -DisplayName 'Anyway' \
+                 -Direction Inbound -Action Allow -Profile Private -Program \
+                 'C:\\it''s\\anyway.exe'"
+            );
+        }
+        let all = rule(true, 2_147_483_647, "*");
         assert_eq!(
-            windows_firewall_check(&profiles, Some("Private")).status,
+            of(std::slice::from_ref(&all), Some("Private")).status,
             Status::Ok
         );
+        // PTP alone: audio is not let in.
+        let some = of(&[rule(true, 2, "319-320")], Some("Private"));
+        assert_eq!(some.status, Status::Warn);
+        assert!(some.details[0].contains("5004"), "{:?}", some.details);
+        // A rule that blocks wins.
+        let blocked = of(&[all.clone(), rule(false, 2, "*")], Some("Private"));
+        assert_eq!(blocked.status, Status::Fail);
+        assert!(blocked.summary.contains("blocks"), "{}", blocked.summary);
         assert_eq!(
-            windows_firewall_check(&profiles, Some("Public")).status,
+            of(&[all], Some("DomainAuthenticated")).status,
+            Status::Fail,
+            "everything is dropped there, whatever the rules say"
+        );
+        assert_eq!(of(&[], Some("Public")).status, Status::Ok, "off");
+        assert_eq!(of(&[], None).status, Status::Skip);
+        assert_eq!(
+            windows_firewall_check(&[], &[], Some("Private"), program).status,
             Status::Skip
         );
-        assert_eq!(
-            windows_firewall_check(&profiles, Some("DomainAuthenticated")).status,
-            Status::Skip
-        );
-        assert_eq!(windows_firewall_check(&[], None).status, Status::Skip);
     }
 
     #[test]
