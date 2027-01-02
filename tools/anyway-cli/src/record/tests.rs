@@ -846,7 +846,7 @@ fn a_track_over_4_gib_becomes_rf64() {
         why: Why::Missing,
     };
     disk.give(Message::Gap { stream: 0, gap });
-    let end = disk.finish(&[border + 2001], String::new());
+    let end = disk.finish(&[border + 2001], |_| String::new());
     assert!(end.errors.is_empty(), "{:?}", end.errors);
     let large = header(&paths[1]);
     let data = (border + 2001) * 3;
@@ -881,14 +881,42 @@ fn a_disk_that_hangs_holds_nobody_up() {
     assert!(local_now_ns() - began < 100_000_000);
     assert!((100..=101).contains(&taken), "{taken}");
     disk.hold.store(false, Ordering::Relaxed);
-    let end = disk.finish(&[2000], String::new());
-    assert!(end.errors.is_empty());
+    let end = disk.finish(&[2000], |_| String::new());
+    assert!(end.errors.is_empty() && !end.failed);
     let file = read(&paths[0]);
     assert_eq!((file.rf64, file.channels), (false, 1));
     let samples = file.samples;
     assert_eq!(samples.len(), 2000);
     assert_eq!(samples[..4], [1, 2, 1, 2]);
     assert_eq!(samples[210..], [0; 1790]);
+}
+
+/// What the disk does not take of the last seconds, still queued when the
+/// recording ends, is in the verdict and in the list.
+#[cfg(unix)]
+#[test]
+fn what_the_disk_refuses_at_the_very_end_is_said() {
+    let folder = Folder::new("refused");
+    let (disk, paths) = small_disk(&folder, 1 << 20);
+    disk.hold.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(disk.give(block(0)));
+    // (Past what any file can hold: refused as by a full disk.)
+    assert!(disk.give(block(4_000_000_000_000_000_000)));
+    assert!(disk.give(block(2)));
+    assert_eq!(disk.refused(), 0, "not written yet");
+    disk.hold.store(false, Ordering::Relaxed);
+    let end = disk.finish(&[4], |refused| format!("refused {refused}"));
+    assert!(end.failed && end.errors.is_empty(), "{:?}", end.errors);
+    assert_eq!(end.refused, 2);
+    let said = end.said.join("\n");
+    assert!(said.contains("is not being written"), "{said}");
+    let list = std::fs::read_to_string(folder.0.join(LIST)).unwrap();
+    assert!(
+        list.contains("refused 2") && list.contains("is not being written"),
+        "{list}"
+    );
+    assert_eq!(read(&paths[0]).samples, [1, 2, 1, 2]);
 }
 
 #[test]

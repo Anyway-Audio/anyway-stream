@@ -76,6 +76,9 @@ something is missing (see `recording.txt`); 1, it could not record.
   kept in memory. What does not fit any more becomes a listed gap.
 - One channel at 48 kHz takes 518 MB an hour, 64 channels 33 GB; of a float
   stream 691 MB and 44 GB.
+- A file for each channel is open all the while. A system that allows a program fewer (256 on
+  macOS, often 1,024 on Linux) says "Too many open files" at the start: `ulimit -n 4096` in that
+  terminal, or `--file-per-stream`.
 - A file over 4 GB (8 hours of a channel at 48 kHz, 6 of a float one) becomes RF64, which most
   audio editors read. A disk formatted as FAT32 cannot hold files that large:
   use exFAT, NTFS, APFS or ext4.

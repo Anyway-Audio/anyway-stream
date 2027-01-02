@@ -414,8 +414,8 @@ Existing tags stay as they are: unsigned, immutable.
   and has Apple notarize it, on a tag and in a run by hand on `main`, where a
   person approves it (environment `signing`). With a secret missing it fails
   and nothing is released. The secrets, and how to try it:
-  [packaging/macos-signing.md](packaging/macos-signing.md). Not run yet
-  (2027-01-01).
+  [packaging/macos-signing.md](packaging/macos-signing.md). First used
+  for 0.1.0-beta.19.
 - **Windows** binaries are labelled "not supported yet" in the release
   note until Windows is supported ([platforms.md](platforms.md)).
 

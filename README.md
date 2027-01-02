@@ -130,8 +130,9 @@ network", before running them on a network that carries live audio.
   beta, run on real hardware on one Linux laptop (Fedora) and one Mac; a
   Raspberry Pi 5 (Debian 13) has received streams, nothing more. Other
   Linux distributions and Intel Macs have not been tried.
-- **Windows:** planned, not yet supported (#25): it has sent on a real
-  network; receiving there is not checked with the current code.
+- **Windows:** planned, not yet supported (#25): it has sent, received
+  and followed PTP on a real network, 10 minutes at a time; no sound device was
+  tried there ([docs/platforms.md](docs/platforms.md)).
 - **Dante in AES67 mode:** every hardware check so far is against one Dante
   device in AES67 mode. No RAVENNA device and no other maker's gear has
   been tried.

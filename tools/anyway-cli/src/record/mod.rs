@@ -126,9 +126,11 @@ pub(crate) fn run(
     let _reporter = ptp
         .as_ref()
         .map(|ptp| ptp_status::Reporter::start("record", Purpose::Audio, ptp));
-    let locked = ptp
-        .as_ref()
-        .is_some_and(|ptp| crate::wait_for_lock(ptp, 15).is_some());
+    if let Some(ptp) = &ptp {
+        // (Not locked by then, it may be when a session is opened: each says below what it
+        // goes by.)
+        crate::wait_for_lock(ptp, 15);
+    }
     if crate::stopped() {
         return Err("stopped before the recording began".into());
     }
@@ -157,7 +159,7 @@ pub(crate) fn run(
     }
     let clock = ptp
         .clone()
-        .filter(|_| locked && common > 0)
+        .filter(|_| common > 0)
         .map(|ptp| ptp as Arc<dyn ClockSource>);
     let line = Line::new(clock, tracks.iter().map(|track| track.rate));
 
@@ -578,23 +580,30 @@ fn record(
             track.name, track.not_numbers
         )
     }));
-    let (failed, refused) = (disk.failed(), disk.refused());
-    let mut failed = failed || refused > 0;
-    let gaps = gaps_text(&tracks, refused);
+    let gaps = received_text(&tracks);
     // Receiving ends before the files are closed, which may take a while.
     let whole = tracks.iter().all(|track| track.gaps == 0);
     drop(tracks);
-    let finished = disk.finish(&lengths, summary.join("\n"));
+    // What is still queued is written first: only then is it known what the disk took.
+    let finished = disk.finish(&lengths, |refused| {
+        if refused > 0 {
+            summary.push(format!("{}: see the gaps above", DISK_SHORT));
+        }
+        summary.join("\n")
+    });
+    for line in &finished.said {
+        tell(Said::Event(line.clone()));
+    }
     for error in &finished.errors {
-        failed = true;
         tell(Said::Event(format!("at the end: {error}")));
     }
     tell(Said::Event(format!(
-        "done: {count} track(s) of {} in {}. {gaps}",
+        "done: {count} track(s) of {} in {}. {gaps}{}",
         names::at_text(end as u64, line.unit()),
-        dir.display()
+        dir.display(),
+        disk_text(finished.refused)
     )));
-    Ok(whole && !failed)
+    Ok(whole && !finished.failed)
 }
 
 /// What the time is on the line, and every track's look at what came.
@@ -617,9 +626,22 @@ fn at(line: &mut Line, tracks: &mut [Track], say: &mut Vec<String>) -> Now {
     now
 }
 
+const DISK_SHORT: &str = "The disk did not take everything";
+
 fn gaps_text(tracks: &[Track], refused: u64) -> String {
+    received_text(tracks) + &disk_text(refused)
+}
+
+fn disk_text(refused: u64) -> String {
+    match refused {
+        0 => String::new(),
+        _ => format!(". {DISK_SHORT}"),
+    }
+}
+
+fn received_text(tracks: &[Track]) -> String {
     let gaps: u64 = tracks.iter().map(|track| track.gaps).sum();
-    let mut text = match gaps {
+    match gaps {
         0 => "No gaps".to_string(),
         _ => {
             let long = |t: &&Track| t.missing as f64 / f64::from(t.rate);
@@ -633,11 +655,7 @@ fn gaps_text(tracks: &[Track], refused: u64) -> String {
             });
             format!("{gaps} gap(s){worst}")
         }
-    };
-    if refused > 0 {
-        text.push_str(". The disk did not take everything");
     }
-    text
 }
 
 fn status(

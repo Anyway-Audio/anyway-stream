@@ -111,6 +111,12 @@ pub(super) struct Disk {
 pub(super) struct Finished {
     /// What could not be done at the end.
     pub errors: Vec<String>,
+    /// What was to be said of the last of it, and was not taken yet.
+    pub said: Vec<String>,
+    /// Whether the disk ever failed.
+    pub failed: bool,
+    /// As [`Disk::refused`], with all written that was queued.
+    pub refused: u64,
 }
 
 impl Disk {
@@ -198,11 +204,6 @@ impl Disk {
         self.told.refused.load(Ordering::Relaxed)
     }
 
-    /// Whether the disk ever failed.
-    pub fn failed(&self) -> bool {
-        self.told.failed.load(Ordering::Relaxed)
-    }
-
     /// What there is to say since last asked.
     pub fn said(&self) -> Vec<String> {
         let mut said = self
@@ -215,7 +216,7 @@ impl Disk {
 
     /// Writes what is left, makes every stream's files `lengths` frames long,
     /// and closes them with their markers.
-    pub fn finish(self, lengths: &[u64], last: String) -> Finished {
+    pub fn finish(self, lengths: &[u64], last: impl FnOnce(u64) -> String) -> Finished {
         let Disk {
             to,
             told,
@@ -237,6 +238,8 @@ impl Disk {
         stop.store(true, Ordering::Relaxed);
         safe.thread().unpark();
         let _ = safe.join();
+        let said = std::mem::take(&mut *told.said.lock().unwrap_or_else(PoisonError::into_inner));
+        let refused = told.refused.load(Ordering::Relaxed);
         match writer {
             Ok(mut writer) => {
                 for ((stream, tracks), length) in
@@ -250,14 +253,22 @@ impl Disk {
                         }
                     }
                 }
-                writer.note(&last);
+                for line in &said {
+                    writer.note(&format!("- {line}"));
+                }
+                writer.note(&last(refused));
                 if let Err(error) = writer.write_list().and_then(|()| writer.list.sync_all()) {
                     errors.push(format!("the list of gaps: {error}"));
                 }
             }
             Err(_) => errors.push("the writing thread failed".into()),
         }
-        Finished { errors }
+        Finished {
+            failed: told.failed.load(Ordering::Relaxed) || refused > 0 || !errors.is_empty(),
+            errors,
+            said,
+            refused,
+        }
     }
 }
 
